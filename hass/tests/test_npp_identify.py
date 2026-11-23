@@ -4,7 +4,7 @@ import json
 import unittest
 
 from hass import label_reader
-from hass.npp import assets
+from hass.npp import assets, missing
 from hass.npp.identify import ASSET, Identifier
 
 PINNED = assets()
@@ -51,6 +51,42 @@ class IdentifyTests(unittest.TestCase):
         self.assertEqual(evidence["label_words"], ["honey"])
         self.assertEqual(evidence["visible_claims"], ["Organic"])
         self.assertNotIn("description", evidence)
+
+    def test_nonproduct_cannot_supply_label_evidence(self):
+        # S2→S3 / case 18: clearing only the item lets a rejected photo's
+        # brand contradict the maker once the owner supplies the item name.
+        product = dict(EXAMPLES[1], item="Raspberry Jam")
+        questions = missing.MissingInfo(PINNED)
+        for is_product, screen, uncertain in ((False, False, False), (False, True, False),
+                                               (True, True, False), (True, False, True)):
+            with self.subTest(is_product=is_product, screen=screen, uncertain=uncertain):
+                output = dict(product, is_product=is_product, has_person_or_screen=screen)
+                if uncertain:
+                    output.update(item=None, confidence=dict(product["confidence"], item=0))
+                calls = []
+
+                def run(request):
+                    calls.append(request)
+                    return runner_output(output)
+
+                def local(*args):
+                    self.fail("schema-valid answer triggered fallback")
+
+                fixture = label_reader.LabelReader("http://127.0.0.1:11434", "qwen", transport=local)
+                reading = Identifier(PINNED, fixture, runner=run).read((b"fixture",))
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(reading.receipt["schema_valid"])
+                self.assertFalse(reading.receipt["fallback"])
+                self.assertIsNone(reading.receipt["error"])
+                decision = questions.decide(reading.evidence, owner_item="Plum Jam",
+                                            owner_texts=("Plum Jam made by Meadow Pantry",))
+                self.assertEqual(decision.item, "Plum Jam")
+                self.assertEqual(decision.maker.state, "contradictory" if is_product else "new")
+                expected = output if is_product else dict(
+                    output, item=None, brand_on_label=None, size_text=None, category_guess=None,
+                    label_words=[], visible_claims=[], confidence=dict.fromkeys(product["confidence"], 0),
+                )
+                self.assertEqual(reading.evidence, expected)
 
     def test_closed_schema_rejects_extra_fields_invalid_flags_and_scores(self):
         # Case 18: malformed evidence must not authorize identification/polish/raw.

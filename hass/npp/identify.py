@@ -43,6 +43,10 @@ def _valid(value, rule):
 def _normalize(raw, schema):
     if not _valid(raw, schema):
         raise _Failed("identify-schema")
+    if not raw["is_product"]:
+        # Keep the safety flag and required kind, but no facts from a rejected photo.
+        return dict(raw, item=None, brand_on_label=None, size_text=None, category_guess=None,
+                    label_words=[], visible_claims=[], confidence=dict.fromkeys(raw["confidence"], 0))
     result: dict[str, Any] = dict(raw, confidence=dict(raw["confidence"]))
     clean = label_reader.identity_text
     # Do not change the label's brand spelling or use it as a public slot.
@@ -65,7 +69,7 @@ def _normalize(raw, schema):
         if field == "label_words":
             result[field] = list(dict.fromkeys(words))
     result["visible_claims"] = list(dict.fromkeys(claims))[:8]
-    if not all(result[k] for k in ("is_product", "item")):
+    if not result["item"]:
         result["item"] = None
         result["confidence"]["item"] = 0
     for field, score in (("brand_on_label", "brand"), ("size_text", "size")):

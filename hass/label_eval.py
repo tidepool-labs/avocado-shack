@@ -1,11 +1,11 @@
 """FAV-02 (H10): score LabelReader on a label-photo case set. `score --cases C --replies R` prints one JSON summary of
 right / wrong / none per field (name, brand, category), case ids only, never a label value or photo name. Each reply is
 the model's JSON object (or {} for a failed read), put through label_reader.keep with the catalog categories. Exit 0
-when every case was scored; 2 for an unreadable file, malformed line, duplicate id, a reply for no case, a case with no
-reply, U+2028/2029 in a value, or an expected value that is neither string nor null. `--live --url U --model M --photos
-DIR --out FILE` is OPERATOR ONLY, never run in CI or tests (they inject a fake transport): it asks the loopback vision
-model once per photo and stores the RAW reply ({"id", "reply"} lines) in a new 0600 FILE outside the repo. No label
-photo is committed; cases name a file only."""
+when every case was scored; 2 for an empty case set, an unreadable file, malformed line, duplicate id, a reply for no
+case, a case with no reply, U+2028/2029 in a value, or an expected value that is neither string nor null.
+`--live --url U --model M --photos DIR --out FILE` is OPERATOR ONLY, never run in CI or tests (they inject a fake
+transport): it asks the loopback vision model once per photo and stores the RAW reply ({"id", "reply"} lines) in a new
+0600 FILE outside the repo. No label photo is committed; cases name a file only."""
 import argparse, contextlib, json, os, stat, sys, tempfile  # noqa: E401
 from pathlib import Path
 
@@ -43,6 +43,8 @@ def load_cases(path) -> list:
         if not all(v is None or isinstance(v, str) for v in expected.values()):
             raise EvalError(f"cases line {n}: expected value is neither text nor null")
         cases.append({**row, "_line": n})
+    if not cases:
+        raise EvalError("cases: no records")
     return cases
 
 

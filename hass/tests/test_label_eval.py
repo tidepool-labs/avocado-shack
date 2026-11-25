@@ -89,6 +89,26 @@ class ScoreTests(Base):
                 self.assertEqual(run("score", "--cases", case_file, "--replies", self.write("r.jsonl", reply_rows)), (2, "", message))
         self.assertEqual(run("score", "--cases", FIXTURE, "--replies", self.tmp / "absent.jsonl"), (2, "", "replies: unreadable"))
 
+    def test_score_requires_at_least_one_parsed_case(self):
+        # Without case admission, two empty inputs can look like a successful rehearsal.
+        empty_replies = self.write("empty-replies.jsonl", [])
+        for rows in ([], [" \t", ""]):
+            with self.subTest(rows=rows):
+                cases = self.write("cases.jsonl", rows)
+                self.assertEqual(run("score", "--cases", cases, "--replies", empty_replies),
+                                 (2, "", "cases: no records"))
+
+        expected = {"name": "Moonberry Jam", "brand": "Starlight Orchard", "category": "fruit"}
+        cases = self.write("cases.jsonl", [{"id": "k1", "photo": "invented.jpg", "expected": expected}])
+        replies = self.write("replies.jsonl", [{"id": "k1", "reply": {**expected, "category": "FRUIT"}}])
+        code, out, err = run("score", "--cases", cases, "--replies", replies)
+        self.assertEqual((code, err), (0, ""))
+        summary = json.loads(out)
+        self.assertEqual((summary["cases"], summary["fields"]),
+                         (1, {field: {"right": 1, "wrong": 0, "none": 0} for field in ev.FIELDS}))
+        self.assertEqual(run("score", "--cases", cases, "--replies", empty_replies),
+                         (2, "", "cases line 1: no reply"))
+
     def test_output_never_holds_a_label_value_or_photo_name(self):
         row = {"id": "k1", "photo": f"{CANARY}-photo.jpg", "expected": {"name": f"{CANARY} name", "brand": f"{CANARY} brand", "category": "fruit"}}
         cases = self.write("c.jsonl", [row])

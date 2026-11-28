@@ -17,6 +17,7 @@ from unittest import mock
 
 from hass.content_model import REPO_ROOT
 from hass.tests.test_isolated_runtime import _bwrap_usable as bwrap_skip_reason
+from hass.tests.test_isolated_runtime import _pinned_host as pinned_host_skip_reason
 
 SCRIPT = REPO_ROOT / "scripts" / "hass" / "isolated_demo.py"
 spec = importlib.util.spec_from_file_location("isolated_demo", SCRIPT)
@@ -25,7 +26,7 @@ iso = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(iso)
 
 
-SKIP = bwrap_skip_reason()
+SKIP = bwrap_skip_reason() or pinned_host_skip_reason()  # real guests need bubblewrap AND the pinned runtime host
 SESSION = "0123456789abcdef0123456789abcdef"
 FAKE = {t: Path(f"/nonexistent/hass-{n}") for t, n in zip(iso.BINDS, ("runtime", "image", "verifier"))}
 DIGESTS = {t: c * 64 for t, c in zip(iso.BINDS, "abc")}

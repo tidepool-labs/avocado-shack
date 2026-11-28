@@ -115,7 +115,8 @@ class GuestCheckTests(unittest.TestCase):
 
 class PinnedVerifierTests(unittest.TestCase):
     def test_revision_with_another_verifier_refuses(self):
-        for change in ("isolated_demo.py", "isolated_runtime.py", "isolated_demo_manifest.txt", None):
+        for change in ("isolated_demo.py", "isolated_runtime.py", "isolated_runtime_manifest.txt",
+                       "isolated_demo_manifest.txt", None):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as d:
                 image, dest = Path(d) / "image", Path(d) / "verifier"
                 shutil.copytree(SCRIPT.parent, image / "scripts" / "hass", ignore=shutil.ignore_patterns("__pycache__"))
@@ -149,7 +150,56 @@ class ExportTests(unittest.TestCase):
                     with self.assertRaisesRegex(iso.Refused, "revision refused"): iso.export_image(rev, Path(d))
                     self.assertEqual(os.listdir(d), [])
         self.assertFalse([c for c in calls if "archive" in c or "fetch" in c])
-        self.assertTrue(all(c[:3] == ["/usr/bin/git", "-c", "protocol.allow=never"] for c in calls))
+        self.assertTrue(all(c[:4] == ["/usr/bin/git", "--no-replace-objects", "-c", "protocol.allow=never"]
+                            for c in calls))
+
+    def test_exported_bytes_are_the_commit_objects(self):
+        with tempfile.TemporaryDirectory() as d:
+            image = Path(d) / "image"; image.mkdir()
+            iso.export_image("HEAD", image)
+            for p in iso.manifest_paths():
+                data = (image / p).read_bytes()
+                want = subprocess.run(["git", "--no-replace-objects", "-C", str(REPO_ROOT), "rev-parse", f"HEAD:{p}"],
+                                      capture_output=True, text=True, check=True).stdout.strip()
+                self.assertEqual(iso.hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest(), want, p)
+            iso.unseal_remove(image)
+
+    def test_replacement_objects_or_grafts_refuse_and_never_change_the_bytes(self):
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        with tempfile.TemporaryDirectory() as d:
+            store = Path(d) / "store"
+            shutil.copytree(SCRIPT.parent, store / "scripts" / "hass", ignore=shutil.ignore_patterns("__pycache__"))
+            for args in (["init", "-q", "--template=", str(store)], ["-C", str(store), "add", "-A"],
+                         ["-C", str(store), "commit", "-q", "-m", "x"]):
+                subprocess.run([*git, *args], check=True)
+            def export(name):
+                (Path(d) / name).mkdir(); iso.export_image("HEAD", Path(d) / name, root=store)
+                return (Path(d) / name / "scripts/hass/isolated_demo.py").read_bytes()
+            self.assertEqual(export("honest"), SCRIPT.read_bytes())
+            real = subprocess.run([*git, "-C", str(store), "rev-parse", "HEAD:scripts/hass/isolated_demo.py"],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+            other = subprocess.run([*git, "-C", str(store), "hash-object", "-w", "--stdin"], input="print('x')\n",
+                                   capture_output=True, text=True, check=True).stdout.strip()
+            subprocess.run([*git, "-C", str(store), "replace", real, other], check=True)
+            self.assertIn(b"print('x')", subprocess.run([*git, "-C", str(store), "show", "HEAD:scripts/hass/"
+                                                          "isolated_demo.py"], capture_output=True, check=True).stdout)
+            with self.assertRaisesRegex(iso.Refused, "replacement objects"): export("replaced")
+            with mock.patch.object(iso, "refuse_substitutes"):  # even past the check the bytes are the commit's own
+                self.assertEqual(export("past-check"), SCRIPT.read_bytes())
+            subprocess.run([*git, "-C", str(store), "replace", "-d", real], check=True, capture_output=True)
+            (store / ".git" / "info").mkdir(exist_ok=True); (store / ".git" / "info" / "grafts").write_text("")
+            with self.assertRaisesRegex(iso.Refused, "grafts"): export("grafted")
+            for n in ("honest", "replaced", "past-check", "grafted"): iso.unseal_remove(Path(d) / n)
+
+    def test_substituted_object_bytes_fail_their_id(self):
+        oid = subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD:scripts/hass/isolated_demo.py"],
+                             capture_output=True, text=True, check=True).stdout.strip()
+        for body, kind, reason in ((b"print('contained')\n", "blob", "does not match its id"),
+                                   (SCRIPT.read_bytes(), "tree", "is not a tree")):
+            store = f"{oid} blob {len(body)}\n".encode() + body + b"\n"
+            with self.subTest(reason=reason), mock.patch.object(iso, "host_git", return_value=store):
+                with self.assertRaisesRegex(iso.Refused, reason): iso.read_object(REPO_ROOT, oid, kind)
+        with self.assertRaisesRegex(iso.Refused, "unreadable tree"): iso.tree_entries(b"100644 x\0short")
 
     def test_partial_clone_refuses(self):
         with tempfile.TemporaryDirectory() as d:

@@ -4,3 +4,4 @@
 scripts/hass/isolated_demo.py
 scripts/hass/isolated_demo_manifest.txt
 scripts/hass/isolated_runtime.py
+scripts/hass/isolated_runtime_manifest.txt

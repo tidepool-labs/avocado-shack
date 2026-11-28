@@ -12,7 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from hass import conversation, editor, host, publish_live as p, release_journal as r
+from hass import conversation, editor, host, publish_live as p, release_journal as r, voice
+from hass.npp import reply as npp_reply
 from hass.tests.test_conversation import SETTINGS, T0
 from hass.tests.test_editor import WriterRepo, _req, git, HOURS, NEW_HOURS
 from hass.tests import fixture_ops
@@ -83,7 +84,7 @@ class ReleaseCase(unittest.TestCase):
         live = p.LiveEditor(self.repo.state, self.cfg, self.hostdir, registry={**fixture_ops.registry(), 'history.revert': load_registry()['history.revert']},
                            clock=lambda: self.now, sleep=self.wait, git=self.wrapper, fetch=self.fetch)
         live.build = self.fixture_build
-        live.conv = SimpleNamespace(outbox=SimpleNamespace(add=lambda chat, text, attachments: self.messages.append((text, attachments))),
+        live.conv = SimpleNamespace(outbox=SimpleNamespace(add=lambda chat, text, attachments, **flags: self.messages.append((text, attachments))),
                                     screenshot=lambda cid: 'fixture-picture.png')
         live._code = lambda cid: cid[-4:]
         return live
@@ -146,6 +147,22 @@ class ReleaseCase(unittest.TestCase):
         self.settle()
         self.assertEqual(self.entry()['state'], 'live')
         self.assertEqual(self.messages[-1], ('Posted: https://example.test/?item=x#market (say undo to take it down)', []))
+
+    def test_the_owner_sees_the_posted_link_itself_not_the_safe_line(self):
+        # Contract NPP-G S13: the owner reads `Posted: <item link>` exactly as written. The link carries the product id on purpose,
+        # so the line must reach the outbox with ids_ok; the outbox below runs the real voice guard, as Outbox.add does.
+        # Bug: notify() added it without ids_ok, the guard saw "an id like photo-product-001" and sent voice.SAFE_LINE instead,
+        # so after his yes the owner never learnt where his listing is.
+        posted = npp_reply.posted(conversation.npp_package.assets()[2], 'photo-product-042')
+        self.assertNotEqual(voice.check(posted), [])  # the id in the link is what the guard refuses without ids_ok
+        sent = []
+        self.live.conv.outbox.add = lambda chat, text, attachments, **flags: sent.append((voice.guard(text, **flags)[0], attachments))
+        self.live.conv.npp_posted = lambda cid: posted
+        self.assertEqual(self.apply()['result'], 'applied')
+        self.settle()
+        self.assertEqual(self.entry()['state'], 'live')
+        self.assertEqual(sent, [(posted, [])])
+        self.assertNotIn(voice.SAFE_LINE, [text for text, _ in sent])
 
     def test_gate_stop_lock_policy_site_and_exact_baseline(self):
         d = self.draft()

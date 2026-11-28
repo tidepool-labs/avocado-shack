@@ -337,8 +337,8 @@ def build_undo(entry, current, config, *, site_product=None):
     if current is None:
         raise DraftRefused("I can't find that item in the till any more, so I can't undo the change.")
     moved = DraftRefused(f"{current.name} was changed again after that, so I will not undo over the newer value. Tell me the value you want.")
-    if kind == "create_item":
-        if current.id != entry.get("result_item_id") or current.hidden:
+    if kind == "create_item":   # bound to the create's receipt: its item id AND its SKU, both read live just now
+        if current.id != entry.get("result_item_id") or not current.sku or current.sku != entry["after"].get("sku") or current.hidden:
             raise moved
         return build_set_hidden(current, True, config, undo_of=cid)
     if kind == "set_price":

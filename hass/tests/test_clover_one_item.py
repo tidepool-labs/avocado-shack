@@ -207,6 +207,34 @@ class LiveEngineOneItem(LiveTill):
         self.assertEqual(len(self.rows()), 2)   # no draft was made
         self.assertFalse(self.till.items["NEWITEM"].get("hidden", False))
 
+    def test_a_create_reverse_is_not_drafted_once_the_sku_changed_even_with_the_same_timestamps(self):
+        # RETURN 1 at fe489df6 (draft side): the plain build_undo branch skipped the SKU; a same-timestamp SKU change still hid it.
+        _, create = self.draft("new item: Lemon curd, 8.50")
+        self.yes(create)
+        self.till.items["NEWITEM"]["sku"] = "REPLACED-SKU"   # identity changed, coarse timestamps untouched
+        self.assertEqual(self.say(f"undo {create}"), "till-undo")
+        self.assertEqual(self.replies(), ["I can't find the item that change added in the till any more, so I changed nothing. Check the till."])
+        self.assertEqual((len(self.rows()), self.till.items["NEWITEM"].get("hidden", False)), (1, False))
+
+    def test_a_create_reverse_is_refused_at_the_yes_when_the_sku_changed_after_the_draft(self):
+        # RETURN 1 at fe489df6 (approval side): the yes compared id + timestamps, not the SKU. Both reverse shapes are checked.
+        for counted in (False, True):
+            with self.subTest(counted=counted):
+                if counted:
+                    create, _ = self.created_and_counted(name="Fig jam")
+                else:
+                    _, create = self.draft("new item: Fig jam, 8.50")
+                    self.yes(create)
+                _, hide = self.take_off(create)
+                item_id = json.loads(self.row(create)["result"])["result_item_id"]
+                item = self.till.items[item_id]
+                item["sku"] = "REPLACED-SKU"
+                before = list(self.writes())
+                self.assertEqual(self.say(f"yes {hide}"), "till-approved")
+                self.assertIn("ask for a fresh draft", self.replies()[0])
+                self.assertEqual((item.get("hidden", False), self.writes(), self.row(hide)["status"]), (False, before, "failed"))
+                self.till.items.pop(item_id)   # the next round's create gets a fresh synthetic id
+
     def test_a_reverse_approved_after_the_item_moved_again_is_refused(self):
         create, _ = self.created_and_counted()
         _, hide = self.take_off(create)

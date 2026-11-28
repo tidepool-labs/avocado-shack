@@ -76,6 +76,37 @@ class RuntimeImageTests(unittest.TestCase):
             self.assertEqual(json.loads(out.stdout), {"runtime": rt.RUNTIME_VERSION, "digest": self.digest})
             unseal_remove(Path(d) / "rt")
 
+    def test_unresolved_or_unreadable_library_listing_refuses(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "ldd"
+            for listing, reason in (("\tlibmissing.so.9 => not found\n", "unresolved library"),
+                                    ("\tsomething odd\n", "unreadable library listing")):
+                fake.write_text(f"#!/bin/sh\nprintf '{listing}'\nexit 0\n"); fake.chmod(0o755)
+                with self.subTest(reason=reason), self.assertRaisesRegex(rt.Refused, reason):
+                    rt.runtime_files(ldd=str(fake))
+
+    def test_caller_loader_override_never_reaches_the_image(self):
+        lib = next(p for p in rt.libraries(Path(os.path.realpath("/usr/bin/git"))) if "libz.so" in p)
+        with tempfile.TemporaryDirectory() as d:
+            shutil.copyfile(lib, Path(d) / Path(lib).name)  # a look-alike outside every package
+            old = os.environ.get("LD_LIBRARY_PATH")
+            os.environ["LD_LIBRARY_PATH"] = d
+            try: self.assertNotIn(d, " ".join(rt.libraries(Path(os.path.realpath("/usr/bin/git")))))
+            finally:
+                if old is None: os.environ.pop("LD_LIBRARY_PATH")
+                else: os.environ["LD_LIBRARY_PATH"] = old
+            fake = Path(d) / "ldd"  # a listing that does name the look-alike is refused by provenance
+            fake.write_text(f"#!/bin/sh\nprintf '\\tlibz.so.1 => {d}/{Path(lib).name} (0x1)\\n'\n"); fake.chmod(0o755)
+            with self.assertRaisesRegex(rt.Refused, "not a file of an installed package"):
+                rt.runtime_files(ldd=str(fake))
+
+    def test_changed_package_file_refuses(self):
+        manifest = rt.package_manifest()
+        git = os.path.realpath("/usr/bin/git")
+        key = git if git in manifest else git.replace("/usr/bin/", "/bin/")
+        with self.assertRaisesRegex(rt.Refused, "differs from its package"):
+            rt.runtime_files(manifest={**manifest, key: "0" * 32})
+
     @unittest.skipIf(_bwrap_usable(), _bwrap_usable() or "")
     def test_guest_with_only_this_image_runs_stdlib_and_git(self):
         argv = ["bwrap", "--unshare-all", "--die-with-parent", "--clearenv", "--ro-bind", str(self.image), "/usr",

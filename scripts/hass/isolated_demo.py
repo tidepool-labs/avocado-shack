@@ -3,8 +3,10 @@
 
     python3 -B scripts/hass/isolated_demo.py preflight [--rev REV]
 
-Read-only inputs: the curated runtime image (isolated_runtime.py; /usr), a `git archive` code image of REV (hass/ and
-scripts/hass/; /code) and the PINNED VERIFIER (this launcher's own files, never REV's; /verifier; REV must carry
+Read-only inputs: the curated runtime image (isolated_runtime.py; /usr), a `git archive` code image of exactly the
+files the pinned manifest (isolated_demo_manifest.txt) lists, at REV resolved first to a commit already in the local
+store with every git transport refused (/code; the resolved id is reported), and the PINNED VERIFIER (this launcher's
+own files and manifest, never REV's; /verifier; REV must carry
 byte-identical copies or it refuses before launch). The plan is checked as data, then a bubblewrap guest (all
 namespaces unshared, no capability, no inherited environment, new session) runs /verifier's `guest` step FIRST: only
 its own `lo`, no unix socket, only the allowed environment, exactly the allowed mounts (type and source of each, the
@@ -20,7 +22,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve()
 ROOT = HERE.parent.parent.parent  # the checkout (outside); "/" in the guest, where it is never used
-IMAGE_PATHS = ("hass", "scripts/hass")
 GUEST_CODE, GUEST_HOME, GUEST_VERIFIER = "/code", "/home/guest", "/verifier"
 SYMLINKS = (("usr/bin", "/bin"), ("usr/sbin", "/sbin"), ("usr/lib", "/lib"), ("usr/lib64", "/lib64"))
 TOP_LEVEL = {"usr", "bin", "sbin", "lib", "lib64", "code", "verifier", "proc", "dev", "tmp", "home"}
@@ -56,19 +57,62 @@ def _sibling(name: str):
 
 rt = _sibling("isolated_runtime")
 Refused, image_digest, seal = rt.Refused, rt.image_digest, rt.seal  # Refused: unsafe or unverifiable (exit 2)
-VERIFIER_FILES = (HERE.name, "isolated_runtime.py")
+MANIFEST = "isolated_demo_manifest.txt"
+VERIFIER_FILES = (HERE.name, "isolated_runtime.py", MANIFEST)
+NEVER_EXPORTED = re.compile(r"(hass/(content|tests|clover)/|hass/(host|receiver|publish_live|stock_site|runtime_release)"
+                            r"\.py$|scripts/hass/live_|.*\.sh$)")  # shop data, fixtures, live clients/admin: a belt
+HOST_GIT_ENV = {"PATH": "/usr/bin", "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none"}
 
 
 # -- outside: runtime, code and verifier images, launch plan ------------------------------------------------------------
-def export_image(rev: str, dest: Path) -> str:
-    """`git archive REV hass scripts/hass` into DEST (plain files and dirs only), made read-only; returns its digest."""
-    try: blob = subprocess.run(["git", "-C", str(ROOT), "archive", "--format=tar", rev, *IMAGE_PATHS],
-                               check=True, capture_output=True).stdout
-    except (OSError, subprocess.CalledProcessError): raise Refused("cannot export the code image") from None
+def host_git(root: Path, *args: str, codes: tuple = (0,)) -> bytes:
+    """Host-side git with every transport refused (-c protocol.allow=never, no lazy fetch, no prompt, no user config)."""
+    try: done = subprocess.run(["/usr/bin/git", "-c", "protocol.allow=never", "-C", str(root), *args], capture_output=True,
+                               env=HOST_GIT_ENV, stdin=subprocess.DEVNULL)
+    except OSError: raise Refused("cannot run git") from None
+    if done.returncode not in codes: raise Refused(f"git {args[0]} refused the request")
+    return done.stdout
+
+
+def resolve_rev(rev: str, root: Path = ROOT) -> str:
+    """REV as the full id of a commit object already in the local store, before any export. Option-like, ranged or
+    path-qualified input, a partial clone (objects could be fetched lazily) or anything not local refuses."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", rev) or ".." in rev or rev.endswith((".", "/", ".lock")):
+        raise Refused("revision refused: not a plain local name or commit id")
+    if host_git(root, "config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$", codes=(0, 1)):
+        raise Refused("revision refused: the local store is a partial clone")
+    sha = host_git(root, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}", codes=(0, 1))
+    sha = sha.decode().strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", sha) or host_git(root, "cat-file", "-t", sha).strip() != b"commit":
+        raise Refused("revision refused: no such local commit")
+    return sha
+
+
+def manifest_paths() -> list[str]:
+    """The pinned manifest: the only repository files the code image may hold (no globs, no denied path)."""
+    paths = [ln.strip() for ln in (HERE.parent / MANIFEST).read_text().splitlines() if ln.strip()[:1] not in ("", "#")]
+    for p in paths:
+        if p != Path(p).as_posix() or p.startswith(("/", "-")) or ".." in Path(p).parts or "*" in p or \
+                NEVER_EXPORTED.match(p):
+            raise Refused(f"manifest entry refused: {p}")
+    if len(set(paths)) != len(paths): raise Refused("manifest lists a path twice")
+    return sorted(paths)
+
+
+def export_image(rev: str, dest: Path, root: Path = ROOT) -> str:
+    """`git archive` of exactly the manifest's files at the resolved local commit into DEST (plain files and their
+    directories only; the archive must hold exactly the manifest), made read-only; returns its digest."""
+    paths, commit = manifest_paths(), resolve_rev(rev, root)
+    blob = host_git(root, "archive", "--format=tar", commit, "--", *paths)
+    parents = {q.as_posix() for p in paths for q in Path(p).parents if q != Path(".")}
     with tarfile.open(fileobj=io.BytesIO(blob)) as tar:
-        for m in tar.getmembers():
-            if not (m.isdir() or m.isfile()) or m.name.startswith("/") or ".." in Path(m.name).parts:
+        members = tar.getmembers()
+        for m in members:
+            name = m.name.rstrip("/")
+            if not (m.isfile() and name in paths or m.isdir() and name in parents):
                 raise Refused(f"code image entry refused: {m.name}")
+        if sorted(m.name for m in members if m.isfile()) != paths: raise Refused("code image differs from the manifest")
         tar.extractall(dest, filter="data")
     return seal(dest)
 
@@ -159,14 +203,15 @@ def unseal_remove(base: Path) -> None:
 def preflight(rev: str) -> dict:
     base = Path(tempfile.mkdtemp(prefix="hass-isolated-"))
     try:
-        images, digests = build_images(base, rev)
+        commit = resolve_rev(rev)
+        images, digests = build_images(base, commit)
         session = secrets.token_hex(16)
         steps = plan(images, session, digests)
         check_plan(steps, images)
         v = launch(to_argv(steps))
         if v["verdict"] == "contained" and (v.get("session"), v.get("digests")) != (session, digests):
             raise Refused("guest reported another session or image")
-        return {**v, "rev": rev, "runtime": rt.RUNTIME_VERSION}
+        return {**v, "rev": rev, "commit": commit, "runtime": rt.RUNTIME_VERSION}
     finally:
         unseal_remove(base)
 
@@ -249,10 +294,25 @@ def build_start(state: Path, src: Path) -> tuple[Path, Path]:
     return site, writer
 
 
+def bind_writer(gitdir: Path, writer: Path) -> None:
+    """The writer's own git pointer, git's resolved git dir and common dir, and the store's registration of its checkout
+    path must all name this store and this writer path; a same-named writer of another store (or a copy) refuses."""
+    reg, link = gitdir / "worktrees" / writer.name, writer / ".git"
+    try:
+        ok = link.is_file() and not link.is_symlink() and link.read_text().strip() == f"gitdir: {reg}" and \
+            Path(git(writer, "rev-parse", "--absolute-git-dir").strip()).resolve() == reg.resolve() and \
+            Path(git(writer, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()).resolve() == \
+            gitdir.resolve() and Path((reg / "gitdir").read_text().strip()).resolve() == link.resolve()
+    except (OSError, Refused): ok = False
+    if not ok: raise Refused("writer is not the new store's own worktree")  # its config IS the store's, checked next
+
+
 def verify_start(site: Path, writer: Path, src: Path) -> None:
     """Fail closed unless the store holds exactly the baseline: one commit on main and the writer branch, the files'
-    bytes, a clean tree (incl. untracked/ignored), only the allowed config, no remote, alternates or hook."""
+    bytes, a clean tree (incl. untracked/ignored), only the allowed config, no remote, alternates or hook, and the writer
+    is this store's own linked worktree at this path (real git dir, common dir and registered checkout path)."""
     gitdir = site / ".git"
+    bind_writer(gitdir, writer)
     keys = git(site, "config", "--local", "--list", "--name-only").split()
     if set(keys) - GIT_KEYS or any(git(site, "config", "--local", k).strip() != v for k, v in GIT_CONFIG.items()):
         raise Refused("store config differs from the allowed set")

@@ -127,7 +127,7 @@ class Receiver:
         if queued == "duplicate": return _result("duplicate", "this message id was already received; not queued again"), None
         if queued == "history": return _result("history", "sent before the recorded start point; kept as history only"), None
         if queued == "held":  # HASS-DEMO-FLOOR: the sender is answered with a word it already knows (no Mac change)
-            return _result("history", "sent at or before the recorded intake floor; kept unread for the owner"), None
+            return _result("history", "held by the recorded intake floor or demo fence; kept unread for the owner"), None
         self.stage("receiver-accepted", msg.provider_id)  # HASS-FAST-1: stage time only (hashed id); nothing else
         return None, msg
 

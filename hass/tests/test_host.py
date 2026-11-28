@@ -10,7 +10,7 @@ from unittest import mock
 from hass import bridge, host, inbox as inbox_mod, receiver, relay
 from hass.tests.test_bridge import OWNER_CHAT, event
 from hass.tests.test_conversation import GROUP, OWNER, T0
-from hass.tests.test_editor import DESC, _req, git
+from hass.tests.test_editor import DESC, NEW_HOURS, _req, git
 from hass.tests.test_receiver import NOW, SECRET, ReceiverTestCase
 
 KEY_HEX = "cd" * 32
@@ -377,6 +377,12 @@ class IntakeFloorTests(HostCase):
             code = host.main(["intake-floor", "--host", str(self.host_json())], clock=self.clock)
         return code, json.loads(out.getvalue())
 
+    def release(self, path=None):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = host.main(["intake-release", "--host", str(path or self.hostdir / "host.json")], clock=self.clock)
+        return code, json.loads(out.getvalue())
+
     def row(self, guid):
         return self.inbox.db.execute("SELECT state, disposition, payload FROM inbound WHERE provider_id = ?",
                                      (guid,)).fetchone()
@@ -400,7 +406,9 @@ class IntakeFloorTests(HostCase):
         work.cycle()
         self.assertEqual((len(self.drafts()), self.relay_rows()), (drafts, relayed))  # never handled, no reply
         self.assertEqual(self.inbound(srv, self.owner_says("hours", "FAKE-LATE", NOW + 30)), (200, "duplicate"))
-        # A turn sent after the floor is ordinary live chat again.
+        self.assertEqual(self.release(), (0, {"result": "ok", "fence_at": None, "released_fence": out["fence_at"],
+                                              "mode_gen": 1, "next": "the owner says `resume changes`"}))
+        # After the attended release, a turn sent after the floor is ordinary live chat again.
         self.now = T0 + timedelta(seconds=500)
         self.assertEqual(self.inbound(srv, self.owner_says("hours", "FAKE-AFTER", NOW + 500)), (200, "queued"))
         work.cycle()
@@ -433,11 +441,13 @@ class IntakeFloorTests(HostCase):
         paused_at = (T0 + timedelta(seconds=60)).isoformat()  # the conversation's own time format
         self.assertEqual(self.floor(), (2, {"result": "intake-floor-refused", "paused_since": paused_at}))
         self.assertIsNone(self.inbox.db.execute("SELECT value FROM meta WHERE name = 'floor_at'").fetchone())
+        self.assertIsNone(self.inbox.fence_at())  # nor a fence
         self.assertTrue(host.paused_flag(self.repo.state))  # the refusal still leaves changes paused (fail closed)
         work.cycle()
         self.now = T0 + timedelta(seconds=90)
         self.assertEqual(self.floor(), (0, {"result": "ok", "paused_since": paused_at,  # the older pause keeps its time
-                                            "floor_at": inbox_mod._iso(T0 + timedelta(seconds=390))}))
+                                            "floor_at": inbox_mod._iso(T0 + timedelta(seconds=390)),
+                                            "fence_at": inbox_mod._iso(T0 + timedelta(seconds=90))}))
 
     def test_a_damaged_floor_refuses_intake_and_status_says_unreadable(self):
         self.inbox.db.execute("INSERT INTO meta(name, value) VALUES ('floor_at', 'SYNTHETIC-DAMAGE')")
@@ -451,41 +461,73 @@ class IntakeFloorTests(HostCase):
         self.assertEqual((code, out["result"]), (2, "intake-floor-refused"))
         self.assertTrue(host.paused_flag(self.repo.state))
 
-    def test_a_turn_the_floor_cannot_place_reaches_chat_but_nothing_can_be_saved_until_resume(self):
-        """Your #673 case: the last demo turn's provider clock is 20 s ahead; an earlier, undelivered demo turn carries a
-        stamp far ahead (after the floor). The floor cannot place it; the pause taken first means it saves nothing."""
+    def test_fenced_delayed_demo_turns_are_held_and_only_the_host_release_ends_the_fence(self):
+        """Your #673 round-2 case: undelivered demo turns stamped after the floor (a photo-like `hours`, a yes for a draft
+        proposed before the fence, and `resume changes`) arrive after `intake-floor`. While fenced none of them is read:
+        the pause stays, no draft or reply is made. Only `host.py intake-release` ends the fence; later traffic is handled."""
         srv, work = self.server(), self.worker(False)
         self.now = T0 + timedelta(seconds=100)
         self.assertEqual(self.inbound(srv, self.owner_says("hours", "FAKE-FENCE", NOW + 120)), (200, "queued"))
         work.cycle()
+        early = self.drafts()[0]["code"]  # proposed before the fence
         self.now = T0 + timedelta(seconds=150)
         code, out = self.floor()
-        self.assertEqual((code, out["floor_at"], out["paused_since"]),
-                         (0, inbox_mod._iso(T0 + timedelta(seconds=450)), (T0 + timedelta(seconds=150)).isoformat()))
-        self.assertEqual(self.conv.db.execute("SELECT provider_id FROM control WHERE name = 'paused'").fetchone()[0],
-                         "intake-floor")
-        before = {r["code"] for r in self.drafts()}
-        self.now = T0 + timedelta(seconds=900)
-        self.assertEqual(self.inbound(srv, self.seal(self.event_from("new-message", guid="FAKE-AHEAD", text="hours",
-                                                                     dateCreated=(NOW + 451) * 1000), now=NOW + 900)),
-                         (200, "queued"))  # not claimed by the floor
+        self.assertEqual((code, out["floor_at"], out["fence_at"]),
+                         (0, inbox_mod._iso(T0 + timedelta(seconds=450)), inbox_mod._iso(T0 + timedelta(seconds=150))))
+        drafts, relayed = [dict(r) for r in self.drafts()], self.relay_rows()
+        for t_sent, t_seal, guid, text in ((451, 900, "FAKE-AHEAD", "hours"), (910, 910, "FAKE-YES", f"yes {early}"),
+                                          (452, 920, "FAKE-RESUME", "resume changes")):
+            self.now = T0 + timedelta(seconds=t_seal)
+            self.assertEqual(self.inbound(srv, self.seal(self.event_from("new-message", guid=guid, text=text,
+                                                                         dateCreated=(NOW + t_sent) * 1000),
+                                                         now=NOW + t_seal)), (200, "history"))
+            work.cycle()
+            self.assertEqual(self.row(guid)[:2], ("done", inbox_mod.HELD_LATE))
+        self.assertEqual(([dict(r) for r in self.drafts()], self.relay_rows()), (drafts, relayed))  # nothing read
+        self.assertTrue(host.paused_flag(self.repo.state))  # chat could not lift the pause
+        self.assertEqual(inbox_mod.status(self.repo.state)[0]["fence_at"], out["fence_at"])
+        self.assertEqual(self.release(), (0, {"result": "ok", "fence_at": None, "released_fence": out["fence_at"],
+                                              "mode_gen": 1, "next": "the owner says `resume changes`"}))
+        self.assertNotIn("fence_at", inbox_mod.status(self.repo.state)[0])
+        self.assertTrue(host.paused_flag(self.repo.state))  # the release does not resume changes either
+        self.assertEqual(self.release(), (2, {"result": "intake-release-refused", "reason": "not-fenced"}))
+        self.now = T0 + timedelta(seconds=1000)  # later legitimate traffic is read and answered again
+        self.assertEqual(self.inbound(srv, self.owner_says("hours", "FAKE-LATER", NOW + 1000)), (200, "queued"))
         work.cycle()
-        new = [r for r in self.drafts() if r["code"] not in before]
-        self.assertEqual(len(new), 1)  # it reached the conversation and made a preview
-        self.now = T0 + timedelta(seconds=910)
-        self.inbound(srv, self.owner_says(f"yes {new[0]['code']}", "FAKE-YES-AHEAD", NOW + 910))
-        work.cycle()
-        self.assertEqual(self.inbox.db.execute("SELECT disposition FROM inbound WHERE provider_id = 'FAKE-YES-AHEAD'")
-                         .fetchone()[0], "paused")
-        self.assertEqual({r["code"]: r["state"] for r in self.drafts()}[new[0]["code"]], "proposed")  # nothing saved
-        self.assertTrue(host.paused_flag(self.repo.state))
-        # Ordinary later traffic is still read and answered while paused; only the owner's own resume lifts it.
-        relayed = len(self.relay_rows())
-        self.now = T0 + timedelta(seconds=920)
-        self.assertEqual(self.inbound(srv, self.owner_says("resume changes", "FAKE-RESUME", NOW + 920)), (200, "queued"))
-        work.cycle()
-        self.assertGreater(len(self.relay_rows()), relayed)
-        self.assertFalse(host.paused_flag(self.repo.state))
+        self.assertNotEqual(self.row("FAKE-LATER")[1], inbox_mod.HELD_LATE)
+        self.assertGreater(len(self.relay_rows()), len(relayed))
+
+    def test_release_makes_every_draft_proposed_before_it_unappliable_through_the_site_gate(self):
+        path = self.host_json(approvals="private")
+        ed = host.make_worker(host.load_host(path), self.store, build=lambda: self.interp, clock=self.clock).conv.editor
+        self.now = T0 + timedelta(seconds=60)
+        early = ed.prepare([{"op": "store.set_hours", "args": {"hours": NEW_HOURS}}])["draft"]
+        self.inbox.raise_floor((T0 + timedelta(seconds=60)).isoformat(), fence_at=(T0 + timedelta(seconds=60)).isoformat())
+        head = git(self.repo.wt, "rev-parse", "HEAD")
+        self.assertEqual(self.release(path)[1]["mode_gen"], 1)
+        self.assertNotEqual(ed.apply(early["change_id"], early["draft_hash"])["result"], "applied")
+        self.assertEqual(git(self.repo.wt, "rev-parse", "HEAD"), head)  # nothing saved
+        fresh = ed.prepare([{"op": "store.set_hours", "args": {"hours": NEW_HOURS}}])["draft"]
+        self.assertEqual(ed.apply(fresh["change_id"], fresh["draft_hash"])["result"], "applied")  # a new preview works
+
+    def test_release_refuses_a_damaged_fence_or_a_pending_message_and_a_damaged_fence_refuses_intake(self):
+        path = self.host_json()
+        self.assertEqual(self.release(path), (2, {"result": "intake-release-refused", "reason": "not-fenced"}))
+        self.inbox.db.execute("INSERT INTO meta(name, value) VALUES ('fence_at', 'SYNTHETIC-DAMAGE')")
+        msg = bridge.normalize(self.event_from("new-message", guid="FAKE-DAMAGED", dateCreated=(NOW + 60) * 1000))
+        with self.assertRaises(ValueError) as ctx:
+            self.inbox.enqueue(msg)
+        self.assertEqual(str(ctx.exception), "recorded intake fence is unreadable")
+        self.assertIsNone(self.row("FAKE-DAMAGED"))
+        self.assertEqual(inbox_mod.status(self.repo.state)[0]["fence_at"], "unreadable")
+        self.assertEqual(self.release(path), (2, {"result": "intake-release-refused", "reason": "fence-unreadable"}))
+        self.inbox.db.execute("DELETE FROM meta WHERE name = 'fence_at'")
+        self.now = T0 + timedelta(seconds=60)
+        self.assertEqual(self.inbox.enqueue(msg), "queued")
+        self.inbox.db.execute("INSERT INTO meta(name, value) VALUES ('fence_at', ?)", (inbox_mod._iso(T0),))
+        raw = path.read_bytes()
+        self.assertEqual(self.release(path), (2, {"result": "intake-release-refused", "reason": "pending"}))
+        self.assertEqual((path.read_bytes(), self.inbox.fence_at()), (raw, inbox_mod._iso(T0)))  # nothing changed
 
     def test_a_late_photo_turn_is_never_handed_to_the_handler(self):
         self.now = T0 + timedelta(seconds=60)

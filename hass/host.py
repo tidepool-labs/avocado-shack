@@ -8,6 +8,9 @@
   intake-floor HASS-DEMO-FLOOR: after a private demo, with nothing pending, raises the inbox intake floor to the newest
                stored message's own time (or the host clock + the 300 s envelope window, if later); a message sent at or
                before it that arrives afterwards is kept unread (done/held-late), never handled. Refused while a message is pending.
+               In the same step it records the demo intake fence: until `intake-release`, EVERY new turn is kept unread.
+  intake-release  HASS-DEMO-FLOOR: the attended end of the fence: host.json mode_gen +1 (no earlier draft can be applied),
+               then the fence is removed. Refused when not fenced or a message is pending. Chat cannot do this.
   check        validates host.json, the key file and the runtime identity; opens no socket. HASS-CLOVER-2: also the optional
                `clover` block and its token file by stat only ("clover": "not configured" | "ok" | one problem word).
   mode         MODE: HASS-LIVE-PLAN-1, the one-line switch: rewrites `approvals` (hold | private | live) in host.json, keeping it 0600,
@@ -651,6 +654,34 @@ def _set_demo_lock(path, cfg, sdir, wt, on, lock_id):
     return {"result": "ok", "demoLock": "on", "next": "systemctl --user restart hass-worker"}
 
 
+def release_intake_fence(path, clock=_now) -> dict:
+    """HASS-DEMO-FLOOR: the attended end of the demo intake fence (host command only; nothing a chat turn says reaches
+    this). Under the host lock: refused when no fence is recorded, it is damaged, or a message is pending. First host.json
+    `mode_gen` goes up by one, so no draft proposed before this release can be applied (the site gate re-reads host.json
+    on every check); only then is the fence removed. Interrupted in between = the fence stays (run it again). The
+    intake-floor pause is left as it is: the owner says `resume changes` himself."""
+    cfg = load_host(path)
+    _worktree(cfg)
+    refuse = lambda reason: Refuse({'result': 'intake-release-refused', 'reason': reason})  # noqa: E731
+    with editor_mod._writer_lock(Path(path).resolve().parent) as held:
+        if not held: return {'result': 'busy'}
+        try: box = inbox_mod.Inbox(cfg["state"], clock=clock)
+        except ValueError: raise refuse('no-start-point') from None
+        try:
+            try: fenced = box.fence_at()
+            except ValueError: raise refuse('fence-unreadable') from None
+            if fenced is None: raise refuse('not-fenced')
+            if box.db.execute("SELECT 1 FROM inbound WHERE state = 'pending' LIMIT 1").fetchone(): raise refuse('pending')
+            raw = _private_json(path)
+            gen = sandbox.policy(raw)['mode_gen'] + 1
+            _replace_host(path, {**raw, 'mode_gen': gen})  # earlier drafts first, the fence after
+            try: box.release_fence()
+            except ValueError: raise refuse('fence-kept') from None
+        finally: box.close()
+    return {"result": "ok", "fence_at": None, "released_fence": fenced, "mode_gen": gen,
+            "next": "the owner says `resume changes`"}
+
+
 def _run(args, root, clock):
     if args.cmd == "mode": return set_mode(args.host, args.value, args.target)
     if args.cmd == "demo-lock": return set_demo_lock(args.host, args.value == "on", args.id)
@@ -672,10 +703,12 @@ def _run(args, root, clock):
         except ValueError: raise Refuse({"result": "no-start-point", "paused_since": paused}) from None
         try:  # the newest stored message's own time; the host clock plus the envelope window is only a belt
             floor = max(t for t in (box.newest_received(), clock() + timedelta(seconds=bridge.MAX_SKEW)) if t)
-            recorded = box.raise_floor(floor.isoformat())
+            recorded = box.raise_floor(floor.isoformat(), fence_at=clock().isoformat())  # the fence in the same step
+            fenced = box.fence_at()
         except ValueError: raise Refuse({"result": "intake-floor-refused", "paused_since": paused}) from None
         finally: box.close()
-        return {"result": "ok", "floor_at": recorded, "paused_since": paused}
+        return {"result": "ok", "floor_at": recorded, "fence_at": fenced, "paused_since": paused}
+    if args.cmd == "intake-release": return release_intake_fence(args.host, clock)
     cfg, key = _ready(args, root, need_start=args.cmd != "check")
     if args.cmd == "check":  # Clover token files are checked by stat only.
         clover = clover_state(cfg)
@@ -705,7 +738,7 @@ def _run(args, root, clock):
 def main(argv=None, *, root=ROOT, clock=_now) -> int:
     ap = argparse.ArgumentParser(prog="hass/host.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("serve", "work", "check", "start-point", "intake-floor", "mode", "demo-lock"):
+    for name in ("serve", "work", "check", "start-point", "intake-floor", "intake-release", "mode", "demo-lock"):
         p = sub.add_parser(name)
         if name == "mode":
             p.add_argument("value", choices=("hold", "private", "sandbox", "live"))

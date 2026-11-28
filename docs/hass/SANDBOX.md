@@ -39,12 +39,21 @@ handled; the Mac is answered `history`. Its photo bytes stay in the private
 photo store for 30 days and are never handed to the conversation. The floor is
 only ever raised. `inbox.py status` reports `floor_at` and the `held-late` count.
 
-The floor can only place a message by its own time. A demo message whose own
-time is after the floor (for example, a sender clock far ahead) is not claimed
-as held. For that case `intake-floor` first pauses changes (the same pause as
-`pause changes`; an earlier pause keeps its time), also when it then refuses:
-such a message can reach the chat and get a preview, but nothing can be saved
-until the owner says `resume changes` and then gives a fresh coded yes.
+The floor can only place a message by its own time. So `intake-floor` also
+records, in the same step, a demo intake fence: until the attended
+`hass/host.py intake-release`, EVERY newly stored turn is kept unread the same
+way (`held-late`, answered `history`), whatever its own time. Nothing a delayed
+demo turn says is read while fenced, so chat (`resume changes`, a yes, a photo)
+cannot lift the fence or change anything. `intake-floor` also pauses changes
+first (an earlier pause keeps its time), also when it then refuses.
+`intake-release` is a host command only: refused when no fence is recorded, the
+fence is damaged or a message is pending; it first raises `mode_gen`, so no
+draft proposed before the release can be applied, then removes the fence. The
+pause stays until the owner says `resume changes`. `inbox.py status` reports
+`fence_at` while fenced. Not claimed: that ingress has ended. A demo-era turn
+that the Mac only delivers after the release, with its own time after the
+floor, is ordinary chat; it can at most make a new preview whose new code only
+the owner sees, so nothing is saved without his fresh coded yes.
 
 Do not add till to the live list before AVB-22's separate write approval. A list
 entry is necessary, never sufficient: merchant identity, environment-appropriate

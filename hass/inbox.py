@@ -14,9 +14,10 @@ HASS-DEMO-FLOOR: an optional intake floor (`meta.floor_at`, only ever raised, ne
 first stored after it whose own time is at or before the floor is never handled; it is kept whole (payload included) as
 done/`held-late` for the owner to look at (its photo bytes too, for HELD_KEEP_S), and the sender is answered `history`.
 It isolates a turn from a closed private-demo window that reaches this inbox only after the lock is off, whatever the
-delay, as far as the message's own time places it at or before the floor. A turn whose own time cannot place it (e.g. a
-sender clock far ahead) is not claimed: `host.py intake-floor` pauses changes first, so nothing it asks for can be saved
-until the owner says `resume changes` and then gives a fresh coded yes.
+delay, as far as the message's own time places it at or before the floor. With the floor, `host.py intake-floor` also
+records a demo intake fence (`meta.fence_at`): while it is recorded EVERY newly stored turn is held the same way, whatever
+its own time, so nothing a delayed demo turn says (`resume changes`, a yes, a photo) is read. Only the attended host
+command `host.py intake-release` lifts it (after making every earlier draft unappliable); chat never can.
 """
 import argparse, contextlib, json, os, re, sqlite3, stat, sys  # noqa: E401
 from dataclasses import asdict
@@ -154,11 +155,20 @@ class Inbox:
         try: return parse_aware(row["value"], "floor_at")
         except ValueError: raise ValueError("recorded intake floor is unreadable") from None
 
-    def raise_floor(self, at) -> str:
+    def _fence(self):
+        """The recorded demo intake fence (aware datetime) or None; a damaged value is refused, never guessed or echoed."""
+        row = self.db.execute("SELECT value FROM meta WHERE name = 'fence_at'").fetchone()
+        if row is None: return None
+        try: return parse_aware(row["value"], "fence_at")
+        except ValueError: raise ValueError("recorded intake fence is unreadable") from None
+
+    def raise_floor(self, at, fence_at=None) -> str:
         """HASS-DEMO-FLOOR: record `at` (timezone-aware ISO-8601) as the intake floor unless a later one is already
-        recorded (a floor is never lowered); returns the recorded floor. Refused (ValueError, nothing written) while any
-        message is pending, so no message stored before the floor is left to be handled after it."""
+        recorded (a floor is never lowered); returns the recorded floor. With `fence_at`, the demo intake fence is recorded
+        in the same transaction (an earlier fence keeps its time). Refused (ValueError, nothing written) while any message
+        is pending, so no message stored before the floor is left to be handled after it."""
         wanted = parse_aware(at, "floor_at")
+        fence = None if fence_at is None else parse_aware(fence_at, "fence_at")
         with self._tx():
             if self.db.execute("SELECT 1 FROM inbound WHERE state = 'pending' LIMIT 1").fetchone():
                 raise ValueError("a message is still pending")
@@ -167,7 +177,26 @@ class Inbox:
                 self.db.execute("INSERT INTO meta(name, value) VALUES ('floor_at', ?)"
                                 " ON CONFLICT(name) DO UPDATE SET value = excluded.value", (_iso(wanted),))
                 current = wanted
+            if fence is not None and self._fence() is None:
+                self.db.execute("INSERT INTO meta(name, value) VALUES ('fence_at', ?)", (_iso(fence),))
         return _iso(current)
+
+    def fence_at(self):
+        """The recorded fence time (ISO-8601) or None; ValueError when it is damaged."""
+        fence = self._fence()
+        return None if fence is None else _iso(fence)
+
+    def release_fence(self) -> str:
+        """HASS-DEMO-FLOOR: remove the demo intake fence; only `host.py intake-release` calls this, after it has made every
+        earlier draft unappliable. Refused (ValueError, nothing written) when no fence is recorded, it is damaged, or a
+        message is pending. Returns the removed fence time."""
+        with self._tx():
+            fence = self._fence()
+            if fence is None: raise ValueError("no intake fence is recorded")
+            if self.db.execute("SELECT 1 FROM inbound WHERE state = 'pending' LIMIT 1").fetchone():
+                raise ValueError("a message is still pending")
+            self.db.execute("DELETE FROM meta WHERE name = 'fence_at'")
+        return _iso(fence)
 
     def newest_received(self):
         """The latest message time stored here (aware datetime), or None when nothing is stored."""
@@ -177,7 +206,8 @@ class Inbox:
     def enqueue(self, msg: Inbound) -> str:
         """Store one message before any processing: `queued`, `duplicate` (id already stored, nothing changes),
         `history` (received before the start point; only id and time are kept) or `held` (HASS-DEMO-FLOOR: sent at or
-        before the intake floor; kept whole as done/held-late and never handled)."""
+        before the intake floor, or stored while the demo intake fence is recorded; kept whole as done/held-late and
+        never handled)."""
         received = parse_aware(msg.received_at)
         with self._tx():
             if self.db.execute("SELECT 1 FROM inbound WHERE provider_id = ?", (msg.provider_id,)).fetchone():
@@ -188,7 +218,7 @@ class Inbox:
             else:
                 state, payload = "pending", json.dumps(asdict(msg), sort_keys=True)
                 floor = self._floor()
-                if floor is not None and received <= floor:
+                if self._fence() is not None or floor is not None and received <= floor:  # fenced: every turn is held
                     state, disposition, done_at = "done", HELD_LATE, now
             self.db.execute("INSERT INTO inbound(provider_id, received_at, payload, state, disposition, enqueued_at,"
                             " done_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -289,9 +319,11 @@ def status(state_dir, now=None):
             counts = dict(rows("inbound", "SELECT state, COUNT(*) FROM inbound GROUP BY state"))
             start = (rows("meta", "SELECT value FROM meta WHERE name = 'start_at'") or [(None,)])[0][0]
             floor = (rows("meta", "SELECT value FROM meta WHERE name = 'floor_at'") or [(None,)])[0][0]
+            fence = (rows("meta", "SELECT value FROM meta WHERE name = 'fence_at'") or [(None,)])[0][0]
             out = {"result": "ok", "start_at": None if start is None else start if _zoned(start) else "unreadable",
                    **{k: counts.get(k, 0) for k in ("pending", "done", "history")}}
             if floor is not None: out["floor_at"] = floor if _zoned(floor) else "unreadable"  # HASS-DEMO-FLOOR
+            if fence is not None: out["fence_at"] = fence if _zoned(fence) else "unreadable"
             if "disposition" in {r[1] for r in db.execute("PRAGMA table_info(inbound)")}:  # an older schema lacks it
                 out["dispositions"] = disp = {}
                 for (code,) in db.execute("SELECT disposition FROM inbound WHERE state = 'done'"):

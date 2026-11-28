@@ -280,3 +280,36 @@ class PhotoTests(harness.HostCase):
         self.assertNotIn("?", self.relay_rows()[-1])
         self.assertEqual(len(transport.calls), 1)  # one label read
         self.assertEqual(chat.commits(), 0)  # nothing approved or published
+
+    def test_a_held_late_photo_turn_keeps_its_bytes_through_worker_cleanup_until_retention_ends(self):
+        """HASS-DEMO-FLOOR (#673 RETURN item 2): the real photo route and worker cleanup keep a held turn's bytes; the
+        conversation never sees them; they go only when inbox.HELD_KEEP_S has passed."""
+        srv, _ = self.photo_server()
+        self.conv.photos = self.source()
+        work = self.worker(False)
+        self.now = harness.T0 + timedelta(seconds=150)
+        self.inbox.raise_floor((harness.T0 + timedelta(seconds=450)).isoformat())
+        self.now = harness.T0 + timedelta(seconds=900)
+        guid, data = "fixture-held", relay.PNG_SIG + b"fixture-photo-bytes"
+        body = self.body(guid=guid, data=data)
+        code, response = self.post(srv, "/v1/photo", self.sealed(body))
+        self.assertEqual((code, relay.unseal_control(json.loads(response), srv.secret, now=self.now, seen=set())["op"]),
+                         (200, "photo-ok"))
+        turn = self.seal(self.event_from("new-message", guid=guid, attachments=[{}], dateCreated=(harness.NOW + 90) * 1000),
+                         now=harness.NOW + 900)
+        self.assertEqual(self.inbound(srv, turn), (200, "history"))
+        self.assertTrue(self.inbox.held(guid))
+        relayed = len(self.relay_rows())
+        work.cycle()
+        work.cycle()
+        self.assertEqual(len(self.relay_rows()), relayed)  # never handed to the conversation: no reply
+        self.assertEqual(self.conv.photos.fetch_for_inbox(guid, 1), [data])  # bytes kept through cleanup
+        self.assertEqual(self.post(srv, "/v1/photo", self.sealed(body))[0], 200)  # a retry changes nothing
+        self.assertEqual(self.conv.photos.fetch_for_inbox(guid, 1), [data])
+        self.now += timedelta(seconds=inbox.HELD_KEEP_S - 60)  # still inside the retention
+        work.cycle()
+        self.assertEqual(self.conv.photos.fetch_for_inbox(guid, 1), [data])
+        self.now += timedelta(seconds=120)  # retention over: removed like any other arrival
+        work.cycle()
+        with self.assertRaisesRegex(ValueError, "photo pending"):
+            self.conv.photos.fetch_for_inbox(guid, 1)

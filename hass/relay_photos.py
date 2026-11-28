@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 
-from hass import bridge_photos, media, memory, relay
+from hass import bridge_photos, inbox as inbox_mod, media, memory, relay
 
 
 class PhotoRefused(media.Refused):
@@ -40,10 +40,12 @@ class RelayPhotos:
     def _expire(self, db, now):
         # BEGIN IMMEDIATE locks both attached databases: intake cannot race this
         # decision, and a pending message retains every part until marked done.
-        pending = (" AND NOT EXISTS (SELECT 1 FROM inbox.inbound WHERE provider_id = photo_in.guid AND state = 'pending')"
-                   if self.inbox_path is not None else "")
-        db.execute("DELETE FROM photo_in WHERE received_at <= ?" + pending, (now - 86400,))
-        db.execute("DELETE FROM photo_receipt WHERE received_at <= ?" + pending.replace("photo_in.guid", "photo_receipt.guid"), (now - 86400,))
+        # HASS-DEMO-FLOOR: a held-late turn's arrival (bytes and receipt) is kept for inbox.HELD_KEEP_S, never handled.
+        keep = (" AND NOT EXISTS (SELECT 1 FROM inbox.inbound WHERE provider_id = photo_in.guid AND (state = 'pending'"
+                " OR (disposition = ? AND photo_in.received_at > ?)))" if self.inbox_path is not None else "")
+        held = (inbox_mod.HELD_LATE, now - inbox_mod.HELD_KEEP_S) if keep else ()
+        db.execute("DELETE FROM photo_in WHERE received_at <= ?" + keep, (now - 86400, *held))
+        db.execute("DELETE FROM photo_receipt WHERE received_at <= ?" + keep.replace("photo_in.", "photo_receipt."), (now - 86400, *held))
 
     def put(self, body, now):
         if not relay._body_ok(body) or body["op"] not in ("photo", "photo-refused"): raise ValueError("photo")
@@ -70,13 +72,13 @@ class RelayPhotos:
         return self._fetch(guid, n, consume=False)
 
     def reconcile(self, inbox):
-        """Remove completed arrivals, including a crash after marking the inbox."""
+        """Remove completed arrivals, including a crash after marking the inbox; a held-late turn's are kept (_expire)."""
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             self._expire(db, int(self.clock().timestamp()))
             guids = db.execute("SELECT DISTINCT guid FROM photo_in").fetchall()
             db.executemany("DELETE FROM photo_in WHERE guid = ?",
-                           ((guid,) for (guid,) in guids if inbox.state(guid) == "done"))
+                           ((guid,) for (guid,) in guids if inbox.state(guid) == "done" and not inbox.held(guid)))
 
     def _fetch(self, guid, n, *, consume):
         if not bridge_photos._valid_guid(guid) or type(n) is not int or not 1 <= n <= media.MAX_PHOTOS_PER_MESSAGE:

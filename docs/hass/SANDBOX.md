@@ -35,8 +35,16 @@ After `off`, with the worker still stopped and nothing pending, the attended
 message's own time (or this host's clock plus the 300 s envelope window, if
 later). A message sent at or before the floor that reaches the inbox afterwards
 (a delayed demo photo or text) is kept whole as `done`/`held-late` and never
-handled; the Mac is answered `history`. The floor is only ever raised.
-`inbox.py status` reports `floor_at` and the `held-late` count.
+handled; the Mac is answered `history`. Its photo bytes stay in the private
+photo store for 30 days and are never handed to the conversation. The floor is
+only ever raised. `inbox.py status` reports `floor_at` and the `held-late` count.
+
+The floor can only place a message by its own time. A demo message whose own
+time is after the floor (for example, a sender clock far ahead) is not claimed
+as held. For that case `intake-floor` first pauses changes (the same pause as
+`pause changes`; an earlier pause keeps its time), also when it then refuses:
+such a message can reach the chat and get a preview, but nothing can be saved
+until the owner says `resume changes` and then gives a fresh coded yes.
 
 Do not add till to the live list before AVB-22's separate write approval. A list
 entry is necessary, never sufficient: merchant identity, environment-appropriate

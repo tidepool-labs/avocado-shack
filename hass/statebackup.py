@@ -462,12 +462,12 @@ def _sidecar_sha(path: Path):
     try: return json.loads(_read_small(path, SMALL_MAX).decode("utf-8")).get("sha256")
     except (OSError, ValueError, AttributeError, RecursionError): return None
 
-def _pause(path: Path, now) -> str:  # restore --paused, before the dir appears; an older pause keeps its set_at
+def _pause(path: Path, now, by="statebackup-restore") -> str:  # restore --paused / host.py intake-floor; an older pause keeps its set_at
     if not path.exists(): _write_new(path, b"")
     with contextlib.closing(sqlite3.connect(path)) as db, db:
         db.execute(CONTROL)
-        db.execute("INSERT OR IGNORE INTO control(name, value, set_at, provider_id) VALUES ('paused', '1', ?, "
-                   "'statebackup-restore')", (_iso(now or datetime.now(timezone.utc)),))
+        db.execute("INSERT OR IGNORE INTO control(name, value, set_at, provider_id) VALUES ('paused', '1', ?, ?)",
+                   (_iso(now or datetime.now(timezone.utc)), by))
         since = db.execute("SELECT set_at FROM control WHERE name = 'paused'").fetchone()[0]
     os.chmod(path, 0o600)
     return since

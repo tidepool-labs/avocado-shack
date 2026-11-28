@@ -430,10 +430,14 @@ class IntakeFloorTests(HostCase):
         srv, work = self.server(), self.worker(False)
         self.now = T0 + timedelta(seconds=60)
         self.assertEqual(self.inbound(srv, self.owner_says("hours", "FAKE-WAITING", NOW + 60)), (200, "queued"))
-        self.assertEqual(self.floor(), (2, {"result": "intake-floor-refused"}))
+        paused_at = (T0 + timedelta(seconds=60)).isoformat()  # the conversation's own time format
+        self.assertEqual(self.floor(), (2, {"result": "intake-floor-refused", "paused_since": paused_at}))
         self.assertIsNone(self.inbox.db.execute("SELECT value FROM meta WHERE name = 'floor_at'").fetchone())
+        self.assertTrue(host.paused_flag(self.repo.state))  # the refusal still leaves changes paused (fail closed)
         work.cycle()
-        self.assertEqual(self.floor()[0], 0)
+        self.now = T0 + timedelta(seconds=90)
+        self.assertEqual(self.floor(), (0, {"result": "ok", "paused_since": paused_at,  # the older pause keeps its time
+                                            "floor_at": inbox_mod._iso(T0 + timedelta(seconds=390))}))
 
     def test_a_damaged_floor_refuses_intake_and_status_says_unreadable(self):
         self.inbox.db.execute("INSERT INTO meta(name, value) VALUES ('floor_at', 'SYNTHETIC-DAMAGE')")
@@ -443,7 +447,45 @@ class IntakeFloorTests(HostCase):
         self.assertEqual(str(ctx.exception), "recorded intake floor is unreadable")
         self.assertIsNone(self.row("FAKE-DAMAGED"))
         self.assertEqual(inbox_mod.status(self.repo.state)[0]["floor_at"], "unreadable")
-        self.assertEqual(self.floor(), (2, {"result": "intake-floor-refused"}))
+        code, out = self.floor()
+        self.assertEqual((code, out["result"]), (2, "intake-floor-refused"))
+        self.assertTrue(host.paused_flag(self.repo.state))
+
+    def test_a_turn_the_floor_cannot_place_reaches_chat_but_nothing_can_be_saved_until_resume(self):
+        """Your #673 case: the last demo turn's provider clock is 20 s ahead; an earlier, undelivered demo turn carries a
+        stamp far ahead (after the floor). The floor cannot place it; the pause taken first means it saves nothing."""
+        srv, work = self.server(), self.worker(False)
+        self.now = T0 + timedelta(seconds=100)
+        self.assertEqual(self.inbound(srv, self.owner_says("hours", "FAKE-FENCE", NOW + 120)), (200, "queued"))
+        work.cycle()
+        self.now = T0 + timedelta(seconds=150)
+        code, out = self.floor()
+        self.assertEqual((code, out["floor_at"], out["paused_since"]),
+                         (0, inbox_mod._iso(T0 + timedelta(seconds=450)), (T0 + timedelta(seconds=150)).isoformat()))
+        self.assertEqual(self.conv.db.execute("SELECT provider_id FROM control WHERE name = 'paused'").fetchone()[0],
+                         "intake-floor")
+        before = {r["code"] for r in self.drafts()}
+        self.now = T0 + timedelta(seconds=900)
+        self.assertEqual(self.inbound(srv, self.seal(self.event_from("new-message", guid="FAKE-AHEAD", text="hours",
+                                                                     dateCreated=(NOW + 451) * 1000), now=NOW + 900)),
+                         (200, "queued"))  # not claimed by the floor
+        work.cycle()
+        new = [r for r in self.drafts() if r["code"] not in before]
+        self.assertEqual(len(new), 1)  # it reached the conversation and made a preview
+        self.now = T0 + timedelta(seconds=910)
+        self.inbound(srv, self.owner_says(f"yes {new[0]['code']}", "FAKE-YES-AHEAD", NOW + 910))
+        work.cycle()
+        self.assertEqual(self.inbox.db.execute("SELECT disposition FROM inbound WHERE provider_id = 'FAKE-YES-AHEAD'")
+                         .fetchone()[0], "paused")
+        self.assertEqual({r["code"]: r["state"] for r in self.drafts()}[new[0]["code"]], "proposed")  # nothing saved
+        self.assertTrue(host.paused_flag(self.repo.state))
+        # Ordinary later traffic is still read and answered while paused; only the owner's own resume lifts it.
+        relayed = len(self.relay_rows())
+        self.now = T0 + timedelta(seconds=920)
+        self.assertEqual(self.inbound(srv, self.owner_says("resume changes", "FAKE-RESUME", NOW + 920)), (200, "queued"))
+        work.cycle()
+        self.assertGreater(len(self.relay_rows()), relayed)
+        self.assertFalse(host.paused_flag(self.repo.state))
 
     def test_a_late_photo_turn_is_never_handed_to_the_handler(self):
         self.now = T0 + timedelta(seconds=60)

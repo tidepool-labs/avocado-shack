@@ -663,15 +663,19 @@ def _run(args, root, clock):
     if args.cmd == "intake-floor":  # HASS-DEMO-FLOOR: after a private demo, before the worker starts again
         cfg = load_host(args.host)
         _worktree(cfg)
+        from hass import statebackup  # the restore pause, reused: an older pause keeps its time
+        try:  # changes are paused FIRST: a demo turn the floor cannot place (own time after it) can never save anything
+            paused = statebackup._pause(Path(cfg["state"]) / "conversation.sqlite3", clock(), by="intake-floor")
+        except (OSError, sqlite3.Error): raise Refuse({"result": "intake-floor-refused"}) from None
         try:
             box = inbox_mod.Inbox(cfg["state"], clock=clock)
-        except ValueError: raise Refuse({"result": "no-start-point"}) from None
+        except ValueError: raise Refuse({"result": "no-start-point", "paused_since": paused}) from None
         try:  # the newest stored message's own time; the host clock plus the envelope window is only a belt
             floor = max(t for t in (box.newest_received(), clock() + timedelta(seconds=bridge.MAX_SKEW)) if t)
             recorded = box.raise_floor(floor.isoformat())
-        except ValueError: raise Refuse({"result": "intake-floor-refused"}) from None
+        except ValueError: raise Refuse({"result": "intake-floor-refused", "paused_since": paused}) from None
         finally: box.close()
-        return {"result": "ok", "floor_at": recorded}
+        return {"result": "ok", "floor_at": recorded, "paused_since": paused}
     cfg, key = _ready(args, root, need_start=args.cmd != "check")
     if args.cmd == "check":  # Clover token files are checked by stat only.
         clover = clover_state(cfg)

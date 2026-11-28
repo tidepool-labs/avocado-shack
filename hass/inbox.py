@@ -12,8 +12,11 @@ RF1710-3: `python3 hass/inbox.py status --state DIR` prints one JSON line of cou
 clock_behind when a pending row is stamped after now).
 HASS-DEMO-FLOOR: an optional intake floor (`meta.floor_at`, only ever raised, never while a message is pending): a message
 first stored after it whose own time is at or before the floor is never handled; it is kept whole (payload included) as
-done/`held-late` for the owner to look at, and the sender is answered `history`. It isolates a turn from a closed
-private-demo window that reaches this inbox only after the lock is off, whatever the delay.
+done/`held-late` for the owner to look at (its photo bytes too, for HELD_KEEP_S), and the sender is answered `history`.
+It isolates a turn from a closed private-demo window that reaches this inbox only after the lock is off, whatever the
+delay, as far as the message's own time places it at or before the floor. A turn whose own time cannot place it (e.g. a
+sender clock far ahead) is not claimed: `host.py intake-floor` pauses changes first, so nothing it asks for can be saved
+until the owner says `resume changes` and then gives a fresh coded yes.
 """
 import argparse, contextlib, json, os, re, sqlite3, stat, sys  # noqa: E401
 from dataclasses import asdict
@@ -36,6 +39,7 @@ CREATE TABLE IF NOT EXISTS nonces(nonce TEXT PRIMARY KEY, seen_at TEXT NOT NULL)
 NONCE_KEEP_S = 86400  # >= 2 x bridge.MAX_SKEW; a pruned nonce's envelope is already stale
 MAX_TRIES, BACKOFF_S = 3, (30, 120)  # NB-AV-11: photo fetch tries; wait after the 1st and 2nd failure
 HELD_LATE = "held-late"  # HASS-DEMO-FLOOR disposition: stored after the floor, sent at or before it; never handled
+HELD_KEEP_S = 30 * 86400  # HASS-DEMO-FLOOR: a held turn's photo bytes stay private on this host this long, never handled
 
 
 def _utc_now() -> datetime:
@@ -247,6 +251,11 @@ class Inbox:
     def state(self, provider_id: str):
         row = self.db.execute("SELECT state FROM inbound WHERE provider_id = ?", (provider_id,)).fetchone()
         return None if row is None else row["state"]
+
+    def held(self, provider_id: str) -> bool:
+        """HASS-DEMO-FLOOR: True when this message was kept unread as `held-late` (its photo bytes are retained)."""
+        row = self.db.execute("SELECT disposition FROM inbound WHERE provider_id = ?", (provider_id,)).fetchone()
+        return row is not None and row["disposition"] == HELD_LATE
 
     def forwarded_at(self, provider_id: str):
         """HASS-SEC-2 (L5): when the message reached this inbox (its enqueue time, within the envelope's 300 s clock window of

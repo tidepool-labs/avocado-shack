@@ -8,6 +8,7 @@ Run: python3 -B -m unittest hass.tests.test_clover_one_item -v
 import json
 import os
 import re
+import runpy
 import tempfile
 from pathlib import Path
 from unittest import mock
@@ -22,6 +23,8 @@ from hass.tests.test_clover_chat import BLOCK, seed
 from hass.tests.test_clover_client import FAKE_TOKEN, NoNetwork
 from hass.tests.test_conversation import CHAT, OWNER, ConversationTestCase
 
+READINESS = Path(__file__).resolve().parents[2] / "scripts/hass/clover_write_readiness.py"
+
 
 class NewItemTill(Till):
     """The synthetic till, with one Pantry category, where a first count on an item with no stock record starts one (Clover's
@@ -33,6 +36,11 @@ class NewItemTill(Till):
             return Response(200, {}, json.dumps({"elements": [{"id": "FAKECAT00001", "name": "Pantry"}]}).encode())
         if req.method == "PUT" and "/item_stocks/" in req.url:
             self.items[req.url.rsplit("/", 1)[-1]].setdefault("itemStock", {"quantity": 0, "modifiedTime": 0})
+        if req.method == "POST" and req.url.endswith("/FAKEMERCH0001/items") and "NEWITEM" in self.items:
+            self.seen.append(req)   # a second new item gets its own id (the base till reuses NEWITEM)
+            new_id = f"NEWITEM{sum(k.startswith('NEWITEM') for k in self.items) + 1}"
+            self.items[new_id] = {**json.loads(req.body), "id": new_id, "modifiedTime": 1}
+            return Response(200, {}, json.dumps(self.items[new_id]).encode())
         return super().__call__(req)
 
 
@@ -116,17 +124,21 @@ class DryRunChat(OneItem):
         self.assertEqual(self.writes(), [])
 
 
-class LiveEngineOneItem(OneItem):
+class LiveTill(OneItem):
     """The live BundleEngine (the same code Monday's attended live mode runs) on the synthetic till."""
+    CAP = 3
 
     def setUp(self):
         super().setUp()
         block = {**BLOCK, "tokenFile": str(self.keys / "read.token"), "writeTokenFile": str(self.keys / "write.token"),
-                 "writes": True, "liveApproved": True, "dailyWriteCap": 3, "categoryMap": {"pantry": "Pantry"}}
-        engine = chat.BundleEngine(self.state, from_settings(block),
+                 "writes": True, "liveApproved": True, "dailyWriteCap": self.CAP, "categoryMap": {"pantry": "Pantry"}}
+        self.config = from_settings(block)
+        engine = chat.BundleEngine(self.state, self.config,
                                    lambda token: CloverWriteClient("FAKEMERCH0001", token, self.till, min_interval=0), mike=(OWNER, CHAT))
         self.attach(block, engine)
 
+
+class LiveEngineOneItem(LiveTill):
     def test_one_new_item_with_its_count_read_back_and_its_one_step_reverse(self):
         reply, create = self.draft("new item: Lemon curd, 8.50, pantry")
         sku = re.search(r"SKU: (\S+)", reply)[1]
@@ -166,3 +178,43 @@ class LiveEngineOneItem(OneItem):
         self.assertEqual(self.say("set Hass avocado to 7"), "till-draft")
         self.assertIn("which is my daily limit. Nothing was changed.", self.replies()[0])
         self.assertEqual(self.till.items["FAKEITEM00002"]["itemStock"]["quantity"], 40)
+
+
+class MondayOrder(LiveTill):
+    """Monday's attended order on the live engine with the session's cap of 5 (the readiness check refuses a cap above 5)."""
+    CAP = 5
+
+    def test_hidden_testitem_first_then_the_real_item_and_its_reverse_inside_the_cap(self):
+        # C0, the first live write: prove the write key on TESTITEM before any real item. No till category is mapped (the real
+        # till has no Pantry), so neither item gets one. The create's own undo hides it at once (an undo is exempt from the cap),
+        # then its count is set on the hidden item; it stays hidden.
+        reply, create = self.draft("new till item: TESTITEM, 1.23")
+        self.assertIn("  Category: none", reply.splitlines())
+        self.assertTrue(self.yes(create)[0].startswith("Done, and I read the till back: TESTITEM is in it, SKU "))
+        probe = self.till.items["NEWITEM"]
+        self.assertEqual(self.say(f"undo {create}"), "till-undo")
+        hide = re.search(r"Reply yes ([0-9a-f]{8})", self.replies()[0])[1]
+        self.assertEqual(self.yes(hide)[0].split(" To put it back")[0], "Done, and I read the till back: TESTITEM is hidden.")
+        self.assertEqual(self.say("set TESTITEM to 7"), "till-draft")   # a hidden item is never matched by name for a write ...
+        self.assertIn("I can't find an item with exactly that name", self.replies()[0])
+        reply, count = self.draft(f"set {probe['sku']} to 7")         # ... only by its exact SKU (from the create's read-back)
+        self.assertIn("hidden on the till", reply)
+        self.assertEqual(self.yes(count)[0].split(" To put it back")[0], "Done, and I read the till back: TESTITEM now shows 7.")
+        self.assertEqual((probe["hidden"], probe["itemStock"]["quantity"]), (True, 7))
+        # The existing readiness check accepts it as the TESTITEM proof (hidden + counted); the category proof stays open.
+        readiness = runpy.run_path(str(READINESS))
+        self.assertEqual(readiness["_testitem"](self.state, self.config), ("ok", "no-category"))
+
+        # Only after C0 passed: the real item, its count and its one-step reverse, all inside the same day's cap of 5.
+        for text, word in (("new item: Lemon curd, 8.50", "is in it, SKU"), ("set Lemon curd to 5", "now shows 5"),
+                           ("hide Lemon curd on the till", "is hidden")):
+            self.assertIn(word, self.yes(self.draft(text)[1])[0])
+        item = self.till.items["NEWITEM2"]
+        self.assertEqual((item["name"], item["hidden"], item["itemStock"]["quantity"]), ("Lemon curd", True, 5))
+        self.assertEqual(self.say("set Hass avocado to 7"), "till-draft")   # a 6th counted change is refused
+        self.assertIn("which is my daily limit. Nothing was changed.", self.replies()[0])
+        # One item per yes, no category call, nothing deleted, every other item untouched, TESTITEM still hidden.
+        self.assertEqual(self.writes(), [("POST", "/items"), ("POST", "/items/NEWITEM"), ("PUT", "/item_stocks/NEWITEM"),
+                                         ("POST", "/items"), ("PUT", "/item_stocks/NEWITEM2"), ("POST", "/items/NEWITEM2")])
+        self.assertEqual((probe["hidden"], self.till.items["FAKEITEM00002"]["itemStock"]["quantity"]), (True, 40))
+        self.assertEqual(self.drafts(), [])

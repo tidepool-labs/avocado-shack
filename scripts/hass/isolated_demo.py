@@ -3,9 +3,10 @@
 
     python3 -B scripts/hass/isolated_demo.py preflight [--rev REV]
 
-Read-only inputs: the curated runtime image (isolated_runtime.py; /usr), a `git archive` code image of exactly the
-files the pinned manifest (isolated_demo_manifest.txt) lists, at REV resolved first to a commit already in the local
-store with every git transport refused (/code; the resolved id is reported), and the PINNED VERIFIER (this launcher's
+Read-only inputs: the curated runtime image (isolated_runtime.py + its pinned manifest; /usr), a code image of exactly
+the files the pinned manifest (isolated_demo_manifest.txt) lists, at REV resolved first to a commit already in the
+local store with every git transport and replacement object refused, each file read object by object and checked
+against its id from the commit down (/code; the resolved id is reported), and the PINNED VERIFIER (this launcher's
 own files and manifest, never REV's; /verifier; REV must carry
 byte-identical copies or it refuses before launch). The plan is checked as data, then a bubblewrap guest (all
 namespaces unshared, no capability, no inherited environment, new session) runs /verifier's `guest` step FIRST: only
@@ -17,7 +18,7 @@ One JSON line: `contained` (exit 0) or `refused` with a reason (exit 2), before 
 """
 from __future__ import annotations
 
-import argparse, importlib.util, io, json, os, re, secrets, shutil, stat, subprocess, sys, tarfile, tempfile  # noqa: E401
+import argparse, hashlib, importlib.util, json, os, re, secrets, shutil, stat, subprocess, sys, tempfile  # noqa: E401
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
@@ -58,21 +59,60 @@ def _sibling(name: str):
 rt = _sibling("isolated_runtime")
 Refused, image_digest, seal = rt.Refused, rt.image_digest, rt.seal  # Refused: unsafe or unverifiable (exit 2)
 MANIFEST = "isolated_demo_manifest.txt"
-VERIFIER_FILES = (HERE.name, "isolated_runtime.py", MANIFEST)
+VERIFIER_FILES = (HERE.name, "isolated_runtime.py", "isolated_runtime_manifest.txt", MANIFEST)
 NEVER_EXPORTED = re.compile(r"(hass/(content|tests|clover)/|hass/(host|receiver|publish_live|stock_site|runtime_release)"
                             r"\.py$|scripts/hass/live_|.*\.sh$)")  # shop data, fixtures, live clients/admin: a belt
 HOST_GIT_ENV = {"PATH": "/usr/bin", "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-                "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none"}
+                "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none",
+                "GIT_NO_REPLACE_OBJECTS": "1"}
 
 
 # -- outside: runtime, code and verifier images, launch plan ------------------------------------------------------------
-def host_git(root: Path, *args: str, codes: tuple = (0,)) -> bytes:
-    """Host-side git with every transport refused (-c protocol.allow=never, no lazy fetch, no prompt, no user config)."""
-    try: done = subprocess.run(["/usr/bin/git", "-c", "protocol.allow=never", "-C", str(root), *args], capture_output=True,
-                               env=HOST_GIT_ENV, stdin=subprocess.DEVNULL)
+def host_git(root: Path, *args: str, codes: tuple = (0,), data: bytes | None = None) -> bytes:
+    """Host-side git with every transport refused (-c protocol.allow=never, no lazy fetch, no prompt, no user config)
+    and replacement objects off (--no-replace-objects + GIT_NO_REPLACE_OBJECTS)."""
+    try: done = subprocess.run(["/usr/bin/git", "--no-replace-objects", "-c", "protocol.allow=never", "-C", str(root),
+                                *args], capture_output=True, env=HOST_GIT_ENV, input=data or b"")
     except OSError: raise Refused("cannot run git") from None
     if done.returncode not in codes: raise Refused(f"git {args[0]} refused the request")
     return done.stdout
+
+
+def refuse_substitutes(root: Path) -> None:
+    """A store that can show other content for an id (replacement refs, grafts) or does not use SHA-1 ids refuses."""
+    if host_git(root, "for-each-ref", "--format=%(refname)", "refs/replace/"):
+        raise Refused("the local store has replacement objects")
+    common = Path(host_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip())
+    if (common / "info" / "grafts").exists() or (common / "info" / "grafts").is_symlink():
+        raise Refused("the local store has grafts")
+    if host_git(root, "rev-parse", "--show-object-format").strip() != b"sha1":
+        raise Refused("the local store does not use SHA-1 object ids")
+
+
+def read_object(root: Path, oid: str, kind: str) -> bytes:
+    """The body of object OID, accepted only if it is a KIND and its bytes hash to OID itself (ids are content hashes,
+    so no store setting can hand back other bytes for this id undetected)."""
+    out = host_git(root, "cat-file", "--batch", data=oid.encode() + b"\n")
+    head, _, rest = out.partition(b"\n")
+    f = head.decode(errors="replace").split(" ")
+    if len(f) != 3 or f[0] != oid or f[1] != kind or not f[2].isdigit():
+        raise Refused(f"object {oid[:12]} is not a {kind} in the local store")
+    body = rest[:int(f[2])]
+    if rest[len(body):] != b"\n" or hashlib.sha1(f"{kind} {len(body)}\0".encode() + body).hexdigest() != oid:
+        raise Refused(f"object {oid[:12]} does not match its id")
+    return body
+
+
+def tree_entries(body: bytes) -> dict[str, tuple[str, str]]:
+    """{name: (mode, id)} of a verified tree body; a malformed body refuses."""
+    out, i = {}, 0
+    try:
+        while i < len(body):
+            sp = body.index(b" ", i); nul = body.index(b"\0", sp)
+            if nul + 21 > len(body): raise ValueError
+            out[body[sp + 1:nul].decode()] = (body[i:sp].decode(), body[nul + 1:nul + 21].hex()); i = nul + 21
+    except (ValueError, UnicodeDecodeError): raise Refused("unreadable tree object") from None
+    return out
 
 
 def resolve_rev(rev: str, root: Path = ROOT) -> str:
@@ -101,19 +141,25 @@ def manifest_paths() -> list[str]:
 
 
 def export_image(rev: str, dest: Path, root: Path = ROOT) -> str:
-    """`git archive` of exactly the manifest's files at the resolved local commit into DEST (plain files and their
-    directories only; the archive must hold exactly the manifest), made read-only; returns its digest."""
+    """Exactly the manifest's files at the resolved local commit, written into DEST from objects each verified against
+    its own id along the chain commit -> tree -> ... -> blob (regular files only), made read-only; returns its digest."""
     paths, commit = manifest_paths(), resolve_rev(rev, root)
-    blob = host_git(root, "archive", "--format=tar", commit, "--", *paths)
-    parents = {q.as_posix() for p in paths for q in Path(p).parents if q != Path(".")}
-    with tarfile.open(fileobj=io.BytesIO(blob)) as tar:
-        members = tar.getmembers()
-        for m in members:
-            name = m.name.rstrip("/")
-            if not (m.isfile() and name in paths or m.isdir() and name in parents):
-                raise Refused(f"code image entry refused: {m.name}")
-        if sorted(m.name for m in members if m.isfile()) != paths: raise Refused("code image differs from the manifest")
-        tar.extractall(dest, filter="data")
+    refuse_substitutes(root)
+    m = re.match(rb"tree ([0-9a-f]{40})\n", read_object(root, commit, "commit"))
+    if not m: raise Refused("unreadable commit object")
+    top, trees = m.group(1).decode(), {}
+    def tree(oid: str) -> dict[str, tuple[str, str]]:
+        if oid not in trees: trees[oid] = tree_entries(read_object(root, oid, "tree"))
+        return trees[oid]
+    for p in paths:
+        oid, *dirs, leaf = top, *p.split("/")
+        for part in dirs:
+            mode, oid = tree(oid).get(part, ("", ""))
+            if mode != "40000": raise Refused(f"manifest file is not at the commit: {p}")
+        mode, oid = tree(oid).get(leaf, ("", ""))
+        if mode not in ("100644", "100755"): raise Refused(f"manifest file is not a regular file at the commit: {p}")
+        (dest / p).parent.mkdir(parents=True, exist_ok=True)
+        (dest / p).write_bytes(read_object(root, oid, "blob")); os.chmod(dest / p, 0o755 if mode == "100755" else 0o644)
     return seal(dest)
 
 

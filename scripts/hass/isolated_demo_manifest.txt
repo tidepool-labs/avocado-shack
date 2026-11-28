@@ -9,3 +9,4 @@ scripts/hass/isolated_demo_baseline/hass/content/makers.json
 scripts/hass/isolated_demo_baseline/hass/content/products.json
 scripts/hass/isolated_demo_baseline/hass/content/store.json
 scripts/hass/isolated_demo_baseline/storefront-mockup/assets/products/practice-neighbour.png
+scripts/hass/isolated_runtime_manifest.txt

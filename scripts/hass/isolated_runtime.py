@@ -6,7 +6,9 @@
 Copies only: the python3 interpreter, its standard library (no tests, GUI, site/dist packages, caches, or links out of
 it such as Debian's sitecustomize.py -> /etc), git, and the ELF loader plus exactly the shared libraries `ldd` lists for
 them, as plain files; adds share/hass-isolated/VERSION; makes every entry read-only. image_digest() is the identity the
-guest re-checks. Nothing else from the host /usr is present. Anything unresolvable refuses (exit 2).
+guest re-checks. Nothing else from the host /usr is present. Libraries come from /usr/bin/ldd run in a fixed environment
+(a caller's LD_LIBRARY_PATH/LD_PRELOAD/PATH never applies); every copied file must be one an installed package ships,
+with the bytes that package recorded (dpkg .md5sums). Anything unresolved, unlisted or changed refuses (exit 2).
 """
 from __future__ import annotations
 
@@ -18,6 +20,8 @@ VERSION_FILE = "share/hass-isolated/VERSION"
 STDLIB_SKIP = {"test", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3", "site-packages", "dist-packages",
                "__pycache__"}
 DYNLOAD_SKIP = re.compile(r"^(_test|_ctypes_test|_?xx|_curses|readline|_dbm|_gdbm|ossaudiodev)")
+LDD, TOOL_ENV = "/usr/bin/ldd", {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}  # fixed tool, nothing from the caller
+DPKG_INFO = Path("/var/lib/dpkg/info")  # trusted runtime manifest: the installed packages' own file lists + md5s
 
 
 class Refused(Exception):
@@ -44,8 +48,47 @@ def seal(dest: Path) -> str:
     return image_digest(dest)
 
 
-def runtime_files() -> dict[str, Path]:
-    """{path under /usr: host file} for the curated set described above."""
+def package_manifest(info: Path = DPKG_INFO) -> dict[str, str]:
+    """{absolute path: md5} of every file an installed Debian package ships (the packages' own .md5sums lists)."""
+    out = {}
+    for f in sorted(info.glob("*.md5sums")):
+        for line in f.read_text(errors="replace").splitlines():
+            md5, _, rel = line.partition("  ")
+            if re.fullmatch(r"[0-9a-f]{32}", md5) and rel: out["/" + rel] = md5
+    return out
+
+
+def check_provenance(files: dict[str, Path], manifest: dict[str, str]) -> None:
+    """Every source must be a plain file an installed package ships, with that package's recorded bytes (merged /usr:
+    /usr/lib/x is also looked up as /lib/x). Anything else (a loader override, a local copy, a changed file) refuses."""
+    for rel, src in files.items():
+        name = str(src)
+        want = manifest.get(name) or manifest.get(re.sub(r"^/usr/(lib|lib64|bin|sbin)/", r"/\1/", name))
+        if not want or src.is_symlink() or not src.is_file():
+            raise Refused(f"runtime input is not a file of an installed package: {name}")
+        if hashlib.md5(src.read_bytes()).hexdigest() != want:
+            raise Refused(f"runtime input differs from its package: {name}")
+
+
+def libraries(exe: Path, ldd: str = LDD) -> list[str]:
+    """Absolute paths of EXE's shared libraries from the fixed ldd in a fixed environment (no LD_* or PATH from the
+    caller). An unresolved library, an unreadable line or a failed listing refuses."""
+    try: done = subprocess.run([ldd, str(exe)], capture_output=True, text=True, env=TOOL_ENV, stdin=subprocess.DEVNULL)
+    except OSError: raise Refused("cannot run ldd") from None
+    if "statically linked" in done.stdout + done.stderr: return []
+    if done.returncode: raise Refused(f"cannot list the libraries of {exe.name}")
+    libs = []
+    for line in done.stdout.splitlines():
+        if "not found" in line: raise Refused(f"unresolved library of {exe.name}: {line.split()[0]}")
+        if m := re.fullmatch(r"\s*\S+\s+=>\s+(/\S+)\s+\(0x[0-9a-f]+\)|\s*(/\S+)\s+\(0x[0-9a-f]+\)", line):
+            libs.append(m.group(1) or m.group(2))
+        elif not re.fullmatch(r"\s*linux-vdso\.so\.1\s+\(0x[0-9a-f]+\)", line):
+            raise Refused(f"unreadable library listing of {exe.name}")
+    return libs
+
+
+def runtime_files(ldd: str = LDD, manifest: dict[str, str] | None = None) -> dict[str, Path]:
+    """{path under /usr: host file} for the curated set described above, each checked against its package."""
     py, git = Path(os.path.realpath("/usr/bin/python3")), Path(os.path.realpath("/usr/bin/git"))
     std, files = Path("/usr/lib") / py.name, {"bin/python3": py, "bin/git": git}
     for p in sorted(std.rglob("*")):
@@ -53,14 +96,11 @@ def runtime_files() -> dict[str, Path]:
         if STDLIB_SKIP & set(rel.parts) or rel.parts[0].startswith("config-") or not p.is_file(): continue
         if p.is_symlink() and not p.resolve().is_relative_to(std): continue
         if rel.parts[0] == "lib-dynload" and DYNLOAD_SKIP.match(p.name): continue
-        files[f"lib/{py.name}/{rel.as_posix()}"] = p
+        files[f"lib/{py.name}/{rel.as_posix()}"] = Path(os.path.realpath(p))
     for exe in [py, git] + [f for k, f in files.items() if k.endswith(".so")]:
-        try: done = subprocess.run(["ldd", str(exe)], capture_output=True, text=True)
-        except OSError: raise Refused("cannot run ldd") from None
-        if done.returncode and "statically linked" not in done.stdout + done.stderr:
-            raise Refused(f"cannot list the libraries of {exe.name}")
-        for lib in re.findall(r"(?:=>\s*|^\s*)(/\S+)\s+\(0x", done.stdout, re.M):
+        for lib in libraries(exe, ldd):
             files[re.sub(r"^/(usr/)?", "", lib)] = Path(os.path.realpath(lib))
+    check_provenance(files, package_manifest() if manifest is None else manifest)
     return files
 
 

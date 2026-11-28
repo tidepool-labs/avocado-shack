@@ -20,7 +20,10 @@ file (share/hass-isolated/fonts.conf, written by the builder), and UNPACKAGED in
 Node.js binary behind ~/.local/bin/node, the pinned Playwright module and chromium headless shell from the same tool
 directory hass/preview.py uses, and the Pillow wheel (PIL + pillow.libs) of the host's Hass venv, the version CI pins
 (all under lib/hass-render/). Their only record is the committed manifest (package column `unpackaged:<input>`):
-exact path set, sha256 and size. Any other unpackaged file still refuses.
+exact path set, sha256 and size. Any other unpackaged file still refuses. Their dependencies are found by reading
+them as data (never by the host loader); discovery opens a file only once its source is approved (packaged and md5
+matching, or inside a named input and, when building, matching its pin) and searches only directories inside the
+named inputs or the packaged library dirs.
 """
 from __future__ import annotations
 
@@ -168,25 +171,46 @@ def elf_dynamic(data: bytes, name: str) -> tuple[str | None, list[str], list[str
         raise Refused(f"not a readable 64-bit ELF file: {name}") from None
 
 
-def elf_libraries(exe: Path) -> list[str]:
+def checked_bytes(src: Path, packages: dict[str, tuple[str, str]], roots: dict[Path, str],
+                  pins: dict[str, tuple[str, int]] | None = None) -> bytes:
+    """The bytes of SRC, read only AFTER its source is approved: a plain file an installed package ships (its bytes
+    must then match the package's md5) or a file of a named unpackaged input (with PINS, {source name: (sha256,
+    size)} of the committed manifest, its bytes must also match that pin). Any other source refuses unread."""
+    md5 = package_of(src, packages, roots)[0]  # scope first: refuses before a byte is read
+    data = src.read_bytes()
+    if md5 and hashlib.md5(data).hexdigest() != md5: raise Refused(f"runtime input differs from its package: {src}")
+    name = source_name(src, roots)
+    if not md5 and pins is not None and pins.get(name) != (hashlib.sha256(data).hexdigest(), len(data)):
+        raise Refused(f"runtime input differs from the pinned manifest: {name}")
+    return data
+
+
+def elf_libraries(exe: Path, packages: dict[str, tuple[str, str]], roots: dict[Path, str],
+                  pins: dict[str, tuple[str, int]] | None = None) -> list[str]:
     """The libraries EXE needs, found WITHOUT the host loader (for unpackaged inputs, whose bytes are not yet trusted):
     its DT_NEEDED names, looked up as the loader does (an object without DT_RUNPATH: its DT_RPATH and its loaders'
     DT_RPATH; then its DT_RUNPATH; then the packaged system library dirs; $ORIGIN = the object's directory; a name
     already found is not looked up again; the loader itself is always there), and the same again for every library
-    found. Unresolved or path-like names, or another program interpreter, refuse."""
+    found. Only approved sources are ever opened (checked_bytes), and only directories inside the named inputs or the
+    packaged system library dirs are searched: any other (or relative) search directory, a library that resolves
+    elsewhere, unresolved or path-like names, or another program interpreter, refuse."""
     def expand(ds: list[str], f: Path) -> list[str]:
-        return [d.replace("${ORIGIN}", str(f.parent)).replace("$ORIGIN", str(f.parent)) for d in ds]
+        out = [os.path.normpath(d.replace("${ORIGIN}", str(f.parent)).replace("$ORIGIN", str(f.parent))) for d in ds]
+        for d in out:  # checked as text, before anything in it is looked up
+            if not (d in SYSTEM_LIB_DIRS or d.startswith("/") and any(Path(d).is_relative_to(r) for r in roots)):
+                raise Refused(f"{f.name} searches outside the approved runtime inputs: {d}")
+        return out
     by_name, todo = {Path(LOADER).name: LOADER}, [(Path(os.path.realpath(exe)), [])]
     done = {todo[0][0]}
     while todo:
         f, chain = todo.pop(0)
-        interp, needed, rpath, runpath = elf_dynamic(f.read_bytes(), f.name)
+        interp, needed, rpath, runpath = elf_dynamic(checked_bytes(f, packages, roots, pins), f.name)
         if interp not in (None, LOADER): raise Refused(f"{exe.name} names another program interpreter")
         chain = chain + expand(rpath, f)  # DT_RPATH of this object and of the objects that loaded it
         where = ([] if runpath else chain) + expand(runpath, f) + list(SYSTEM_LIB_DIRS)
         for n in needed:
             if n not in by_name:
-                hit = None if "/" in n else next((Path(d) / n for d in where if (Path(d) / n).is_file()), None)
+                hit = None if "/" in n else next((Path(d) / n for d in where if (Path(d) / n).exists()), None)
                 if hit is None: raise Refused(f"unresolved library of {exe.name}: {n}")
                 by_name[n] = os.path.normpath(hit)
             if (real := Path(os.path.realpath(by_name[n]))) not in done:
@@ -225,8 +249,10 @@ def _tree(files: dict[str, Path], src: Path, dest: str) -> None:
 
 
 def runtime_files(ldd: str = LDD, manifest: dict[str, tuple[str, str]] | None = None,
-                  roots: dict[Path, str] | None = None) -> dict[str, Path]:
-    """Discovery: {path under /usr: host file} for the curated set described above, each checked against its package."""
+                  roots: dict[Path, str] | None = None, pins: dict[str, tuple[str, int]] | None = None) -> dict[str, Path]:
+    """Discovery: {path under /usr: host file} for the curated set described above, each checked against its package.
+    PINS ({source name: (sha256, size)}, the committed manifest; given by build) is checked on every unpackaged file
+    before discovery parses it."""
     roots = unpackaged_roots() if roots is None else roots
     py, git = Path(os.path.realpath("/usr/bin/python3")), Path(os.path.realpath("/usr/bin/git"))
     std, files = Path("/usr/lib") / py.name, {"bin/python3": py, "bin/git": git}
@@ -252,7 +278,7 @@ def runtime_files(ldd: str = LDD, manifest: dict[str, tuple[str, str]] | None = 
     packages = package_manifest() if manifest is None else manifest
     for exe in exes:
         md5 = package_of(exe, packages, roots)[0]
-        if not md5: libs = elf_libraries(exe)  # an unpackaged input: read as data, never handed to the host loader
+        if not md5: libs = elf_libraries(exe, packages, roots, pins)  # unpackaged: read as data, never loaded
         elif hashlib.md5(exe.read_bytes()).hexdigest() != md5:  # a packaged file: checked BEFORE ldd sees it
             raise Refused(f"runtime input differs from its package: {exe}")
         else: libs = libraries(exe, ldd)
@@ -303,7 +329,7 @@ def build_runtime(dest: Path, ldd: str = LDD, pinned: Path = PINNED) -> str:
     """Copy exactly the pinned manifest into the empty directory DEST, seal it and return its digest."""
     if any(dest.iterdir()): raise Refused("runtime destination is not empty")
     pins, packages, roots = pinned_manifest(pinned), package_manifest(), unpackaged_roots()
-    found = runtime_files(ldd, packages, roots)
+    found = runtime_files(ldd, packages, roots, {src: (sha, size) for sha, size, _, src in pins.values()})
     if diff := sorted(set(found) ^ set(pins)) or sorted(r for r in pins if source_name(found[r], roots) != pins[r][3]):
         raise Refused(f"runtime inputs differ from the pinned manifest: {diff[0]}")
     for rel, (sha, size, pkg, _) in pins.items():

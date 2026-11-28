@@ -8,15 +8,18 @@ otherwise) a guest given ONLY this image as /usr runs python3's stdlib and git w
 that build the real image skip, with a reason, on a host whose interpreter is not the pinned one (e.g. hosted CI).
 Run: python3 -B -m unittest hass.tests.test_isolated_runtime -v
 """
+import functools
 import hashlib
 import importlib.util
 import json
 import os
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from hass.content_model import REPO_ROOT
 
@@ -63,6 +66,36 @@ def logging_ldd(d):
     fake.write_text(f"#!/bin/sh\necho \"$1\" >> '{log}'\nprintf '\\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x1)\\n'\n")
     fake.chmod(0o755); log.write_text("")
     return str(fake), log
+
+
+@functools.lru_cache(maxsize=1)
+def packages():
+    return rt.package_manifest()
+
+
+def deps(exe, roots=None):
+    """Loader-free libraries of EXE; ROOTS = the unpackaged inputs it may come from (none: packaged files only)."""
+    return rt.elf_libraries(exe, packages(), roots or {})
+
+
+def libz():
+    return Path(os.path.realpath(next(p for p in deps(GIT) if "libz.so" in p)))
+
+
+def with_runpath(lib: bytes, value: bytes) -> bytes:
+    """LIB with its DT_SONAME entry turned into a DT_RUNPATH of VALUE (written over the soname text, same length)."""
+    data = bytearray(lib)
+    phoff, = struct.unpack_from("<Q", data, 32); phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    segs = [struct.unpack_from("<IIQQQQ", data, phoff + i * phentsize) for i in range(phnum)]
+    dyn = next(s for s in segs if s[0] == 2)
+    tags = [(off, *struct.unpack_from("<qQ", data, off)) for off in range(dyn[2], dyn[2] + dyn[5] - 15, 16)]
+    strtab = next(v for _, t, v in tags if t == 5)
+    base = next(o + strtab - va for t, _, o, va, _, sz in segs if t == 1 and va <= strtab < va + sz)
+    off, _, name = next(e for e in tags if e[1] == 14)
+    assert data.index(b"\0", base + name) - (base + name) == len(value)
+    data[base + name:base + name + len(value)] = value
+    struct.pack_into("<q", data, off, 29)
+    return bytes(data)
 
 
 class ListingTests(unittest.TestCase):
@@ -119,7 +152,7 @@ class ListingTests(unittest.TestCase):
     def test_unpackaged_inputs_never_reach_the_host_loader(self):
         """An unpackaged input (here a copy of a real library, and a file that is not an ELF) is read as data only:
         the logging ldd sees the packaged programs and never a path inside the input."""
-        lib = Path(os.path.realpath(next(p for p in rt.elf_libraries(GIT) if "libz.so" in p)))
+        lib = libz()
         for bad in (False, True):
             with self.subTest(not_an_elf=bad), tempfile.TemporaryDirectory() as d:
                 tool = Path(d) / "tool"; tool.mkdir()
@@ -139,17 +172,48 @@ class ListingTests(unittest.TestCase):
     def test_loader_free_listing_matches_ldd_and_refuses_what_it_cannot_resolve(self):
         for exe in (PY, GIT):
             with self.subTest(exe=exe.name):
-                self.assertEqual({os.path.realpath(p) for p in rt.elf_libraries(exe)},
+                self.assertEqual({os.path.realpath(p) for p in deps(exe)},
                                  {os.path.realpath(p) for p in rt.libraries(exe)})
-        lib = Path(os.path.realpath(next(p for p in rt.elf_libraries(GIT) if "libz.so" in p)))
+        lib = libz()
         with tempfile.TemporaryDirectory() as d:
+            roots = {Path(d): "playwright"}
             (Path(d) / "a.so").write_bytes(lib.read_bytes().replace(b"libc.so.6\0", b"libq.so.6\0"))
             with self.assertRaisesRegex(rt.Refused, "unresolved library of a.so: libq.so.6"):
-                rt.elf_libraries(Path(d) / "a.so")
+                deps(Path(d) / "a.so", roots)
             (Path(d) / "p").write_bytes(PY.read_bytes().replace(b"ld-linux-x86-64.so.2\0", b"ld-linux-x86-64.so.3\0"))
-            with self.assertRaisesRegex(rt.Refused, "another program interpreter"): rt.elf_libraries(Path(d) / "p")
+            with self.assertRaisesRegex(rt.Refused, "another program interpreter"): deps(Path(d) / "p", roots)
             (Path(d) / "x.so").write_bytes(b"not an elf")
-            with self.assertRaisesRegex(rt.Refused, "not a readable 64-bit ELF"): rt.elf_libraries(Path(d) / "x.so")
+            with self.assertRaisesRegex(rt.Refused, "not a readable 64-bit ELF"): deps(Path(d) / "x.so", roots)
+
+    def test_discovery_opens_only_approved_sources(self):
+        """Loader-free discovery reads a file only after its source is approved, and searches only approved dirs:
+        a search dir named by an input outside every input and the packaged library dirs (absolute or relative)
+        refuses before any lookup; a library found in an approved dir that resolves elsewhere refuses before a byte
+        of it is read (every read_bytes call is recorded; the out-of-scope file is also unreadable to this user);
+        an input file the build's pins do not match refuses before it is parsed."""
+        lib, real_read = libz(), Path.read_bytes
+        with tempfile.TemporaryDirectory() as d:
+            tool, other = Path(d) / "tool", Path(d) / "other"
+            (tool / "x").mkdir(parents=True); other.mkdir()
+            roots = {tool: "playwright"}
+            (other / "libc.so.6").write_bytes(b"outside every input"); (other / "libc.so.6").chmod(0)
+            (tool / "x" / "libc.so.6").symlink_to(other / "libc.so.6")  # found via $ORIGIN/x, resolves outside
+            for value, reason in ((b"/tmp/zzzz", "searches outside the approved runtime inputs: /tmp/zzzz"),
+                                  (b"zzzz/zzzz", "searches outside the approved runtime inputs: zzzz/zzzz"),
+                                  (b"$ORIGIN/x", "not a file of an installed package: " + str(other))):
+                (tool / "a.so").write_bytes(with_runpath(lib.read_bytes(), value))
+                with self.subTest(runpath=value), mock.patch.object(Path, "read_bytes", autospec=True,
+                                                                    side_effect=real_read) as reads:
+                    with self.assertRaisesRegex(rt.Refused, reason): deps(tool / "a.so", roots)
+                    opened = [str(c.args[0]) for c in reads.call_args_list]
+                    self.assertEqual(opened, [str(tool / "a.so")])  # the approved input only, nothing it points at
+            (tool / "b.so").write_bytes(lib.read_bytes())
+            name = rt.source_name(tool / "b.so", roots)
+            good = {name: (hashlib.sha256(lib.read_bytes()).hexdigest(), lib.stat().st_size)}
+            self.assertTrue([p for p in rt.elf_libraries(tool / "b.so", packages(), roots, good) if "libc.so" in p])
+            for pins in ({}, {name: ("0" * 64, good[name][1])}):
+                with self.subTest(pins=pins), self.assertRaisesRegex(rt.Refused, "differs from the pinned manifest"):
+                    rt.elf_libraries(tool / "b.so", packages(), roots, pins)
 
     def test_changed_package_file_refuses(self):
         packages = rt.package_manifest()

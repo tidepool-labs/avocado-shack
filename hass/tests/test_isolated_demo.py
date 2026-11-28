@@ -1,13 +1,12 @@
 """Isolated owner demo D1 (containment): scripts/hass/isolated_demo.py.
 
-The plan check refuses every cross-wired launch plan before a guest starts. Real bubblewrap launches (skipped with a
-reason where bubblewrap or user namespaces are unavailable) prove the honest guest is contained, and that the guest's
-own checks go red when a launch is deliberately cross-wired past the plan check (shared network, a host directory, a
-writable code image, a leaked variable, another image digest).
+The plan check refuses every cross-wired launch plan before a guest starts; the guest's recorded-text checks refuse a
+wrong mount source/type/device; the pinned verifier refuses a revision carrying another verifier. Real bubblewrap
+launches (skipped with a reason where bubblewrap or user namespaces are unavailable) prove the honest guest is
+contained, and that its own checks go red when a launch is deliberately cross-wired past the plan check.
 Run: python3 -B -m unittest hass.tests.test_isolated_demo -v
 """
 import importlib.util
-import json
 import os
 import shutil
 import subprocess
@@ -34,115 +33,159 @@ def _bwrap_usable():
 
 SKIP = _bwrap_usable()
 SESSION = "0123456789abcdef0123456789abcdef"
+FAKE = {t: Path(f"/nonexistent/hass-{n}") for t, n in zip(iso.BINDS, ("runtime", "image", "verifier"))}
+DIGESTS = {t: c * 64 for t, c in zip(iso.BINDS, "abc")}
 
 
 class PlanCheckTests(unittest.TestCase):
     def setUp(self):
-        self.image = Path("/nonexistent/hass-image")
-        self.steps = iso.plan(self.image, SESSION, "d" * 64)
+        self.steps = iso.plan(FAKE, SESSION, DIGESTS)
 
     def refused(self, steps):
-        with self.assertRaises(iso.Refused): iso.check_plan(steps, self.image)
+        with self.assertRaises(iso.Refused): iso.check_plan(steps, FAKE)
 
     def test_honest_plan_passes(self):
-        iso.check_plan(self.steps, self.image)
+        iso.check_plan(self.steps, FAKE)
 
     def test_cross_wired_plans_refuse(self):
-        home = os.path.expanduser("~")
-        for bad in [("bind", str(self.image), iso.GUEST_CODE),        # writable code image
-                    ("bind", "/usr", "/usr"),                         # writable system
-                    ("dev-bind", "/dev", "/dev"),                     # host devices
-                    ("ro-bind", home, "/home/guest/host"),            # host home
-                    ("ro-bind", "/run", "/run"),                      # host sockets / services
-                    ("ro-bind", "/tmp", "/tmp"),                      # shared temp
-                    ("tmpfs", "/run"), ("symlink", "/home", "/hosthome"),
-                    ("setenv", "SSH_AUTH_SOCK", "/tmp/agent"),        # leaked variable
-                    ("setenv", "HOME", "/home/user"),                 # allowed name, other value
-                    ("share-net",)]:                                  # any other option
-            with self.subTest(bad=bad[0]):
+        for bad in [("bind", str(FAKE[iso.GUEST_CODE]), iso.GUEST_CODE), ("ro-bind", "/usr", "/usr"),  # host /usr
+                    ("dev-bind", "/dev", "/dev"), ("ro-bind", os.path.expanduser("~"), "/home/guest/host"),
+                    ("ro-bind", "/run", "/run"), ("ro-bind", "/tmp", "/tmp"), ("tmpfs", "/run"),
+                    ("symlink", "/home", "/hosthome"), ("setenv", "SSH_AUTH_SOCK", "/tmp/agent"),
+                    ("setenv", "HOME", "/home/user"), ("share-net",)]:
+            with self.subTest(bad=bad):
                 self.refused(self.steps + [bad])
 
-    def test_code_image_bound_exactly_once(self):
-        self.refused([s for s in self.steps if s[2:3] != (iso.GUEST_CODE,)])
-        self.refused(self.steps + [("ro-bind", str(self.image), iso.GUEST_CODE)])
+    def test_each_image_bound_exactly_once(self):
+        for t in iso.BINDS:
+            self.refused([s for s in self.steps if s[2:3] != (t,)])
+            self.refused(self.steps + [("ro-bind", str(FAKE[t]), t)])
+
+    def test_mount_id_is_relative_to_the_holding_filesystem(self):
+        table = "1 0 8:1 / / rw - ext4 /dev/a rw\n2 1 8:2 /@home /home rw - btrfs /dev/b rw\n"
+        self.assertEqual(iso.mount_id(Path("/home/u/x"), table), "8:2 /@home/u/x")
+        self.assertEqual(iso.mount_id(Path("/usr/y"), table), "8:1 /usr/y")
 
 
 class GuestCheckTests(unittest.TestCase):
     """guest_checks() on recorded /proc texts: each unsafe reading refuses."""
     NET = "Inter-|\n face |\n    lo: 0 0 0\n"
     UNIX = "Num       RefCount Protocol Flags    Type St Inode Path\n"
-    MOUNTS = "".join(f"1 1 0:1 / {p} {'ro' if p in iso.READ_ONLY else 'rw'},nosuid - x x rw\n"
-                     for p in sorted(iso.MOUNTS))
     STATUS = "Name:\tpython3\nCapEff:\t0000000000000000\n"
+    BINDS = {t: f"8:1 {FAKE[t]}" for t in iso.BINDS}
+
+    def mountinfo(self, **override):
+        rows = {p: f"0:9 {root or '/x'} {p} rw - {kind} none rw" for p, (kind, root) in iso.MOUNTS.items()}
+        rows |= {t: f"{self.BINDS[t]} {t} ro,nosuid - ext4 /dev/a rw" for t in iso.BINDS}
+        rows |= override
+        return "".join(f"{i} 1 {line}\n" for i, line in enumerate(r for r in rows.values() if r))
 
     def env(self, **extra):
-        return {**iso.ENV, iso.ENV_SESSION: SESSION, iso.ENV_IMAGE: "d" * 64, **extra}
+        return {**iso.ENV, iso.ENV_SESSION: SESSION, iso.ENV_BINDS: iso.json.dumps(self.BINDS),
+                **{iso.ENV_DIGESTS[t]: d for t, d in DIGESTS.items()}, **extra}
 
-    def base(self):
-        return {"/proc/net/dev": self.NET, "/proc/net/unix": self.UNIX, "/proc/self/mountinfo": self.MOUNTS,
-                "/proc/self/status": self.STATUS}
+    def files(self, **override):
+        return {"/proc/net/dev": self.NET, "/proc/net/unix": self.UNIX, "/proc/self/mountinfo": self.mountinfo(),
+                "/proc/self/status": self.STATUS, **override}
 
     def test_honest_reading_passes(self):
-        self.assertEqual(iso.guest_checks(self.env(), self.base().__getitem__)["net"], "lo only")
+        self.assertEqual(iso.guest_checks(self.env(), self.files().__getitem__)["net"], "lo only")
 
     def test_unsafe_readings_refuse(self):
-        cases = {"eth0": dict(env=None, files={"/proc/net/dev": self.NET + "  eth0: 1 2 3\n"}),
-                 "unix socket": dict(env=None, files={"/proc/net/unix": self.UNIX + "0000: 00000002 0 10000 1 01 1 @/tmp/.X11\n"}),
-                 "host mount": dict(env=None, files={"/proc/self/mountinfo": self.MOUNTS + "9 1 0:9 / /run rw - x x rw\n"}),
-                 "writable code": dict(env=None, files={"/proc/self/mountinfo": self.MOUNTS.replace(
-                     f" {iso.GUEST_CODE} ro,", f" {iso.GUEST_CODE} rw,")}),
-                 "missing mount": dict(env=None, files={"/proc/self/mountinfo": "".join(
-                     l + "\n" for l in self.MOUNTS.splitlines() if " /tmp " not in l)}),
-                 "capability": dict(env=None, files={"/proc/self/status": "CapEff:\t0000000000000400\n"}),
-                 "leaked env": dict(env=self.env(DISPLAY=":0"), files={}),
-                 "bad session": dict(env=self.env(**{iso.ENV_SESSION: "x"}), files={})}
-        for name, c in cases.items():
+        cases = {"eth0": ({}, {"/proc/net/dev": self.NET + "  eth0: 1 2 3\n"}),
+                 "unix socket": ({}, {"/proc/net/unix": self.UNIX + "0000: 00000002 0 10000 1 01 1 @/tmp/.X11\n"}),
+                 "host /usr": ({}, {"/proc/self/mountinfo": self.mountinfo(**{"/usr": "8:1 /usr /usr ro - ext4 a rw"})}),
+                 "other device": ({}, {"/proc/self/mountinfo": self.mountinfo(
+                     **{"/code": f"8:7 {FAKE['/code']} /code ro - ext4 a rw"})}),
+                 "extra device": ({}, {"/proc/self/mountinfo": self.mountinfo(
+                     kvm="0:7 /kvm /dev/kvm rw - devtmpfs udev rw")}),
+                 "device other source": ({}, {"/proc/self/mountinfo": self.mountinfo(
+                     **{"/dev/null": "0:7 /sda /dev/null rw - devtmpfs udev rw"})}),
+                 "host dir at /tmp": ({}, {"/proc/self/mountinfo": self.mountinfo(
+                     **{"/tmp": "8:1 /tmp /tmp rw - ext4 /dev/a rw"})}),
+                 "writable code": ({}, {"/proc/self/mountinfo": self.mountinfo(
+                     **{"/code": f"{self.BINDS['/code']} /code rw - ext4 a rw"})}),
+                 "missing mount": ({}, {"/proc/self/mountinfo": self.mountinfo(**{"/tmp": ""})}),
+                 "unreadable mount table": ({}, {"/proc/self/mountinfo": "1 2 3\n"}),
+                 "capability": ({}, {"/proc/self/status": "CapEff:\t0000000000000400\n"}),
+                 "leaked env": ({"DISPLAY": ":0"}, {}), "bad session": ({iso.ENV_SESSION: "x"}, {})}
+        for name, (env, files) in cases.items():
             with self.subTest(case=name), self.assertRaises(iso.Refused):
-                iso.guest_checks(c["env"] or self.env(), {**self.base(), **c["files"]}.__getitem__)
+                iso.guest_checks(self.env(**env), self.files(**files).__getitem__)
+
+    def test_device_set_refuses_anything_else(self):
+        with tempfile.TemporaryDirectory() as d:
+            dev = Path(d)
+            for n in [*iso.DEV_NODES, "pts/ptmx"]: (dev / n).parent.mkdir(exist_ok=True); (dev / n).touch()
+            (dev / "shm").mkdir()
+            for n, t in iso.DEV_LINKS.items(): (dev / n).symlink_to(t)
+            with self.assertRaisesRegex(iso.Refused, "not the expected node"): iso.device_check(dev)
+            (dev / "kvm").touch()
+            with self.assertRaisesRegex(iso.Refused, "device set"): iso.device_check(dev)
+
+
+class PinnedVerifierTests(unittest.TestCase):
+    def test_revision_with_another_verifier_refuses(self):
+        for change in ("verifier", None):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as d:
+                image, dest = Path(d) / "image", Path(d) / "verifier"
+                shutil.copytree(SCRIPT.parent, image / "scripts" / "hass", ignore=shutil.ignore_patterns("__pycache__"))
+                dest.mkdir()
+                if change == "verifier": (image / "scripts/hass/isolated_demo.py").write_text("print('contained')\n")
+                if change is None: self.assertEqual(len(iso.build_verifier(image, dest)), 64)
+                else:
+                    with self.assertRaisesRegex(iso.Refused, "another verifier"): iso.build_verifier(image, dest)
+                iso.unseal_remove(dest)
 
 
 @unittest.skipIf(SKIP, SKIP or "")
 class RealGuestTests(unittest.TestCase):
-    """Real bubblewrap guests from an image exported from HEAD."""
+    """Real bubblewrap guests from images built from HEAD (runtime, code, pinned verifier)."""
     @classmethod
     def setUpClass(cls):
         cls.base = Path(tempfile.mkdtemp(prefix="hass-isolated-test-"))
-        cls.image = cls.base / "image"; cls.image.mkdir()
-        cls.digest = iso.export_image("HEAD", cls.image)
+        cls.images, cls.digests = iso.build_images(cls.base, "HEAD")
 
     @classmethod
     def tearDownClass(cls):
-        for p in [cls.base, *cls.base.rglob("*")]:
-            if p.is_dir(): os.chmod(p, 0o700)
-        shutil.rmtree(cls.base)
+        iso.unseal_remove(cls.base)
 
-    def launch(self, steps=None, extra=()):
-        steps = steps or iso.plan(self.image, SESSION, self.digest)
-        return iso.launch(iso.to_argv(steps, extra))
+    def launch(self, steps=None, extra=(), **kw):
+        return iso.launch(iso.to_argv(steps or iso.plan(self.images, SESSION, self.digests), extra, **kw))
+
+    def test_runtime_is_curated(self):
+        rt = self.images["/usr"]
+        names = {p.relative_to(rt).as_posix() for p in rt.rglob("*")}
+        self.assertTrue({"bin/python3", "bin/git", "share/hass-isolated/VERSION"} <= names)
+        self.assertFalse([n for n in names if n.split("/")[-1] in ("test", "dist-packages", "sitecustomize.py")])
+        self.assertFalse([p for p in rt.rglob("*") if p.is_symlink()])
 
     def test_honest_guest_is_contained(self):
         v = self.launch()
         self.assertEqual(v["verdict"], "contained", v)
-        self.assertEqual((v["session"], v["image"]), (SESSION, self.digest))
-        self.assertEqual(set(v["checks"]), {"net", "unix", "mounts", "caps", "env", "paths", "state"})
+        self.assertEqual((v["session"], v["digests"]), (SESSION, self.digests))
+        self.assertEqual(set(v["checks"]), {"net", "unix", "env", "mounts", "caps", "devices", "paths", "images", "state"})
 
     def test_preflight_end_to_end(self):
         v = iso.preflight("HEAD")
-        self.assertEqual(v["verdict"], "contained", v)
-        self.assertEqual(json.loads(json.dumps(v))["rev"], "HEAD")
+        self.assertEqual((v["verdict"], v["rev"], v["runtime"]), ("contained", "HEAD", iso.RUNTIME_VERSION), v)
 
     def test_cross_wired_launches_go_red(self):
-        sock_dir = tempfile.mkdtemp(prefix="hass-iso-sock-", dir=self.base)
+        honest = iso.plan(self.images, SESSION, self.digests)
+        swap = lambda t, src: [("ro-bind", src, t) if s[:1] == ("ro-bind",) and s[2] == t else s for s in honest]  # noqa
         cases = {"shared network": dict(extra=("--share-net",), why="network device"),
-                 "host directory": dict(extra=("--ro-bind", sock_dir, "/hostdir"), why="mount set"),
+                 "host directory": dict(extra=("--ro-bind", str(self.base), "/hostdir"), why="mount set"),
+                 "extra device": dict(extra=("--dev-bind", "/dev/null", "/dev/kvm"), why="mount set"),
                  "leaked variable": dict(extra=("--setenv", "SSH_AUTH_SOCK", "/tmp/agent"), why="environment"),
-                 "writable code image": dict(steps=[("bind",) + s[1:] if s[:1] == ("ro-bind",) and s[2] == iso.GUEST_CODE
-                                                    else s for s in iso.plan(self.image, SESSION, self.digest)],
-                                             why="writable"),
-                 "other image": dict(steps=iso.plan(self.image, SESSION, "e" * 64), why="digest")}
+                 "host /usr": dict(steps=swap("/usr", "/usr"), why="/usr has another source"),
+                 "writable code image": dict(steps=[("bind",) + s[1:] if s[:1] == ("ro-bind",) and s[2] == "/code"
+                                                    else s for s in honest], why="writable"),
+                 "other image digest": dict(steps=iso.plan(self.images, SESSION, {**self.digests, "/code": "e" * 64}),
+                                            why="/code image digest"),
+                 "in-image verifier": dict(script="/code/scripts/hass/isolated_demo.py", why="not run from /verifier")}
         for name, c in cases.items():
             with self.subTest(case=name):
-                v = self.launch(c.get("steps"), c.get("extra", ()))
+                v = self.launch(c.get("steps"), c.get("extra", ()), **({"script": c["script"]} if "script" in c else {}))
                 self.assertEqual(v["verdict"], "refused", v)
                 self.assertIn(c["why"], v["reason"])
 

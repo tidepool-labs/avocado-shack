@@ -8,30 +8,41 @@ copy selector (none: the Writer's local wording). The coded yes goes through the
 site build and one push to a disposable local bare remote; the live check reads the served bytes through an injected fetch.
 Checked (answers the checker RETURN on #662 at bc9807ff, items 1-4, and MONDAY-PLAN R7):
   1. card name, description and price/unit come from the real assembly; cost and stock appear in no reply, card text, card
-     evidence, OCR of the card, draft record, published file or release journal, in any wording;
+     evidence, OCR of the card, draft record, published file or release journal: a text check (any wording: digits with or
+     without separators, number words, "Stock: n", "n units") and an independent field check (no stock/cost/quantity field
+     anywhere in a saved JSON document), both with a negative control (PrivacyCheckControls);
   2. every message (card, Saved, Posted, undo) goes to the initiating chat only;
-  3. the published tree differs from the baseline exactly in the new product's files, over the UNION of paths, and every
-     catalog record except the new id is byte-for-byte the baseline record;
+  3. the published tree differs from the baseline exactly in the new product's files, over the UNION of paths, every catalog
+     record except the new id is byte-for-byte the baseline record, and the new served record carries the approved name,
+     description and price and points at the new picture, whose served bytes are G's photo;
   4. stale served bytes withhold `Posted:`; matching bytes release it exactly once; an undo while the change is still being
      checked is answered "still being checked" and pushes nothing; a listing that never landed (STOP at the yes) has no undo
      at all ("There's nothing to undo.", no undo draft, no release record) - not the UNDO_NOT_LIVE refusal;
-  R7. an unknown live result with STOP present: both undo paths refuse without a push; `resolve --as live` after a served-bytes
-     read, STOP removed, the BOUND chat undo takes down exactly that change (an earlier landed change is never selected),
-     and with dailyCap at caps_used+1 a second forward listing is refused while the bound undo still pushes.
+  R7. an unknown live result under the session fence (STOP present, mode live): the chat undo and the operator's own
+     `publish_live.py revert-last` refuse without a push; the operator's own `publish_live.py resolve <cid> --as live` (the real
+     CLI main on a real 0600 host.json) after a served-bytes read; with dailyCap at caps_used+1 a second forward change from
+     chat is refused in the undo window; `undo <listing code>` takes down exactly the listing while an earlier chat change
+     stays live.
   Fence (MONDAY-PLAN rev 3): STOP held all session except the two attended windows for G's yes of the admitted card and of
-     its admitted undo; the card is built under STOP, the live check settles under STOP, the undo is bound to the listing.
+     its admitted undo; an approval given outside a window is spent and never lands later; the admission read shows the one
+     admitted draft; the card is built under STOP, the live check settles under STOP, the undo is bound to the listing.
+  Selection: with a NEWER chat change live, bare `undo` would take that one; `undo <listing code>` takes down only the listing.
 Needs the real card renderer (Node 22 + Playwright); skipped with the reason where it is not set up.
 Run: python3 -B -m unittest hass.tests.test_live_listing_e2e -v
 """
+import contextlib
 from datetime import timedelta
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
+import re
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from hass import conversation, editor, npp, preview, sandbox, sandbox_editor
+from hass import conversation, editor, host, npp, preview, publish_live, sandbox_editor
 from hass.npp import picture, stages
 from hass.tests import test_live_add as la
 from hass.tests.test_conversation import CHAT, OWNER
@@ -44,17 +55,69 @@ READING = {  # the taped S2 reading of this photo (hass/tests/npp/tapes/s2.json,
     "brand_on_label": None, "category_guess": "pantry", "confidence": {"brand": 0, "category": 1, "item": 1},
     "has_person_or_screen": False, "is_product": True, "item": "Ridge Roast Dark Coffee", "kind": "food", "label_words": [],
 }
-PRICE, COST, STOCK = "12.34", "6.17", "23"
+PRICE, COST, STOCK = "12.34", "6.17", "389"
 CAPTION = f"paid ${COST}, got {STOCK} bags, sell ${PRICE} each"
-# Private values in every wording a leak could take (digits, cents, words, structured "stock"/"cost" fields).
-PRIVATE_FORMS = (COST, "617", "6,17", STOCK + " bags", STOCK + " in stock", "twenty-three", "twenty three")
-LIVE = {"approvals": "live", "live": ["site"]}
+# Text check: the private values in any wording a leak could take. Bounded by non-alphanumerics, so a hash, an id or a clock
+# time (":23.389000") never matches, while "389 bags", "Stock: 389", "389 units available" and {"stock": 389} all do.
+_NB, _NA = r"(?<![0-9A-Za-z.,])", r"(?![0-9A-Za-z])"
+PRIVATE_PATTERNS = tuple(re.compile(p, re.I) for p in (
+    _NB + r"6[.,]?17" + _NA,                             # the cost: 6.17, 6,17, 617
+    _NB + STOCK + _NA,                                   # the stock count, whatever words are around it
+    r"six\s+(dollars\s+)?(and\s+)?seventeen",
+    r"three[\s-]+hundred[\s-]+(and\s+)?eighty[\s-]+nine"))
+# Field check (independent of the values): no field that holds a stock, cost or quantity, anywhere in a JSON document.
+PRIVATE_FIELD = re.compile(r"stock|cost|qty|quantit|on[\s_-]?hand|inventory|wholesale|paid", re.I)
+
+
+def private_leaks(*texts):
+    return [(p.pattern, t[:80]) for t in texts for p in PRIVATE_PATTERNS if p.search(t)]
+
+
+def private_fields(*docs):
+    found = []
+
+    def walk(node, path):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                empty = value is None or isinstance(value, (str, list, dict)) and not value
+                if PRIVATE_FIELD.search(str(key)) and not empty:
+                    found.append(f"{path}.{key}")
+                walk(value, f"{path}.{key}")
+        elif isinstance(node, list):
+            for i, value in enumerate(node):
+                walk(value, f"{path}[{i}]")
+    for i, doc in enumerate(docs):
+        walk(doc, f"doc{i}")
+    return found
+
+
+class PrivacyCheckControls(unittest.TestCase):
+    """Negative control for both privacy checks (no renderer needed): each leak form is caught, clean text is not."""
+
+    def test_the_text_check_catches_every_wording_and_passes_ids_hashes_and_times(self):
+        for leak in ('{"stock": 389}', "Stock: 389", "389 units available", "389 bags", "389 in stock", "we have 389",
+                     "paid $6.17", "6,17", "617 cents", "three hundred eighty-nine", "six dollars and seventeen"):
+            with self.subTest(leak=leak):
+                self.assertTrue(private_leaks(leak), leak)
+        clean = ("Ridge Roast Dark Coffee, 12.34 each", "2026-11-28T18:00:23.389000+00:00", "chg-3389a1b2c3d4",
+                 "photo-product-175", "sha 6170abc", "13890 steps", "1,389")
+        self.assertEqual(private_leaks(*clean), [])
+
+    def test_the_field_check_catches_structured_fields_whatever_their_value(self):
+        for doc in ({"stock": 389}, {"item": {"onHand": "12"}}, [{"Quantity": 0}], {"unitCost": "4.00"}, {"x": [{"inventory": [1]}]}):
+            with self.subTest(doc=doc):
+                self.assertTrue(private_fields(doc), doc)
+        self.assertEqual(private_fields({"name": "x", "sellingPrice": "12.34 each", "stockPhoto": None, "tags": []}), [])
+
+
+PEAR = "New pear jam from Test Orchard in Paso Robles, goes on the pantry shelf"
 STILL_CHECKED = ("The last change is still being checked, so I can't send another one yet. Graham has been told. "
                  "Nothing changed on the website.")
 UNDO_NOT_LIVE_LINE = "never went on the website"
 COULD_NOT_SAVE = "I couldn't save that card. Nothing changed. Please send the photo again for a fresh card."
 PAUSED = "Changes to the website are paused right now. Graham will say when they are back. Nothing changed on the website."
 NOT_SEEN_YET = "I sent that change to the website, but I can't see it there yet. Graham has been told."
+CAP_REACHED = "I've reached today's limit for website changes. Please send it again tomorrow. Nothing changed on the website."
 
 
 def renderer_ready():
@@ -101,17 +164,20 @@ class FirstRealListing(la.LiveAddEndToEnd):
         cfg = editor._read(self.repo.state / "config.json")
         cfg["settings"] = {**cfg["settings"], "npp": True, "approvalNeedsCode": True, "itemIntake": True}
         editor._write_json(self.repo.state / "config.json", cfg)
-        self.mode = {**LIVE, "hostDir": str(self.hostdir)}
-        ids = {("site", "sandbox"): str(self.repo.wt), ("site", "live"): "fixture-remote-main"}
-        # The SiteEditor reads the wall clock, as on the host (host.make_worker gives it the same clock the release engine's
+        self.host_path = self.host_file()
+        # The SiteEditor is bound to the host config's recorded target identities (host.site_gate), as host.make_worker binds
+        # it, so the operator's own CLI (which rebuilds the same gate from host.json) accepts this fixture's release records.
+        # It reads the wall clock, as on the host (host.make_worker gives it the same clock the release engine's
         # writer re-run reads: LiveEditor.apply -> conversation.Editor.apply -> editor.apply re-runs the ops on the wall clock,
         # and refuses the yes as stale if that re-run differs from the saved card, e.g. a new shop day since the card).
-        self.site_editor = sandbox_editor.SiteEditor(self.repo.state, sandbox.Gate(lambda: self.mode, lambda: ids),
+        self.site_editor = sandbox_editor.SiteEditor(self.repo.state, host.site_gate(host.load_host(self.host_path)),
                                                      lambda: self.live, registry=self.live.registry)
         self.scheduler, self.transport, self.serial = Scheduler(), _Chats(), 0
         self.reads = []
+        chat_ops = {"ops": [la.maker_op(), la.product_op(self.sha)], "revises": None}  # an ordinary chat change (Quince jam)
+        pear_ops = {"ops": [la.product_op(self.sha, name="Pear jam")], "revises": None}  # one more, on the same maker
         self.conv = conversation.Conversation(
-            self.repo.state, self.site_editor, conversation.FixtureInterpreter({}), lambda: self.now,
+            self.repo.state, self.site_editor, conversation.FixtureInterpreter({la.SAID: chat_ops, PEAR: pear_ops}), lambda: self.now,
             preview.Previewer(self.repo.wt, viewports=("phone",)), photos=_Photos(), npp_executor=self.scheduler,
             npp_receipt_for=self.transport.receipt_for)
         self.addCleanup(self.conv.db.close)
@@ -136,6 +202,65 @@ class FirstRealListing(la.LiveAddEndToEnd):
     def identify(self, photos):
         self.reads.append(tuple(photos))
         return SimpleNamespace(evidence=READING)
+
+    # the operator's own command -------------------------------------------------------------------------------------
+    def host_file(self):
+        """A real 0600 host.json for this fixture: live mode, the fixture's release block (its STOP file, cap, verify time)."""
+        data = {"state": str(self.repo.state), "secretFile": str(self.root / "no-secret"), "listen": "127.0.0.1:8795",
+                "allowedPeers": ["127.0.0.1"], "approvals": "live", "live": ["site"], "runtimeCommit": "0" * 40,
+                "interpreter": {"url": "http://127.0.0.1:11434", "model": "m"}, "previewer": True, "pictures": True,
+                "release": dict(self.cfg)}
+        path = self.hostdir / "host.json"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.write(fd, json.dumps(data).encode())
+        os.close(fd)
+        return path
+
+    def operator(self, *argv):
+        """`python3 hass/publish_live.py <argv> --host host.json`: the real CLI main (host.json load, mode policy, the recorded-
+        target guard, operate, output filter) on the current host.json. Only the release engine's git, fetch and clock are
+        this fixture's (the disposable remote and its served bytes). Returns (exit code, printed JSON)."""
+        self.host_file()  # the session's current release settings (e.g. the session cap)
+        real = publish_live.LiveEditor
+
+        def engine(state, release, hostdir):
+            return real(state, release, hostdir, registry=self.live.registry, clock=lambda: self.now, sleep=self.wait,
+                        git=self.wrapper, fetch=self.fetch)
+        out = io.StringIO()
+        with mock.patch.object(publish_live, "LiveEditor", engine), contextlib.redirect_stdout(out):
+            code = publish_live.main([*argv, "--host", str(self.host_path)])
+        return code, json.loads(out.getvalue())
+
+    def chat_change(self, text=la.SAID):
+        """An ordinary change from G's chat, approved with its code and live. Returns its code."""
+        self.now += timedelta(seconds=121)
+        self.assertEqual(self.say(text), "proposed", self.transport.to)
+        code = self.proposed()
+        self.assertEqual(self.say(f"yes {code}"), "approved")
+        self.run_job()
+        self.settle()
+        self.run_job()
+        self.assertEqual(self.entry()["state"], "live")
+        return code
+
+    def waiting(self):
+        """The admission read: every code in G's chat still waiting for a yes (chat drafts and listing cards out)."""
+        drafts = [r[0] for r in self.conv.db.execute("SELECT code FROM drafts WHERE state = 'proposed' ORDER BY row_id")]
+        cards = [f"{r[0]}-{r[1]}" for r in self.conv.db.execute(
+            "SELECT job_id, current_version FROM npp_jobs WHERE state = 'card_out' ORDER BY rowid")]
+        return drafts + cards
+
+    def undo_code(self, change):
+        """The receipt read: the code G's chat knows the landed listing by (its saved change, bound by change_id)."""
+        [code] = [r[0] for r in self.conv.db.execute("SELECT code FROM drafts WHERE change_id = ?", (change,))]
+        return code
+
+    def undo_target(self):
+        """The change the waiting undo draft would take back."""
+        cid = self.conv.db.execute("SELECT change_id FROM drafts WHERE state = 'proposed'").fetchone()[0]
+        [op] = self.site_editor._draft(cid)["ops"]
+        self.assertEqual(op["op"], "history.revert")
+        return op["args"]["changeId"]
 
     # chat helpers ---------------------------------------------------------------------------------------------------
     def say(self, text, *, photos=0):
@@ -177,7 +302,7 @@ class FirstRealListing(la.LiveAddEndToEnd):
         return f"{job}-1", version["change_id"], (card_text, png, json.loads(version["listing_json"]))
 
     def private_leaks(self, *texts):
-        return [(form, t[:80]) for t in texts for form in PRIVATE_FORMS if form in t]
+        return private_leaks(*texts)
 
     def texts(self):
         return [t for _chat, _kind, t in self.transport.to]
@@ -198,6 +323,10 @@ class FirstRealListing(la.LiveAddEndToEnd):
         books = [p.read_text() for p in self.live.books.directory.iterdir() if p.is_file()]
         self.assertTrue(drafts and books)
         self.assertEqual(self.private_leaks(*outgoing, *files, *drafts, *books), [])
+        documents = [json.loads(t) for t in drafts + books if t.lstrip().startswith(("{", "["))]
+        catalog = [json.loads(r) for rel, data in published if rel == "catalog-products.js" for r in catalog_records(data).values()]
+        self.assertTrue(len(documents) >= len(drafts))
+        self.assertEqual(private_fields(*documents, *catalog), [])
 
     def assert_only_the_initiating_chat(self):
         self.assertEqual({chat for chat, _kind, _t in self.transport.to}, {CHAT}, self.transport.to)
@@ -218,6 +347,7 @@ class FirstRealListing(la.LiveAddEndToEnd):
         ocr = picture.read_text(png) or ""
         self.assertIn(PRICE, ocr.replace(" ", ""))
         self.assertEqual(self.private_leaks(card_text, ocr, json.dumps(listing), json.dumps(draft)), [])
+        self.assertEqual(private_fields(listing, draft), [])
         # nothing pushed before the coded yes; a code that was never sent changes nothing
         self.assertNotEqual(self.say(f"yes {code.rsplit('-', 1)[0]}-2"), "approved")
         self.assertEqual((self.push_calls, self.tree()), (0, baseline))
@@ -236,7 +366,14 @@ class FirstRealListing(la.LiveAddEndToEnd):
         records = catalog_records(after["catalog-products.js"])
         [pid] = records.keys() - base_catalog.keys()
         self.assertEqual({k: v for k, v in records.items() if k != pid}, base_catalog)
-        self.assertIn(f'"sellingPrice": "{PRICE} each"', records[pid])
+        # the served record is the approved card: its name, description and price, and the new picture = G's photo bytes
+        served = json.loads(records[pid])
+        self.assertEqual((served["name"], served["description"], served["sellingPrice"]),
+                         (product["name"], product["description"], f"{PRICE} each"))
+        self.assertEqual(served["name"], listing["name"])
+        photo = f"assets/products/photo-{hashlib.sha256(PHOTO).hexdigest()[:16]}.jpg"
+        self.assertEqual((served["image"], new_pictures), (photo, {photo}))
+        self.assertEqual(after[photo], PHOTO)
         self.assert_private_stays_private([(rel, after[rel]) for rel in sorted(changed)])
         # (4b) stale served bytes: the change is not confirmed and no `Posted:` goes out
         self.served = baseline["index.html"]
@@ -292,16 +429,15 @@ class FirstRealListing(la.LiveAddEndToEnd):
         self.assert_only_the_initiating_chat()
 
     # R7 --------------------------------------------------------------------------------------------------------------
-    def test_partial_failure_unconfirmed_fence_resolve_then_the_bound_undo_takes_down_exactly_that_listing(self):
-        # an earlier change that went live the same day through the same editor (the listing's undo must never take it back)
-        earlier = self.site_editor.prepare([la.maker_op(), la.product_op(self.sha)])
-        self.assertEqual(earlier["result"], "ok", earlier)
-        self.assertEqual(self.site_editor.apply(earlier["draft"]["change_id"], earlier["draft"]["draft_hash"])["result"], "applied")
-        self.settle()
-        self.assertEqual(self.entry()["state"], "live")
+    def test_partial_failure_unconfirmed_fence_operator_resolve_then_undo_by_code_takes_down_exactly_that_listing(self):
+        stop = Path(self.cfg["stopFile"])
+        # an earlier change that went live the same day FROM G's CHAT: eligible for undo, it must never be selected
+        earlier = self.chat_change()
         before_listing = self.tree()
-        # the session fence: today's cap = caps used + 1 (MONDAY-PLAN B rule d)
-        self.cfg["dailyCap"] = self.live.operate("status")["caps_used"] + 1
+        # the session fence: today's cap = caps used + 1 (MONDAY-PLAN B rule d), read with the operator's own status
+        code_, status = self.operator("status")
+        self.assertEqual((code_, status["open"]), (0, []))
+        self.cfg["dailyCap"] = status["caps_used"] + 1
         code, change, _card = self.card()
         self.assertEqual(self.say(f"yes {code}"), "approved")
         self.run_job()
@@ -314,35 +450,44 @@ class FirstRealListing(la.LiveAddEndToEnd):
         self.assertEqual(self.entry()["state"], "unconfirmed")
         self.assertEqual(self.posted(), [])
         self.assertIn(NOT_SEEN_YET, self.texts())
-        # FENCE: with STOP present neither the chat undo nor revert-last pushes anything
-        Path(self.cfg["stopFile"]).write_text("")
+        # FENCE (STOP present, mode stays live): neither the chat undo nor the operator's revert-last pushes anything
+        stop.write_text("")
         self.now += timedelta(seconds=61)
-        self.assertEqual(self.say("undo"), "proposed")
+        self.assertEqual(self.say(f"undo {self.undo_code(change)}"), "proposed")
+        self.assertEqual(self.undo_target(), change)
         self.assertEqual(self.say(f"yes {self.proposed()}"), "approved")
         self.run_job()
         self.assertEqual(self.texts()[-1], PAUSED)
-        reverted = self.live.operate("revert-last")
-        self.assertEqual(reverted, {"result": "refused", "reason": "live changes are stopped right now. The website is unchanged."})
+        self.assertEqual(self.operator("revert-last"), (1, {
+            "result": "refused", "reason": "live changes are stopped right now. The website is unchanged."}))
+        self.assertEqual(self.operator("status")[1]["open"], [{"change_id": change, "state": "unconfirmed"}])
         self.assertEqual(self.push_calls, 2)
-        # the operator reads the served bytes of the listing (they match now) and resolves it as live
+        # the operator reads the served bytes of the listing (they match now) and resolves it with the real CLI, under STOP
         self.served = None
         listing = next(j for j in self.live.books.journals() if j["change_id"] == change)
         self.assertTrue(self.live.live_matches(listing))
-        self.assertEqual(self.live.operate("resolve", change, resolution="live")["result"], "ok")
-        self.assertEqual(self.live.operate("status")["open"], [])
-        Path(self.cfg["stopFile"]).unlink()
-        # a second forward change is refused by the session cap; nothing is pushed
-        other = self.site_editor.prepare([la.product_op(self.sha, name="Pear jam")])
-        self.assertEqual(other["result"], "ok", other)
-        refused = self.site_editor.apply(other["draft"]["change_id"], other["draft"]["draft_hash"])
-        self.assertEqual(refused["result"], "refused", refused)
-        self.assertIn("today's limit", json.dumps(refused))
-        self.assertEqual(self.push_calls, 2)
-        # the BOUND chat undo (cap-exempt) takes down exactly the listing; the earlier change stays on the website
+        result_code, resolved = self.operator("resolve", change, "--as", "live")
+        self.assertEqual((result_code, resolved["result"], resolved["change_id"]), (0, "ok", change))
+        code_, status = self.operator("status")
+        self.assertEqual((status["open"], status["caps_used"]), ([], self.cfg["dailyCap"]))  # nothing forward can go today
+        self.assertEqual(next(j for j in self.live.books.journals() if j["change_id"] == change)["state"], "live")
+        stop.unlink()  # window 2 (the undo) opens
+        # a second forward change from G's chat in that window is refused by the session cap; nothing is pushed
         self.now += timedelta(seconds=121)
-        self.assertEqual(self.say("undo"), "proposed")
+        books_before = self.live.books.journals()
+        self.assertEqual(self.say(PEAR), "proposed", self.texts()[-1:])
         self.assertEqual(self.say(f"yes {self.proposed()}"), "approved")
         self.run_job()
+        self.assertEqual(self.texts()[-1], CAP_REACHED)
+        self.assertEqual((self.push_calls, self.live.books.journals()), (2, books_before))
+        self.assertNotIn(b"Pear jam", self.site_file("catalog-products.js"))
+        # `undo <listing code>` (cap-exempt) takes down exactly the listing; the earlier chat change stays on the website
+        self.now += timedelta(seconds=121)
+        self.assertEqual(self.say(f"undo {self.undo_code(change)}"), "proposed")
+        self.assertEqual(self.undo_target(), change)
+        self.assertEqual(self.say(f"yes {self.proposed()}"), "approved")
+        self.run_job()
+        stop.write_text("")  # window 2 closes
         self.assertEqual(self.push_calls, 3)
         self.settle()
         undo = self.entry()
@@ -350,30 +495,41 @@ class FirstRealListing(la.LiveAddEndToEnd):
         self.assertEqual(self.tree(), before_listing)
         self.assertIn(b"Quince jam", self.site_file("catalog-products.js"))
         self.assertEqual([j["kind"] for j in self.live.books.journals()], ["change", "change", "undo"])
+        self.assertNotEqual(earlier, code)
         self.assert_only_the_initiating_chat()
 
     # MONDAY-PLAN rev 3 fence ------------------------------------------------------------------------------------------
     def test_session_fence_stop_held_except_the_two_admitted_yes_windows(self):
-        """STOP is present for the whole session except while G says yes to the admitted card and to its admitted undo."""
+        """STOP is present for the whole session except while G says yes to the admitted card and to its admitted undo; an
+        approval given outside a window is spent and never lands later."""
         baseline, stop = self.tree(), Path(self.cfg["stopFile"])
         stop.write_text("")
+        # a change that is NOT admitted: proposed and approved in G's chat while STOP is present -> refused, nothing pushed
+        self.assertEqual(self.say(la.SAID), "proposed")
+        other = self.proposed()
+        self.assertEqual(self.say(f"yes {other}"), "approved")
+        self.run_job()
+        self.assertEqual(self.texts()[-1], PAUSED)
         code, change, _card = self.card()  # the card is built and delivered under STOP; nothing can be pushed
         draft = self.site_editor._draft(change)  # admission: the exact draft behind G's code is the one item, nothing else
         self.assertEqual([c["op"] for c in draft["ops"]], ["product.add"])
         self.assertEqual([r["after"]["name"] for r in draft["records"]], [READING["item"]])
+        self.assertEqual(self.waiting(), [code])  # the admission read: the refused approval is spent, only the card waits
+        self.assertEqual(self.push_calls, 0)
         stop.unlink()  # window 1 opens
         self.assertEqual(self.say(f"yes {code}"), "approved")
         self.run_job()
         stop.write_text("")  # window 1 closes as soon as the push landed
         self.assertEqual((self.push_calls, self.entry()["change_id"], self.entry()["state"]), (1, change, "pushed"))
+        self.assertNotIn(b"Quince jam", self.site_file("catalog-products.js"))  # the spent approval did not ride along
         self.settle()  # the live check still settles under STOP and G gets the link once
         self.run_job()
         self.assertEqual(self.entry()["state"], "live")
         self.assertEqual(len(self.posted()), 1)
+        self.assertNotEqual(self.say(f"yes {other}"), "approved")  # and it cannot be approved again
         self.now += timedelta(seconds=61)
-        self.assertEqual(self.say("undo"), "proposed")  # the undo draft is made under STOP
-        undo = self.site_editor._draft(self.conv.db.execute("SELECT change_id FROM drafts WHERE state = 'proposed'").fetchone()[0])
-        self.assertEqual(undo["ops"], [{"op": "history.revert", "args": {"changeId": change}}])  # admission: bound to the listing
+        self.assertEqual(self.say(f"undo {self.undo_code(change)}"), "proposed")  # the undo draft is made under STOP
+        self.assertEqual(self.undo_target(), change)  # admission: bound to the listing
         stop.unlink()  # window 2 opens
         self.assertEqual(self.say(f"yes {self.proposed()}"), "approved")
         self.run_job()
@@ -382,6 +538,37 @@ class FirstRealListing(la.LiveAddEndToEnd):
         self.assertEqual(self.push_calls, 2)
         self.assertEqual(self.tree(), baseline)
         self.assertEqual([(j["kind"], j["state"]) for j in self.live.books.journals()], [("change", "live"), ("undo", "live")])
+        self.assert_only_the_initiating_chat()
+
+    # selection by receipt ---------------------------------------------------------------------------------------------
+    def test_undo_by_the_listing_code_takes_down_only_the_listing_when_a_newer_chat_change_is_live(self):
+        code, change, _card = self.card()
+        self.assertEqual(self.say(f"yes {code}"), "approved")
+        self.run_job()
+        self.settle()
+        self.run_job()
+        self.assertEqual(self.entry()["state"], "live")
+        newer = self.chat_change()  # a newer, equally eligible chat change goes live after the listing
+        after_both = self.tree()
+        newer_change = self.entry()["change_id"]
+        self.now += timedelta(seconds=121)
+        self.assertEqual(self.say("undo"), "proposed")  # bare undo would take the NEWER change back ...
+        self.assertEqual(self.undo_target(), newer_change)
+        self.assertEqual(self.say(f"no {self.proposed()}"), "rejected")
+        self.assertEqual(self.waiting(), [])
+        self.assertEqual(self.say(f"undo {self.undo_code(change)}"), "proposed")  # ... the listing's code selects the listing
+        self.assertEqual(self.undo_target(), change)
+        self.assertEqual(self.say(f"yes {self.proposed()}"), "approved")
+        self.run_job()
+        self.settle()
+        undo = self.entry()
+        self.assertEqual((undo["kind"], undo["orig"], undo["state"]), ("undo", change, "live"))
+        catalog = self.site_file("catalog-products.js")
+        self.assertIn(b"Quince jam", catalog)  # the newer chat change is still on the website
+        self.assertNotIn(READING["item"].encode(), catalog)
+        self.assertEqual(after_both.keys() - self.tree().keys(),
+                         {f"assets/products/photo-{hashlib.sha256(PHOTO).hexdigest()[:16]}.jpg"})
+        self.assertNotEqual(newer, code)
         self.assert_only_the_initiating_chat()
 
 

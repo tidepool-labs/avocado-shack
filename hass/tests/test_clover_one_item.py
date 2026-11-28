@@ -18,12 +18,12 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 from hass import cloud_codex, conversation
-from hass.clover import approvals as till_approvals, chat
+from hass.clover import approvals as till_approvals, cache, chat, sync
 from hass.clover.client import CloverClient, CloverWriteClient, Response
 from hass.clover.config import from_settings
 from hass.clover.dryrun import DryRunEngine, DryRunWriteClient
 from hass.tests.test_clover_apply import Till
-from hass.tests.test_clover_chat import BLOCK, seed
+from hass.tests.test_clover_chat import BLOCK, identity, seed
 from hass.tests.test_clover_client import FAKE_TOKEN, NoNetwork
 from hass.tests.test_conversation import CHAT, OWNER, ConversationTestCase
 
@@ -299,6 +299,11 @@ class ProbeTill(LiveTill):
     def receipt(self, code, day=None):
         return self.readiness["_testitem_receipt"](self.state, self.config, code, day or self.today)
 
+    def pull(self):
+        """The read-only sync's pull of the synthetic till into the cache (what `C0d` reads as the probe's state now)."""
+        rows, _ = sync.rows([json.loads(json.dumps(i)) for i in self.till.items.values()], [])
+        cache.write_items(self.state, rows, datetime.now(ZoneInfo("UTC")), identity())
+
     def probe(self):
         """C0: TESTITEM created (C0a), hidden by its create's undo (C0b, cap-free), counted by its SKU (C0c): (create code, SKU)."""
         reply, create = self.draft("new till item: TESTITEM, 1.23")
@@ -325,7 +330,9 @@ class MondayOrder(ProbeTill):
         c0, _ = self.probe()
         probe = self.till.items["NEWITEM"]
         self.assertEqual((probe["hidden"], probe["itemStock"]["quantity"]), (True, 7))
-        self.assertEqual(self.receipt(c0), "ok")   # C0d: bound to this create's receipt, not to any older item
+        self.assertEqual(self.receipt(c0), "not-read-since")   # the receipts alone are history: C0d needs a read after the last step
+        self.pull()
+        self.assertEqual(self.receipt(c0), "ok")   # C0d: bound to this create's receipt AND its state now, not to any older item
         host = self.state.parent / "host-c0d.json"
         host.write_text(json.dumps({"state": str(self.state), "clover": {**BLOCK, "tokenFile": str(self.keys / "read.token"),
                                     "writeTokenFile": str(self.keys / "write.token"), "writes": True, "liveApproved": True,
@@ -391,6 +398,7 @@ class ProbeReceipt(ProbeTill):
         self.yes(hide)
         _, count = self.draft(f"set {SKU.search(reply)[1]} to 7")
         self.yes(count)
+        self.pull()
         self.assertEqual(self.receipt(c0), "ok")
         self.assertEqual(self.receipt(c0, day="2026-11-01"), "stale")   # yesterday's (any other day's) probe proves nothing today
 
@@ -404,3 +412,37 @@ class ProbeReceipt(ProbeTill):
         self.yes(count)
         self.till.lose = False
         self.assertEqual(self.receipt(c0), "uncertain")
+
+    def test_c0d_reads_the_probe_now_so_a_register_change_between_steps_is_caught(self):
+        # RETURN 1 at f345c8c8: the probe was shown again at the register before its count; the count applied while it was
+        # showing and the journal-only proof still said ok. C0d now needs a read after the last step: same id + SKU, hidden, count.
+        reply, c0 = self.draft("new till item: TESTITEM, 1.23")
+        sku = SKU.search(reply)[1]
+        self.yes(c0)
+        _, hide = self.take_off(c0)
+        self.yes(hide)
+        probe = self.till.items["NEWITEM"]
+        probe["hidden"] = False            # a separate register change before the count is even drafted
+        probe["modifiedTime"] += 1
+        _, count = self.draft(f"set {sku} to 7")
+        self.yes(count)
+        self.pull()
+        self.assertEqual((probe["hidden"], self.receipt(c0)), (False, "showing-now"))
+        # The exact-item recovery (never a resend): the create's bound undo hides the same id + SKU again, a fresh read, then ok.
+        _, again = self.take_off(c0)
+        self.assertIn("TESTITEM is hidden.", self.yes(again)[0])
+        self.assertEqual(self.receipt(c0), "not-read-since")
+        self.pull()
+        self.assertEqual(self.receipt(c0), "ok")
+        # Any later drift of the same item after that read is caught on the next read, never passed from history.
+        for field, value, word in (("itemStock", {"quantity": 8, "modifiedTime": 99}, "count-now"), ("sku", "OTHER-SKU", "sku-now")):
+            with self.subTest(word=word):
+                kept = json.loads(json.dumps(probe))
+                probe[field] = value
+                self.pull()
+                self.assertEqual(self.receipt(c0), word)
+                probe.clear()
+                probe.update(kept)
+        self.till.items.pop("NEWITEM")     # gone from the till (or not in the last read): not proven now
+        self.pull()
+        self.assertEqual(self.receipt(c0), "not-read-since")

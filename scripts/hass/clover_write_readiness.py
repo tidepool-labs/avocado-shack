@@ -7,6 +7,7 @@ import stat
 import sys
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -135,8 +136,9 @@ def _testitem_receipt(state, config, code, day):
             return "not-testitem"
         if made_day != day:
             return "stale"
-        probe = json.loads(result)["result_item_id"]
-        hidden, counted = False, False
+        made = json.loads(result)
+        probe, sku, last_base = made["result_item_id"], entry["after"].get("sku"), made["result_base"]
+        hidden, count = False, None
         for draft, result, status in db.execute("SELECT draft, result, status FROM changes WHERE rowid > ? ORDER BY rowid", (rowid,)):
             later = json.loads(draft)
             if later.get("item_id") != probe or status in ("draft", "dropped"):
@@ -146,10 +148,32 @@ def _testitem_receipt(state, config, code, day):
             if later["kind"] == "set_hidden":
                 hidden = later["after"]["hidden"] is True
             elif later["kind"] == "set_stock":
-                counted = True
+                count = later["after"]["stock"]
             else:
                 return "other-change"
-    return "ok" if hidden and counted else "not-hidden" if not hidden else "no-count"
+            last_base = json.loads(result)["result_base"]
+    if not hidden or count is None:
+        return "not-hidden" if not hidden else "no-count"
+    return _probe_now(state, config, probe, sku, count, last_base)
+
+
+def _probe_now(state, config, probe, sku, count, last_base):
+    """The receipt above is history. C0d also needs the probe's state NOW: the read-only pull (the sync's cache) must hold a read of
+    that exact item id taken at or after its last journalled write (both its timestamps at least the ones that write read back),
+    with the create's SKU, hidden, and the last count asked for. A register change after any C0 step shows here, not in the journal."""
+    with _database(cache.path_for(state)) as db:
+        if cache._refusal(dict(db.execute("SELECT key, value FROM meta")), cache.identity_of(config)):
+            return "identity"
+        row = db.execute("SELECT sku, hidden, stock, modified_time, stock_modified FROM items WHERE id = ?", (probe,)).fetchone()
+    if row is None or row[3] < last_base["modifiedTime"] or (row[4] if row[4] is not None else -1) < (last_base["stockModifiedTime"] or 0):
+        return "not-read-since"   # pull the till (read-only) after the last C0 step, then check again
+    if not sku or row[0] != sku:
+        return "sku-now"
+    if not row[1]:
+        return "showing-now"
+    if row[2] is None or Decimal(row[2]) != Decimal(count):
+        return "count-now"
+    return "ok"
 
 
 def _testitem_inventory(changes):

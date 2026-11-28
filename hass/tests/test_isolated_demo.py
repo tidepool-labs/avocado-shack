@@ -9,9 +9,11 @@ Run: python3 -B -m unittest hass.tests.test_isolated_demo -v
 import importlib.util
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from hass.content_model import REPO_ROOT
 from hass.tests.test_isolated_runtime import _bwrap_usable as bwrap_skip_reason
@@ -113,7 +115,7 @@ class GuestCheckTests(unittest.TestCase):
 
 class PinnedVerifierTests(unittest.TestCase):
     def test_revision_with_another_verifier_refuses(self):
-        for change in ("isolated_demo.py", "isolated_runtime.py", None):
+        for change in ("isolated_demo.py", "isolated_runtime.py", "isolated_demo_manifest.txt", None):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as d:
                 image, dest = Path(d) / "image", Path(d) / "verifier"
                 shutil.copytree(SCRIPT.parent, image / "scripts" / "hass", ignore=shutil.ignore_patterns("__pycache__"))
@@ -123,6 +125,46 @@ class PinnedVerifierTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(iso.Refused, "another verifier"): iso.build_verifier(image, dest)
                 iso.unseal_remove(dest)
+
+
+class ExportTests(unittest.TestCase):
+    """The host-side export holds exactly the pinned manifest at a resolved local commit, and nothing else."""
+    def test_archive_holds_exactly_the_manifest(self):
+        with tempfile.TemporaryDirectory() as d:
+            image = Path(d) / "image"; image.mkdir()
+            iso.export_image("HEAD", image)
+            files = sorted(p.relative_to(image).as_posix() for p in image.rglob("*") if p.is_file())
+            self.assertEqual(files, iso.manifest_paths())
+            for absent in ("hass/content/products.json", "hass/tests", "scripts/hass/live_selftest.sh", "hass/host.py"):
+                self.assertFalse((image / absent).exists(), absent)
+            iso.unseal_remove(image)
+
+    def test_option_ranged_or_nonlocal_revisions_refuse_before_export(self):
+        real, calls = subprocess.run, []
+        def spy(argv, **kw): calls.append(argv); return real(argv, **kw)  # noqa: E704
+        with mock.patch.object(iso.subprocess, "run", side_effect=spy):
+            for rev in ("--remote=file:///nonexistent", "--output=/tmp/x", "-h", "HEAD:hass", "HEAD~1..HEAD",
+                        "file:///nonexistent", "origin@{u}", "a" * 40, "no-such-local-ref", ""):
+                with self.subTest(rev=rev), tempfile.TemporaryDirectory() as d:
+                    with self.assertRaisesRegex(iso.Refused, "revision refused"): iso.export_image(rev, Path(d))
+                    self.assertEqual(os.listdir(d), [])
+        self.assertFalse([c for c in calls if "archive" in c or "fetch" in c])
+        self.assertTrue(all(c[:3] == ["/usr/bin/git", "-c", "protocol.allow=never"] for c in calls))
+
+    def test_partial_clone_refuses(self):
+        with tempfile.TemporaryDirectory() as d:
+            for args in (["init", "-q", "--template=", d], ["-C", d, "commit", "-q", "--allow-empty", "-m", "x"],
+                         ["-C", d, "config", "extensions.partialclone", "origin"]):
+                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], check=True)
+            with self.assertRaisesRegex(iso.Refused, "partial clone"): iso.resolve_rev("HEAD", Path(d))
+
+    def test_denied_or_malformed_manifest_entries_refuse(self):
+        for entry in ("hass/content/products.json", "hass/tests/fixtures/x.json", "scripts/hass/live_selftest.sh",
+                      "hass/clover/client.py", "hass/host.py", "scripts/hass/*.py", "../x", "/etc/passwd", "--x"):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as d:
+                (Path(d) / iso.MANIFEST).write_text(f"scripts/hass/isolated_demo.py\n{entry}\n")
+                with mock.patch.object(iso, "HERE", Path(d) / "isolated_demo.py"):
+                    with self.assertRaisesRegex(iso.Refused, "manifest entry refused"): iso.manifest_paths()
 
 
 @unittest.skipIf(SKIP, SKIP or "")
@@ -149,6 +191,8 @@ class RealGuestTests(unittest.TestCase):
     def test_preflight_end_to_end(self):
         v = iso.preflight("HEAD")
         self.assertEqual((v["verdict"], v["rev"], v["runtime"]), ("contained", "HEAD", iso.rt.RUNTIME_VERSION), v)
+        self.assertEqual(v["commit"], iso.resolve_rev("HEAD"))
+        self.assertRegex(v["commit"], r"^[0-9a-f]{40}$")
 
     def test_cross_wired_launches_go_red(self):
         honest = iso.plan(self.images, SESSION, self.digests)

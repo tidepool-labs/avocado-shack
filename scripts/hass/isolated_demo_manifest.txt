@@ -1,0 +1,6 @@
+# Isolated owner demo: the ONLY repository files exported into the guest's read-only /code, one path per line.
+# Pinned with the verifier (the selected revision must carry this exact file). Each later slice adds here only its
+# reviewed dependencies and synthetic inputs; shop data, test fixtures and live clients or admin tools never belong here.
+scripts/hass/isolated_demo.py
+scripts/hass/isolated_demo_manifest.txt
+scripts/hass/isolated_runtime.py

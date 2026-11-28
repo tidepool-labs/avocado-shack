@@ -3,30 +3,23 @@
 
     python3 -B scripts/hass/isolated_demo.py preflight [--rev REV]
 
-Builds three read-only inputs: a curated, versioned runtime image (the interpreter, its standard library minus tests
-and GUI, git, and exactly the shared libraries `ldd` lists for them; mounted as /usr), a code image of REV (`git
-archive`, only hass/ and scripts/hass/; /code) and the PINNED VERIFIER (this launcher's own file, never taken from REV;
-/verifier). REV must carry a byte-identical copy of the verifier, else it refuses before launch.
-The launch plan is checked as data, then a bubblewrap guest starts with every namespace unshared, no capability, no
-inherited environment and a new session, and runs /verifier's `guest` step FIRST. It must find: only its own `lo`, no
-unix socket, exactly the allowed mounts (type, source root and device of each bind, read-only where required, only
-bubblewrap's six /dev nodes), no capability, only the allowed environment, each image's digest, and a fresh state
-dir. One JSON line: verdict `contained` (exit 0) or `refused` with a reason (exit 2). An unsafe or
-unreadable condition refuses before any adapter could start; the guest is given no host path, socket, service or key.
+Read-only inputs: the curated runtime image (isolated_runtime.py; /usr), a `git archive` code image of REV (hass/ and
+scripts/hass/; /code) and the PINNED VERIFIER (this launcher's own files, never REV's; /verifier; REV must carry
+byte-identical copies or it refuses before launch). The plan is checked as data, then a bubblewrap guest (all
+namespaces unshared, no capability, no inherited environment, new session) runs /verifier's `guest` step FIRST: only
+its own `lo`, no unix socket, only the allowed environment, exactly the allowed mounts (type and source of each, the
+source root and device of each bind, read-only binds), only bubblewrap's six /dev nodes, no capability, each image's
+digest, a fresh state dir. One JSON line: `contained` (exit 0) or `refused` with a reason (exit 2), before any adapter.
 """
 from __future__ import annotations
 
-import argparse, hashlib, io, json, os, re, secrets, shutil, stat, subprocess, sys, tarfile, tempfile  # noqa: E401
+import argparse, importlib.util, io, json, os, re, secrets, shutil, stat, subprocess, sys, tarfile, tempfile  # noqa: E401
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
 ROOT = HERE.parent.parent.parent  # the checkout (outside); "/" in the guest, where it is never used
 IMAGE_PATHS = ("hass", "scripts/hass")
 GUEST_CODE, GUEST_HOME, GUEST_VERIFIER = "/code", "/home/guest", "/verifier"
-RUNTIME_VERSION = "hass-isolated-runtime-1"
-STDLIB_SKIP = {"test", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3", "site-packages", "dist-packages",
-               "__pycache__"}
-DYNLOAD_SKIP = re.compile(r"^(_test|_ctypes_test|_?xx|_curses|readline|_dbm|_gdbm|ossaudiodev)")
 SYMLINKS = (("usr/bin", "/bin"), ("usr/sbin", "/sbin"), ("usr/lib", "/lib"), ("usr/lib64", "/lib64"))
 TOP_LEVEL = {"usr", "bin", "sbin", "lib", "lib64", "code", "verifier", "proc", "dev", "tmp", "home"}
 BINDS = ("/usr", GUEST_CODE, GUEST_VERIFIER)  # read-only binds: source root and device checked in the guest
@@ -42,31 +35,20 @@ ENV_DIGESTS = {"/usr": ENV_RUNTIME, GUEST_CODE: ENV_IMAGE, GUEST_VERIFIER: ENV_V
 FLAGS = ("--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL")
 
 
-class Refused(Exception):
-    """The launch or the guest is unsafe or cannot be verified (exit 2)."""
+def _sibling(name: str):
+    """A module next to this file (the guest's /verifier holds both pinned files; -I keeps the script dir off sys.path)."""
+    spec = importlib.util.spec_from_file_location(name, HERE.parent / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    return module
+
+
+rt = _sibling("isolated_runtime")
+Refused, image_digest, seal = rt.Refused, rt.image_digest, rt.seal  # Refused: unsafe or unverifiable (exit 2)
+VERIFIER_FILES = (HERE.name, "isolated_runtime.py")
 
 
 # -- outside: runtime, code and verifier images, launch plan ------------------------------------------------------------
-def image_digest(root: Path) -> str:
-    """sha256 over every entry's path, kind, executable bit and bytes, in path order; a symlink or special file refuses."""
-    h = hashlib.sha256()
-    for p in sorted(root.rglob("*")):
-        st = os.lstat(p)
-        rel = p.relative_to(root).as_posix()
-        if stat.S_ISDIR(st.st_mode): h.update(f"d {rel}\n".encode())
-        elif stat.S_ISREG(st.st_mode):
-            h.update(f"f {rel} {int(bool(st.st_mode & 0o111))} ".encode()); h.update(hashlib.sha256(p.read_bytes()).digest())
-        else: raise Refused(f"image entry is not a plain file or directory: {rel}")
-    return h.hexdigest()
-
-
-def seal(dest: Path) -> str:
-    """Make DEST read-only (directories and files) and return its digest."""
-    for p in sorted(dest.rglob("*"), reverse=True) + [dest]:
-        os.chmod(p, (0o555 if p.is_dir() else (0o555 if os.stat(p).st_mode & 0o111 else 0o444)))
-    return image_digest(dest)
-
-
 def export_image(rev: str, dest: Path) -> str:
     """`git archive REV hass scripts/hass` into DEST (plain files and dirs only), made read-only; returns its digest."""
     try: blob = subprocess.run(["git", "-C", str(ROOT), "archive", "--format=tar", rev, *IMAGE_PATHS],
@@ -80,42 +62,13 @@ def export_image(rev: str, dest: Path) -> str:
     return seal(dest)
 
 
-def runtime_files() -> dict[str, Path]:
-    """The curated runtime as {path under /usr: host file}: python3, its stdlib (no tests/GUI/site packages, no link out of
-    it), git, and the ELF loader plus every shared library `ldd` lists for them. Anything unresolvable refuses."""
-    py, git = Path(os.path.realpath("/usr/bin/python3")), Path(os.path.realpath("/usr/bin/git"))
-    std, files = Path("/usr/lib") / py.name, {"bin/python3": py, "bin/git": git}
-    for p in sorted(std.rglob("*")):
-        rel = p.relative_to(std)
-        if STDLIB_SKIP & set(rel.parts) or rel.parts[0].startswith("config-") or not p.is_file(): continue
-        if p.is_symlink() and not p.resolve().is_relative_to(std): continue  # e.g. sitecustomize.py -> /etc
-        if rel.parts[0] == "lib-dynload" and DYNLOAD_SKIP.match(p.name): continue
-        files[f"lib/{py.name}/{rel.as_posix()}"] = p
-    for exe in [py, git] + [f for k, f in files.items() if k.endswith(".so")]:
-        try: done = subprocess.run(["ldd", str(exe)], capture_output=True, text=True)
-        except OSError: raise Refused("cannot run ldd") from None
-        if done.returncode and "statically linked" not in done.stdout + done.stderr:
-            raise Refused(f"cannot list the libraries of {exe.name}")
-        for lib in re.findall(r"(?:=>\s*|^\s*)(/\S+)\s+\(0x", done.stdout, re.M):
-            files[re.sub(r"^/(usr/)?", "", lib)] = Path(os.path.realpath(lib))
-    return files
-
-
-def build_runtime(dest: Path) -> str:
-    for rel, src in runtime_files().items():
-        (dest / rel).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dest / rel); os.chmod(dest / rel, 0o555 if os.stat(src).st_mode & 0o111 else 0o444)
-    (dest / "share" / "hass-isolated").mkdir(parents=True)
-    (dest / "share" / "hass-isolated" / "VERSION").write_text(RUNTIME_VERSION + "\n")
-    return seal(dest)
-
-
 def build_verifier(image: Path, dest: Path) -> str:
-    """The verifier is this launcher's own file, never REV's; REV must carry an identical copy."""
-    shutil.copyfile(HERE, dest / HERE.name)
-    shipped = image / "scripts" / "hass" / HERE.name
-    if not shipped.is_file() or shipped.read_bytes() != HERE.read_bytes():
-        raise Refused("the selected revision carries another verifier than the pinned one")
+    """The verifier is this launcher's own files, never REV's; REV must carry identical copies."""
+    for name in VERIFIER_FILES:
+        shutil.copyfile(HERE.parent / name, dest / name)
+        shipped = image / "scripts" / "hass" / name
+        if not shipped.is_file() or shipped.read_bytes() != (dest / name).read_bytes():
+            raise Refused("the selected revision carries another verifier than the pinned one")
     return seal(dest)
 
 
@@ -177,7 +130,7 @@ def launch(argv: list[str], timeout: float = 120) -> dict:
 def build_images(base: Path, rev: str) -> tuple[dict[str, Path], dict[str, str]]:
     images = {t: base / n for t, n in zip(BINDS, ("runtime", "image", "verifier"))}
     for p in images.values(): p.mkdir()
-    digests = {GUEST_CODE: export_image(rev, images[GUEST_CODE]), "/usr": build_runtime(images["/usr"])}
+    digests = {GUEST_CODE: export_image(rev, images[GUEST_CODE]), "/usr": rt.build_runtime(images["/usr"])}
     digests[GUEST_VERIFIER] = build_verifier(images[GUEST_CODE], images[GUEST_VERIFIER])
     return images, digests
 
@@ -198,7 +151,7 @@ def preflight(rev: str) -> dict:
         v = launch(to_argv(steps))
         if v["verdict"] == "contained" and (v.get("session"), v.get("digests")) != (session, digests):
             raise Refused("guest reported another session or image")
-        return {**v, "rev": rev, "runtime": RUNTIME_VERSION}
+        return {**v, "rev": rev, "runtime": rt.RUNTIME_VERSION}
     finally:
         unseal_remove(base)
 
@@ -270,7 +223,7 @@ def guest() -> int:
         digests = {t: image_digest(Path(t)) for t in BINDS}
         for t, d in digests.items():
             if d != env[ENV_DIGESTS[t]]: raise Refused(f"{t} image digest differs")
-        if (Path("/usr/share/hass-isolated/VERSION").read_text().strip() != RUNTIME_VERSION):
+        if (Path("/usr") / rt.VERSION_FILE).read_text().strip() != rt.RUNTIME_VERSION:
             raise Refused("runtime image version differs")
         checks["images"] = "runtime, code and verifier digests match"
         state = Path(GUEST_HOME) / "state"

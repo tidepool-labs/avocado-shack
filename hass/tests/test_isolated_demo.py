@@ -9,12 +9,12 @@ Run: python3 -B -m unittest hass.tests.test_isolated_demo -v
 import importlib.util
 import os
 import shutil
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from hass.content_model import REPO_ROOT
+from hass.tests.test_isolated_runtime import _bwrap_usable as bwrap_skip_reason
 
 SCRIPT = REPO_ROOT / "scripts" / "hass" / "isolated_demo.py"
 spec = importlib.util.spec_from_file_location("isolated_demo", SCRIPT)
@@ -23,15 +23,7 @@ iso = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(iso)
 
 
-def _bwrap_usable():
-    if not shutil.which("bwrap"): return "bubblewrap is not installed"
-    r = subprocess.run(["bwrap", "--unshare-all", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
-                        "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "/usr/bin/true"],
-                       capture_output=True)
-    return None if r.returncode == 0 else "user namespaces are not available to bubblewrap here"
-
-
-SKIP = _bwrap_usable()
+SKIP = bwrap_skip_reason()
 SESSION = "0123456789abcdef0123456789abcdef"
 FAKE = {t: Path(f"/nonexistent/hass-{n}") for t, n in zip(iso.BINDS, ("runtime", "image", "verifier"))}
 DIGESTS = {t: c * 64 for t, c in zip(iso.BINDS, "abc")}
@@ -92,21 +84,16 @@ class GuestCheckTests(unittest.TestCase):
         self.assertEqual(iso.guest_checks(self.env(), self.files().__getitem__)["net"], "lo only")
 
     def test_unsafe_readings_refuse(self):
+        m = lambda **rows: {"/proc/self/mountinfo": self.mountinfo(**rows)}  # noqa: E731
         cases = {"eth0": ({}, {"/proc/net/dev": self.NET + "  eth0: 1 2 3\n"}),
                  "unix socket": ({}, {"/proc/net/unix": self.UNIX + "0000: 00000002 0 10000 1 01 1 @/tmp/.X11\n"}),
-                 "host /usr": ({}, {"/proc/self/mountinfo": self.mountinfo(**{"/usr": "8:1 /usr /usr ro - ext4 a rw"})}),
-                 "other device": ({}, {"/proc/self/mountinfo": self.mountinfo(
-                     **{"/code": f"8:7 {FAKE['/code']} /code ro - ext4 a rw"})}),
-                 "extra device": ({}, {"/proc/self/mountinfo": self.mountinfo(
-                     kvm="0:7 /kvm /dev/kvm rw - devtmpfs udev rw")}),
-                 "device other source": ({}, {"/proc/self/mountinfo": self.mountinfo(
-                     **{"/dev/null": "0:7 /sda /dev/null rw - devtmpfs udev rw"})}),
-                 "host dir at /tmp": ({}, {"/proc/self/mountinfo": self.mountinfo(
-                     **{"/tmp": "8:1 /tmp /tmp rw - ext4 /dev/a rw"})}),
-                 "writable code": ({}, {"/proc/self/mountinfo": self.mountinfo(
-                     **{"/code": f"{self.BINDS['/code']} /code rw - ext4 a rw"})}),
-                 "missing mount": ({}, {"/proc/self/mountinfo": self.mountinfo(**{"/tmp": ""})}),
-                 "unreadable mount table": ({}, {"/proc/self/mountinfo": "1 2 3\n"}),
+                 "host /usr": ({}, m(**{"/usr": "8:1 /usr /usr ro - ext4 a rw"})),
+                 "other device": ({}, m(**{"/code": f"8:7 {FAKE['/code']} /code ro - ext4 a rw"})),
+                 "extra device": ({}, m(kvm="0:7 /kvm /dev/kvm rw - devtmpfs udev rw")),
+                 "device other source": ({}, m(**{"/dev/null": "0:7 /sda /dev/null rw - devtmpfs udev rw"})),
+                 "host dir at /tmp": ({}, m(**{"/tmp": "8:1 /tmp /tmp rw - ext4 /dev/a rw"})),
+                 "writable code": ({}, m(**{"/code": f"{self.BINDS['/code']} /code rw - ext4 a rw"})),
+                 "missing mount": ({}, m(**{"/tmp": ""})), "unreadable": ({}, {"/proc/self/mountinfo": "1 2 3\n"}),
                  "capability": ({}, {"/proc/self/status": "CapEff:\t0000000000000400\n"}),
                  "leaked env": ({"DISPLAY": ":0"}, {}), "bad session": ({iso.ENV_SESSION: "x"}, {})}
         for name, (env, files) in cases.items():
@@ -126,12 +113,12 @@ class GuestCheckTests(unittest.TestCase):
 
 class PinnedVerifierTests(unittest.TestCase):
     def test_revision_with_another_verifier_refuses(self):
-        for change in ("verifier", None):
+        for change in ("isolated_demo.py", "isolated_runtime.py", None):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as d:
                 image, dest = Path(d) / "image", Path(d) / "verifier"
                 shutil.copytree(SCRIPT.parent, image / "scripts" / "hass", ignore=shutil.ignore_patterns("__pycache__"))
                 dest.mkdir()
-                if change == "verifier": (image / "scripts/hass/isolated_demo.py").write_text("print('contained')\n")
+                if change: (image / "scripts/hass" / change).write_text("print('contained')\n")
                 if change is None: self.assertEqual(len(iso.build_verifier(image, dest)), 64)
                 else:
                     with self.assertRaisesRegex(iso.Refused, "another verifier"): iso.build_verifier(image, dest)
@@ -153,13 +140,6 @@ class RealGuestTests(unittest.TestCase):
     def launch(self, steps=None, extra=(), **kw):
         return iso.launch(iso.to_argv(steps or iso.plan(self.images, SESSION, self.digests), extra, **kw))
 
-    def test_runtime_is_curated(self):
-        rt = self.images["/usr"]
-        names = {p.relative_to(rt).as_posix() for p in rt.rglob("*")}
-        self.assertTrue({"bin/python3", "bin/git", "share/hass-isolated/VERSION"} <= names)
-        self.assertFalse([n for n in names if n.split("/")[-1] in ("test", "dist-packages", "sitecustomize.py")])
-        self.assertFalse([p for p in rt.rglob("*") if p.is_symlink()])
-
     def test_honest_guest_is_contained(self):
         v = self.launch()
         self.assertEqual(v["verdict"], "contained", v)
@@ -168,7 +148,7 @@ class RealGuestTests(unittest.TestCase):
 
     def test_preflight_end_to_end(self):
         v = iso.preflight("HEAD")
-        self.assertEqual((v["verdict"], v["rev"], v["runtime"]), ("contained", "HEAD", iso.RUNTIME_VERSION), v)
+        self.assertEqual((v["verdict"], v["rev"], v["runtime"]), ("contained", "HEAD", iso.rt.RUNTIME_VERSION), v)
 
     def test_cross_wired_launches_go_red(self):
         honest = iso.plan(self.images, SESSION, self.digests)

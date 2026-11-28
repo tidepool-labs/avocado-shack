@@ -350,7 +350,7 @@ def build_undo(entry, current, config, *, site_product=None):
             raise moved
         if entry["before"]["stock"] is None:
             raise DraftRefused("That change started the count for this item, and I never delete a count. "
-                               f"Tell me the number you want: set {current.name} to <number>.")
+                               f"To change it, say set {current.name} to and the number you want.")
         return _stock_draft(current, Decimal(entry["before"]["stock"]), config, headline=f"Undo: put the count of {_label(current)} back?",
                             extra=[], site_product=site_product, undo_of=cid, site_word=_site_restore(entry, site_product))
     if kind == "set_sku":

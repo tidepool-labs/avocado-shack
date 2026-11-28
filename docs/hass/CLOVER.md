@@ -514,3 +514,10 @@ For a supported count sentence such as `set Example mug to 12`, review the exact
 before/after count and reply with the preview's `yes <code>`. The M4b goal is to
 support everyday count sentences too; this host switch does not change the parser,
 approval rules or undo. Prices, counts and rehearsal records stay finance-local.
+
+In `dry-run`, a `yes <code>` answers "Practice only: nothing was sent to the till
+..." with the number of till calls recorded; the rehearsal journal row (draft plus
+the exact calls) is the practice receipt. A practice code cannot be approved again
+or undone. For a new item whose count was started after it was created, neither
+`undo` applies (a count is never deleted); the reverse is `hide <item> on the till`,
+and the create's `undo` says so.

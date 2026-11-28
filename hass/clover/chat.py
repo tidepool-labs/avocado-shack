@@ -78,11 +78,28 @@ class BundleEngine(ApplyEngine):
             current = parse_item(self._client().get_item(e["result_item_id"]))
             try:
                 draft = d.build_undo(e, current, self.config, site_product=site(e["result_item_id"]))
-            except d.DraftRefused as exc:   # a new item whose count was started since: hiding it is its one-step reverse
-                if e["kind"] == "create_item" and not current.hidden:
-                    raise d.DraftRefused(f"{exc} To take it off the register, say hide {current.name} on the till.") from None
-                raise
+            except d.DraftRefused as exc:
+                if e["kind"] == "set_stock" and e["before"].get("stock") is None and (made := db.execute(
+                        "SELECT code FROM changes WHERE status='applied' AND sender=? AND chat=? AND json_extract(result,'$.kind')='create_item'"
+                        " AND json_extract(result,'$.result_item_id')=?", (sender, chat, e["result_item_id"])).fetchone()):
+                    raise d.DraftRefused(f"{exc} To take this new item off the register, say undo {made[0]}.") from None
+                if e["kind"] != "create_item":
+                    raise
+                draft = self._take_off(e, current)
         return self.offer(draft, sender=sender, chat=chat)
+
+    def _take_off(self, entry, current):
+        """The one-step reverse of a new item whose count (or name) changed after it was created: hide exactly the item this create
+        journalled (its result_item_id AND its SKU, read live just now), never an item found by name. It is an undo (undo_of), so the
+        daily cap never blocks it, and it still needs its own fresh coded yes; the yes re-reads the item and refuses if it moved again.
+        The count stays and nothing is deleted. Anything that is not that exact, still-showing item is refused unchanged."""
+        if current is None or current.id != entry.get("result_item_id") or not current.sku or current.sku != entry["after"].get("sku"):
+            raise d.DraftRefused("I can't find the item that change added in the till any more, so I changed nothing. Check the till.")
+        if current.hidden:
+            raise d.DraftRefused(f"{current.name} is already hidden on the till. Nothing to change.")
+        hide = d.build_set_hidden(current, True, self.config, undo_of=entry["change_id"])
+        return replace(hide, lines=(f"Undo: take {d._label(current)} off the register?", *hide.lines[1:2],
+                                    "  Its count stays as it is; nothing is deleted. Only this item, by its SKU."))
 
 
 NEVER_READ = "I haven't been able to read the till yet, so I don't have a count to give you. Ask me again in a little while."

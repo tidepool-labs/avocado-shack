@@ -116,17 +116,39 @@ class DryRunChat(OneItem):
         self.assertEqual(self.writes(), [])
 
 
-class LiveEngineOneItem(OneItem):
+class LiveTill(OneItem):
     """The live BundleEngine (the same code Monday's attended live mode runs) on the synthetic till."""
+    CAP = 3
 
     def setUp(self):
         super().setUp()
         block = {**BLOCK, "tokenFile": str(self.keys / "read.token"), "writeTokenFile": str(self.keys / "write.token"),
-                 "writes": True, "liveApproved": True, "dailyWriteCap": 3, "categoryMap": {"pantry": "Pantry"}}
-        engine = chat.BundleEngine(self.state, from_settings(block),
+                 "writes": True, "liveApproved": True, "dailyWriteCap": self.CAP, "categoryMap": {"pantry": "Pantry"}}
+        self.config = from_settings(block)
+        engine = chat.BundleEngine(self.state, self.config,
                                    lambda token: CloverWriteClient("FAKEMERCH0001", token, self.till, min_interval=0), mike=(OWNER, CHAT))
         self.attach(block, engine)
 
+    def created_and_counted(self, name="Lemon curd", count=5):
+        """`new item` + yes, then `set <its SKU> to <count>` + yes (the SKU from the create's read-back): (create code, SKU)."""
+        reply, create = self.draft(f"new item: {name}, 8.50")
+        sku = re.search(r"SKU: (\S+)", reply)[1]
+        self.assertEqual(self.yes(create), [f"Done, and I read the till back: {name} is in it, SKU {sku}. To put it back, say undo {create}."])
+        _, code = self.draft(f"set {sku} to {count}")
+        self.assertEqual(self.yes(code), [f"Done, and I read the till back: {name} now shows {count}. To put it back, say undo {code}."])
+        return create, sku
+
+    def take_off(self, create):
+        """`undo <create code>`: the bound reverse draft (its reply and code)."""
+        self.assertEqual(self.say(f"undo {create}"), "till-undo")
+        reply, = self.replies()
+        return reply, re.search(r"Reply yes ([0-9a-f]{8}) to do this", reply)[1]
+
+    def row(self, code):
+        return next(r for r in self.rows() if r["code"] == code)
+
+
+class LiveEngineOneItem(LiveTill):
     def test_one_new_item_with_its_count_read_back_and_its_one_step_reverse(self):
         reply, create = self.draft("new item: Lemon curd, 8.50, pantry")
         sku = re.search(r"SKU: (\S+)", reply)[1]
@@ -138,18 +160,21 @@ class LiveEngineOneItem(OneItem):
         self.assertEqual(self.yes(count), [f"Done, and I read the till back: Lemon curd now shows 5. To put it back, say undo {count}."])
         self.assertEqual(item["itemStock"]["quantity"], 5)
 
-        # Neither undo can be the reverse here: the first count is never deleted, and the create's item changed after it.
+        # The first count is never deleted; its undo points at the create's own code, never at a name.
         self.assertEqual(self.say(f"undo {count}"), "till-undo")
         self.assertEqual(self.replies(), ["That change started the count for this item, and I never delete a count. "
-                                          "To change it, say set Lemon curd to and the number you want."])
-        self.assertEqual(self.say(f"undo {create}"), "till-undo")
-        self.assertEqual(self.replies(), ["The item was changed again; I will not undo over a newer value. "
-                                          "To take it off the register, say hide Lemon curd on the till."])
-        # The one-step reverse of a new item: hide it on the till (one sentence, one yes), read back.
-        reply, hide = self.draft("hide Lemon curd on the till")
-        self.assertIn("  On the till: showing -> hidden", reply.splitlines())
+                                          f"To change it, say set Lemon curd to and the number you want. "
+                                          f"To take this new item off the register, say undo {create}."])
+        # The one-step reverse of a new item: the create's undo hides exactly the journalled item (one fresh code, one yes).
+        reply, hide = self.take_off(create)
+        self.assertEqual(reply.splitlines()[:3], [f"Undo: take Lemon curd (SKU {sku}) off the register?", "  On the till: showing -> hidden",
+                                                  "  Its count stays as it is; nothing is deleted. Only this item, by its SKU."])
         self.assertEqual(self.yes(hide), [f"Done, and I read the till back: Lemon curd is hidden. To put it back, say undo {hide}."])
         self.assertEqual((item["hidden"], item["itemStock"]["quantity"]), (True, 5))
+        draft = json.loads(self.row(hide)["draft"])
+        self.assertEqual((draft["item_id"], draft["undo_of"]), ("NEWITEM", json.loads(self.row(create)["draft"])["change_id"]))
+        self.assertEqual(self.say(f"undo {create}"), "till-undo")   # a second reverse finds nothing to do
+        self.assertEqual(self.replies(), ["Lemon curd is already hidden on the till. Nothing to change."])
 
         # Every yes touched exactly one till item, and only that item; nothing was a delete and no website change was drafted.
         self.assertEqual(self.writes(), [("POST", "/items"), ("POST", "/category_items"), ("PUT", "/item_stocks/NEWITEM"),
@@ -160,9 +185,61 @@ class LiveEngineOneItem(OneItem):
                 self.assertEqual(json.loads(row["result"])["result_item_id"], "NEWITEM")
         self.assertEqual(self.drafts(), [])
 
-    def test_the_daily_cap_stops_a_further_item_after_the_planned_three(self):
-        for text in ("new item: Lemon curd, 8.50, pantry", "set Lemon curd to 5", "hide Lemon curd on the till"):
-            self.yes(self.draft(text)[1])
-        self.assertEqual(self.say("set Hass avocado to 7"), "till-draft")
+    def test_the_reverse_hides_the_journalled_item_never_a_neighbour_by_name(self):
+        # RETURN 1 at 8b140074: after a rename, a name-based hide picked the neighbour now called "Lemon curd".
+        create, sku = self.created_and_counted()
+        item, neighbour = self.till.items["NEWITEM"], self.till.items["FAKEITEM00002"]
+        item["name"], neighbour["name"] = "The Lemon curd", "Lemon curd"
+        item["modifiedTime"] += 1
+        reply, hide = self.take_off(create)
+        self.assertEqual(reply.splitlines()[0], f"Undo: take The Lemon curd (SKU {sku}) off the register?")
+        self.assertNotIn("say hide", reply)
+        self.assertEqual(json.loads(self.row(hide)["draft"])["item_id"], "NEWITEM")
+        self.assertIn("The Lemon curd is hidden.", self.yes(hide)[0])
+        self.assertEqual((item["hidden"], neighbour.get("hidden", False)), (True, False))
+        self.assertEqual(self.writes()[-1], ("POST", "/items/NEWITEM"))
+
+    def test_the_reverse_refuses_an_item_that_is_no_longer_the_one_created(self):
+        create, _ = self.created_and_counted()
+        self.till.items["NEWITEM"]["sku"] = "SOMEONE-ELSE"   # changed at the register: not the journalled SKU any more
+        self.assertEqual(self.say(f"undo {create}"), "till-undo")
+        self.assertEqual(self.replies(), ["I can't find the item that change added in the till any more, so I changed nothing. Check the till."])
+        self.assertEqual(len(self.rows()), 2)   # no draft was made
+        self.assertFalse(self.till.items["NEWITEM"].get("hidden", False))
+
+    def test_a_reverse_approved_after_the_item_moved_again_is_refused(self):
+        create, _ = self.created_and_counted()
+        _, hide = self.take_off(create)
+        self.till.items["NEWITEM"]["modifiedTime"] += 1   # someone touched it between the reverse draft and its yes
+        self.assertEqual(self.say(f"yes {hide}"), "till-approved")
+        self.assertIn("ask for a fresh draft", self.replies()[0])
+        self.assertFalse(self.till.items["NEWITEM"].get("hidden", False))
+
+
+class ReverseAtTheCap(LiveTill):
+    """RETURN 2 at 8b140074: the reverse must stay possible when the normal daily writes are used up."""
+    CAP = 2
+
+    def test_the_reverse_goes_when_create_and_count_used_the_whole_cap(self):
+        create, _ = self.created_and_counted()
+        self.assertEqual(self.say("set Hass avocado to 7"), "till-draft")   # the normal writes are used up ...
         self.assertIn("which is my daily limit. Nothing was changed.", self.replies()[0])
-        self.assertEqual(self.till.items["FAKEITEM00002"]["itemStock"]["quantity"], 40)
+        _, hide = self.take_off(create)                                     # ... the reverse is an undo: never capped
+        self.assertIn("Lemon curd is hidden.", self.yes(hide)[0])
+        self.assertEqual((self.till.items["NEWITEM"]["hidden"], self.till.items["FAKEITEM00002"]["itemStock"]["quantity"]), (True, 40))
+
+    def test_an_uncertain_count_uses_the_last_slot_and_the_reverse_still_goes(self):
+        reply, create = self.draft("new item: Lemon curd, 8.50")
+        sku = re.search(r"SKU: (\S+)", reply)[1]
+        self.yes(create)
+        _, count = self.draft(f"set {sku} to 5")
+        self.till.lose = True                       # the count lands but its reply is lost: uncertain, never resent
+        self.assertEqual(self.yes(count), [chat.NOT_DONE["uncertain"]])
+        self.till.lose = False
+        self.assertEqual(self.till.items["NEWITEM"]["itemStock"]["quantity"], 5)
+        self.assertEqual(self.say(f"set {sku} to 6"), "till-draft")   # the uncertain attempt counts against the cap ...
+        self.assertIn("which is my daily limit", self.replies()[0])
+        _, hide = self.take_off(create)                               # ... and the bound reverse is still there
+        self.assertIn("Lemon curd is hidden.", self.yes(hide)[0])
+        self.assertEqual(self.writes(), [("POST", "/items"), ("PUT", "/item_stocks/NEWITEM"), ("POST", "/items/NEWITEM")])
+        self.assertTrue(self.till.items["NEWITEM"]["hidden"])

@@ -390,5 +390,67 @@ class LeakTests(CliCase):
         self.assertNotIn("Bearer FAKE", blob)
 
 
+PROBE_ID, PROBE_SKU = "FAKEITEM00009", "AS-TESTITEM-01"
+PROBE_PATH = f"{BASE}/items/{PROBE_ID}?expand=itemStock,categories,tags"
+
+
+def probe(hidden=True, quantity: "float | None" = 7.0, sku=PROBE_SKU, item_id=PROBE_ID):
+    return {"id": item_id, "name": "TESTITEM", "sku": sku, "price": 123, "priceType": "FIXED", "hidden": hidden, "modifiedTime": 1794250000000,
+            "itemStock": {"item": {"id": item_id}, "quantity": quantity, "modifiedTime": 1794250100000} if quantity is not None else None}
+
+
+class ItemReadTests(CliCase):
+    """`item`: the attended session's after-write proof is ONE fresh GET of exactly one item - never the cache or the sync unit."""
+
+    def read(self, answer, *extra):
+        transport = ReplayTransport({PROBE_PATH: answer})
+        code, doc, text = self.run_cli("item", "--id", PROBE_ID, "--sku", PROBE_SKU, *extra, transport=transport)
+        return code, doc, text, transport
+
+    def test_pass_needs_the_same_id_sku_hidden_and_count_in_one_fresh_read(self):
+        code, doc, text, transport = self.read((200, {}, probe()), "--hidden", "yes", "--count", "7")
+        self.assertEqual(code, 0)
+        self.assertEqual(doc, {"result": "pass", "readOnly": True, "environment": "production", "merchantId": MID, "read": "2xx",
+                               "readAt": cache._iso(T0), "idMatches": True, "skuMatches": True, "hidden": True, "hiddenMatches": True,
+                               "countMatches": True})
+        self.assertEqual([(r.method, r.body) for r in transport.seen], [("GET", None)])      # exactly one read, nothing sent
+        self.assertFalse(cache.path_for(self.state).exists())                                # the cache is neither read nor written
+        for private in ("TESTITEM", PROBE_SKU, "123", "1.23", FAKE_TOKEN, str(self.token_file)):
+            self.assertNotIn(private, text)
+
+    def test_a_showing_probe_a_wrong_count_or_a_moved_sku_is_not_a_pass(self):
+        cases = (((200, {}, probe(hidden=False)), "hiddenMatches"), ((200, {}, probe(quantity=6.0)), "countMatches"),
+                 ((200, {}, probe(quantity=None)), "countMatches"), ((200, {}, probe(sku="AS-OTHER-01")), "skuMatches"),
+                 ((200, {}, probe(item_id="FAKEITEM00008")), "idMatches"))
+        for answer, failed in cases:
+            with self.subTest(failed=failed):
+                code, doc, _, _ = self.read(answer, "--hidden", "yes", "--count", "7")
+                self.assertEqual((code, doc["result"], doc[failed]), (1, "differs", False))
+
+    def test_the_real_items_readback_checks_showing_and_its_count(self):
+        code, doc, _, _ = self.read((200, {}, probe(hidden=False, quantity=4)), "--hidden", "no", "--count", "4")
+        self.assertEqual((code, doc["result"], doc["hidden"]), (0, "pass", False))
+        code, doc, _, _ = self.read((200, {}, probe(hidden=False, quantity=4)))          # id + SKU only
+        self.assertEqual((code, doc["result"]), (0, "pass"))
+        self.assertNotIn("countMatches", doc)
+
+    def test_no_answer_is_never_a_pass(self):
+        for answer, word in (((404, {}, {"message": "x"}), "not-found"), ((401, {}, {"message": "x"}), "refused-key"),
+                             ((503, {}, {"message": "x"}), "unreachable"), ((200, {}, {"id": PROBE_ID}), "unreadable")):
+            with self.subTest(word=word):
+                code, doc, _, _ = self.read(answer, "--hidden", "yes")
+                self.assertEqual((code, doc["result"], doc["read"]), (1, "failed", word))
+                self.assertNotIn("readAt", doc)
+
+    def test_bad_arguments_are_refused_before_any_token_or_network(self):
+        for argv, word in ((("--id", "../x", "--sku", PROBE_SKU), "bad-id-or-sku"), (("--id", PROBE_ID, "--sku", "a b"), "bad-id-or-sku"),
+                           (("--id", PROBE_ID, "--sku", PROBE_SKU, "--count", "seven"), "bad-count")):
+            with self.subTest(word=word):
+                transport = ReplayTransport({})
+                code, doc, _ = self.run_cli("item", *argv, transport=transport)
+                self.assertEqual((code, doc), (2, {"result": "item", "problem": word}))
+                self.assertEqual(transport.seen, [])
+
+
 if __name__ == "__main__":
     unittest.main()

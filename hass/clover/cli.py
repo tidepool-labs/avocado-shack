@@ -15,6 +15,9 @@
   report stock|mismatch|pos [--out DIR] (or report --all) writes private local Markdown files from the cache only. `pos` (HASS-POS-1,
           docs/hass/POS.md) also writes pos-totals.json: totals only, no name, price or SKU.
           No token or network. Stdout remains one redacted JSON status line; details stay in local files.
+  item --id ID --sku SKU [--hidden yes|no] [--count N]  ONE fresh read-only GET of exactly that item (with its count) - no cache, no
+          sync, no hook, nothing written. result "pass" only when the id answers with that SKU and every asked fact holds; prints booleans
+          and readAt only. The attended Clover session's after-write proof (TESTITEM C0d, the real item's readbacks, cleanup proofs).
 
 Exit 0 ok (sync: also "skipped" by the backoff), 1 Clover failed or an unexpected error (class name only), 2 not configured, config,
 state, cache or token refused. Output never holds a header, the token, a response body, an item name, a price, a path, or any customer
@@ -23,6 +26,7 @@ or sales data. The live `check` and `sync` are run by the operator after review 
 import argparse
 import json
 import os
+import re
 import stat
 import sys
 import time
@@ -32,7 +36,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path[0] = str(Path(__file__).resolve().parents[2])   # run as a file: the repo root, never this folder (its module names are short)
 
-from hass.clover import cache, client as cl, credential, sync as syncmod  # noqa: E402
+from hass.clover import cache, client as cl, credential, mapper, sync as syncmod  # noqa: E402
 from hass.clover.config import ConfigProblem, from_settings  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -218,6 +222,47 @@ def report(args, clock=_now):
     return {"result": "ok", "reports": len(prepared) + bool(pos_built), "asOf": cache._iso(snapshot.fetched_at)}, 0
 
 
+ITEM_ID = re.compile(r"[A-Za-z0-9]{1,32}")
+SKU = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def item(args, transport=None, sleep=time.sleep, monotonic=time.monotonic, clock=_now):
+    """ONE fresh read-only GET of exactly one item (and its count, via itemStock) by its Clover id - never the cache, never a sync, no
+    hook, nothing written. PASS only when the id answered, its SKU equals --sku, and every asked fact holds (--hidden yes|no, --count N).
+    Prints booleans only (never the name, price, SKU or count), plus readAt: the time this read finished."""
+    if not ITEM_ID.fullmatch(args.id or "") or not SKU.fullmatch(args.sku or ""):
+        raise Stop({"result": "item", "problem": "bad-id-or-sku"})
+    want_count = None
+    if args.count is not None:
+        want_count = syncmod._stock_text(args.count)
+        if want_count is None:
+            raise Stop({"result": "item", "problem": "bad-count"})
+    clover, _ = _setup(args.host)
+    token = _token(clover)
+    client = _client(clover, token, transport, sleep, monotonic)
+    out = {"result": "failed", "readOnly": True, "environment": clover.environment, "merchantId": clover.merchant_id}
+    try:
+        raw = client.get_item(args.id)
+    except cl.CloverError as exc:
+        out["read"] = "not-found" if isinstance(exc, cl.CloverNotFound) else next(w for kind, w in FAILURES if isinstance(exc, kind))
+        return out, 1
+    try:
+        got = mapper.parse_item(raw)
+    except mapper.MapError:
+        out["read"] = "unreadable"
+        return out, 1
+    out["read"], out["readAt"] = "2xx", cache._iso(clock())
+    checks = {"idMatches": got.id == args.id, "skuMatches": got.sku == args.sku, "hidden": got.hidden}
+    if args.hidden is not None:
+        checks["hiddenMatches"] = got.hidden is (args.hidden == "yes")
+    if want_count is not None:
+        checks["countMatches"] = got.stock is not None and syncmod._stock_text(got.stock) == want_count
+    out.update(checks)
+    asked = [v for k, v in checks.items() if k != "hidden"]
+    out["result"] = "pass" if all(asked) else "differs"
+    return out, 0 if out["result"] == "pass" else 1
+
+
 def link_suggest(args):
     """HASS-LINK: exact-name matches from the cache and the local products only (no token, no network, no website word). Saves one draft
     for Mike's `link all <code>` and a private list in <state>/clover/reports/link-suggest.md; prints counts and the code, never a name."""
@@ -248,6 +293,12 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
     p = sub.add_parser("link")
     p.add_argument("action", choices=("suggest",))
     p.add_argument("--host", required=True)
+    p = sub.add_parser("item")
+    p.add_argument("--id", required=True)
+    p.add_argument("--sku", required=True)
+    p.add_argument("--hidden", choices=("yes", "no"))
+    p.add_argument("--count")
+    p.add_argument("--host", required=True)
     args = ap.parse_args(argv)
     os.umask(0o077)
     try:
@@ -259,6 +310,8 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
             out, code = report(args, clock)
         elif args.cmd == "link":
             out, code = link_suggest(args)
+        elif args.cmd == "item":
+            out, code = item(args, transport, sleep, monotonic, clock)
         else:
             out, code = status(args)
     except Stop as stop:

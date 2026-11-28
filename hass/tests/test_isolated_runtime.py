@@ -26,6 +26,7 @@ assert spec is not None and spec.loader is not None
 rt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rt)
 PY = Path(os.path.realpath("/usr/bin/python3"))
+GIT = Path(os.path.realpath("/usr/bin/git"))
 DYNLOAD = Path("/usr/lib") / PY.name / "lib-dynload"
 
 
@@ -54,6 +55,14 @@ def fake_ldd(d, listing, code=0, err=""):
     fake = Path(d) / "ldd"
     fake.write_text(f"#!/bin/sh\nprintf '{listing}'\nprintf '{err}' >&2\nexit {code}\n"); fake.chmod(0o755)
     return str(fake)
+
+
+def logging_ldd(d):
+    """A stand-in ldd that records every file it is asked about and lists only libc."""
+    fake, log = Path(d) / "ldd", Path(d) / "ldd.log"
+    fake.write_text(f"#!/bin/sh\necho \"$1\" >> '{log}'\nprintf '\\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x1)\\n'\n")
+    fake.chmod(0o755); log.write_text("")
+    return str(fake), log
 
 
 class ListingTests(unittest.TestCase):
@@ -106,6 +115,41 @@ class ListingTests(unittest.TestCase):
             listing = f"\\tx.so => {d}/__pycache__/x.so (0x1)\\n"
             with self.assertRaisesRegex(rt.Refused, "needs an unpinned render file"):
                 rt.runtime_files(ldd=fake_ldd(d, listing), roots={Path(d): "playwright"})
+
+    def test_unpackaged_inputs_never_reach_the_host_loader(self):
+        """An unpackaged input (here a copy of a real library, and a file that is not an ELF) is read as data only:
+        the logging ldd sees the packaged programs and never a path inside the input."""
+        lib = Path(os.path.realpath(next(p for p in rt.elf_libraries(GIT) if "libz.so" in p)))
+        for bad in (False, True):
+            with self.subTest(not_an_elf=bad), tempfile.TemporaryDirectory() as d:
+                tool = Path(d) / "tool"; tool.mkdir()
+                shutil.copyfile(lib, tool / "a.so")
+                if bad: (tool / "b.so").write_bytes(b"\x7fELF but not really")
+                ldd, log = logging_ldd(d)
+                if bad:
+                    with self.assertRaisesRegex(rt.Refused, "not a readable 64-bit ELF file: b.so"):
+                        rt.runtime_files(ldd=ldd, roots={tool: "playwright"})
+                else:
+                    found = rt.runtime_files(ldd=ldd, roots={tool: "playwright"})
+                    self.assertEqual(found[f"{rt.RENDER}/node_modules/playwright/a.so"], tool / "a.so")
+                seen = log.read_text()
+                self.assertIn(str(GIT), seen)  # packaged programs still get the fixed ldd ...
+                self.assertNotIn(str(tool), seen)  # ... an unpackaged input never does
+
+    def test_loader_free_listing_matches_ldd_and_refuses_what_it_cannot_resolve(self):
+        for exe in (PY, GIT):
+            with self.subTest(exe=exe.name):
+                self.assertEqual({os.path.realpath(p) for p in rt.elf_libraries(exe)},
+                                 {os.path.realpath(p) for p in rt.libraries(exe)})
+        lib = Path(os.path.realpath(next(p for p in rt.elf_libraries(GIT) if "libz.so" in p)))
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "a.so").write_bytes(lib.read_bytes().replace(b"libc.so.6\0", b"libq.so.6\0"))
+            with self.assertRaisesRegex(rt.Refused, "unresolved library of a.so: libq.so.6"):
+                rt.elf_libraries(Path(d) / "a.so")
+            (Path(d) / "p").write_bytes(PY.read_bytes().replace(b"ld-linux-x86-64.so.2\0", b"ld-linux-x86-64.so.3\0"))
+            with self.assertRaisesRegex(rt.Refused, "another program interpreter"): rt.elf_libraries(Path(d) / "p")
+            (Path(d) / "x.so").write_bytes(b"not an elf")
+            with self.assertRaisesRegex(rt.Refused, "not a readable 64-bit ELF"): rt.elf_libraries(Path(d) / "x.so")
 
     def test_changed_package_file_refuses(self):
         packages = rt.package_manifest()

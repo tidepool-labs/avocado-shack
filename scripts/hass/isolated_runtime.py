@@ -45,6 +45,8 @@ STDLIB_SKIP = {"test", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3
 DYNLOAD_SKIP = re.compile(r"^(_test|_ctypes_test|_?xx|_curses|readline|_dbm|_gdbm|ossaudiodev)")
 LDD, TOOL_ENV = "/usr/bin/ldd", {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}  # fixed tool, nothing from the caller
 DPKG_INFO = Path("/var/lib/dpkg/info")  # the installed packages' own file lists + md5s
+LOADER = "/lib64/ld-linux-x86-64.so.2"  # the x86-64 ELF loader (always loaded)
+SYSTEM_LIB_DIRS = ("/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib", "/usr/lib")  # packaged dirs only
 
 
 class Refused(Exception):
@@ -137,10 +139,66 @@ def elf_links_nothing(path: Path) -> bool:
     except (ValueError, struct.error): raise Refused(f"not a readable 64-bit ELF file: {path.name}") from None
 
 
+def elf_dynamic(data: bytes, name: str) -> tuple[str | None, list[str], list[str], list[str]]:
+    """(program interpreter, DT_NEEDED names, DT_RPATH dirs, DT_RUNPATH dirs) read from the bytes of a 64-bit
+    little-endian ELF file. Pure parsing: nothing is loaded or run. A file that is not such an ELF refuses."""
+    try:
+        if data[:6] != b"\x7fELF\x02\x01": raise ValueError
+        phoff, = struct.unpack_from("<Q", data, 32); phentsize, phnum = struct.unpack_from("<HH", data, 54)
+        loads, dyn, interp = [], None, None
+        for i in range(phnum):
+            p_type, _, p_offset, p_vaddr, _, p_filesz = struct.unpack_from("<IIQQQQ", data, phoff + i * phentsize)
+            if p_type == 1: loads.append((p_vaddr, p_offset, p_filesz))
+            elif p_type == 2: dyn = (p_offset, p_filesz)
+            elif p_type == 3: interp = data[p_offset:p_offset + p_filesz].split(b"\0")[0].decode()
+        if dyn is None: return interp, [], [], []
+        tags = []
+        for off in range(dyn[0], dyn[0] + dyn[1] - 15, 16):
+            tag, val = struct.unpack_from("<qQ", data, off)
+            if tag == 0: break
+            tags.append((tag, val))
+        strtab = next(v for t, v in tags if t == 5) if any(t in (1, 15, 29) for t, _ in tags) else 0
+        base = next(o + strtab - va for va, o, sz in loads if va <= strtab < va + sz) if strtab else 0
+
+        def text(v: int) -> str: return data[base + v:data.index(b"\0", base + v)].decode()
+
+        def dirs(tag: int) -> list[str]: return [d for t, v in tags if t == tag for d in text(v).split(":") if d]
+        return interp, [text(v) for t, v in tags if t == 1], dirs(15), dirs(29)
+    except (ValueError, StopIteration, struct.error, UnicodeDecodeError):
+        raise Refused(f"not a readable 64-bit ELF file: {name}") from None
+
+
+def elf_libraries(exe: Path) -> list[str]:
+    """The libraries EXE needs, found WITHOUT the host loader (for unpackaged inputs, whose bytes are not yet trusted):
+    its DT_NEEDED names, looked up as the loader does (an object without DT_RUNPATH: its DT_RPATH and its loaders'
+    DT_RPATH; then its DT_RUNPATH; then the packaged system library dirs; $ORIGIN = the object's directory; a name
+    already found is not looked up again; the loader itself is always there), and the same again for every library
+    found. Unresolved or path-like names, or another program interpreter, refuse."""
+    def expand(ds: list[str], f: Path) -> list[str]:
+        return [d.replace("${ORIGIN}", str(f.parent)).replace("$ORIGIN", str(f.parent)) for d in ds]
+    by_name, todo = {Path(LOADER).name: LOADER}, [(Path(os.path.realpath(exe)), [])]
+    done = {todo[0][0]}
+    while todo:
+        f, chain = todo.pop(0)
+        interp, needed, rpath, runpath = elf_dynamic(f.read_bytes(), f.name)
+        if interp not in (None, LOADER): raise Refused(f"{exe.name} names another program interpreter")
+        chain = chain + expand(rpath, f)  # DT_RPATH of this object and of the objects that loaded it
+        where = ([] if runpath else chain) + expand(runpath, f) + list(SYSTEM_LIB_DIRS)
+        for n in needed:
+            if n not in by_name:
+                hit = None if "/" in n else next((Path(d) / n for d in where if (Path(d) / n).is_file()), None)
+                if hit is None: raise Refused(f"unresolved library of {exe.name}: {n}")
+                by_name[n] = os.path.normpath(hit)
+            if (real := Path(os.path.realpath(by_name[n]))) not in done:
+                done.add(real); todo.append((real, chain))
+    return list(by_name.values())
+
+
 def libraries(exe: Path, ldd: str = LDD) -> list[str]:
     """Absolute paths of EXE's shared libraries from the fixed ldd in a fixed environment (no LD_* or PATH from the
     caller). Counted only from a successful, fully read, non-empty listing, or the exact static result for a file that
-    links nothing itself; anything else (failure, empty output, unresolved or unreadable line) refuses."""
+    links nothing itself; anything else (failure, empty output, unresolved or unreadable line) refuses. Only ever
+    called for a packaged file already checked against its package (unpackaged inputs use elf_libraries)."""
     try: done = subprocess.run([ldd, str(exe)], capture_output=True, text=True, env=TOOL_ENV, stdin=subprocess.DEVNULL)
     except OSError: raise Refused("cannot run ldd") from None
     if done.returncode or done.stderr: raise Refused(f"cannot list the libraries of {exe.name}")
@@ -191,13 +249,19 @@ def runtime_files(ldd: str = LDD, manifest: dict[str, tuple[str, str]] | None = 
     exes = [py, git] + [f for k, f in files.items() if "/pillow.libs/" not in k and (
         k.endswith(".so") or k.startswith("bin/") and f not in (py, git)
         or k.startswith(RENDER) and (re.search(r"\.so(\.\d+)*$", k) or k.endswith("/chrome-headless-shell")))]
+    packages = package_manifest() if manifest is None else manifest
     for exe in exes:
-        for lib in libraries(exe, ldd):
+        md5 = package_of(exe, packages, roots)[0]
+        if not md5: libs = elf_libraries(exe)  # an unpackaged input: read as data, never handed to the host loader
+        elif hashlib.md5(exe.read_bytes()).hexdigest() != md5:  # a packaged file: checked BEFORE ldd sees it
+            raise Refused(f"runtime input differs from its package: {exe}")
+        else: libs = libraries(exe, ldd)
+        for lib in libs:
             real = Path(os.path.realpath(lib))
             if real in copied: continue  # a library next to it in a copied tree (e.g. the headless shell's own)
             if any(real.is_relative_to(r) for r in roots): raise Refused(f"{exe.name} needs an unpinned render file")
             files[re.sub(r"^/(usr/)?", "", lib)] = real
-    check_provenance(files, package_manifest() if manifest is None else manifest, roots)
+    check_provenance(files, packages, roots)
     return files
 
 

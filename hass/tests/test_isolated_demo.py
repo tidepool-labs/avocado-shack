@@ -297,7 +297,27 @@ class RealGuestTests(unittest.TestCase):
         v = self.launch()
         self.assertEqual(v["verdict"], "contained", v)
         self.assertEqual((v["session"], v["digests"]), (SESSION, self.digests))
-        self.assertEqual(set(v["checks"]), {"net", "unix", "env", "mounts", "caps", "devices", "paths", "images", "state", "start"})
+        self.assertEqual(set(v["checks"]), {"net", "unix", "env", "mounts", "caps", "devices", "paths", "images", "state", "start",
+                                            "render"})
+
+    def test_render_stack_gaps_go_red(self):
+        """A runtime image without its fonts or without the headless shell (re-sealed, so every digest still matches)
+        is refused by the render check: the honest pass above comes from the image's own render stack."""
+        shell = next(p for p in (self.images["/usr"] / iso.rt.RENDER / "browsers").rglob("chrome-headless-shell")
+                     if p.is_file()).relative_to(self.images["/usr"])
+        for name, gone in {"no fonts": [Path("share/fonts")], "no headless shell": [shell]}.items():
+            with self.subTest(case=name):
+                image = self.base / f"runtime-{name.replace(' ', '-')}"
+                shutil.copytree(self.images["/usr"], image)
+                for p in [image, *image.rglob("*")]:
+                    if p.is_dir(): os.chmod(p, 0o755)
+                for g in gone:
+                    if (image / g).is_dir(): shutil.rmtree(image / g)
+                    else: (image / g).unlink()
+                images, digests = {**self.images, "/usr": image}, {**self.digests, "/usr": iso.seal(image)}
+                v = iso.launch(iso.to_argv(iso.plan(images, SESSION, digests)))
+                self.assertEqual(v["verdict"], "refused", v)
+                self.assertIn("page image", v["reason"])
 
     def test_preflight_end_to_end(self):
         v = iso.preflight("HEAD")

@@ -13,12 +13,15 @@ namespaces unshared, no capability, no inherited environment, new session) runs 
 its own `lo`, no unix socket, only the allowed environment, exactly the allowed mounts (type and source of each, the
 source root and device of each bind, read-only binds), only bubblewrap's six /dev nodes, no capability, each image's
 digest, a fresh state dir. Then, in that state dir, it builds the pinned fictitious baseline (one neighbour product) as a
-NEW local Git store + linked writer worktree with no remote, alternates or hook, and verifies it (verify_start).
+NEW local Git store + linked writer worktree with no remote, alternates or hook, and verifies it (verify_start). Last
+(slice D2a), the runtime image's own render stack (node + Playwright + headless Chromium, Pillow, tesseract) renders a
+page the guest serves on its own loopback and reads it back (render_check).
 One JSON line: `contained` (exit 0) or `refused` with a reason (exit 2), before any adapter.
 """
 from __future__ import annotations
 
-import argparse, hashlib, importlib.util, json, os, re, secrets, shutil, stat, subprocess, sys, tempfile  # noqa: E401
+import argparse, hashlib, http.server, importlib.util, json, os, re, secrets, shutil, stat, subprocess, sys  # noqa: E401
+import tempfile, threading  # noqa: E401
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
@@ -46,6 +49,9 @@ GIT_CONFIG = {"core.hookspath": "/dev/null", "gc.auto": "0", "maintenance.auto":
 GIT_KEYS = set(GIT_CONFIG) | {"core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates"}
 GITDIR_ENTRIES = {"COMMIT_EDITMSG", "HEAD", "config", "index", "logs", "objects", "refs", "worktrees"}
 WORKTREE_ENTRIES = {"HEAD", "ORIG_HEAD", "commondir", "gitdir", "index", "logs"}
+PROBE_WORDS = "PRACTICE SHACK"
+PROBE_HTML = ('<!doctype html><title>render check</title><body style="margin:0;background:#fff"><h1 style="margin:0;'
+              f"padding:40px;font:bold 64px 'Liberation Sans'\">{PROBE_WORDS}</h1>")
 
 
 def _sibling(name: str):
@@ -59,6 +65,8 @@ def _sibling(name: str):
 rt = _sibling("isolated_runtime")
 Refused, image_digest, seal = rt.Refused, rt.image_digest, rt.seal  # Refused: unsafe or unverifiable (exit 2)
 MANIFEST = "isolated_demo_manifest.txt"
+RENDER_ENV = {"PATH": "/usr/bin", "LANG": "C.UTF-8", "PLAYWRIGHT_BROWSERS_PATH": f"/usr/{rt.RENDER}/browsers",
+              "FONTCONFIG_FILE": f"/usr/{rt.FONTCONFIG_FILE}"}  # the render tools only; the guest's own env is unchanged
 VERIFIER_FILES = (HERE.name, "isolated_runtime.py", "isolated_runtime_manifest.txt", MANIFEST)
 NEVER_EXPORTED = re.compile(r"(hass/(content|tests|clover)/|hass/(host|receiver|publish_live|stock_site|runtime_release)"
                             r"\.py$|scripts/hass/live_|.*\.sh$)")  # shop data, fixtures, live clients/admin: a belt
@@ -385,6 +393,42 @@ def verify_start(site: Path, writer: Path, src: Path) -> None:
             raise Refused("store files differ from the fictitious baseline")
 
 
+def render_check(work: Path) -> str:
+    """The image's own node + Playwright + chromium headless shell render a page this guest serves on its own loopback
+    to PNG; the image's Pillow reads it (size, not blank) and its tesseract reads the page's words back. Proves the
+    render stack the listing card needs runs with nothing but /usr; any failure refuses."""
+    served: list[str] = []
+
+    class Page(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            served.append(self.path); self.send_response(200); self.send_header("Content-Type", "text/html")
+            self.end_headers(); self.wfile.write(PROBE_HTML.encode())
+
+        def log_message(self, format, *args): pass  # noqa: A002 (the base class's name)
+
+    work.mkdir(mode=0o700)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    out, env = work / "probe.png", {**RENDER_ENV, "HOME": str(work)}
+    try: subprocess.run(["/usr/bin/node", f"/usr/{rt.RENDER}/node_modules/playwright/cli.js", "screenshot", "--browser",
+                         "chromium", "--viewport-size", "800,200", f"http://127.0.0.1:{srv.server_address[1]}/", str(out)],
+                        env=env, check=True, capture_output=True, timeout=90, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError): raise Refused("the render stack did not produce a page image") from None
+    finally: srv.shutdown(); srv.server_close()
+    if served[:1] != ["/"]: raise Refused("the page image was not loaded from the guest's own loopback")
+    sys.path.insert(0, f"/usr/{rt.PIL_DIR}")  # the image's Pillow wheel (PIL + pillow.libs), nothing else is there
+    import PIL
+    from PIL import Image
+    if PIL.__version__ != rt.PILLOW_VERSION: raise Refused("the image's Pillow is not the pinned version")
+    with Image.open(out) as im: size, (lo, hi) = im.size, im.convert("L").getextrema()
+    if size != (800, 200) or lo == hi: raise Refused("the page image is not the rendered page")
+    try: words = subprocess.run(["/usr/bin/tesseract", str(out), "-", "--psm", "7"], env=env, check=True, text=True,
+                                capture_output=True, timeout=60, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError): raise Refused("tesseract did not run") from None
+    if words.split() != PROBE_WORDS.split(): raise Refused("the page image does not show the page's words")
+    return "node + Playwright + headless Chromium rendered a guest-loopback page; Pillow and tesseract read it back"
+
+
 def guest() -> int:
     try:
         env = dict(os.environ)
@@ -407,6 +451,7 @@ def guest() -> int:
         src = Path(GUEST_VERIFIER) / BASELINE_DIR
         verify_start(*build_start(state, src), src)
         checks["start"] = "fictitious baseline in a new local Git store; no remote, alternates or hook"
+        checks["render"] = render_check(Path("/tmp/render"))
     except (Refused, OSError, KeyError, ValueError) as e:
         print(json.dumps({"verdict": "refused", "reason": str(e) if isinstance(e, Refused) else type(e).__name__}))
         return 2

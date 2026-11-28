@@ -98,20 +98,50 @@ class ListingTests(unittest.TestCase):
                 else: os.environ["LD_LIBRARY_PATH"] = old
             listing = f"\\tlibz.so.1 => {d}/{Path(lib).name} (0x1)\\n"  # a listing naming it is refused by provenance
             with self.assertRaisesRegex(rt.Refused, "not a file of an installed package"):
-                rt.runtime_files(ldd=fake_ldd(d, listing))
+                rt.runtime_files(ldd=fake_ldd(d, listing), roots={})
+
+    def test_library_inside_an_input_but_not_copied_refuses(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "__pycache__").mkdir(); (Path(d) / "__pycache__" / "x.so").write_bytes(b"x")  # never copied
+            listing = f"\\tx.so => {d}/__pycache__/x.so (0x1)\\n"
+            with self.assertRaisesRegex(rt.Refused, "needs an unpinned render file"):
+                rt.runtime_files(ldd=fake_ldd(d, listing), roots={Path(d): "playwright"})
 
     def test_changed_package_file_refuses(self):
         packages = rt.package_manifest()
         git = os.path.realpath("/usr/bin/git")
         key = git if git in packages else git.replace("/usr/bin/", "/bin/")
         with self.assertRaisesRegex(rt.Refused, "differs from its package"):
-            rt.runtime_files(manifest={**packages, key: ("0" * 32, packages[key][1])})
+            rt.runtime_files(manifest={**packages, key: ("0" * 32, packages[key][1])}, roots={})
+
+    def test_unpackaged_files_only_inside_the_named_inputs(self):
+        packages = rt.package_manifest()
+        with tempfile.TemporaryDirectory() as d:
+            tool, other = Path(d) / "tool", Path(d) / "other"
+            tool.mkdir(); other.mkdir()
+            for p in (tool / "a.so", other / "a.so"): p.write_bytes(b"x")
+            (tool / "link").symlink_to(other / "a.so")
+            roots = {tool: "playwright"}
+            self.assertEqual(rt.package_of(tool / "a.so", packages, roots), ("", "unpackaged:playwright"))
+            for refused in (other / "a.so", tool / "link"):  # outside every input; a link inside one
+                with self.subTest(src=refused), self.assertRaisesRegex(rt.Refused, "not a file of an installed package"):
+                    rt.package_of(refused, packages, roots)
+            # a packaged file is still checked against its package even when an input root would contain it
+            git = Path(os.path.realpath("/usr/bin/git"))
+            self.assertNotEqual(rt.package_of(git, packages, {git.parent: "node"})[0], "")
+        with tempfile.TemporaryDirectory() as d, self.assertRaisesRegex(rt.Refused, "render input missing"):
+            rt.unpackaged_roots(Path(d))  # a home without the pinned tools
+
+    def test_pinned_tool_versions_match_their_users(self):
+        self.assertIn(f'PLAYWRIGHT_VERSION = "{rt.PLAYWRIGHT_VERSION}"', (REPO_ROOT / "hass" / "preview.py").read_text())
+        self.assertIn(f'PILLOW_VERSION: "{rt.PILLOW_VERSION}"', (REPO_ROOT / ".github/workflows/check.yml").read_text())
 
     def test_malformed_pinned_manifest_refuses(self):
         good = "bin/git " + "a" * 64 + " 1 git /usr/bin/git"
         for text in ("", "# only a comment\n", good + " extra\n", good.replace("a" * 64, "a" * 63) + "\n",
                      good.replace(" 1 ", " x ") + "\n", good.replace("bin/git", "/bin/git") + "\n",
                      good.replace("bin/git", "../git") + "\n", good.replace(" /usr/bin/git", " usr/bin/git") + "\n",
+                     good.replace(" /usr/bin/git", " node:../git") + "\n", good.replace(" /usr/bin/git", " node:/git") + "\n",
                      f"{good}\n{good}\n"):
             with self.subTest(text=text), tempfile.TemporaryDirectory() as d:
                 (Path(d) / "m.txt").write_text(text)
@@ -133,14 +163,19 @@ class RuntimeImageTests(unittest.TestCase):
 
     def test_image_is_exactly_the_pinned_manifest(self):
         names = {p.relative_to(self.image).as_posix() for p in self.image.rglob("*") if p.is_file()}
-        self.assertEqual(names, set(rt.pinned_manifest()) | {rt.VERSION_FILE})
+        self.assertEqual(names, set(rt.pinned_manifest()) | {rt.VERSION_FILE, rt.FONTCONFIG_FILE})
         for rel, (sha, size, _, _) in rt.pinned_manifest().items():
             data = (self.image / rel).read_bytes()
             self.assertEqual((hashlib.sha256(data).hexdigest(), len(data)), (sha, size), rel)
         self.assertEqual((self.image / rt.VERSION_FILE).read_text(), rt.RUNTIME_VERSION + "\n")
-        self.assertFalse([n for n in names if set(n.split("/")) & (rt.STDLIB_SKIP | {"sitecustomize.py"})])
+        self.assertEqual((self.image / rt.FONTCONFIG_FILE).read_text(), rt.FONTCONFIG_TEXT)
+        stdlib = [n for n in names if n.startswith(f"lib/{PY.name}/")]
+        self.assertFalse([n for n in stdlib if set(n.split("/")) & (rt.STDLIB_SKIP | {"sitecustomize.py"})])
         self.assertLessEqual({n.split("/")[0] for n in names}, {"bin", "lib", "lib64", "share"})
-        self.assertEqual(sorted(os.listdir(self.image / "bin")), ["git", "python3"])
+        self.assertEqual(sorted(os.listdir(self.image / "bin")), ["git", "node", "python3", "tesseract"])
+        unpackaged = {r for r, (_, _, pkg, _) in rt.pinned_manifest().items() if pkg.startswith("unpackaged:")}
+        self.assertTrue(unpackaged)
+        self.assertFalse([r for r in unpackaged if r != "bin/node" and not r.startswith(rt.RENDER + "/")])
         self.assertFalse([p for p in self.image.rglob("*") if p.is_symlink() or os.stat(p).st_mode & 0o222])
 
     def test_committed_manifest_is_what_discovery_finds(self):
@@ -149,16 +184,20 @@ class RuntimeImageTests(unittest.TestCase):
 
     def test_unpinned_missing_or_changed_inputs_refuse(self):
         lines = rt.PINNED.read_text().splitlines(keepends=True)
-        row = next(i for i, ln in enumerate(lines) if ln.startswith("lib/x86_64-linux-gnu/libz.so"))
+        for prefix in ("lib/x86_64-linux-gnu/libz.so", "bin/node "):  # a packaged and an unpackaged row
+            row = next(i for i, ln in enumerate(lines) if ln.startswith(prefix))
+            self.changed_rows_refuse(lines, row)
+
+    def changed_rows_refuse(self, lines, row):
         f = lines[row].split(" ")
         cases = {"missing row (unpinned input)": lines[:row] + lines[row + 1:],
-                 "extra row (input not found)": lines + [lines[row].replace("libz.so", "libzz.so")],
+                 "extra row (input not found)": lines + [" ".join([f[0] + "x"] + f[1:])],
                  "other source": lines[:row] + [" ".join(f[:4] + ["/usr/lib/other.so\n"])] + lines[row + 1:],
                  "other sha256": lines[:row] + [" ".join([f[0], "0" * 64] + f[2:])] + lines[row + 1:],
                  "other size": lines[:row] + [" ".join(f[:2] + ["1"] + f[3:])] + lines[row + 1:],
-                 "other package": lines[:row] + [" ".join(f[:3] + ["zlib-other"] + f[4:])] + lines[row + 1:]}
+                 "other package": lines[:row] + [" ".join(f[:3] + [f[3] + "-other"] + f[4:])] + lines[row + 1:]}
         for name, text in cases.items():
-            with self.subTest(case=name), tempfile.TemporaryDirectory() as d:
+            with self.subTest(case=name, row=f[0]), tempfile.TemporaryDirectory() as d:
                 (Path(d) / "m.txt").write_text("".join(text)); (Path(d) / "out").mkdir()
                 with self.assertRaisesRegex(rt.Refused, "differ.* from the pinned manifest"):
                     rt.build_runtime(Path(d) / "out", pinned=Path(d) / "m.txt")
@@ -182,13 +221,14 @@ class RuntimeImageTests(unittest.TestCase):
             unseal_remove(Path(d) / "rt")
 
     @unittest.skipIf(_bwrap_usable(), _bwrap_usable() or "")
-    def test_guest_with_only_this_image_runs_stdlib_and_git(self):
+    def test_guest_with_only_this_image_runs_stdlib_git_node_and_tesseract(self):
         argv = ["bwrap", "--unshare-all", "--die-with-parent", "--clearenv", "--ro-bind", str(self.image), "/usr",
                 "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                 "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--setenv", "PATH", "/usr/bin"]
         for cmd in (["/usr/bin/python3", "-B", "-I", "-S", "-m", "platform"],
                     ["/usr/bin/python3", "-B", "-I", "-S", "-m", "sqlite3", "--help"],
-                    ["/usr/bin/git", "init", "-q", "--template=", "/tmp/store"]):
+                    ["/usr/bin/git", "init", "-q", "--template=", "/tmp/store"],
+                    ["/usr/bin/node", "--version"], ["/usr/bin/tesseract", "--version"]):
             with self.subTest(cmd=cmd[-1]):
                 r = subprocess.run(argv + ["--"] + cmd, capture_output=True, text=True, env={})
                 self.assertEqual(r.returncode, 0, r.stderr)

@@ -13,14 +13,32 @@ bytes are hashed as they are copied and must equal both the pinned sha256/size a
 .md5sums). A listing counts only if ldd succeeded and every line was read; "statically linked" is accepted only for an
 ELF file that itself records no interpreter and no needed library. Anything else refuses (exit 2). The image adds
 share/hass-isolated/VERSION and is sealed read-only; image_digest() is the identity the guest re-checks.
+
+Version 2 adds what the real listing card needs (the Previewer's Chromium screenshot and the picture checks):
+tesseract with its English data and two font families (Debian package files, checked as above), its own fontconfig
+file (share/hass-isolated/fonts.conf, written by the builder), and UNPACKAGED inputs no Debian package ships: the
+Node.js binary behind ~/.local/bin/node, the pinned Playwright module and chromium headless shell from the same tool
+directory hass/preview.py uses, and the Pillow wheel (PIL + pillow.libs) of the host's Hass venv, the version CI pins
+(all under lib/hass-render/). Their only record is the committed manifest (package column `unpackaged:<input>`):
+exact path set, sha256 and size. Any other unpackaged file still refuses.
 """
 from __future__ import annotations
 
 import argparse, hashlib, json, os, re, stat, struct, subprocess, sys  # noqa: E401
 from pathlib import Path
 
-RUNTIME_VERSION = "hass-isolated-runtime-1"
+RUNTIME_VERSION = "hass-isolated-runtime-2"
 VERSION_FILE = "share/hass-isolated/VERSION"
+PLAYWRIGHT_VERSION = "1.64.1"  # == hass/preview.py PLAYWRIGHT_VERSION (test-checked)
+RENDER = "lib/hass-render"  # guest: /usr/lib/hass-render/{node_modules,browsers}
+FONTCONFIG_FILE = "share/hass-isolated/fonts.conf"
+FONTCONFIG_TEXT = ('<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\n<fontconfig>'
+                   '<dir>/usr/share/fonts/truetype</dir><cachedir>/tmp/fontconfig</cachedir></fontconfig>\n')
+FONT_DIRS = ("share/fonts/truetype/liberation", "share/fonts/truetype/dejavu")
+PIL_DIR = f"{RENDER}/python"  # guest sys.path entry holding only PIL + pillow.libs
+PILLOW_VERSION = "12.0.0"  # == .github/workflows/check.yml PILLOW_VERSION and the host's Hass venv (test-checked)
+PILLOW_VENV = Path(".local/share/hass/venv/lib/python3.12/site-packages")  # under home: docs/hass/PILLOW-HOST.md
+TESSDATA = "share/tesseract-ocr/5/tessdata/eng.traineddata"
 PINNED = Path(__file__).resolve().with_name("isolated_runtime_manifest.txt")  # reviewed; regenerate with `lock`
 STDLIB_SKIP = {"test", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3", "site-packages", "dist-packages",
                "__pycache__"}
@@ -63,20 +81,40 @@ def package_manifest(info: Path = DPKG_INFO) -> dict[str, tuple[str, str]]:
     return out
 
 
-def package_of(src: Path, packages: dict[str, tuple[str, str]]) -> tuple[str, str]:
-    """(md5, package) recorded for SRC (merged /usr: /usr/lib/x is also looked up as /lib/x); unpackaged refuses."""
+def unpackaged_roots(home: Path | None = None) -> dict[Path, str]:
+    """{host path: input name} of the only unpackaged inputs: the Node.js binary ~/.local/bin/node resolves to, the
+    Playwright and playwright-core module trees and the one chromium headless shell tree of the pinned tool directory
+    (the one hass/preview.py uses). A missing input, or not exactly one headless shell, refuses."""
+    home = Path.home() if home is None else home
+    tool = home / ".cache" / "avo-ci-playwright" / PLAYWRIGHT_VERSION
+    shells = sorted((tool / "browsers").glob("chromium_headless_shell-*"))
+    roots = {Path(os.path.realpath(home / ".local" / "bin" / "node")): "node",
+             **{Path(os.path.realpath(tool / "node_modules" / m)): m for m in ("playwright", "playwright-core")},
+             **{Path(os.path.realpath(s)): "chromium-headless-shell" for s in shells},
+             **{Path(os.path.realpath(home / PILLOW_VENV / d)): "pillow" for d in ("PIL", "pillow.libs")}}
+    if len(shells) != 1 or not all(p.exists() for p in roots): raise Refused("render input missing")
+    return roots
+
+
+def package_of(src: Path, packages: dict[str, tuple[str, str]], roots: dict[Path, str] | None = None) -> tuple[str, str]:
+    """(md5, package) recorded for SRC (merged /usr: /usr/lib/x is also looked up as /lib/x); a file inside one of the
+    unpackaged inputs is ("", "unpackaged:<input>") (its record is the pinned manifest only); anything else refuses."""
     name = str(src)
     want = packages.get(name) or packages.get(re.sub(r"^/usr/(lib|lib64|bin|sbin)/", r"/\1/", name))
+    if not want and not src.is_symlink() and src.is_file():
+        want = next((("", f"unpackaged:{n}") for r, n in (roots or {}).items() if src == r or src.is_relative_to(r)), None)
     if not want or src.is_symlink() or not src.is_file():
         raise Refused(f"runtime input is not a file of an installed package: {name}")
     return want
 
 
-def check_provenance(files: dict[str, Path], packages: dict[str, tuple[str, str]]) -> None:
-    """Every source must be a plain file an installed package ships, with that package's recorded bytes. Anything else
-    (a loader override, a local copy, a changed file) refuses."""
+def check_provenance(files: dict[str, Path], packages: dict[str, tuple[str, str]],
+                     roots: dict[Path, str] | None = None) -> None:
+    """Every source must be a plain file an installed package ships, with that package's recorded bytes, or a file of
+    an unpackaged input. Anything else (a loader override, a local copy, a changed file) refuses."""
     for src in files.values():
-        if hashlib.md5(src.read_bytes()).hexdigest() != package_of(src, packages)[0]:
+        md5 = package_of(src, packages, roots)[0]
+        if md5 and hashlib.md5(src.read_bytes()).hexdigest() != md5:
             raise Refused(f"runtime input differs from its package: {src}")
 
 
@@ -121,8 +159,17 @@ def libraries(exe: Path, ldd: str = LDD) -> list[str]:
     return libs
 
 
-def runtime_files(ldd: str = LDD, manifest: dict[str, tuple[str, str]] | None = None) -> dict[str, Path]:
+def _tree(files: dict[str, Path], src: Path, dest: str) -> None:
+    """Every plain file under SRC (no caches, no links) as DEST/<path inside SRC>."""
+    for p in sorted(src.rglob("*")):
+        if "__pycache__" not in p.parts and p.is_file() and not p.is_symlink():
+            files[f"{dest}/{p.relative_to(src).as_posix()}"] = p
+
+
+def runtime_files(ldd: str = LDD, manifest: dict[str, tuple[str, str]] | None = None,
+                  roots: dict[Path, str] | None = None) -> dict[str, Path]:
     """Discovery: {path under /usr: host file} for the curated set described above, each checked against its package."""
+    roots = unpackaged_roots() if roots is None else roots
     py, git = Path(os.path.realpath("/usr/bin/python3")), Path(os.path.realpath("/usr/bin/git"))
     std, files = Path("/usr/lib") / py.name, {"bin/python3": py, "bin/git": git}
     for p in sorted(std.rglob("*")):
@@ -131,33 +178,59 @@ def runtime_files(ldd: str = LDD, manifest: dict[str, tuple[str, str]] | None = 
         if p.is_symlink() and not p.resolve().is_relative_to(std): continue
         if rel.parts[0] == "lib-dynload" and DYNLOAD_SKIP.match(p.name): continue
         files[f"lib/{py.name}/{rel.as_posix()}"] = Path(os.path.realpath(p))
-    for exe in [py, git] + [f for k, f in files.items() if k.endswith(".so")]:
+    files |= {"bin/tesseract": Path("/usr/bin/tesseract"), TESSDATA: Path("/usr") / TESSDATA}
+    for d in FONT_DIRS: _tree(files, Path("/usr") / d, d)
+    for root, name in roots.items():
+        if name == "node": files["bin/node"] = root
+        elif name == "chromium-headless-shell": _tree(files, root, f"{RENDER}/browsers/{root.name}")
+        elif name == "pillow": _tree(files, root, f"{PIL_DIR}/{root.name}")
+        else: _tree(files, root, f"{RENDER}/node_modules/{name}")
+    copied = set(files.values())
+    # The wheel's own libraries (pillow.libs) are listed through the PIL extensions that load them (their RPATH); alone
+    # they do not resolve each other, so they are not listed one by one.
+    exes = [py, git] + [f for k, f in files.items() if "/pillow.libs/" not in k and (
+        k.endswith(".so") or k.startswith("bin/") and f not in (py, git)
+        or k.startswith(RENDER) and (re.search(r"\.so(\.\d+)*$", k) or k.endswith("/chrome-headless-shell")))]
+    for exe in exes:
         for lib in libraries(exe, ldd):
-            files[re.sub(r"^/(usr/)?", "", lib)] = Path(os.path.realpath(lib))
-    check_provenance(files, package_manifest() if manifest is None else manifest)
+            real = Path(os.path.realpath(lib))
+            if real in copied: continue  # a library next to it in a copied tree (e.g. the headless shell's own)
+            if any(real.is_relative_to(r) for r in roots): raise Refused(f"{exe.name} needs an unpinned render file")
+            files[re.sub(r"^/(usr/)?", "", lib)] = real
+    check_provenance(files, package_manifest() if manifest is None else manifest, roots)
     return files
 
 
-def lock_text(files: dict[str, Path], packages: dict[str, tuple[str, str]]) -> str:
+def source_name(src: Path, roots: dict[Path, str]) -> str:
+    """How the manifest names a source: its absolute path, or `<input>:<path from the input's parent dir>` for a file
+    of an unpackaged input (so the committed file names no host home directory)."""
+    root = next((r for r in roots if src == r or src.is_relative_to(r)), None)
+    return str(src) if root is None else f"{roots[root]}:{src.relative_to(root.parent).as_posix()}"
+
+
+def lock_text(files: dict[str, Path], packages: dict[str, tuple[str, str]], roots: dict[Path, str] | None = None) -> str:
     """The manifest for FILES: `path sha256 size package source`, one row per file in path order."""
     rows = [(f"# {RUNTIME_VERSION}: the ONLY files of the isolated demo's /usr (generated by `isolated_runtime.py lock`,"
              " reviewed and committed; build refuses any difference).")]
+    roots = unpackaged_roots() if roots is None else roots
     for rel, src in sorted(files.items()):
-        data = src.read_bytes()
-        rows.append(f"{rel} {hashlib.sha256(data).hexdigest()} {len(data)} {package_of(src, packages)[1]} {src}")
+        data, pkg = src.read_bytes(), package_of(src, packages, roots)[1]
+        rows.append(f"{rel} {hashlib.sha256(data).hexdigest()} {len(data)} {pkg} {source_name(src, roots)}")
     return "\n".join(rows) + "\n"
 
 
-def pinned_manifest(path: Path = PINNED) -> dict[str, tuple[str, int, str, Path]]:
+def pinned_manifest(path: Path = PINNED) -> dict[str, tuple[str, int, str, str]]:
     """{path under /usr: (sha256, size, package, source)} from the committed manifest; any malformed row refuses."""
     rows = {}
     for line in path.read_text().splitlines():
         if not line or line.startswith("#"): continue
         f = line.split(" ")
-        if len(f) != 5 or not re.fullmatch(r"[0-9a-f]{64}", f[1]) or not f[2].isdigit() or not f[4].startswith("/") \
-                or f[0] != Path(f[0]).as_posix() or f[0].startswith("/") or ".." in Path(f[0]).parts or f[0] in rows:
+        if len(f) != 5 or not re.fullmatch(r"[0-9a-f]{64}", f[1]) or not f[2].isdigit() or f[0] in rows \
+                or not (f[4].startswith("/") or re.fullmatch(r"[a-z-]+:[^/]\S*", f[4])
+                        and ".." not in f[4].partition(":")[2].split("/")) \
+                or f[0] != Path(f[0]).as_posix() or f[0].startswith("/") or ".." in Path(f[0]).parts:
             raise Refused("pinned runtime manifest is malformed")
-        rows[f[0]] = (f[1], int(f[2]), f[3], Path(f[4]))
+        rows[f[0]] = (f[1], int(f[2]), f[3], f[4])
     if not rows: raise Refused("pinned runtime manifest is empty")
     return rows
 
@@ -165,20 +238,22 @@ def pinned_manifest(path: Path = PINNED) -> dict[str, tuple[str, int, str, Path]
 def build_runtime(dest: Path, ldd: str = LDD, pinned: Path = PINNED) -> str:
     """Copy exactly the pinned manifest into the empty directory DEST, seal it and return its digest."""
     if any(dest.iterdir()): raise Refused("runtime destination is not empty")
-    pins, packages = pinned_manifest(pinned), package_manifest()
-    found = runtime_files(ldd, packages)
-    if diff := sorted(set(found) ^ set(pins)) or sorted(r for r in pins if found[r] != pins[r][3]):
+    pins, packages, roots = pinned_manifest(pinned), package_manifest(), unpackaged_roots()
+    found = runtime_files(ldd, packages, roots)
+    if diff := sorted(set(found) ^ set(pins)) or sorted(r for r in pins if source_name(found[r], roots) != pins[r][3]):
         raise Refused(f"runtime inputs differ from the pinned manifest: {diff[0]}")
-    for rel, (sha, size, pkg, src) in pins.items():
+    for rel, (sha, size, pkg, _) in pins.items():
+        src = found[rel]  # named exactly as pinned (checked above)
         data = src.read_bytes()  # the bytes copied are the bytes checked
-        md5, owner = package_of(src, packages)
+        md5, owner = package_of(src, packages, roots)
         if hashlib.sha256(data).hexdigest() != sha or len(data) != size or owner != pkg:
             raise Refused(f"runtime input differs from the pinned manifest: {rel}")
-        if hashlib.md5(data).hexdigest() != md5: raise Refused(f"runtime input differs from its package: {src}")
+        if md5 and hashlib.md5(data).hexdigest() != md5: raise Refused(f"runtime input differs from its package: {src}")
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
         (dest / rel).write_bytes(data); os.chmod(dest / rel, 0o555 if os.stat(src).st_mode & 0o111 else 0o444)
     (dest / VERSION_FILE).parent.mkdir(parents=True)
     (dest / VERSION_FILE).write_text(RUNTIME_VERSION + "\n")
+    (dest / FONTCONFIG_FILE).write_text(FONTCONFIG_TEXT)
     return seal(dest)
 
 

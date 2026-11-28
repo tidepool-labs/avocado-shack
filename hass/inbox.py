@@ -10,6 +10,10 @@ NB-AV-11: a photo that cannot be fetched (`AttachmentPending`) stays pending wit
 message until its next try (30 s, then 2 min); the 3rd try is handled as the last one and replies once.
 RF1710-3: `python3 hass/inbox.py status --state DIR` prints one JSON line of counts (sqlite mode=ro; no ids or text;
 clock_behind when a pending row is stamped after now).
+HASS-DEMO-FLOOR: an optional intake floor (`meta.floor_at`, only ever raised, never while a message is pending): a message
+first stored after it whose own time is at or before the floor is never handled; it is kept whole (payload included) as
+done/`held-late` for the owner to look at, and the sender is answered `history`. It isolates a turn from a closed
+private-demo window that reaches this inbox only after the lock is off, whatever the delay.
 """
 import argparse, contextlib, json, os, re, sqlite3, stat, sys  # noqa: E401
 from dataclasses import asdict
@@ -31,6 +35,7 @@ CREATE TABLE IF NOT EXISTS nonces(nonce TEXT PRIMARY KEY, seen_at TEXT NOT NULL)
 """
 NONCE_KEEP_S = 86400  # >= 2 x bridge.MAX_SKEW; a pruned nonce's envelope is already stale
 MAX_TRIES, BACKOFF_S = 3, (30, 120)  # NB-AV-11: photo fetch tries; wait after the 1st and 2nd failure
+HELD_LATE = "held-late"  # HASS-DEMO-FLOOR disposition: stored after the floor, sent at or before it; never handled
 
 
 def _utc_now() -> datetime:
@@ -138,21 +143,53 @@ class Inbox:
     def close(self) -> None:
         self.db.close()
 
+    def _floor(self):
+        """The recorded intake floor (aware datetime) or None; a damaged value is refused, never guessed or echoed."""
+        row = self.db.execute("SELECT value FROM meta WHERE name = 'floor_at'").fetchone()
+        if row is None: return None
+        try: return parse_aware(row["value"], "floor_at")
+        except ValueError: raise ValueError("recorded intake floor is unreadable") from None
+
+    def raise_floor(self, at) -> str:
+        """HASS-DEMO-FLOOR: record `at` (timezone-aware ISO-8601) as the intake floor unless a later one is already
+        recorded (a floor is never lowered); returns the recorded floor. Refused (ValueError, nothing written) while any
+        message is pending, so no message stored before the floor is left to be handled after it."""
+        wanted = parse_aware(at, "floor_at")
+        with self._tx():
+            if self.db.execute("SELECT 1 FROM inbound WHERE state = 'pending' LIMIT 1").fetchone():
+                raise ValueError("a message is still pending")
+            current = self._floor()
+            if current is None or wanted > current:
+                self.db.execute("INSERT INTO meta(name, value) VALUES ('floor_at', ?)"
+                                " ON CONFLICT(name) DO UPDATE SET value = excluded.value", (_iso(wanted),))
+                current = wanted
+        return _iso(current)
+
+    def newest_received(self):
+        """The latest message time stored here (aware datetime), or None when nothing is stored."""
+        row = self.db.execute("SELECT MAX(received_at) FROM inbound").fetchone()
+        return None if row[0] is None else parse_aware(row[0], "received_at")
+
     def enqueue(self, msg: Inbound) -> str:
-        """Store one message before any processing: `queued`, `duplicate` (id already stored, nothing changes) or
-        `history` (received before the start point; only id and time are kept)."""
+        """Store one message before any processing: `queued`, `duplicate` (id already stored, nothing changes),
+        `history` (received before the start point; only id and time are kept) or `held` (HASS-DEMO-FLOOR: sent at or
+        before the intake floor; kept whole as done/held-late and never handled)."""
         received = parse_aware(msg.received_at)
         with self._tx():
             if self.db.execute("SELECT 1 FROM inbound WHERE provider_id = ?", (msg.provider_id,)).fetchone():
                 return "duplicate"
+            now, disposition, done_at = _iso(self.clock()), None, None
             if received < self.start_at:
                 state, payload = "history", None
             else:
                 state, payload = "pending", json.dumps(asdict(msg), sort_keys=True)
-            self.db.execute("INSERT INTO inbound(provider_id, received_at, payload, state, enqueued_at)"
-                            " VALUES (?, ?, ?, ?, ?)", (msg.provider_id, _iso(received), payload, state,
-                                                        _iso(self.clock())))
-        return "queued" if state == "pending" else "history"
+                floor = self._floor()
+                if floor is not None and received <= floor:
+                    state, disposition, done_at = "done", HELD_LATE, now
+            self.db.execute("INSERT INTO inbound(provider_id, received_at, payload, state, disposition, enqueued_at,"
+                            " done_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (msg.provider_id, _iso(received), payload, state, disposition, now, done_at))
+        return {"pending": "queued", "history": "history", "done": "held"}[state]
 
     def _next(self):
         return self.db.execute("SELECT provider_id, payload, tries, next_try_at, enqueued_at FROM inbound WHERE state = 'pending'"
@@ -242,8 +279,10 @@ def status(state_dir, now=None):
             rows = lambda table, sql: db.execute(sql).fetchall() if table in tables else []  # noqa: E731
             counts = dict(rows("inbound", "SELECT state, COUNT(*) FROM inbound GROUP BY state"))
             start = (rows("meta", "SELECT value FROM meta WHERE name = 'start_at'") or [(None,)])[0][0]
+            floor = (rows("meta", "SELECT value FROM meta WHERE name = 'floor_at'") or [(None,)])[0][0]
             out = {"result": "ok", "start_at": None if start is None else start if _zoned(start) else "unreadable",
                    **{k: counts.get(k, 0) for k in ("pending", "done", "history")}}
+            if floor is not None: out["floor_at"] = floor if _zoned(floor) else "unreadable"  # HASS-DEMO-FLOOR
             if "disposition" in {r[1] for r in db.execute("PRAGMA table_info(inbound)")}:  # an older schema lacks it
                 out["dispositions"] = disp = {}
                 for (code,) in db.execute("SELECT disposition FROM inbound WHERE state = 'done'"):

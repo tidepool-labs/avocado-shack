@@ -368,6 +368,95 @@ class WorkTests(HostCase):
         self.assertEqual(stop.waits, [2, 4, 1, 2])
 
 
+class IntakeFloorTests(HostCase):
+    """HASS-DEMO-FLOOR: a turn sent during a closed private demo but first delivered after it is kept unread, end to end."""
+
+    def floor(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = host.main(["intake-floor", "--host", str(self.host_json())], clock=self.clock)
+        return code, json.loads(out.getvalue())
+
+    def row(self, guid):
+        return self.inbox.db.execute("SELECT state, disposition, payload FROM inbound WHERE provider_id = ?",
+                                     (guid,)).fetchone()
+
+    def test_late_demo_window_turn_is_kept_unread_and_a_later_turn_is_handled(self):
+        srv, work = self.server(), self.worker(False)
+        self.now = T0 + timedelta(seconds=60)
+        self.assertEqual(self.inbound(srv, self.owner_says("hours", "FAKE-FENCE", NOW + 60)), (200, "queued"))
+        work.cycle()  # the last demo-window turn, handled while the lock is on
+        drafts, relayed = len(self.drafts()), self.relay_rows()
+        self.now = T0 + timedelta(seconds=120)
+        code, out = self.floor()
+        self.assertEqual((code, out["result"]), (0, "ok"))
+        self.assertEqual(out["floor_at"], inbox_mod._iso(T0 + timedelta(seconds=420)))  # host clock + 300 s belt is later
+        # Sent at NOW+30 (before the fence), first delivered after the floor: the sender gets a word it knows.
+        self.now = T0 + timedelta(seconds=125)
+        self.assertEqual(self.inbound(srv, self.owner_says("hours please", "FAKE-LATE", NOW + 30)), (200, "history"))
+        state, disposition, payload = self.row("FAKE-LATE")
+        self.assertEqual((state, disposition), ("done", inbox_mod.HELD_LATE))
+        self.assertIn("hours please", json.loads(payload)["text"])  # kept whole for the owner
+        work.cycle()
+        self.assertEqual((len(self.drafts()), self.relay_rows()), (drafts, relayed))  # never handled, no reply
+        self.assertEqual(self.inbound(srv, self.owner_says("hours", "FAKE-LATE", NOW + 30)), (200, "duplicate"))
+        # A turn sent after the floor is ordinary live chat again.
+        self.now = T0 + timedelta(seconds=500)
+        self.assertEqual(self.inbound(srv, self.owner_says("hours", "FAKE-AFTER", NOW + 500)), (200, "queued"))
+        work.cycle()
+        self.assertEqual(self.row("FAKE-AFTER")[0], "done")
+        self.assertNotEqual(self.row("FAKE-AFTER")[1], inbox_mod.HELD_LATE)
+        self.assertGreater(len(self.relay_rows()), len(relayed))
+        report, _ = inbox_mod.status(self.repo.state)
+        self.assertEqual((report["floor_at"], report["dispositions"].get(inbox_mod.HELD_LATE)), (out["floor_at"], 1))
+
+    def test_floor_uses_the_newest_message_time_and_is_never_lowered(self):
+        srv, work = self.server(), self.worker(False)
+        self.now = T0 + timedelta(seconds=10)
+        self.assertEqual(self.inbound(srv, self.seal(self.event_from("new-message", guid="FAKE-AHEAD", text="hours",
+                                                                     dateCreated=(NOW + 900) * 1000), now=NOW + 10)),
+                         (200, "queued"))  # the message's own time is ahead of this host's clock
+        work.cycle()
+        self.assertEqual(self.floor()[1]["floor_at"], inbox_mod._iso(T0 + timedelta(seconds=900)))  # Mac time ahead
+        self.assertEqual(self.inbox.raise_floor((T0 + timedelta(seconds=5)).isoformat()),
+                         inbox_mod._iso(T0 + timedelta(seconds=900)))
+        self.now = T0 + timedelta(seconds=20)
+        self.assertEqual(self.inbound(srv, self.seal(self.event_from("new-message", guid="FAKE-BEHIND", text="hours",
+                                                                     dateCreated=(NOW + 899) * 1000), now=NOW + 20)),
+                         (200, "history"))
+        self.assertEqual(self.row("FAKE-BEHIND")[1], inbox_mod.HELD_LATE)
+
+    def test_refused_while_a_message_is_pending_and_nothing_is_recorded(self):
+        srv, work = self.server(), self.worker(False)
+        self.now = T0 + timedelta(seconds=60)
+        self.assertEqual(self.inbound(srv, self.owner_says("hours", "FAKE-WAITING", NOW + 60)), (200, "queued"))
+        self.assertEqual(self.floor(), (2, {"result": "intake-floor-refused"}))
+        self.assertIsNone(self.inbox.db.execute("SELECT value FROM meta WHERE name = 'floor_at'").fetchone())
+        work.cycle()
+        self.assertEqual(self.floor()[0], 0)
+
+    def test_a_damaged_floor_refuses_intake_and_status_says_unreadable(self):
+        self.inbox.db.execute("INSERT INTO meta(name, value) VALUES ('floor_at', 'SYNTHETIC-DAMAGE')")
+        msg = bridge.normalize(self.event_from("new-message", guid="FAKE-DAMAGED", dateCreated=(NOW + 60) * 1000))
+        with self.assertRaises(ValueError) as ctx:
+            self.inbox.enqueue(msg)
+        self.assertEqual(str(ctx.exception), "recorded intake floor is unreadable")
+        self.assertIsNone(self.row("FAKE-DAMAGED"))
+        self.assertEqual(inbox_mod.status(self.repo.state)[0]["floor_at"], "unreadable")
+        self.assertEqual(self.floor(), (2, {"result": "intake-floor-refused"}))
+
+    def test_a_late_photo_turn_is_never_handed_to_the_handler(self):
+        self.now = T0 + timedelta(seconds=60)
+        self.inbox.raise_floor((T0 + timedelta(seconds=60)).isoformat())
+        msg = bridge.normalize(self.event_from("new-message", guid="FAKE-PHOTO", dateCreated=(NOW + 59) * 1000))
+        photo = type(msg)(**{**msg.__dict__, "attachments": 1})
+        self.assertEqual(self.inbox.enqueue(photo), "held")
+        seen = []
+        self.inbox.drain(SimpleNamespace(handle=lambda m, **kw: seen.append(m) or "proposed"))
+        self.assertEqual((seen, self.row("FAKE-PHOTO")[1]), ([], inbox_mod.HELD_LATE))
+        self.assertEqual(json.loads(self.row("FAKE-PHOTO")[2])["attachments"], 1)
+
+
 def _hours():
     return _req((DESC, {"id": "photo-product-001", "description": "Picked this week."}))
 

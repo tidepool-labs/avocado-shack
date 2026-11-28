@@ -30,6 +30,14 @@ on --id ID` / `off` command: while on, new changes go to the private copy only,
 only that activation's own private changes can be undone, and no release step
 touches the site checkout. See the command help for its refusals.
 
+After `off`, with the worker still stopped and nothing pending, the attended
+`hass/host.py intake-floor` raises the inbox intake floor to the newest stored
+message's own time (or this host's clock plus the 300 s envelope window, if
+later). A message sent at or before the floor that reaches the inbox afterwards
+(a delayed demo photo or text) is kept whole as `done`/`held-late` and never
+handled; the Mac is answered `history`. The floor is only ever raised.
+`inbox.py status` reports `floor_at` and the `held-late` count.
+
 Do not add till to the live list before AVB-22's separate write approval. A list
 entry is necessary, never sufficient: merchant identity, environment-appropriate
 credentials, write allow-list, owner approval and executor gates still apply.

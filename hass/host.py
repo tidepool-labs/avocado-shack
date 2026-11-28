@@ -5,6 +5,9 @@
   work         drains the inbox through Receiver + Conversation; in `private` mode an owner `yes` is applied by the
                editor's single-writer path; every reply goes to the relay store for the Mac to pull.
   start-point  --at ISO: records the inbox start point once.
+  intake-floor HASS-DEMO-FLOOR: after a private demo, with nothing pending, raises the inbox intake floor to the newest
+               stored message's own time (or the host clock + the 300 s envelope window, if later); a message sent at or
+               before it that arrives afterwards is kept unread (done/held-late), never handled. Refused while a message is pending.
   check        validates host.json, the key file and the runtime identity; opens no socket. HASS-CLOVER-2: also the optional
                `clover` block and its token file by stat only ("clover": "not configured" | "ok" | one problem word).
   mode         MODE: HASS-LIVE-PLAN-1, the one-line switch: rewrites `approvals` (hold | private | live) in host.json, keeping it 0600,
@@ -18,7 +21,7 @@ Exit 0 ok, 2 config / secret / start point / runtime refused (one JSON line, fie
 Nothing prints message text, a sender, a chat id, a URL, a secret or a path.
 """
 import argparse, base64, collections, contextlib, ipaddress, json, logging, os, secrets, signal, socket, socketserver, sqlite3, stat, subprocess, sys, threading, time  # noqa: E401
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -657,6 +660,18 @@ def _run(args, root, clock):
         try: inbox_mod.Inbox(cfg["state"], start_at=args.at).close()
         except ValueError: raise Refuse({"result": "start-point-refused"}) from None
         return {"result": "ok", "start_at": args.at}
+    if args.cmd == "intake-floor":  # HASS-DEMO-FLOOR: after a private demo, before the worker starts again
+        cfg = load_host(args.host)
+        _worktree(cfg)
+        try:
+            box = inbox_mod.Inbox(cfg["state"], clock=clock)
+        except ValueError: raise Refuse({"result": "no-start-point"}) from None
+        try:  # the newest stored message's own time; the host clock plus the envelope window is only a belt
+            floor = max(t for t in (box.newest_received(), clock() + timedelta(seconds=bridge.MAX_SKEW)) if t)
+            recorded = box.raise_floor(floor.isoformat())
+        except ValueError: raise Refuse({"result": "intake-floor-refused"}) from None
+        finally: box.close()
+        return {"result": "ok", "floor_at": recorded}
     cfg, key = _ready(args, root, need_start=args.cmd != "check")
     if args.cmd == "check":  # Clover token files are checked by stat only.
         clover = clover_state(cfg)
@@ -686,7 +701,7 @@ def _run(args, root, clock):
 def main(argv=None, *, root=ROOT, clock=_now) -> int:
     ap = argparse.ArgumentParser(prog="hass/host.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("serve", "work", "check", "start-point", "mode", "demo-lock"):
+    for name in ("serve", "work", "check", "start-point", "intake-floor", "mode", "demo-lock"):
         p = sub.add_parser(name)
         if name == "mode":
             p.add_argument("value", choices=("hold", "private", "sandbox", "live"))

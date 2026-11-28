@@ -514,3 +514,14 @@ For a supported count sentence such as `set Example mug to 12`, review the exact
 before/after count and reply with the preview's `yes <code>`. The M4b goal is to
 support everyday count sentences too; this host switch does not change the parser,
 approval rules or undo. Prices, counts and rehearsal records stay finance-local.
+
+In `dry-run`, a `yes <code>` answers "Practice only: nothing was sent to the till
+..." with the number of till calls recorded; the rehearsal journal row (draft plus
+the exact calls) is the practice receipt. A practice code cannot be approved again
+or undone. The one-step reverse of a new item is the create's own `undo <code>`: it
+drafts a hide of exactly the item that create journalled (its item id and SKU, read
+live), even after its count was started or it was renamed, and never an item found by
+name. It is an undo, so the daily cap never blocks it; it still needs its own fresh
+`yes <code>`, which re-reads the item and refuses if it moved again. The count stays
+and nothing is deleted. The first count's `undo` (a count is never deleted) names the
+create's code instead.

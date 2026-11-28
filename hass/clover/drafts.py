@@ -337,8 +337,8 @@ def build_undo(entry, current, config, *, site_product=None):
     if current is None:
         raise DraftRefused("I can't find that item in the till any more, so I can't undo the change.")
     moved = DraftRefused(f"{current.name} was changed again after that, so I will not undo over the newer value. Tell me the value you want.")
-    if kind == "create_item":
-        if current.id != entry.get("result_item_id") or current.hidden:
+    if kind == "create_item":   # bound to the create's receipt: its item id AND its SKU, both read live just now
+        if current.id != entry.get("result_item_id") or not current.sku or current.sku != entry["after"].get("sku") or current.hidden:
             raise moved
         return build_set_hidden(current, True, config, undo_of=cid)
     if kind == "set_price":
@@ -350,7 +350,7 @@ def build_undo(entry, current, config, *, site_product=None):
             raise moved
         if entry["before"]["stock"] is None:
             raise DraftRefused("That change started the count for this item, and I never delete a count. "
-                               f"Tell me the number you want: set {current.name} to <number>.")
+                               f"To change it, say set {current.name} to and the number you want.")
         return _stock_draft(current, Decimal(entry["before"]["stock"]), config, headline=f"Undo: put the count of {_label(current)} back?",
                             extra=[], site_product=site_product, undo_of=cid, site_word=_site_restore(entry, site_product))
     if kind == "set_sku":

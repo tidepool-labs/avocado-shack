@@ -36,6 +36,9 @@ TILL_DOWN, SITE_UNKNOWN = "I can't reach the till, so nothing was changed.", "I 
 NOT_DONE = {"failed": "I sent that to the till, but when I read it back it did not show the change. I stopped there; nothing else was changed.",
             "uncertain": "I couldn't tell whether the till took that change. I won't send it again; please check that item on the till."}
 SITE_NOT_YET = "The till is updated; the website is not yet. Tell me again if the website still needs it."
+# writeMode dry-run (DryRunEngine): the yes is recorded with the exact calls it would send; nothing reaches the till or the website.
+PRACTICE = ("Practice only: nothing was sent to the till and the website was not changed. I recorded the {n} till call{s} "
+            "this would make for {label}.")
 SITE_MOVED = ("The website word for that item changed after you were shown this change, so I changed nothing on the till or the website and "
               "kept the newer word. Send the change again if it is still needed.")
 HELP = "Till (each needs your yes and its code): " + "; ".join(map(voice.quote, (
@@ -72,8 +75,31 @@ class BundleEngine(ApplyEngine):
             if not row:
                 raise d.DraftRefused("That code is not a till change I made, so there is nothing to undo.")
             e = json.loads(row[0])
-            draft = d.build_undo(e, parse_item(self._client().get_item(e["result_item_id"])), self.config, site_product=site(e["result_item_id"]))
+            current = parse_item(self._client().get_item(e["result_item_id"]))
+            try:
+                draft = d.build_undo(e, current, self.config, site_product=site(e["result_item_id"]))
+            except d.DraftRefused as exc:
+                if e["kind"] == "set_stock" and e["before"].get("stock") is None and (made := db.execute(
+                        "SELECT code FROM changes WHERE status='applied' AND sender=? AND chat=? AND json_extract(result,'$.kind')='create_item'"
+                        " AND json_extract(result,'$.result_item_id')=?", (sender, chat, e["result_item_id"])).fetchone()):
+                    raise d.DraftRefused(f"{exc} To take this new item off the register, say undo {made[0]}.") from None
+                if e["kind"] != "create_item":
+                    raise
+                draft = self._take_off(e, current)
         return self.offer(draft, sender=sender, chat=chat)
+
+    def _take_off(self, entry, current):
+        """The one-step reverse of a new item whose count (or name) changed after it was created: hide exactly the item this create
+        journalled (its result_item_id AND its SKU, read live just now), never an item found by name. It is an undo (undo_of), so the
+        daily cap never blocks it, and it still needs its own fresh coded yes; the yes re-reads the item and refuses if it moved again.
+        The count stays and nothing is deleted. Anything that is not that exact, still-showing item is refused unchanged."""
+        if current is None or current.id != entry.get("result_item_id") or not current.sku or current.sku != entry["after"].get("sku"):
+            raise d.DraftRefused("I can't find the item that change added in the till any more, so I changed nothing. Check the till.")
+        if current.hidden:
+            raise d.DraftRefused(f"{current.name} is already hidden on the till. Nothing to change.")
+        hide = d.build_set_hidden(current, True, self.config, undo_of=entry["change_id"])
+        return replace(hide, lines=(f"Undo: take {d._label(current)} off the register?", *hide.lines[1:2],
+                                    "  Its count stays as it is; nothing is deleted. Only this item, by its SKU."))
 
 
 NEVER_READ = "I haven't been able to read the till yet, so I don't have a count to give you. Ask me again in a little while."
@@ -343,6 +369,10 @@ class TillDesk:
             return voice.till(str(exc)), ()
         except Exception:  # noqa: BLE001 - no token, no till: nothing was sent
             return TILL_DOWN, ()
+        if status == "dry-run":   # the rehearsal journal row (draft + recorded calls) is the receipt; no website word, nothing to undo
+            with self.engine.journal.locked() as db: row = db.execute("SELECT draft, result FROM changes WHERE code=?", (code,)).fetchone()  # noqa: E701
+            n = len(json.loads(row["result"]))
+            return voice.till(PRACTICE.format(n=n, s="" if n == 1 else "s", label=json.loads(row["draft"])["label"])), ()
         if status != "applied":
             return NOT_DONE[status], ()
         with self.engine.journal.locked() as db: e = json.loads(db.execute("SELECT result FROM changes WHERE code=?", (code,)).fetchone()[0])  # noqa: E701

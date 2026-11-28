@@ -444,12 +444,41 @@ class ItemReadTests(CliCase):
 
     def test_bad_arguments_are_refused_before_any_token_or_network(self):
         for argv, word in ((("--id", "../x", "--sku", PROBE_SKU), "bad-id-or-sku"), (("--id", PROBE_ID, "--sku", "a b"), "bad-id-or-sku"),
-                           (("--id", PROBE_ID, "--sku", PROBE_SKU, "--count", "seven"), "bad-count")):
-            with self.subTest(word=word):
+                           (("--id", PROBE_ID, "--sku", PROBE_SKU, "--count", "seven"), "bad-count"), ((), "code-or-id-and-sku"),
+                           (("--id", PROBE_ID), "code-or-id-and-sku"), (("--code", "ABC123", "--id", PROBE_ID), "code-or-id-and-sku"),
+                           (("--code", "../x"), "bad-code"), (("--code", "ABC123"), "no-journal")):
+            with self.subTest(argv=argv):
                 transport = ReplayTransport({})
                 code, doc, _ = self.run_cli("item", *argv, transport=transport)
                 self.assertEqual((code, doc), (2, {"result": "item", "problem": word}))
                 self.assertEqual(transport.seen, [])
+        self.assertFalse((self.state / "clover" / "journal.sqlite3").exists())    # a missing journal is never created
+
+    def journal(self, *rows):
+        from hass.clover.config import from_settings
+        from hass.clover.journal import Journal
+        with Journal(self.state, from_settings(self.block())).locked() as db:
+            for code, status, result in rows:
+                db.execute("INSERT INTO changes(code, draft, status, day, result) VALUES (?,?,?,?,?)",
+                           (code, "{}", status, "2026-11-29", json.dumps(result)))
+
+    def test_code_reads_exactly_the_item_this_sessions_create_made(self):
+        create = {"kind": "create_item", "item_id": None, "after": {"name": "TESTITEM", "sku": PROBE_SKU}, "result_item_id": PROBE_ID}
+        self.journal(("CODE0", "applied", create), ("LOST01", "uncertain", None),
+                     ("COUNT1", "applied", {"kind": "set_stock", "item_id": PROBE_ID, "after": {"stock": "7"}, "result_item_id": PROBE_ID}),
+                     ("OTHER1", "applied", {**create, "after": {"name": "x", "sku": "AS-NEIGHBOUR-01"}, "result_item_id": "FAKEITEM00001"}))
+        transport = ReplayTransport({PROBE_PATH: (200, {}, probe())})
+        code, doc, text = self.run_cli("item", "--code", "CODE0", "--hidden", "yes", "--count", "7", transport=transport)
+        self.assertEqual((code, doc["result"], doc["receipt"], doc["idMatches"], doc["skuMatches"]), (0, "pass", "create", True, True))
+        self.assertEqual([r.url.split("?")[0].rsplit("/", 1)[1] for r in transport.seen], [PROBE_ID])   # never the neighbour's id
+        self.assertNotIn(PROBE_SKU, text)
+        transport = ReplayTransport({PROBE_PATH: (200, {}, probe(sku="AS-MOVED-01"))})                 # its SKU moved since the create
+        self.assertEqual(self.run_cli("item", "--code", "CODE0", transport=transport)[1]["result"], "differs")
+        for code_word, word in (("LOST01", "not-applied"), ("COUNT1", "not-create"), ("NOPE01", "no-receipt")):
+            with self.subTest(code=code_word):
+                transport = ReplayTransport({})
+                self.assertEqual(self.run_cli("item", "--code", code_word, transport=transport)[:2], (2, {"result": "item", "problem": word}))
+                self.assertEqual(transport.seen, [])                 # unknown identity -> no read, nothing to act on
 
 
 if __name__ == "__main__":

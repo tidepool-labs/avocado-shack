@@ -15,8 +15,9 @@
   report stock|mismatch|pos [--out DIR] (or report --all) writes private local Markdown files from the cache only. `pos` (HASS-POS-1,
           docs/hass/POS.md) also writes pos-totals.json: totals only, no name, price or SKU.
           No token or network. Stdout remains one redacted JSON status line; details stay in local files.
-  item --id ID --sku SKU [--hidden yes|no] [--count N]  ONE fresh read-only GET of exactly that item (with its count) - no cache, no
-          sync, no hook, nothing written. result "pass" only when the id answers with that SKU and every asked fact holds; prints booleans
+  item --code CODE | --id ID --sku SKU  [--hidden yes|no] [--count N]  ONE fresh read-only GET of exactly that item (with its count) -
+          no cache, no sync, no hook, nothing written. --code takes the id + SKU from the journal receipt of an APPLIED create (this
+          session's own item). result "pass" only when the id answers with that SKU and every asked fact holds; prints booleans
           and readAt only. The attended Clover session's after-write proof (TESTITEM C0d, the real item's readbacks, cleanup proofs).
 
 Exit 0 ok (sync: also "skipped" by the backoff), 1 Clover failed or an unexpected error (class name only), 2 not configured, config,
@@ -27,6 +28,7 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import stat
 import sys
 import time
@@ -226,23 +228,64 @@ ITEM_ID = re.compile(r"[A-Za-z0-9]{1,32}")
 SKU = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
+def _receipt_item(clover, state, code):
+    """(id, SKU) of the item made by `code`: an APPLIED create_item in this till's journal (its result_item_id + the SKU it was made
+    with). Anything else is a Stop with one word; nothing is written (a missing journal is never created)."""
+    from hass.clover.journal import Journal
+    journal = Journal(state, clover)
+    if not journal.path.is_file():
+        raise Stop({"result": "item", "problem": "no-journal"})
+    try:
+        with journal.locked() as db:
+            row = db.execute("SELECT status, result FROM changes WHERE code=?", (code,)).fetchone()
+    except (cache.CacheUnsafe, ValueError, sqlite3.Error):
+        raise Stop({"result": "item", "problem": "journal"}) from None
+    if row is None:
+        raise Stop({"result": "item", "problem": "no-receipt"})
+    if row["status"] != "applied":
+        raise Stop({"result": "item", "problem": "not-applied"})
+    try:
+        made = json.loads(row["result"])
+    except (TypeError, ValueError):
+        made = None
+    if not isinstance(made, dict):
+        raise Stop({"result": "item", "problem": "no-receipt"})
+    if made.get("kind") != "create_item":
+        raise Stop({"result": "item", "problem": "not-create"})
+    item_id, sku = made.get("result_item_id"), (made.get("after") or {}).get("sku")
+    if not isinstance(item_id, str) or not isinstance(sku, str):
+        raise Stop({"result": "item", "problem": "no-receipt"})
+    return item_id, sku
+
+
 def item(args, transport=None, sleep=time.sleep, monotonic=time.monotonic, clock=_now):
     """ONE fresh read-only GET of exactly one item (and its count, via itemStock) by its Clover id - never the cache, never a sync, no
-    hook, nothing written. PASS only when the id answered, its SKU equals --sku, and every asked fact holds (--hidden yes|no, --count N).
-    Prints booleans only (never the name, price, SKU or count), plus readAt: the time this read finished."""
-    if not ITEM_ID.fullmatch(args.id or "") or not SKU.fullmatch(args.sku or ""):
+    hook, nothing written. The item is `--code CODE` (the id + SKU of the item an applied create in the journal made: the session's
+    own receipt) or `--id ID --sku SKU`. PASS only when the id answered, its SKU equals the expected one, and every asked fact holds
+    (--hidden yes|no, --count N). Prints booleans only (never the name, price, SKU or count), plus readAt: the time this read finished."""
+    by_code = args.code is not None
+    if by_code == (args.id is not None or args.sku is not None) or not by_code and (args.id is None or args.sku is None):
+        raise Stop({"result": "item", "problem": "code-or-id-and-sku"})
+    if by_code and not re.fullmatch(r"[A-Za-z0-9-]{1,32}", args.code):
+        raise Stop({"result": "item", "problem": "bad-code"})
+    if not by_code and (not ITEM_ID.fullmatch(args.id or "") or not SKU.fullmatch(args.sku or "")):
         raise Stop({"result": "item", "problem": "bad-id-or-sku"})
     want_count = None
     if args.count is not None:
         want_count = syncmod._stock_text(args.count)
         if want_count is None:
             raise Stop({"result": "item", "problem": "bad-count"})
-    clover, _ = _setup(args.host)
+    clover, state = _setup(args.host)
+    item_id, sku = _receipt_item(clover, state, args.code) if by_code else (args.id or "", args.sku or "")
+    if not ITEM_ID.fullmatch(item_id) or not SKU.fullmatch(sku):
+        raise Stop({"result": "item", "problem": "bad-id-or-sku"})
     token = _token(clover)
     client = _client(clover, token, transport, sleep, monotonic)
     out = {"result": "failed", "readOnly": True, "environment": clover.environment, "merchantId": clover.merchant_id}
+    if args.code is not None:
+        out["receipt"] = "create"
     try:
-        raw = client.get_item(args.id)
+        raw = client.get_item(item_id)
     except cl.CloverError as exc:
         out["read"] = "not-found" if isinstance(exc, cl.CloverNotFound) else next(w for kind, w in FAILURES if isinstance(exc, kind))
         return out, 1
@@ -252,7 +295,7 @@ def item(args, transport=None, sleep=time.sleep, monotonic=time.monotonic, clock
         out["read"] = "unreadable"
         return out, 1
     out["read"], out["readAt"] = "2xx", cache._iso(clock())
-    checks = {"idMatches": got.id == args.id, "skuMatches": got.sku == args.sku, "hidden": got.hidden}
+    checks = {"idMatches": got.id == item_id, "skuMatches": got.sku == sku, "hidden": got.hidden}
     if args.hidden is not None:
         checks["hiddenMatches"] = got.hidden is (args.hidden == "yes")
     if want_count is not None:
@@ -294,8 +337,9 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
     p.add_argument("action", choices=("suggest",))
     p.add_argument("--host", required=True)
     p = sub.add_parser("item")
-    p.add_argument("--id", required=True)
-    p.add_argument("--sku", required=True)
+    p.add_argument("--code")
+    p.add_argument("--id")
+    p.add_argument("--sku")
     p.add_argument("--hidden", choices=("yes", "no"))
     p.add_argument("--count")
     p.add_argument("--host", required=True)

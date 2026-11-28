@@ -290,7 +290,7 @@ class FirstRealListing(la.LiveAddEndToEnd):
         self.assert_only_the_initiating_chat()
 
     # R7 --------------------------------------------------------------------------------------------------------------
-    def test_unknown_result_fence_resolve_then_the_bound_undo_takes_down_exactly_that_listing(self):
+    def test_partial_failure_unconfirmed_fence_resolve_then_the_bound_undo_takes_down_exactly_that_listing(self):
         # an earlier change that went live the same day through the same editor (the listing's undo must never take it back)
         earlier = self.site_editor.prepare([la.maker_op(), la.product_op(self.sha)])
         self.assertEqual(earlier["result"], "ok", earlier)

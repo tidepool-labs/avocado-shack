@@ -594,6 +594,19 @@ class PureTests(unittest.TestCase):
         with mock.patch.object(p.urllib.request, 'build_opener', return_value=opener):
             with self.assertRaises(ValueError): p.fetch_live(p.URL + '/x', p.URL)
 
+    def test_the_live_check_names_its_agent_and_accept_so_the_cdn_serves_the_published_bytes(self):
+        # Cloudflare answers "Python-urllib/x" with 403 on the live site, and adds its analytics script to a page requested
+        # without an Accept header; either way a published change never reads back byte for byte.
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'page'
+        opener = mock.Mock(); opener.open.return_value = response
+        with mock.patch.object(p.urllib.request, 'build_opener', return_value=opener):
+            self.assertEqual(p.fetch_live(p.URL + '/x?hass=chg-0', p.URL), b'page')
+        [(request,), _kw] = opener.open.call_args
+        self.assertEqual(request.full_url, p.URL + '/x?hass=chg-0')
+        self.assertEqual(request.get_header('User-agent'), 'hass-live-check/1 (+https://theavocadoman.com)')
+        self.assertEqual(request.get_header('Accept'), '*/*')
+
     def test_release_config_is_closed_and_bounded(self):
         cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP')
         self.assertEqual(p.release_config(cfg)['dailyCap'], 10)

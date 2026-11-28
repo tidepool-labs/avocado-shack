@@ -26,6 +26,10 @@ from hass.content_model import load_and_validate
 
 REMOTE = 'git@github-avocadoman:Grahammmm/theavocadoman-site.git'
 URL = 'https://theavocadoman.com'
+# The live check names itself and says what it accepts: Cloudflare answers the default "Python-urllib/x" agent with 403 on
+# this site, and adds its analytics <script> to a page asked for without an Accept header (both seen 2026-11-28), so the
+# check would never see a published change byte for byte and every release would end unconfirmed.
+LIVE_CHECK_HEADERS = {'User-Agent': 'hass-live-check/1 (+https://theavocadoman.com)', 'Accept': '*/*'}
 # HASS-SITE-LOOK-1b: the published paths a design change may touch (design_check.DESIGN's storefront-mockup files and pages)
 DESIGN_SITE = frozenset(p.removeprefix(sitegen.SITE_PREFIX) for p in design_check.DESIGN if p.startswith(sitegen.SITE_PREFIX))
 PACIFIC = ZoneInfo('America/Los_Angeles')
@@ -143,7 +147,7 @@ def fetch_live(url, base):
     if target.scheme != 'https' or target.netloc != allowed.netloc or target.username or target.fragment:
         raise ValueError('live-url')
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    with opener.open(url, timeout=10) as response:
+    with opener.open(urllib.request.Request(url, headers=LIVE_CHECK_HEADERS), timeout=10) as response:
         data = response.read(2 * 1024 * 1024 + 1)
         if len(data) > 2 * 1024 * 1024: raise ValueError('live-size')
         return data

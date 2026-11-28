@@ -74,7 +74,7 @@ class ApplyEngine:
             try:
                 if item_id:
                     fresh = parse_item(client.get_item(item_id))
-                    if fresh.id != item_id or d.is_stale(draft, fresh):
+                    if fresh.id != item_id or d.is_stale(draft, fresh) or not self._still_created_item(db, entry, fresh):
                         raise d.DraftRefused("The till changed; ask for a fresh draft and approve its new code.")
                 sku = entry["after"].get("sku")
                 if sku and (draft.kind == "set_sku" or not item_id):
@@ -98,6 +98,20 @@ class ApplyEngine:
                 raise
             except Exception:
                 return "uncertain"  # leave intent durable; never resend even if the call succeeded
+
+    @staticmethod
+    def _still_created_item(db, entry, fresh):
+        """A reverse of a create (undo_of = that create's change_id) applies only to the item its receipt journalled: the same
+        result_item_id AND the same SKU, read live at the yes. Timestamps alone are not trusted to show a SKU change."""
+        if not entry.get("undo_of"):
+            return True
+        made = db.execute("SELECT result FROM changes WHERE result IS NOT NULL AND json_extract(result,'$.kind')='create_item'"
+                          " AND json_extract(result,'$.change_id')=?", (entry["undo_of"],)).fetchone()
+        if made is None:
+            return True   # not the reverse of a create: the ordinary stale check above is the guard
+        made = json.loads(made[0])
+        sku = made["after"].get("sku")
+        return fresh.id == made.get("result_item_id") == entry["item_id"] and bool(sku) and fresh.sku == sku
 
     @staticmethod
     def _matches(entry, raw):

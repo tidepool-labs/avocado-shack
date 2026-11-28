@@ -321,7 +321,10 @@ def verify_start(site: Path, writer: Path, src: Path) -> None:
     if git(site, "remote").strip(): raise Refused("store has a remote")
     if any((gitdir / "objects" / "info").iterdir()): raise Refused("store has alternates")
     if sorted(p.name for p in (gitdir / "worktrees").iterdir()) != [writer.name]: raise Refused("store has another worktree")
-    if extra := set(os.listdir(gitdir / "worktrees" / writer.name)) - WORKTREE_ENTRIES:
+    wt = gitdir / "worktrees" / writer.name
+    empty_refs = (wt / "refs").is_dir() and not (wt / "refs").is_symlink() and \
+        not [p for p in (wt / "refs").rglob("*") if not p.is_dir() or p.is_symlink()]  # newer git: empty per-worktree refs
+    if extra := set(os.listdir(wt)) - WORKTREE_ENTRIES - ({"refs"} if empty_refs else set()):
         raise Refused(f"writer worktree has an unexpected git entry: {', '.join(sorted(extra))}")
     refs = dict(line.split() for line in git(site, "for-each-ref", "--format=%(refname) %(objectname)").splitlines())
     if set(refs) != {"refs/heads/main", f"refs/heads/{WRITER_BRANCH}"} or len(set(refs.values())) != 1 or \

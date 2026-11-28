@@ -144,6 +144,8 @@ class StartTests(unittest.TestCase):
         c = content_model.load_and_validate(BASELINE / "hass/content", BASELINE / "storefront-mockup")
         self.assertEqual([p["id"] for p in c.products], ["practice-neighbour"])
         iso.verify_start(self.site, self.writer, BASELINE)
+        (self.site / ".git/worktrees/writer/refs/heads").mkdir(parents=True, exist_ok=True)  # newer git's empty dir
+        iso.verify_start(self.site, self.writer, BASELINE)
 
     def test_invalid_starting_states_refuse(self):
         g = lambda *a: iso.git(self.site, *a)  # noqa: E731
@@ -153,6 +155,9 @@ class StartTests(unittest.TestCase):
                                         "remotes"),
                  "worktree config": (lambda: (self.site / ".git/worktrees/writer/config.worktree").write_text("[x]\n"),
                                      "config.worktree"),
+                 "worktree ref file": (lambda: (self.site / ".git/worktrees/writer/refs/bisect").mkdir(parents=True,
+                                       exist_ok=True) or (self.site / ".git/worktrees/writer/refs/bisect/bad").write_text(
+                                       "0" * 40 + "\n"), "unexpected git entry: refs"),
                  "alternates": (lambda: (self.site / ".git/objects/info").mkdir(parents=True, exist_ok=True) or
                                 (self.site / ".git/objects/info/alternates").write_text("/elsewhere/objects\n"), "alternates"),
                  "hook": (lambda: (self.site / ".git/hooks").mkdir() or (self.site / ".git/hooks/post-commit").touch(), "hooks"),

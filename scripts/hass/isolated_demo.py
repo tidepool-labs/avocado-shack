@@ -9,7 +9,9 @@ byte-identical copies or it refuses before launch). The plan is checked as data,
 namespaces unshared, no capability, no inherited environment, new session) runs /verifier's `guest` step FIRST: only
 its own `lo`, no unix socket, only the allowed environment, exactly the allowed mounts (type and source of each, the
 source root and device of each bind, read-only binds), only bubblewrap's six /dev nodes, no capability, each image's
-digest, a fresh state dir. One JSON line: `contained` (exit 0) or `refused` with a reason (exit 2), before any adapter.
+digest, a fresh state dir. Then, in that state dir, it builds the pinned fictitious baseline (one neighbour product) as a
+NEW local Git store + linked writer worktree with no remote, alternates or hook, and verifies it (verify_start).
+One JSON line: `contained` (exit 0) or `refused` with a reason (exit 2), before any adapter.
 """
 from __future__ import annotations
 
@@ -33,6 +35,15 @@ ENV_SESSION, ENV_IMAGE, ENV_RUNTIME, ENV_VERIFIER, ENV_BINDS = (
     "HASS_DEMO_SESSION", "HASS_DEMO_IMAGE", "HASS_DEMO_RUNTIME", "HASS_DEMO_VERIFIER", "HASS_DEMO_BINDS")
 ENV_DIGESTS = {"/usr": ENV_RUNTIME, GUEST_CODE: ENV_IMAGE, GUEST_VERIFIER: ENV_VERIFIER}
 FLAGS = ("--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL")
+BASELINE_DIR, WRITER_BRANCH = "isolated_demo_baseline", "hass/content"
+GIT_ENV = {"PATH": "/usr/bin", "HOME": GUEST_HOME, "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z",
+           "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z"}
+GIT_CONFIG = {"core.hookspath": "/dev/null", "gc.auto": "0", "maintenance.auto": "false",
+              "user.name": "Practice Owner", "user.email": "practice@example.invalid"}
+GIT_KEYS = set(GIT_CONFIG) | {"core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates"}
+GITDIR_ENTRIES = {"COMMIT_EDITMSG", "HEAD", "config", "index", "logs", "objects", "refs", "worktrees"}
+WORKTREE_ENTRIES = {"HEAD", "ORIG_HEAD", "commondir", "gitdir", "index", "logs"}
 
 
 def _sibling(name: str):
@@ -63,12 +74,16 @@ def export_image(rev: str, dest: Path) -> str:
 
 
 def build_verifier(image: Path, dest: Path) -> str:
-    """The verifier is this launcher's own files, never REV's; REV must carry identical copies."""
+    """The verifier is this launcher's own files and fictitious baseline, never REV's; REV must carry identical copies."""
     for name in VERIFIER_FILES:
         shutil.copyfile(HERE.parent / name, dest / name)
         shipped = image / "scripts" / "hass" / name
         if not shipped.is_file() or shipped.read_bytes() != (dest / name).read_bytes():
             raise Refused("the selected revision carries another verifier than the pinned one")
+    shutil.copytree(HERE.parent / BASELINE_DIR, dest / BASELINE_DIR)
+    if not (image / "scripts/hass" / BASELINE_DIR).is_dir() or \
+            image_digest(image / "scripts/hass" / BASELINE_DIR) != image_digest(dest / BASELINE_DIR):
+        raise Refused("the selected revision carries another verifier than the pinned one (baseline)")
     return seal(dest)
 
 
@@ -211,6 +226,56 @@ def device_check(dev: Path = Path("/dev")) -> None:
         raise Refused("device links differ from the allowed set")
 
 
+def git(cwd: Path, *args: str) -> str:
+    try: return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True,
+                               env=GIT_ENV, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.CalledProcessError): raise Refused(f"git {args[0]} failed") from None
+
+
+def baseline_files(src: Path) -> dict[str, bytes]:
+    return {p.relative_to(src).as_posix(): p.read_bytes() for p in sorted(src.rglob("*")) if p.is_file()}
+
+
+def build_start(state: Path, src: Path) -> tuple[Path, Path]:
+    """A NEW local Git store (no template, so no hooks) holding only the fictitious baseline, plus the linked writer
+    worktree on its own branch, as the private writer requires."""
+    site, writer = state / "site", state / "writer"
+    git(state, "init", "-q", "--template=", "-b", "main", str(site))
+    for key, value in GIT_CONFIG.items(): git(site, "config", key, value)
+    for rel, data in baseline_files(src).items():
+        (site / rel).parent.mkdir(parents=True, exist_ok=True); (site / rel).write_bytes(data)
+    git(site, "add", "-A"); git(site, "commit", "-q", "-m", "practice baseline")
+    git(site, "worktree", "add", "-q", "-b", WRITER_BRANCH, str(writer))
+    return site, writer
+
+
+def verify_start(site: Path, writer: Path, src: Path) -> None:
+    """Fail closed unless the store holds exactly the baseline: one commit on main and the writer branch, the files'
+    bytes, a clean tree (incl. untracked/ignored), only the allowed config, no remote, alternates or hook."""
+    gitdir = site / ".git"
+    keys = git(site, "config", "--local", "--list", "--name-only").split()
+    if set(keys) - GIT_KEYS or any(git(site, "config", "--local", k).strip() != v for k, v in GIT_CONFIG.items()):
+        raise Refused("store config differs from the allowed set")
+    if extra := set(os.listdir(gitdir)) - GITDIR_ENTRIES:  # hooks/, remotes/, branches/, info/, ...: never created here
+        raise Refused(f"store has an unexpected git entry: {', '.join(sorted(extra))}")
+    if git(site, "remote").strip(): raise Refused("store has a remote")
+    if any((gitdir / "objects" / "info").iterdir()): raise Refused("store has alternates")
+    if sorted(p.name for p in (gitdir / "worktrees").iterdir()) != [writer.name]: raise Refused("store has another worktree")
+    if extra := set(os.listdir(gitdir / "worktrees" / writer.name)) - WORKTREE_ENTRIES:
+        raise Refused(f"writer worktree has an unexpected git entry: {', '.join(sorted(extra))}")
+    refs = dict(line.split() for line in git(site, "for-each-ref", "--format=%(refname) %(objectname)").splitlines())
+    if set(refs) != {"refs/heads/main", f"refs/heads/{WRITER_BRANCH}"} or len(set(refs.values())) != 1 or \
+            git(site, "rev-list", "--all", "--count").strip() != "1":
+        raise Refused("store history is not the single baseline commit")
+    if git(writer, "symbolic-ref", "--short", "HEAD").strip() != WRITER_BRANCH: raise Refused("writer is on another branch")
+    want = baseline_files(src)
+    for tree in (site, writer):
+        if git(tree, "status", "--porcelain", "--ignored", "--untracked-files=all").strip() or \
+                set(git(tree, "ls-files", "-z").split("\0")) - {""} != set(want) or \
+                any((tree / rel).read_bytes() != data for rel, data in want.items()):
+            raise Refused("store files differ from the fictitious baseline")
+
+
 def guest() -> int:
     try:
         env = dict(os.environ)
@@ -230,6 +295,9 @@ def guest() -> int:
         state.mkdir(mode=0o700)  # FileExistsError -> refused: state must be new for this session
         (state / "session").write_text(env[ENV_SESSION])
         checks["state"] = "fresh"
+        src = Path(GUEST_VERIFIER) / BASELINE_DIR
+        verify_start(*build_start(state, src), src)
+        checks["start"] = "fictitious baseline in a new local Git store; no remote, alternates or hook"
     except (Refused, OSError, KeyError, ValueError) as e:
         print(json.dumps({"verdict": "refused", "reason": str(e) if isinstance(e, Refused) else type(e).__name__}))
         return 2

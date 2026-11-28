@@ -1,7 +1,8 @@
 """Isolated owner demo D1 (containment): scripts/hass/isolated_demo.py.
 
 The plan check refuses every cross-wired launch plan before a guest starts; the guest's recorded-text checks refuse a
-wrong mount source/type/device; the pinned verifier refuses a revision carrying another verifier. Real bubblewrap
+wrong mount source/type/device; the pinned verifier refuses a revision carrying another verifier or baseline; the start
+check refuses every invalid starting store (host git, no guest needed). Real bubblewrap
 launches (skipped with a reason where bubblewrap or user namespaces are unavailable) prove the honest guest is
 contained, and that its own checks go red when a launch is deliberately cross-wired past the plan check.
 Run: python3 -B -m unittest hass.tests.test_isolated_demo -v
@@ -13,6 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from hass import content_model
 from hass.content_model import REPO_ROOT
 from hass.tests.test_isolated_runtime import _bwrap_usable as bwrap_skip_reason
 
@@ -21,6 +23,7 @@ spec = importlib.util.spec_from_file_location("isolated_demo", SCRIPT)
 assert spec is not None and spec.loader is not None
 iso = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(iso)
+BASELINE = SCRIPT.parent / iso.BASELINE_DIR
 
 
 SKIP = bwrap_skip_reason()
@@ -113,7 +116,7 @@ class GuestCheckTests(unittest.TestCase):
 
 class PinnedVerifierTests(unittest.TestCase):
     def test_revision_with_another_verifier_refuses(self):
-        for change in ("isolated_demo.py", "isolated_runtime.py", None):
+        for change in ("isolated_demo.py", "isolated_runtime.py", f"{iso.BASELINE_DIR}/hass/content/store.json", None):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as d:
                 image, dest = Path(d) / "image", Path(d) / "verifier"
                 shutil.copytree(SCRIPT.parent, image / "scripts" / "hass", ignore=shutil.ignore_patterns("__pycache__"))
@@ -123,6 +126,46 @@ class PinnedVerifierTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(iso.Refused, "another verifier"): iso.build_verifier(image, dest)
                 iso.unseal_remove(dest)
+
+
+class StartTests(unittest.TestCase):
+    """The fictitious baseline store on the host (same functions the guest runs)."""
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="hass-iso-start-"))
+        self.site, self.writer = iso.build_start(self.tmp, BASELINE)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_baseline_is_valid_content_with_one_neighbour(self):
+        c = content_model.load_and_validate(BASELINE / "hass/content", BASELINE / "storefront-mockup")
+        self.assertEqual([p["id"] for p in c.products], ["practice-neighbour"])
+        iso.verify_start(self.site, self.writer, BASELINE)
+
+    def test_invalid_starting_states_refuse(self):
+        g = lambda *a: iso.git(self.site, *a)  # noqa: E731
+        legacy = self.site / ".git/remotes/origin"  # a remote defined outside the config file
+        cases = {"remote": (lambda: g("remote", "add", "origin", "https://example.invalid/x.git"), "config"),
+                 "legacy remote file": (lambda: legacy.parent.mkdir() or legacy.write_text("URL: https://example.invalid/x\n"),
+                                        "remotes"),
+                 "worktree config": (lambda: (self.site / ".git/worktrees/writer/config.worktree").write_text("[x]\n"),
+                                     "config.worktree"),
+                 "alternates": (lambda: (self.site / ".git/objects/info").mkdir(parents=True, exist_ok=True) or
+                                (self.site / ".git/objects/info/alternates").write_text("/elsewhere/objects\n"), "alternates"),
+                 "hook": (lambda: (self.site / ".git/hooks").mkdir() or (self.site / ".git/hooks/post-commit").touch(), "hooks"),
+                 "include": (lambda: g("config", "include.path", "/elsewhere/config"), "config"),
+                 "push url": (lambda: g("config", "url.https://example.invalid/.pushInsteadOf", "x"), "config"),
+                 "extra branch": (lambda: g("branch", "other"), "history"),
+                 "second commit": (lambda: g("commit", "-q", "--allow-empty", "-m", "x"), "history"),
+                 "untracked file": (lambda: (self.writer / "notes.txt").write_text("x"), "files differ"),
+                 "changed file": (lambda: (self.writer / "hass/content/store.json").write_text("{}"), "files differ"),
+                 "other worktree": (lambda: g("worktree", "add", "-q", "-b", "two", str(self.tmp / "two")), "worktree")}
+        for name, (mutate, why) in cases.items():
+            with self.subTest(case=name):
+                shutil.rmtree(self.tmp); self.tmp.mkdir()
+                self.site, self.writer = iso.build_start(self.tmp, BASELINE)
+                mutate()
+                with self.assertRaisesRegex(iso.Refused, why): iso.verify_start(self.site, self.writer, BASELINE)
 
 
 @unittest.skipIf(SKIP, SKIP or "")
@@ -144,7 +187,7 @@ class RealGuestTests(unittest.TestCase):
         v = self.launch()
         self.assertEqual(v["verdict"], "contained", v)
         self.assertEqual((v["session"], v["digests"]), (SESSION, self.digests))
-        self.assertEqual(set(v["checks"]), {"net", "unix", "env", "mounts", "caps", "devices", "paths", "images", "state"})
+        self.assertEqual(set(v["checks"]), {"net", "unix", "env", "mounts", "caps", "devices", "paths", "images", "state", "start"})
 
     def test_preflight_end_to_end(self):
         v = iso.preflight("HEAD")

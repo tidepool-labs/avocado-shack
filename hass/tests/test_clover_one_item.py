@@ -312,6 +312,10 @@ class ProbeTill(LiveTill):
         self.assertEqual(self.yes(create)[0].split(" To put it back")[0], f"Done, and I read the till back: TESTITEM is in it, SKU {sku}.")
         self.assertEqual(self.receipt(create), "not-hidden")
         _, hide = self.take_off(create)
+        before = list(self.writes())
+        self.say("yes")                                            # a bare yes (no code) approves nothing: no till write
+        self.replies()
+        self.assertEqual((self.writes(), self.till.items["NEWITEM"].get("hidden", False)), (before, False))
         self.assertEqual(self.yes(hide)[0].split(" To put it back")[0], "Done, and I read the till back: TESTITEM is hidden.")
         self.assertEqual(self.receipt(create), "no-count")
         reply, count = self.draft(f"set {sku} to 7")

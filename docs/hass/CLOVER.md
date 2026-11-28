@@ -518,6 +518,10 @@ approval rules or undo. Prices, counts and rehearsal records stay finance-local.
 In `dry-run`, a `yes <code>` answers "Practice only: nothing was sent to the till
 ..." with the number of till calls recorded; the rehearsal journal row (draft plus
 the exact calls) is the practice receipt. A practice code cannot be approved again
-or undone. For a new item whose count was started after it was created, neither
-`undo` applies (a count is never deleted); the reverse is `hide <item> on the till`,
-and the create's `undo` says so.
+or undone. The one-step reverse of a new item is the create's own `undo <code>`: it
+drafts a hide of exactly the item that create journalled (its item id and SKU, read
+live), even after its count was started or it was renamed, and never an item found by
+name. It is an undo, so the daily cap never blocks it; it still needs its own fresh
+`yes <code>`, which re-reads the item and refuses if it moved again. The count stays
+and nothing is deleted. The first count's `undo` (a count is never deleted) names the
+create's code instead.

@@ -8,6 +8,7 @@ import sys
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 # Support direct invocation from a checkout, without installing Hass.
 sys.dont_write_bytecode = True
@@ -115,6 +116,42 @@ def _testitem(state, config):
         return legacy, "unreadable"
 
 
+def _testitem_receipt(state, config, code, day):
+    """The C0 probe, bound to ITS receipt: `code` must be today's applied create of TESTITEM, and every later journal row for that
+    exact item id must be applied (read back), with the last hide making it hidden and at least one count, leaving it hidden. An
+    older or unrelated item never satisfies it (the generic check above may; it stays supplemental). One word, no values."""
+    journal = Journal(state, config)
+    with _database(journal.path) as db:
+        if db.execute("SELECT v FROM meta WHERE k = 'identity'").fetchone() != (journal.identity,):
+            return "identity"
+        made = db.execute("SELECT rowid, draft, result, status, day FROM changes WHERE code = ?", (code,)).fetchone()
+        if made is None:
+            return "no-receipt"
+        rowid, draft, result, status, made_day = made
+        entry = json.loads(draft)
+        if entry["kind"] != "create_item" or status != "applied":
+            return "not-create"
+        if entry["after"].get("name") != "TESTITEM":
+            return "not-testitem"
+        if made_day != day:
+            return "stale"
+        probe = json.loads(result)["result_item_id"]
+        hidden, counted = False, False
+        for draft, result, status in db.execute("SELECT draft, result, status FROM changes WHERE rowid > ? ORDER BY rowid", (rowid,)):
+            later = json.loads(draft)
+            if later.get("item_id") != probe or status in ("draft", "dropped"):
+                continue
+            if status != "applied" or json.loads(result)["result_item_id"] != probe:
+                return "uncertain"   # a failed or unsettled attempt on the probe: not a clean proof
+            if later["kind"] == "set_hidden":
+                hidden = later["after"]["hidden"] is True
+            elif later["kind"] == "set_stock":
+                counted = True
+            else:
+                return "other-change"
+    return "ok" if hidden and counted else "not-hidden" if not hidden else "no-count"
+
+
 def _testitem_inventory(changes):
     if not changes:
         return "no-create"
@@ -139,6 +176,7 @@ def main(argv=None):
     parser.add_argument("--host", required=True, type=Path)
     parser.add_argument("--now", metavar="ISO")
     parser.add_argument("--for", dest="purpose", choices=("inventory",))
+    parser.add_argument("--testitem", metavar="CODE", help="bind the TESTITEM proof to this create code (today's C0 receipt)")
     args = parser.parse_args(argv)
     checks: dict[str, str] = dict.fromkeys((*CHECKS, INVENTORY), "unreadable")
     unreadable = False
@@ -175,13 +213,16 @@ def main(argv=None):
                 unreadable = True
             try:
                 checks["testitem"], checks[INVENTORY] = _testitem(state, config)
+                if args.testitem is not None:   # the bound receipt replaces the generic history word
+                    day = now.astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat()
+                    checks["testitem"] = _testitem_receipt(state, config, args.testitem, day)
             except FileNotFoundError:
                 checks["testitem"], checks[INVENTORY] = "missing", "no-create"
             except INPUT_ERRORS:
                 unreadable = True
     except (HostConfigError, ConfigProblem, OSError, ValueError, KeyError):
         unreadable = True
-    passed = all(word == "ok" or name == "testitem" and word == "warn_missing_stock"
+    passed = all(word == "ok" or name == "testitem" and word == "warn_missing_stock" and args.testitem is None
                  for name, word in checks.items() if name != INVENTORY or args.purpose == "inventory")
     if args.purpose == "inventory" and checks[INVENTORY] == "unreadable":
         unreadable = True

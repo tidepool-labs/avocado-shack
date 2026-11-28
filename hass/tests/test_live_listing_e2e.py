@@ -18,6 +18,8 @@ Checked (answers the checker RETURN on #662 at bc9807ff, items 1-4, and MONDAY-P
   R7. an unknown live result with STOP present: both undo paths refuse without a push; `resolve --as live` after a served-bytes
      read, STOP removed, the BOUND chat undo takes down exactly that change (an earlier landed change is never selected),
      and with dailyCap at caps_used+1 a second forward listing is refused while the bound undo still pushes.
+  Fence (MONDAY-PLAN rev 3): STOP held all session except the two attended windows for G's yes of the admitted card and of
+     its admitted undo; the card is built under STOP, the live check settles under STOP, the undo is bound to the listing.
 Needs the real card renderer (Node 22 + Playwright); skipped with the reason where it is not set up.
 Run: python3 -B -m unittest hass.tests.test_live_listing_e2e -v
 """
@@ -349,6 +351,39 @@ class FirstRealListing(la.LiveAddEndToEnd):
         self.assertIn(b"Quince jam", self.site_file("catalog-products.js"))
         self.assertEqual([j["kind"] for j in self.live.books.journals()], ["change", "change", "undo"])
         self.assert_only_the_initiating_chat()
+
+    # MONDAY-PLAN rev 3 fence ------------------------------------------------------------------------------------------
+    def test_session_fence_stop_held_except_the_two_admitted_yes_windows(self):
+        """STOP is present for the whole session except while G says yes to the admitted card and to its admitted undo."""
+        baseline, stop = self.tree(), Path(self.cfg["stopFile"])
+        stop.write_text("")
+        code, change, _card = self.card()  # the card is built and delivered under STOP; nothing can be pushed
+        draft = self.site_editor._draft(change)  # admission: the exact draft behind G's code is the one item, nothing else
+        self.assertEqual([c["op"] for c in draft["ops"]], ["product.add"])
+        self.assertEqual([r["after"]["name"] for r in draft["records"]], [READING["item"]])
+        stop.unlink()  # window 1 opens
+        self.assertEqual(self.say(f"yes {code}"), "approved")
+        self.run_job()
+        stop.write_text("")  # window 1 closes as soon as the push landed
+        self.assertEqual((self.push_calls, self.entry()["change_id"], self.entry()["state"]), (1, change, "pushed"))
+        self.settle()  # the live check still settles under STOP and G gets the link once
+        self.run_job()
+        self.assertEqual(self.entry()["state"], "live")
+        self.assertEqual(len(self.posted()), 1)
+        self.now += timedelta(seconds=61)
+        self.assertEqual(self.say("undo"), "proposed")  # the undo draft is made under STOP
+        undo = self.site_editor._draft(self.conv.db.execute("SELECT change_id FROM drafts WHERE state = 'proposed'").fetchone()[0])
+        self.assertEqual(undo["ops"], [{"op": "history.revert", "args": {"changeId": change}}])  # admission: bound to the listing
+        stop.unlink()  # window 2 opens
+        self.assertEqual(self.say(f"yes {self.proposed()}"), "approved")
+        self.run_job()
+        stop.write_text("")  # window 2 closes
+        self.settle()
+        self.assertEqual(self.push_calls, 2)
+        self.assertEqual(self.tree(), baseline)
+        self.assertEqual([(j["kind"], j["state"]) for j in self.live.books.journals()], [("change", "live"), ("undo", "live")])
+        self.assert_only_the_initiating_chat()
+
 
 for _name in dir(la.LiveAddEndToEnd):  # the inherited release / live-add tests run in their own modules
     if _name.startswith("test") and _name not in FirstRealListing.__dict__:

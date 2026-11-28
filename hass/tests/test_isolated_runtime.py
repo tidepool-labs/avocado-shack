@@ -71,15 +71,19 @@ class ListingTests(unittest.TestCase):
                 with self.subTest(listing=listing, code=code, err=err), self.assertRaisesRegex(rt.Refused, reason):
                     rt.libraries(PY, fake_ldd(d, listing, code, err))
 
-    def test_static_result_only_for_a_file_that_links_nothing(self):
+    def test_static_result_refused_for_a_file_that_links_libraries(self):
         with tempfile.TemporaryDirectory() as d:
             static = fake_ldd(d, "\\tstatically linked\\n")
             with self.assertRaisesRegex(rt.Refused, "static but it links libraries"): rt.libraries(PY, static)
-            leaf = next(p for p in sorted(DYNLOAD.glob("_json.*.so")))  # an extension module needing no library
-            self.assertEqual(rt.libraries(leaf, static), [])
             (Path(d) / "x.so").write_bytes(b"not an elf")
             with self.assertRaisesRegex(rt.Refused, "not a readable 64-bit ELF"): rt.libraries(Path(d) / "x.so", static)
         self.assertFalse(rt.elf_links_nothing(PY))
+
+    @unittest.skipIf(_pinned_host(), _pinned_host() or "")
+    def test_static_result_accepted_for_a_file_that_links_nothing(self):
+        leaf = next(p for p in sorted(DYNLOAD.glob("_json.*.so")))  # on the pinned host: an extension needing no library
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(rt.libraries(leaf, fake_ldd(d, "\\tstatically linked\\n")), [])
         self.assertTrue(rt.elf_links_nothing(leaf))
 
     def test_caller_loader_override_never_reaches_the_listing(self):

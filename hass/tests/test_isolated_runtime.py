@@ -256,7 +256,116 @@ class ListingTests(unittest.TestCase):
                 with self.assertRaisesRegex(rt.Refused, "pinned runtime manifest"): rt.pinned_manifest(Path(d) / "m.txt")
 
 
+class SealedBuildTests(unittest.TestCase):
+    """The host collects the user-writable inputs only through confined opens and reads the box's output back the same
+    way (any host; the box itself is exercised by RuntimeImageTests)."""
+    SECRET = b"OUT-OF-SCOPE SENTINEL BYTES"
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="hass-sealed-test-"))
+        self.root = self.d / "inputs" / "playwright"
+        (self.root / "lib" / "__pycache__").mkdir(parents=True)
+        (self.root / "lib" / "a.js").write_bytes(b"a"); (self.root / "cli.js").write_bytes(b"cli")
+        (self.root / "lib" / "__pycache__" / "x.pyc").write_bytes(b"cache")
+        (self.root / "lib" / "link.js").symlink_to("a.js")
+        (self.d / "outside").mkdir(); (self.d / "outside" / "a.js").write_bytes(self.SECRET)
+        self.snap = self.d / "snap"; self.snap.mkdir()
+        self.reads = []
+        real_read = os.read
+
+        def read(fd, n):
+            data = real_read(fd, n); self.reads.append(data); return data
+        patcher = mock.patch.object(os, "read", read); patcher.start(); self.addCleanup(patcher.stop)
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(setattr, rt, "_RACE_HOOK", None)
+
+    def never_read_the_sentinel(self):
+        self.assertFalse([c for c in self.reads if self.SECRET in c], "the out-of-scope file was read")
+
+    def test_snapshot_copies_plain_files_once_and_skips_links_and_caches(self):
+        self.assertEqual(rt.snapshot({self.root: "playwright"}, self.snap), [["0/playwright", "playwright"]])
+        got = sorted(p.relative_to(self.snap).as_posix() for p in self.snap.rglob("*") if p.is_file())
+        self.assertEqual(got, ["0/playwright/cli.js", "0/playwright/lib/a.js"])
+        self.assertEqual((self.snap / "0/playwright/lib/a.js").read_bytes(), b"a")
+        two = {self.d / "inputs" / "PIL": "pillow", self.d / "inputs" / "pillow.libs": "pillow", self.root: "playwright"}
+        for p in list(two)[:2]: p.mkdir(); (p / "f").write_bytes(b"f")
+        snap2 = self.d / "snap2"; snap2.mkdir()
+        self.assertEqual(sorted(k for k, _ in rt.snapshot(two, snap2)), ["0/PIL", "0/pillow.libs", "0/playwright"])
+
+    def swap(self, target, replacement):
+        def hook(dir_fd, name):
+            if name == target.name and os.path.samestat(os.fstat(dir_fd), os.stat(target.parent)):
+                rt._RACE_HOOK = None
+                (shutil.rmtree if target.is_dir() and not target.is_symlink() else os.unlink)(target)
+                replacement(target)
+        rt._RACE_HOOK = hook
+
+    def swapped_for_a_link_refuses_unread(self, target, to):
+        self.swap(target, lambda t: t.symlink_to(to))
+        with self.assertRaisesRegex(rt.Refused, "changed while it was collected"):
+            rt.snapshot({self.root: "playwright"}, self.snap)
+        self.never_read_the_sentinel()
+
+    def test_file_swapped_for_a_link_after_its_check_is_refused_unread(self):
+        self.swapped_for_a_link_refuses_unread(self.root / "lib" / "a.js", self.d / "outside" / "a.js")
+
+    def test_parent_dir_swapped_for_a_link_after_its_check_is_refused_unread(self):
+        self.swapped_for_a_link_refuses_unread(self.root / "lib", self.d / "outside")
+
+    def fresh(self, name):
+        (self.d / name).mkdir(); return self.d / name
+
+    def test_hard_link_fifo_and_swapped_in_fifo_refuse_before_any_read(self):
+        os.link(self.d / "outside" / "a.js", self.root / "secret.js")
+        with self.assertRaisesRegex(rt.Refused, "linked elsewhere"): rt.snapshot({self.root: "playwright"}, self.snap)
+        self.never_read_the_sentinel()
+        os.unlink(self.root / "secret.js"); os.mkfifo(self.root / "pipe")
+        with self.assertRaisesRegex(rt.Refused, "not a plain file"): rt.snapshot({self.root: "playwright"}, self.fresh("s2"))
+        os.unlink(self.root / "pipe")
+        self.swap(self.root / "cli.js", os.mkfifo)  # stated a file, opened a FIFO (O_NONBLOCK: never waits)
+        with self.assertRaisesRegex(rt.Refused, "changed or is linked"):
+            rt.snapshot({self.root: "playwright"}, self.fresh("s3"))
+
+    def test_built_image_is_read_back_only_as_exactly_the_pinned_files(self):
+        out = self.d / "out"; (out / "lib").mkdir(parents=True)
+        files = {"bin/node": b"node", "lib/x.js": b"x"}
+        (out / "bin").mkdir()
+        for rel, data in files.items(): (out / rel).write_bytes(data)
+        pins = {rel: (hashlib.sha256(b).hexdigest(), len(b), "unpackaged:node", f"node:{rel}") for rel, b in files.items()}
+        rt.verify_image(out, pins, {})
+        cases = {"extra": lambda: (out / "lib" / "y.js").write_bytes(b"y"),
+                 "missing": lambda: (out / "lib" / "x.js").unlink(),
+                 "changed": lambda: (out / "lib" / "x.js").write_bytes(b"z"),
+                 "link": lambda: ((out / "lib" / "x.js").unlink(), (out / "lib" / "x.js").symlink_to(out / "bin/node")),
+                 "hard link": lambda: ((out / "lib" / "x.js").unlink(), os.link(self.d / "outside/a.js", out / "lib/x.js"))}
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                change()
+                with self.assertRaises(rt.Refused): rt.verify_image(out, pins, {})
+                for p in (out / "lib").iterdir(): p.unlink()
+                (out / "lib" / "x.js").write_bytes(b"x")
+        self.never_read_the_sentinel()
+        packaged = {"bin/node": (*pins["bin/node"][:2], "nodejs", "/usr/bin/node"), "lib/x.js": pins["lib/x.js"]}
+        with self.assertRaisesRegex(rt.Refused, "bin/node"):  # a packaged file must also match its package's md5
+            rt.verify_image(out, packaged, {"/usr/bin/node": ("0" * 32, "nodejs")})
+        rt.verify_image(out, packaged, {"/usr/bin/node": (hashlib.md5(b"node").hexdigest(), "nodejs")})
+
+    def test_box_sees_only_packaged_files_and_the_snapshot(self):
+        argv = rt.box_argv(Path("/w/in"), Path("/w/out"), "box-build")
+        self.assertEqual(argv[:7], [rt.BWRAP, *rt.BOX_FLAGS])
+        binds = [(argv[i], argv[i + 1], argv[i + 2]) for i, a in enumerate(argv) if a.endswith("bind")]
+        self.assertEqual(binds, [*(("--ro-bind", p, p) for p in rt.BOX_BINDS), ("--ro-bind", "/w/in", "/in"),
+                                 ("--bind", "/w/out", "/out")])
+        self.assertFalse({"--share-net", "--bind-try", "--dev-bind", "--setenv"} & set(argv[:argv.index("--proc")]))
+        self.assertEqual(argv[argv.index("--") + 1:], ["/usr/bin/python3", "-I", "-S", "-B",
+                                                       "/in/tool/isolated_runtime.py", "box-build"])
+        for cmd in ("box-build", "box-lock"):  # outside the box these refuse
+            r = subprocess.run(["python3", "-B", str(SCRIPT), cmd], capture_output=True, text=True)
+            self.assertEqual((r.returncode, json.loads(r.stdout)), (2, {"refused": "box commands run only inside the sealed build box"}))
+
+
 @unittest.skipIf(_pinned_host(), _pinned_host() or "")
+@unittest.skipIf(_bwrap_usable(), _bwrap_usable() or "")
 class RuntimeImageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -287,8 +396,7 @@ class RuntimeImageTests(unittest.TestCase):
         self.assertFalse([p for p in self.image.rglob("*") if p.is_symlink() or os.stat(p).st_mode & 0o222])
 
     def test_committed_manifest_is_what_discovery_finds(self):
-        packages = rt.package_manifest()
-        self.assertEqual(rt.lock_text(rt.runtime_files(manifest=packages), packages), rt.PINNED.read_text())
+        self.assertEqual(rt.lock_sealed(), rt.PINNED.read_text())  # computed inside the sealed box
 
     def test_unpinned_missing_or_changed_inputs_refuse(self):
         lines = rt.PINNED.read_text().splitlines(keepends=True)

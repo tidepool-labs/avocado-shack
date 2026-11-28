@@ -21,13 +21,20 @@ Node.js binary behind ~/.local/bin/node, the pinned Playwright module and chromi
 directory hass/preview.py uses, and the Pillow wheel (PIL + pillow.libs) of the host's Hass venv, the version CI pins
 (all under lib/hass-render/). Their only record is the committed manifest (package column `unpackaged:<input>`):
 exact path set, sha256 and size. Any other unpackaged file still refuses. Their dependencies are found by reading
-them as data (never by the host loader); discovery opens a file only once its source is approved (packaged and md5
+them as data (never by a loader); discovery opens a file only once its source is approved (packaged and md5
 matching, or inside a named input and, when building, matching its pin) and searches only directories inside the
 named inputs or the packaged library dirs.
+
+SEALED BUILD: discovery and copying never run on the host over the inputs (they live in user-writable caches). The
+host copies each input root ONCE into a fresh owner-only snapshot through a confined opener (every path component
+opened from its parent's fd without following a link; the opened fd must be a plain file with no other hard link, on
+the input's filesystem, before a byte is read), runs `build`/`lock` discovery inside a bubblewrap box that sees only
+/usr, the dpkg file lists, ld.so.cache and that snapshot (no network, no capability, empty environment), and reads the
+result back through the same opener: exactly the pinned files, each with its pinned sha256/size and package md5.
 """
 from __future__ import annotations
 
-import argparse, hashlib, json, os, re, stat, struct, subprocess, sys  # noqa: E401
+import argparse, hashlib, json, os, re, shutil, stat, struct, subprocess, sys, tempfile  # noqa: E401
 from pathlib import Path
 
 RUNTIME_VERSION = "hass-isolated-runtime-2"
@@ -325,43 +332,208 @@ def pinned_manifest(path: Path = PINNED) -> dict[str, tuple[str, int, str, str]]
     return rows
 
 
-def build_runtime(dest: Path, ldd: str = LDD, pinned: Path = PINNED) -> str:
-    """Copy exactly the pinned manifest into the empty directory DEST, seal it and return its digest."""
+# ---- Sealed build: the host never runs discovery over the (user-writable) unpackaged inputs. It copies them ONCE into
+# a fresh owner-only snapshot through a confined opener, runs discovery + copying inside a sealed bubblewrap box that
+# sees only the root-owned packaged files and that snapshot, and reads the result back through the same opener.
+BOX_IN, BOX_OUT, BWRAP = "/in", "/out", "/usr/bin/bwrap"
+BOX_BINDS = ("/usr", "/var/lib/dpkg/info", "/etc/ld.so.cache")  # read-only: root-owned packaged files only
+BOX_FLAGS = ("--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL")
+INPUTS = ("node", "playwright", "playwright-core", "chromium-headless-shell", "pillow")
+_RACE_HOOK = None  # tests only: called (dir_fd, name) between an entry's stat and its open
+
+
+def _entry(dir_fd: int, name: str, dev: int | None, strict: bool) -> tuple[int, os.stat_result] | None:
+    """An fd on DIR_FD/NAME opened WITHOUT following a link and checked on the opened fd before any byte is read: the
+    same kind (plain file or directory) as stated, a file with no other hard link, the input's filesystem (DEV), owned
+    by us or root. A link or __pycache__ is skipped (never copied, as before) unless STRICT; anything else refuses."""
+    pre = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    if not strict and (stat.S_ISLNK(pre.st_mode) or name == "__pycache__"): return None
+    if not (stat.S_ISREG(pre.st_mode) or stat.S_ISDIR(pre.st_mode)):
+        raise Refused(f"runtime input is not a plain file or directory: {name}")
+    if _RACE_HOOK: _RACE_HOOK(dir_fd, name)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | (os.O_DIRECTORY if stat.S_ISDIR(pre.st_mode) else 0)
+    try: fd = os.open(name, flags, dir_fd=dir_fd)
+    except OSError: raise Refused(f"runtime input changed while it was collected: {name}") from None
+    st = os.fstat(fd)
+    if stat.S_IFMT(st.st_mode) != stat.S_IFMT(pre.st_mode) or (dev is not None and st.st_dev != dev) \
+            or st.st_uid not in (0, os.getuid()) or stat.S_ISREG(st.st_mode) and st.st_nlink != 1:
+        os.close(fd); raise Refused(f"runtime input changed or is linked elsewhere: {name}")
+    return fd, st
+
+
+def confined(path: Path) -> tuple[int, os.stat_result]:
+    """(fd, stat) of absolute PATH: every component opened from its parent's fd, never through a link (_entry)."""
+    if not path.is_absolute(): raise Refused(f"not an absolute path: {path}")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in path.parts[1:-1]:
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            os.close(fd); fd = nfd
+        got = _entry(fd, path.name, None, True)
+    except OSError: raise Refused(f"runtime input changed while it was collected: {path.name}") from None
+    finally: os.close(fd)
+    assert got is not None  # strict: never skipped
+    return got
+
+
+def walk(fd: int, st: os.stat_result, rel: str, dev: int, strict: bool, visit) -> None:
+    """VISIT(rel, fd, st) for every plain file under the opened entry FD (closed after), in name order; each child is
+    opened from its parent's fd with _entry."""
+    try:
+        if stat.S_ISREG(st.st_mode): return visit(rel, fd, st)
+        for name in sorted(os.listdir(fd)):
+            if got := _entry(fd, name, dev, strict): walk(*got, f"{rel}/{name}" if rel else name, dev, strict, visit)
+    finally: os.close(fd)
+
+
+def _read(fd: int, out=None) -> tuple[str, str, int]:
+    """(sha256, md5, size) of the bytes read from FD, written to OUT as read (the bytes kept are the bytes hashed)."""
+    sha, md5, n = hashlib.sha256(), hashlib.md5(), 0
+    while chunk := os.read(fd, 1 << 20):
+        sha.update(chunk); md5.update(chunk); n += len(chunk)
+        if out is not None: out.write(chunk)
+    return sha.hexdigest(), md5.hexdigest(), n
+
+
+def snapshot(roots: dict[Path, str], snap: Path) -> list[list[str]]:
+    """Copy each unpackaged input root ONCE into SNAP/<i>/<root name> (i = its parent dir, so inputs that sit side by
+    side, like PIL and pillow.libs, stay side by side), only through confined opens of its own filesystem; return the
+    box's roots [[<i>/<root name>, input], ...]. Nothing is parsed or run on the host."""
+    box, parents = [], sorted({r.parent for r in roots})
+    for root, name in sorted(roots.items()):
+        i = parents.index(root.parent)
+        def put(rel: str, fd: int, st: os.stat_result, base: Path = snap / str(i)) -> None:
+            (base / rel).parent.mkdir(parents=True, exist_ok=True)
+            with open(base / rel, "xb") as out: _read(fd, out)
+            os.chmod(base / rel, 0o500 if st.st_mode & 0o111 else 0o400)
+        fd, st = confined(root)
+        walk(fd, st, root.name, st.st_dev, False, put)
+        box.append([f"{i}/{root.name}", name])
+    return box
+
+
+def box_argv(snap: Path, out: Path | None, cmd: str) -> list[str]:
+    """The sealed box: no network or other namespace shared, no capability, empty environment; only BOX_BINDS and the
+    snapshot read-only (and OUT writable); runs this tool's snapshot copy."""
+    argv = [BWRAP, *BOX_FLAGS]
+    for p in BOX_BINDS: argv += ["--ro-bind", p, p]
+    argv += ["--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", str(snap), BOX_IN]
+    if out is not None: argv += ["--bind", str(out), BOX_OUT]
+    return argv + ["--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LC_ALL", "C", "--chdir", "/", "--",
+                   "/usr/bin/python3", "-I", "-S", "-B", f"{BOX_IN}/tool/{Path(__file__).name}", cmd]
+
+
+def run_box(snap: Path, out: Path | None, cmd: str) -> str:
+    try:
+        r = subprocess.run(box_argv(snap, out, cmd), capture_output=True, text=True, env={}, stdin=subprocess.DEVNULL,
+                           timeout=900)
+    except (OSError, subprocess.TimeoutExpired): raise Refused("cannot run the sealed build box") from None
+    if r.returncode:
+        try: why = json.loads(r.stdout.strip().splitlines()[-1])["refused"]
+        except (IndexError, ValueError, KeyError, TypeError): why = "the sealed build box failed"
+        raise Refused(str(why))
+    return r.stdout
+
+
+def _prepare(pinned: Path, where: Path) -> tuple[Path, Path, dict[str, tuple[str, int, str, str]]]:
+    """A fresh owner-only work dir under WHERE holding the snapshot (/in): this tool, the pinned manifest text it
+    parsed, the box's roots and the inputs."""
+    work = Path(tempfile.mkdtemp(prefix=".hass-runtime-build-", dir=where))
+    try:
+        snap = work / "in"; (snap / "tool").mkdir(parents=True)
+        (snap / "tool" / PINNED.name).write_text(pinned.read_text())
+        (snap / "tool" / Path(__file__).name).write_bytes(Path(__file__).read_bytes())
+        (snap / "roots.json").write_text(json.dumps(snapshot(unpackaged_roots(), snap)))
+        return work, snap, pinned_manifest(snap / "tool" / PINNED.name)
+    except BaseException: shutil.rmtree(work); raise
+
+
+def verify_image(dest: Path, pins: dict[str, tuple[str, int, str, str]], packages: dict[str, tuple[str, str]]) -> None:
+    """Read DEST back only through confined opens: exactly the pinned files, each with its pinned sha256 + size and, if
+    packaged, its package's md5; a link, cache dir, special or hard-linked file refuses."""
+    got: dict[str, tuple[str, str, int]] = {}
+    fd, st = confined(dest)
+    walk(fd, st, "", st.st_dev, True, lambda rel, f, _st: got.__setitem__(rel, _read(f)))
+    if diff := sorted(set(got) ^ set(pins)): raise Refused(f"built runtime differs from the pinned manifest: {diff[0]}")
+    for rel, (sha, size, pkg, src) in pins.items():
+        h, md5, n = got[rel]
+        want = None if pkg.startswith("unpackaged:") else \
+            packages.get(src) or packages.get(re.sub(r"^/usr/(lib|lib64|bin|sbin)/", r"/\1/", src))
+        if (h, n) != (sha, size) or not pkg.startswith("unpackaged:") and want != (md5, pkg):
+            raise Refused(f"built runtime differs from the pinned manifest: {rel}")
+
+
+def build_runtime(dest: Path, pinned: Path = PINNED) -> str:
+    """Build exactly the pinned manifest into the empty directory DEST (sealed build), seal it, return its digest."""
+    dest = Path(os.path.realpath(dest))  # resolved once; verify_image then refuses any link swapped in later
     if any(dest.iterdir()): raise Refused("runtime destination is not empty")
-    pins, packages, roots = pinned_manifest(pinned), package_manifest(), unpackaged_roots()
-    found = runtime_files(ldd, packages, roots, {src: (sha, size) for sha, size, _, src in pins.values()})
-    if diff := sorted(set(found) ^ set(pins)) or sorted(r for r in pins if source_name(found[r], roots) != pins[r][3]):
-        raise Refused(f"runtime inputs differ from the pinned manifest: {diff[0]}")
-    for rel, (sha, size, pkg, _) in pins.items():
-        src = found[rel]  # named exactly as pinned (checked above)
-        data = src.read_bytes()  # the bytes copied are the bytes checked
-        md5, owner = package_of(src, packages, roots)
-        if hashlib.sha256(data).hexdigest() != sha or len(data) != size or owner != pkg:
-            raise Refused(f"runtime input differs from the pinned manifest: {rel}")
-        if md5 and hashlib.md5(data).hexdigest() != md5: raise Refused(f"runtime input differs from its package: {src}")
-        (dest / rel).parent.mkdir(parents=True, exist_ok=True)
-        (dest / rel).write_bytes(data); os.chmod(dest / rel, 0o555 if os.stat(src).st_mode & 0o111 else 0o444)
+    work, snap, pins = _prepare(pinned, dest.parent)
+    try:
+        run_box(snap, dest, "box-build")
+        verify_image(dest, pins, package_manifest())
+    finally: shutil.rmtree(work)
     (dest / VERSION_FILE).parent.mkdir(parents=True)
     (dest / VERSION_FILE).write_text(RUNTIME_VERSION + "\n")
     (dest / FONTCONFIG_FILE).write_text(FONTCONFIG_TEXT)
     return seal(dest)
 
 
+def lock_sealed(pinned: Path = PINNED) -> str:
+    """The manifest discovery finds, computed inside the sealed box over the snapshot (to review and commit)."""
+    work, snap, _ = _prepare(pinned, Path(tempfile.gettempdir()))
+    try: return run_box(snap, None, "box-lock")
+    finally: shutil.rmtree(work)
+
+
+def box_roots() -> dict[Path, str]:
+    """Inside the box: the snapshot's roots; anything but the expected shape refuses."""
+    rows = json.loads((Path(BOX_IN) / "roots.json").read_text())
+    if not isinstance(rows, list) or not all(isinstance(r, list) and len(r) == 2 and isinstance(r[0], str)
+                                             and re.fullmatch(r"\d+/[^/]+", r[0]) and r[1] in INPUTS for r in rows):
+        raise Refused("sealed build roots are malformed")
+    return {Path(BOX_IN) / k: v for k, v in rows}
+
+
+def box_build(out: Path = Path(BOX_OUT)) -> None:
+    """Inside the box: discovery must agree with the pinned manifest; copy its bytes (checked as read) to OUT."""
+    pins, packages, roots = pinned_manifest(), package_manifest(), box_roots()
+    found = runtime_files(LDD, packages, roots, {src: (sha, size) for sha, size, _, src in pins.values()})
+    if diff := sorted(set(found) ^ set(pins)) or sorted(r for r in pins if source_name(found[r], roots) != pins[r][3]):
+        raise Refused(f"runtime inputs differ from the pinned manifest: {diff[0]}")
+    for rel, (sha, size, pkg, _) in pins.items():
+        src = found[rel]
+        data = src.read_bytes()
+        md5, owner = package_of(src, packages, roots)
+        if hashlib.sha256(data).hexdigest() != sha or len(data) != size or owner != pkg:
+            raise Refused(f"runtime input differs from the pinned manifest: {rel}")
+        if md5 and hashlib.md5(data).hexdigest() != md5: raise Refused(f"runtime input differs from its package: {src}")
+        (out / rel).parent.mkdir(parents=True, exist_ok=True)
+        (out / rel).write_bytes(data); os.chmod(out / rel, 0o755 if os.stat(src).st_mode & 0o111 else 0o644)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("build", help="build the runtime image into an empty directory").add_argument("dest", type=Path)
-    sub.add_parser("lock", help="print the manifest discovery finds on this host")
+    sub.add_parser("lock", help="print the manifest discovery finds on this host (computed in the sealed box)")
+    sub.add_parser("box-build"); sub.add_parser("box-lock")  # internal: only inside the sealed box
     a = ap.parse_args(argv)
     try:
-        if a.cmd == "lock":
-            packages = package_manifest()
-            sys.stdout.write(lock_text(runtime_files(manifest=packages), packages))
+        if a.cmd.startswith("box-") and Path(__file__).parent != Path(BOX_IN) / "tool":
+            raise Refused("box commands run only inside the sealed build box")
+        if a.cmd == "box-lock":
+            packages, roots = package_manifest(), box_roots()
+            sys.stdout.write(lock_text(runtime_files(manifest=packages, roots=roots), packages, roots))
             return 0
-        out = {"runtime": RUNTIME_VERSION, "digest": build_runtime(a.dest)}
+        if a.cmd == "lock":
+            sys.stdout.write(lock_sealed())
+            return 0
+        if a.cmd == "box-build": box_build(); out = {"built": len(pinned_manifest())}
+        else: out = {"runtime": RUNTIME_VERSION, "digest": build_runtime(a.dest)}
     except (Refused, OSError) as e: out = {"refused": str(e) if isinstance(e, Refused) else type(e).__name__}
     print(json.dumps(out, sort_keys=True))
-    return 0 if "digest" in out else 2
+    return 0 if "refused" not in out else 2
 
 
 if __name__ == "__main__":

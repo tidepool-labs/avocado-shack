@@ -717,14 +717,18 @@ class InvalidStorage(Admitted):
                 self.open()
                 code = self.offer(d.build_set_stock(parse_item(self.till.items["FAKEITEM00001"]), 3, self.cfg))
                 breaker()
-                with self.assertRaisesRegex(d.DraftRefused, "session is not open"):
-                    self.yes(code)
-                self.assertEqual(self.writes(), [])
-                self.assertFalse(admission.status(self.engine.journal, self.clock)["open"])
-                self.repair(name)
+                try:
+                    with self.assertRaisesRegex(d.DraftRefused, "session is not open"):
+                        self.yes(code)
+                    self.assertEqual(self.writes(), [])
+                    self.assertFalse(admission.status(self.engine.journal, self.clock)["open"])
+                finally:
+                    self.repair(name)
 
     def repair(self, name):
         g = self.gate()
+        self.engine.journal.control_paths = ()
+        self.till.seen.clear()
         if os.path.islink(g) or not os.path.exists(g):
             if os.path.islink(g):
                 os.unlink(g)
@@ -783,6 +787,8 @@ class OpeningRaces(Admitted):
             return ok
         with patch.object(admission, "_write_session", write), patch.object(admission, "_lift_fence", lifted):
             out = admission.open_session(journal, self.cfg, minutes, self.clock)
+        if step != "after-open-commit":   # a refused check before the commit: no `open` row was ever written
+            self.assertNotIn("open", seen, step)
         return out
 
     def assert_refused_and_fenced(self, out, reason):

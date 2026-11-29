@@ -245,8 +245,6 @@
 "test_held_command": 4,
 "test_help": 8,
 "test_help_listing": 1,
-"test_help_text_voice_check": 1,
-"test_help_text_voice_check_ascii_option": 1,
 "test_hidden_command": 7,
 "test_hidden_listing_served_projection": 15,
 "test_hidden_listing_walkthrough": 12,

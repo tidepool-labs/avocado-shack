@@ -506,14 +506,19 @@ class LiveEditor(conversation.Editor):
         change id and draft hash, after this generation's card was delivered to that chat (its outbox receipt) and before the
         admission expires, from a message id no other approval row carries; its draft is in state approved now. The message's
         provider send time is audit data, never authority. None when absent, ambiguous, reused or undelivered."""
-        if not fact or 'queue_done_at' in fact: return None  # pickup is not a provider receipt; never alias held and outbox ids
+        if not fact or ('queue_done_at' in fact and not fact.get('queue_done_at')): return None  # row never proved in time
         if not chat or chat != fact.get('chat') or chat not in self._owner_chats() or type(fact.get('card')) is not int:
             return None
         try:
             db = self._conversation_db()
             if db is None: return None
             try:
-                card = db.execute('SELECT chat, sent_at FROM outbox WHERE id = ?', (fact['card'],)).fetchone()
+                if 'queue_done_at' in fact:  # R6b: the held card's own receipt (record_delivery after the provider's
+                    # acknowledgment, state 'delivered'); a pickup handoff, a claim or an outbox row is never a receipt
+                    when = held.delivered(db, fact['card'], held.Binding(*(fact[k] for k in held.Binding._fields)))
+                    card = None if when is None else {'chat': fact['chat'], 'sent_at': when}
+                else:
+                    card = db.execute('SELECT chat, sent_at FROM outbox WHERE id = ?', (fact['card'],)).fetchone()
                 rows = db.execute('SELECT id, sender, provider_id, approved_at, named, proof FROM approvals'
                                   ' WHERE change_id = ? AND draft_hash = ? AND chat = ?',
                                   (fact['change_id'], fact['draft_hash'], chat)).fetchall()

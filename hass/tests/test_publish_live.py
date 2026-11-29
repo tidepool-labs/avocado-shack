@@ -1235,6 +1235,31 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
     def test_17_stop_during_the_gate_config_read_stops_the_push(self):
         self.cross_during_config_read('stop', 'stopped')
 
+    def test_real_opening_claim_needs_its_own_delivery_receipt(self):
+        # A private pickup transfers the card once. Only its own recorded delivery,
+        # not a claim or a receipt for the same ordinary outbox id, admits a reply.
+        d = self.draft()
+        self.last_code = self.offer(d)
+        self.assertEqual(self.admit(self.last_code, deliver=False)['result'], 'ok')
+        fact = self.admission()
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+        handoffs = []
+        self.assertEqual(self.live.pickup_held(fact['generation'], lambda _, text: handoffs.append(text)),
+                         {'result': 'handed-off'})
+        self.assertEqual(len(handoffs), 1)
+        token = handoffs[0].rsplit(' ', 1)[1]
+        self.db.execute("INSERT INTO outbox(id, chat, text, attachments, created_at, sent_at) VALUES (?, ?, 'other', '[]', ?, ?)",
+                        (fact['card'], fact['chat'], self.now.isoformat(), self.now.isoformat()))
+        self.db.commit()
+        self.assertEqual(self.yes(d, challenge=token)['result'], 'refused')
+        self.assertEqual(self.push_calls, 0)
+        self.reset_yes()
+        binding = p.held.Binding(*(fact[k] for k in p.held.Binding._fields))
+        with self.live._admit_lock():
+            self.assertTrue(p.held.record_delivery(self.db, fact['card'], binding, self.now))
+        self.assertEqual(self.yes(d, challenge=token)['result'], 'applied')
+        self.assertEqual(self.push_calls, 1)
+
     def prepare_pickup(self):
         # Stand in only for the future R6b opening producer; the pickup itself
         # uses real lock, journal, W, storage and independent connections.

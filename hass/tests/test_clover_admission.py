@@ -709,6 +709,7 @@ class InvalidStorage(Admitted):
         self.till.items["FAKEITEM00001"]["itemStock"] = {"quantity": 12, "modifiedTime": 1}
         for name, breaker in self.broken().items():
             with self.subTest(name):
+                self.till.items["FAKEITEM00001"]["itemStock"] = {"quantity": 12, "modifiedTime": 1}
                 self.engine.journal.control_paths = ()
                 admission.close_session(self.engine.journal, self.clock)
                 for leftover in ("gate-old", "gate-real"):

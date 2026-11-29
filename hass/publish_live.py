@@ -90,16 +90,22 @@ PATTERNS.update({name: re.compile(rx) for name, rx in {
     'loopback': r'127\.0\.0\.1', 'database': r'[\w./-]*\.sqlite3', 'chat': r'iMessage;[^\s"\x27]*'}.items()})
 
 
-# R6 FENCE identity: the only leaf name `fenceFile` may have, and the exact bytes the writer puts in it. A file is the writer's
-# FENCE only when it has both; any other file at that place (or under another name) is never adopted, lifted or rewritten.
+# DESIGN 698-R3 (reports: ASTRA-PUBLISH-GATE-R6B): `fenceFile` is only a locator, `<private folder>/hass-fence/FENCE`; `FENCE`
+# is a reserved spelling, never a file that is read or created. The writer's namespace `hass-fence` holds only create-only
+# generation markers: ARMED.<g> at arming, OPEN.<g> at the grant, CLOSED.<g> (a permanent veto) at any close. Each is an
+# empty private regular file made by ONE exclusive create; the writer never renames, replaces, truncates or removes anything
+# in it, so no other entry can ever be lost. Any other entry (including the v1 FENCE / .FENCE.* / lifted.* files) closes it.
 FENCE_NAME = 'FENCE'
-FENCE_BYTES = b'hass attended writer fence v1\n'
-# DISPOSITION 698-R2A: the FENCE lives in a dedicated writer namespace, a folder named exactly FENCE_DIR that holds only the
-# writer's own entries (the marker, its private temporaries and the `lifted.` asides of opened windows). Every writer change of
-# it happens under the admission lock; any other entry closes the window. Nothing in it is removed at the grant: lifting moves
-# the marker aside by one atomic rename and then proves, by the moved inode, that it moved the verified marker.
 FENCE_DIR = 'hass-fence'
-FENCE_ENTRY = re.compile(r'FENCE|\.FENCE\.[0-9a-f]{16}|lifted\.[0-9a-f]{16}')
+MARKER = re.compile(r'(ARMED|OPEN|CLOSED)\.([0-9a-f]{32})')
+GENERATION = re.compile(r'[0-9a-f]{32}')  # a fresh random 128-bit id per generation, distinct from the reply challenge
+# R6b (the private held challenge card and its guarded sender) is not built yet: until it is, the attended window never
+# discloses a challenge, and no reservation or launch is made (open, reserve and dispatch each refuse). Tests set it to
+# exercise the physical transitions and the readers offline; it is never set in a release.
+HELD_CARD_READY = False
+# Admission fields fixed for a generation's whole lifetime: every window check compares them with the generation it expects.
+BOUND = ('generation', 'fence_dir', 'change_id', 'draft_hash', 'code', 'chat', 'launch', 'armed_at', 'expires', 'challenge_sha',
+         'cutoff', 'opened_at', 'card', 'nonce', 'site_commit')
 
 
 def release_config(raw):
@@ -268,32 +274,41 @@ class LiveEditor(conversation.Editor):
         return True
 
     def stopped(self):
-        """The physical window is closed: STOP present, or (attended) the writer's FENCE not confirmed absent. Their joint
-        absence is necessary for apply, reserve, dispatch and the launch guard, never permission by itself. The FENCE (a
-        blocking folder walk) is validated first and STOP is read LAST, so a STOP asserted during the FENCE check still wins."""
-        if self.attended() and self.fence_state() != 'absent': return True
+        """Veto-only compatibility reader (DESIGN 698-R3; also `clover/bundle.py:_paused`): True unless the window of the
+        current admission is physically granted (its namespace, ARMED + OPEN, no CLOSED) and logically open, and then STOP,
+        read LAST, is absent. It can never approve anything; every attended transaction runs its own bound check (`_window`)."""
+        if self.attended():
+            fact = self._read_admission()
+            if not fact or fact['state'] in ('opening', 'revoked') or not fact.get('opened_at') or self._phase(fact) != 'open':
+                return True
         return self.stop_present()
 
     # ---- Attended admission (DESIGN 687-R4: one G reply buys one launch) --------------------------------------------------
     # One private record per generation, every change of it under the admission lock shared by admit, open, unadmit and
-    # dispatch: armed (operator: the writer's FENCE put down first, a fresh generation bounded by the session end, no challenge
-    # yet) -> opening (R6 `open`, FENCE still down, STOP absent: the challenge hash and cutoff are persisted; this state
-    # authorizes nothing) -> armed + opened_at (only after a fresh in-time check following both journal fsyncs, the FENCE
-    # move-aside (698-R2A) and its namespace sync, and a second check; then one card is queued) -> reserved (in apply, by the one authenticated
-    # reply that carried that challenge, after the card's delivery receipt) -> spent (at dispatch) | revoked (`unadmit`, or any
-    # late/failed opening: FENCE goes back first). Writer code never touches the emergency STOP.
+    # dispatch: armed (operator: ARMED.<g> created in the bound namespace, a fresh generation bounded by the session end, no
+    # challenge yet) -> opening (R6 `open`, STOP absent: the challenge hash and cutoff are persisted; this state authorizes
+    # nothing) -> armed + opened_at (only after a fresh check following both journal fsyncs, the exclusive create of OPEN.<g>
+    # and its syncs, and a second check; then one card is queued) -> reserved (in apply, by the one authenticated reply that
+    # carried that challenge, after the card's delivery receipt) -> spent (at dispatch) | revoked (`unadmit`, re-arm, or any
+    # late/failed opening: CLOSED.<g> created first). Writer code never touches the emergency STOP.
     # `session` lists this session's spent changes: an undo is admitted only for one of them.
 
     def attended(self): return 'admitFile' in self.cfg
 
-    # ---- R6 FENCE: the writer's own marker; validated private storage, every operation anchored to a verified directory ----
+    # ---- DESIGN 698-R3: create-only generation markers in the writer's own namespace ------------------------------------
 
-    def _fence_dir(self, create=False):
-        """(fd, leaf, identity) of the writer's FENCE namespace (DISPOSITION 698-R2A): every path component down to the
-        namespace's parent opened from '/' with O_NOFOLLOW (no link anywhere on the way), then the namespace folder itself,
-        named exactly FENCE_DIR, opened the same way (`create`: made 0700 by the writer when absent). It must be this user's
-        own with mode 0700, hold only writer entries (FENCE_ENTRY) and alias no other control file. `identity` is its
-        (dev, ino). OSError (or KeyError: no fenceFile) when any of that cannot be shown."""
+    @staticmethod
+    def _marker_ok(st):
+        """A valid marker: an empty regular file of this user, mode exactly 0600, one link."""
+        return stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) == 0o600 \
+            and st.st_size == 0
+
+    def _ns(self, create=False):
+        """(fd, identity, markers) of the writer's namespace, resolved afresh from '/': every component down to the private
+        parent opened with O_NOFOLLOW, the parent this user's own and not group/other accessible, then `hass-fence` itself
+        (`create`: made by ONE exclusive mkdir, never adopted when it already exists), this user's own with mode exactly 0700.
+        Every entry must be a valid marker named by the grammar; `markers` = {(kind, generation)}. `identity` = (dev, ino).
+        OSError (KeyError: no fenceFile) when any of that cannot be shown."""
         path = self.cfg['fenceFile']
         parent, name = os.path.split(path)
         top, ns = os.path.split(parent)
@@ -305,18 +320,26 @@ class LiveEditor(conversation.Editor):
                 nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                 os.close(fd)
                 fd = nxt
-            try: nxt = os.open(ns, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            except FileNotFoundError:
-                if not create: raise
-                os.mkdir(ns, 0o700, dir_fd=fd)
+            pst = os.fstat(fd)
+            if pst.st_uid != os.getuid() or stat.S_IMODE(pst.st_mode) & 0o077: raise OSError('fence-parent')
+            if create:
+                os.mkdir(ns, 0o700, dir_fd=fd)  # exclusive: an existing namespace is never adopted (FileExistsError)
+                made = os.open(ns, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    os.chmod(made, 0o700)  # the folder this call just made, whatever the umask did
+                    os.fsync(made)
+                finally: os.close(made)
                 os.fsync(fd)
-                nxt = os.open(ns, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                os.chmod(nxt, 0o700)  # whatever the umask did: the namespace is the writer's alone
+            nxt = os.open(ns, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = nxt
             st = os.fstat(fd)
             if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700: raise OSError('fence-dir')
-            if any(not FENCE_ENTRY.fullmatch(entry) for entry in os.listdir(fd)): raise OSError('fence-stray')
+            markers = set()
+            for entry in os.listdir(fd):
+                found = MARKER.fullmatch(entry)
+                if not found or not self._marker_ok(os.stat(entry, dir_fd=fd, follow_symlinks=False)): raise OSError('fence-stray')
+                markers.add((found[1], found[2]))
             for other in (self.cfg['stopFile'], self.cfg.get('admitFile'), str(self.cfg.get('admitFile')) + '.lock',
                           self.cfg.get('launchIdentity')):
                 if not isinstance(other, str): continue
@@ -326,89 +349,89 @@ class LiveEditor(conversation.Editor):
         except BaseException:
             os.close(fd)
             raise
-        return fd, name, (st.st_dev, st.st_ino)
+        return fd, (st.st_dev, st.st_ino), markers
 
-    @staticmethod
-    def _fence_file_ok(st):
-        return stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid() and not stat.S_IMODE(st.st_mode) & 0o077
-
-    def _own_fence(self, fd, name):
-        """The (dev, ino) of the leaf when it is the writer's own FENCE: a single-link private regular file, opened without
-        following a link, holding exactly FENCE_BYTES. FileNotFoundError when absent; None for any other file (never adopted)."""
-        f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
-        try:
-            st = os.fstat(f)
-            if not self._fence_file_ok(st) or st.st_size != len(FENCE_BYTES): return None
-            return (st.st_dev, st.st_ino) if os.read(f, len(FENCE_BYTES) + 1) == FENCE_BYTES else None
-        finally: os.close(f)
-
-    def fence_state(self, identity=None):
-        """'present' (the writer's own marker), 'absent' (confirmed leaf absence in a valid namespace) or None (unsafe storage,
-        a stray entry, a link, a file the writer did not write, a lookup error, no fenceFile, or - with `identity` - another
-        namespace folder than the one this generation was armed in): None and 'present' both close the window."""
-        try: fd, name, ident = self._fence_dir()
+    def _bootstrap(self):
+        """First admission only (no admission record exists at all): make the namespace by one exclusive mkdir and return its
+        identity; None when it already exists (never adopted, even empty) or cannot be made and shown valid."""
+        try: fd, ident, markers = self._ns(create=True)
         except (OSError, KeyError): return None
-        try:
-            if identity is not None and tuple(identity) != ident: return None
-            try: return 'present' if self._own_fence(fd, name) else None
-            except FileNotFoundError: return 'absent'
-        except OSError: return None
-        finally: os.close(fd)
+        os.close(fd)
+        return ident if not markers else None
 
-    def _put_fence(self):
-        """Create-or-keep the writer's own FENCE, synced with its namespace; the namespace identity (dev, ino) only when it is
-        down, else None. A new marker is written and synced under a private temporary name, then hard-linked into place (link
-        never replaces an existing name). Any other file already at the place is never modified, adopted or removed: None."""
-        try: fd, name, ident = self._fence_dir(create=True)
+    def _phase(self, fact):
+        """The physical phase of `fact`'s generation in the namespace it is bound to: 'armed' (ARMED only), 'open' (ARMED +
+        OPEN), 'closed' (any CLOSED) or None (another namespace folder, an impossible combination, unsafe or unknown storage).
+        Markers of other generations are inert history."""
+        try: fd, ident, markers = self._ns()
         except (OSError, KeyError): return None
-        try:
-            try: mine = self._own_fence(fd, name)
-            except FileNotFoundError: mine = None
-            else:
-                if not mine: return None  # another file at the reserved place: left exactly as it is
-                os.fsync(fd)
-                return ident
-            tmp = f'.{name}.{secrets.token_hex(8)}'
-            f = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
-            try:
-                try:
-                    os.write(f, FENCE_BYTES)
-                    os.fsync(f)
-                finally: os.close(f)
-                try: os.link(tmp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-                except FileExistsError: pass  # someone else's entry won the name: judged below, never replaced
-            finally: os.unlink(tmp, dir_fd=fd)  # the writer's own O_EXCL temporary in its own namespace
-            os.fsync(fd)
-            return ident if self._own_fence(fd, name) else None
-        except OSError: return None
-        finally: os.close(fd)
+        os.close(fd)
+        if not fact or ident != tuple(fact.get('fence_dir') or ()): return None
+        kinds = {kind for kind, gen in markers if gen == fact['generation']}
+        if 'CLOSED' in kinds: return 'closed'
+        return {frozenset({'ARMED'}): 'armed', frozenset({'ARMED', 'OPEN'}): 'open'}.get(frozenset(kinds))
 
-    def _lift_fence(self, identity):
-        """Open's one physical opening step (DISPOSITION 698-R2A): in the namespace this generation was armed in, the verified
-        writer marker is moved aside by ONE atomic rename to a fresh `lifted.<hex>` name, the namespace synced, and the moved
-        inode proved to be that marker. Nothing is unlinked. If anything else had been renamed over FENCE in between, that
-        entry now sits intact under the aside name (never deleted), an alert is raised and False is returned: open then puts
-        its own FENCE back and revokes. True only when the verified marker itself moved and the namespace sync finished."""
-        try: fd, name, ident = self._fence_dir()
+    def _create_marker(self, identity, kind, generation):
+        """The whole marker mutation primitive: ONE descriptor-relative O_CREAT|O_EXCL|O_NOFOLLOW create of `<kind>.<g>` in
+        the bound namespace, the new file and the folder synced, then the folder re-resolved from '/' and the name proved to be
+        that very file. Nothing is ever renamed, replaced, truncated or removed: an existing entry (EEXIST, even a perfect
+        marker) is a refused create and stays exactly as it is; a failure after the create leaves the entry where it is."""
+        try: fd, ident, _markers = self._ns()
         except (OSError, KeyError): return False
         try:
-            if tuple(identity) != ident: return False
-            mine = self._own_fence(fd, name)
-            if not mine: return False
-            aside = f'lifted.{secrets.token_hex(8)}'
-            try: os.stat(aside, dir_fd=fd, follow_symlinks=False)
-            except FileNotFoundError: pass
-            else: return False
-            os.rename(name, aside, src_dir_fd=fd, dst_dir_fd=fd)
+            if ident != tuple(identity): return False
+            name = f'{kind}.{generation}'
+            if not MARKER.fullmatch(name): return False
+            f = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
+            try:
+                os.fchmod(f, 0o600)  # the file this call just made, whatever the umask did
+                os.fsync(f)
+                made = os.fstat(f)
+            finally: os.close(f)
             os.fsync(fd)
-            try: moved = self._own_fence(fd, aside)
-            except OSError: moved = None
-            if moved != mine:
-                self.alert('fence-foreign')  # kept byte-for-byte under `aside`; the window does not open
-                return False
-            return True
         except OSError: return False
         finally: os.close(fd)
+        try: fd, again, markers = self._ns()
+        except (OSError, KeyError): return False
+        try:
+            now = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            return again == ident and (kind, generation) in markers and self._marker_ok(made) \
+                and (now.st_dev, now.st_ino) == (made.st_dev, made.st_ino)
+        except OSError: return False
+        finally: os.close(fd)
+
+    def _window(self, expect, states, phase, *, stop=True, after=None, until=None):
+        """Order W (DESIGN 698-R3), the one window reader, called after the caller's blocking work: the admission re-read and
+        matched with the generation the caller expects (every bound field it carries, state in `states`), the bound namespace
+        walked for that generation's `phase`, then emergency STOP read LAST of all storage (`stop=False`: arming and closing,
+        which STOP never blocks), then a fresh host clock sample, not behind `after`, strictly before `until` (default: the
+        admission's expiry) and the session end. (now, fact, None) or (None, None, reason)."""
+        fact = self._read_admission()
+        if not fact or not expect or fact['state'] not in states \
+                or any(expect.get(k) is not None and fact.get(k) != expect[k] for k in BOUND): return None, None, 'not-armed'
+        if self._phase(fact) != phase: return None, None, 'fence'
+        if stop and self.stop_present(): return None, None, 'stopped'  # after the blocking namespace walk: a STOP then wins
+        now, end = self.clock(), self._session_end()
+        if after is not None and now < after: return None, None, 'clock'  # unknown or regressing time is refused
+        expires = journal.instant(fact['expires'])
+        if end is None: return None, None, 'session-end'
+        late = self._late(now, expires if until is None else until, expires, end)
+        return (None, None, late) if late else (now, fact, None)
+
+    def _close(self, fact):
+        """The close row for a bound generation, under the admission lock: any local grant dropped, CLOSED.<g> created in
+        that generation's own namespace, then the generation revoked durably (nonce cleared, spent history kept), attempted
+        even when the marker cannot be made. True only when both are shown; a CLOSED that was already there is a veto, not a
+        new receipt, except for a generation already proved closed and revoked before (read-only, idempotent)."""
+        self.grant = None
+        before = self._phase(fact)
+        if before == 'closed' and fact['state'] == 'revoked': return True
+        marked = before != 'closed' and self._create_marker(fact['fence_dir'], 'CLOSED', fact['generation'])
+        try:
+            journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'revoked', 'nonce': None})
+            revoked = True
+        except (OSError, ValueError, journal.BooksError): revoked = False
+        return marked and revoked
 
     @contextlib.contextmanager
     def _admit_lock(self):
@@ -425,7 +448,7 @@ class LiveEditor(conversation.Editor):
             if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != os.getuid(): return None
             fact = json.loads(Path(self.cfg['admitFile']).read_text())
             armed, expires = journal.instant(fact['armed_at']), journal.instant(fact['expires'])
-            if (not isinstance(fact.get('generation'), str) or fact.get('state') not in ('armed', 'opening', 'reserved', 'spent', 'revoked')
+            if (not GENERATION.fullmatch(str(fact.get('generation'))) or fact.get('state') not in ('armed', 'opening', 'reserved', 'spent', 'revoked')
                     or not journal.CID.fullmatch(str(fact.get('change_id'))) or not isinstance(fact.get('draft_hash'), str)
                     or not isinstance(fact.get('code'), str) or not fact['code'] or not isinstance(fact.get('chat'), str)
                     or not isinstance(fact.get('launch'), dict) or not (fact.get('card') is None or type(fact['card']) is int)
@@ -502,21 +525,26 @@ class LiveEditor(conversation.Editor):
         """True when not attended, or when an armed admission of exactly this change has G's challenge reply (see approval)."""
         if not self.attended(): return True
         fact = self._read_admission()
-        return self._live_admission(fact, change_id, draft_hash, 'armed') and self.approval(fact, chat) is not None
+        if not self._live_admission(fact, change_id, draft_hash, 'armed') or not fact.get('opened_at'): return False
+        if self.approval(fact, chat) is None: return False
+        return self._window(fact, ('armed',), 'open')[2] is None  # W after the blocking chat-record reads
 
     def reserve_admission(self, change_id, draft_hash, chat):
         """armed -> reserved by this transaction (a fresh nonce kept in memory only), before the release record exists. A second
-        apply, a retry or a restart holds no nonce, so it can never dispatch this generation."""
+        apply, a retry or a restart holds no nonce, so it can never dispatch this generation. Refused while R6b is not built."""
         self.grant = None
         if not self.attended(): return True
+        if not HELD_CARD_READY: return False
         with self._admit_lock():
             fact = self._read_admission()
-            if not self._live_admission(fact, change_id, draft_hash, 'armed'): return False
+            if not self._live_admission(fact, change_id, draft_hash, 'armed') or not fact.get('opened_at'): return False
             approval = self.approval(fact, chat)
-            if approval is None or self.stopped(): return False  # R6: both markers re-read after the blocking chat-record read
+            if approval is None: return False
+            if self._window(fact, ('armed',), 'open')[2]: return False  # W after the blocking chat-record read
             nonce = secrets.token_hex(16)
-            journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'reserved', 'nonce': nonce, 'approval_id': approval,
-                                                   'reserved_at': self.clock().isoformat()})
+            reserved = {**fact, 'state': 'reserved', 'nonce': nonce, 'approval_id': approval, 'reserved_at': self.clock().isoformat()}
+            journal.atomic(self.cfg['admitFile'], reserved)
+            if self._window(reserved, ('reserved',), 'open')[2]: return False  # W again before the grant is exposed
             self.grant = (fact['generation'], nonce)
         return True
 
@@ -524,6 +552,7 @@ class LiveEditor(conversation.Editor):
         """Early, cheap refusal: in an attended session only the transaction holding this generation's reservation, before its
         expiry, may go on to dispatch. A baseline, a retry or any other entry into the pipeline holds none."""
         if not self.attended(): return True
+        if not HELD_CARD_READY: return False
         fact, grant = self._read_admission(), getattr(self, 'grant', None)
         return bool(grant) and j['kind'] != 'baseline' and self._live_admission(fact, j['change_id'], j['draft_hash'], 'reserved') \
             and (fact['generation'], fact.get('nonce')) == grant
@@ -640,14 +669,16 @@ class LiveEditor(conversation.Editor):
                 except (OSError, subprocess.SubprocessError, ValueError): verified = False
                 fact = self._read_admission()
                 if not verified or not fact or not self.push_allowed(j) or self.launch_inputs() != fact['launch']: return 'not-admitted'
-                journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'spent', 'site_commit': j['site_commit'],
-                                                       'session': [*fact['session'], j['change_id']], 'spent_at': self.clock().isoformat()})
+                if why := self._window(fact, ('reserved',), 'open')[2]:  # W before the spend
+                    return 'stopped' if why in ('stopped', 'fence') else 'not-admitted'
+                spent = {**fact, 'state': 'spent', 'site_commit': j['site_commit'], 'session': [*fact['session'], j['change_id']],
+                         'spent_at': self.clock().isoformat()}
+                journal.atomic(self.cfg['admitFile'], spent)
                 self.grant = None  # spent: never re-armed or reused, even when the guard below refuses
-                expires = journal.instant(fact['expires'])
 
-                def guard():  # run() calls this as its last step before spawning git; the deadline is read last of all
-                    if self.stopped(): return 'stopped'
-                    return None if self.clock() < expires else 'not-admitted'
+                def guard():  # run() calls this as its last step before spawning git: W on this exact spent record
+                    why = self._window(spent, ('spent',), 'open')[2]
+                    return None if why is None else 'stopped' if why in ('stopped', 'fence') else 'not-admitted'
                 # Fixed policy, in-process. The lease makes the endpoint update the ref only if it still holds the journaled
                 # parent (an atomic old-value check); with the verified single parent that is a fast-forward, never a force.
                 try: run('push', '--porcelain', '--no-verify', f"--force-with-lease={inputs['ref']}:{j['site_before']}",
@@ -668,11 +699,13 @@ class LiveEditor(conversation.Editor):
     ATTENDED_REFUSED = ('baseline', 'retry', 'revert-last')  # entries into the publishing pipeline with no admission of their own
 
     def admit(self, ref, minutes=3):
-        """Operator: put the writer's FENCE down (create-or-keep, durable; STOP may be present), then arm one generation for
-        `minutes` (1..15), ending no later than `release.sessionEnd`, for the change behind `ref`, a waiting chat draft code
-        (also an undo of a change spent in this session) or a delivered listing card `<job>-<n>`. A bare change id is refused.
-        Arming discloses nothing (R6): no challenge and no card exist until `open`. Arming never applies and never counts as a
-        yes. A new admission replaces (revokes) any earlier one; a FENCE that cannot be put down revokes it and arms nothing."""
+        """Operator: arm one generation for `minutes` (1..15), ending no later than `release.sessionEnd`, for the change behind
+        `ref`, a waiting chat draft code (also an undo of a change spent in this session) or a delivered listing card
+        `<job>-<n>`. A bare change id is refused. DESIGN 698-R3: the earlier generation is retired first (CLOSED.<old> in its
+        own namespace + revoked; nothing new when that cannot be shown); the very first admission makes the namespace by one
+        exclusive mkdir (an existing one is never adopted); then ARMED.<new> is created exclusively and the record installed.
+        STOP may be present. Arming discloses nothing (R6): no challenge and no card exist until `open`, and never counts as
+        a yes."""
         if not self.attended(): return {'result': 'refused', 'reason': 'no-admit-file'}
         if type(minutes) is not int or not 1 <= minutes <= ADMIT_MAX_MINUTES: return {'result': 'refused', 'reason': 'minutes'}
         if journal.CID.fullmatch(str(ref or '')): return {'result': 'refused', 'reason': 'bare-id'}
@@ -692,22 +725,31 @@ class LiveEditor(conversation.Editor):
             launch = self.launch_inputs()
             if launch is None: return {'result': 'refused', 'reason': 'launch'}
             with self._admit_lock():
+                exists = os.path.lexists(self.cfg['admitFile'])
                 previous = self._read_admission()
+                if exists and previous is None: return {'result': 'refused', 'reason': 'admission'}  # unreadable: never replaced
                 session = (previous or {}).get('session', [])
                 if live_policy.is_undo(draft) and not all(cid in session for cid in live_policy.undone(draft)):
                     return {'result': 'refused', 'reason': 'undo-not-this-session'}
                 now = self.clock()
                 expires = now + timedelta(minutes=minutes)
                 if expires > end: return {'result': 'refused', 'reason': 'session-end'}  # nothing armed; any earlier one stands
-                ident = self._put_fence()
-                if not ident:  # re-arm invalidates the earlier generation; it is never exposed by a failed attempt
-                    if previous: journal.atomic(self.cfg['admitFile'], {**previous, 'state': 'revoked', 'nonce': None})
-                    return {'result': 'refused', 'reason': 'fence'}
-                fact = dict(generation=secrets.token_hex(8), change_id=change_id, draft_hash=draft_hash, code=str(ref), chat=chat,
+                if previous:  # re-arm: the earlier generation is retired first and never exposed by a failed attempt
+                    if not self._close(previous): return {'result': 'refused', 'reason': 'fence'}
+                    ident = tuple(previous['fence_dir'])
+                else: ident = self._bootstrap()
+                if not ident: return {'result': 'refused', 'reason': 'fence'}
+                gen = secrets.token_hex(16)
+                if not self._create_marker(ident, 'ARMED', gen): return {'result': 'refused', 'reason': 'fence'}
+                fact = dict(generation=gen, change_id=change_id, draft_hash=draft_hash, code=str(ref), chat=chat,
                             summary=summary, challenge_sha=None, launch=launch, card=None, session=session, state='armed',
                             armed_at=now.isoformat(), expires=expires.isoformat(), opened_at=None, cutoff=None, nonce=None,
-                            fence_dir=list(ident))  # 698-R2A: the namespace folder this generation is bound to
+                            fence_dir=list(ident))  # the namespace folder this generation is bound to
+                if self._phase(fact) != 'armed': return {'result': 'refused', 'reason': 'fence'}
                 journal.atomic(self.cfg['admitFile'], fact)
+                if why := self._window(fact, ('armed',), 'armed', stop=False)[2]:
+                    self._close(fact)
+                    return {'result': 'refused', 'reason': why}
             return {'result': 'ok', 'change_id': change_id, 'code': str(ref), 'expires': fact['expires'], 'generation': fact['generation']}
 
     def _session_end(self):
@@ -722,72 +764,55 @@ class LiveEditor(conversation.Editor):
         if expires > end or not now < end: return 'session-end'
         return None
 
-    def _in_time(self, generation, fence, after, until, expires, end):
-        """Fresh proof after a blocking step, under the admission lock: the record is still this generation, STOP is absent,
-        the FENCE is exactly `fence` ('present' before the lift, 'absent' after), and a new host clock sample is not behind
-        `after` and strictly inside D. (sample, None) or (None, reason)."""
-        fact = self._read_admission()
-        if not fact or fact['generation'] != generation: return None, 'not-armed'
-        if self.fence_state(fact['fence_dir']) != fence: return None, 'fence'
-        if self.stop_present(): return None, 'stopped'  # read after the blocking FENCE walk: a STOP asserted during it wins
-        now = self.clock()
-        if now < after: return None, 'clock'  # unknown or regressing time is refused
-        late = self._late(now, until, expires, end)
-        return (None, late) if late else (now, None)
-
     def _close_opening(self, fact, reason):
-        """Fail closed, still under the admission lock: the FENCE back durably first, then this generation revoked durably
-        (attempted even when re-fencing fails); STOP is never touched. `closed` is False when either cannot be shown: the
-        session then holds for attended reconciliation and nothing claims the window was restored."""
-        fenced = bool(self._put_fence())
-        try:
-            journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'revoked', 'nonce': None})
-            revoked = True
-        except (OSError, ValueError, journal.BooksError): revoked = False
-        if not (fenced and revoked): self.alert('open-not-closed')
-        return {'result': 'refused', 'reason': reason, 'closed': fenced and revoked}
+        """Fail closed, still under the admission lock: the close row (CLOSED.<g>, then revoked; STOP never touched).
+        `closed` is False when either cannot be shown: the session then holds for attended reconciliation and nothing claims
+        the window was restored."""
+        closed = self._close(fact)
+        if not closed: self.alert('open-not-closed')
+        return {'result': 'refused', 'reason': reason, 'closed': closed}
 
     def open_window(self, cutoff):
-        """Operator (R6, DESIGN 697-R6): open the window for the armed generation and only then disclose its challenge. All
-        under the admission lock. Refused with nothing changed unless the generation is armed and never opened and now is
-        strictly before D = min(the step's `cutoff`, its expiry, the session end). Refused and revoked (FENCE kept or put back,
-        no card) when STOP is present or the writer's FENCE is not down. Then: the challenge hash and cutoff are persisted as
-        `opening` (authorizes nothing); after both journal fsyncs a fresh check (generation, FENCE present, STOP absent,
-        now < D), else revoked with the FENCE never lifted; only the verified FENCE is moved aside (never unlinked) and its namespace synced; a second fresh
-        check whose host sample becomes `opened_at`; armed + opened_at persisted and checked again; one card queued; the card id
-        persisted and checked once more. Any late or failed step after preparation puts the FENCE back and revokes."""
+        """Operator (R6, DESIGN 697-R6 with 698-R3's grant): open the window for the armed generation and only then disclose
+        its challenge. Refused with nothing changed while R6b (the held card) is not built, or unless the generation is armed
+        and never opened and now is strictly before D = min(the step's `cutoff`, its expiry, the session end). All under the
+        admission lock, every check in order W (`_window`): entry (ARMED only, STOP absent; else closed); the challenge hash and
+        cutoff persisted as `opening` (authorizes nothing) and checked after both journal fsyncs; OPEN.<g> created by one
+        exclusive create and synced, checked again (that host sample becomes `opened_at`); armed + opened_at persisted and
+        checked; one card queued; the card id persisted and checked once more. Any late or failed step after entry closes the
+        generation (CLOSED.<g> + revoked)."""
         if not self.attended(): return {'result': 'refused', 'reason': 'no-admit-file'}
+        if not HELD_CARD_READY: return {'result': 'refused', 'reason': 'held-card'}  # R6b: no challenge is ever disclosed yet
         try: until = journal.instant(cutoff)
         except (TypeError, ValueError): return {'result': 'refused', 'reason': 'cutoff'}
-        end = self._session_end()
-        if end is None: return {'result': 'refused', 'reason': 'session-end'}
+        if self._session_end() is None: return {'result': 'refused', 'reason': 'session-end'}
         with self._admit_lock():
             fact = self._read_admission()
             if not fact or fact['state'] != 'armed' or fact.get('opened_at') is not None: return {'result': 'refused', 'reason': 'not-armed'}
-            gen, expires, now = fact['generation'], journal.instant(fact['expires']), self.clock()
-            if late := self._late(now, until, expires, end): return {'result': 'refused', 'reason': late}
-            if self.fence_state(fact['fence_dir']) != 'present': return self._close_opening(fact, 'fence')  # lifted, replaced or another folder
-            if self.stop_present(): return self._close_opening(fact, 'stopped')  # STOP stays; this generation is not resumed
+            now, _cur, why = self._window(fact, ('armed',), 'armed', until=until)
+            if why in ('expired', 'cutoff', 'session-end', 'clock'): return {'result': 'refused', 'reason': why}
+            if why: return self._close_opening(fact, why)  # STOP stays; this generation is not resumed
             challenge = secrets.token_hex(16)
             fact = {**fact, 'state': 'opening', 'challenge_sha': sha(challenge.encode()), 'cutoff': until.isoformat()}
 
-            def step(record, fence, after):
+            def step(record, states, phase, after):
                 try: journal.atomic(self.cfg['admitFile'], record)
                 except (OSError, ValueError, journal.BooksError): return None, 'admission'
-                return self._in_time(gen, fence, after, until, expires, end)
-            sample, why = step(fact, 'present', now)  # 1. prepared, still fenced: proof after both journal fsyncs
+                sample, _f, why = self._window(record, states, phase, after=after, until=until)
+                return sample, why
+            sample, why = step(fact, ('opening',), 'armed', now)  # 1. prepared, still fenced: W after both journal fsyncs
             if why: return self._close_opening(fact, why)
-            if not self._lift_fence(fact['fence_dir']): return self._close_opening(fact, 'fence')
-            opened, why = self._in_time(gen, 'absent', sample, until, expires, end)  # 2. after the move-aside + namespace sync
+            if not self._create_marker(fact['fence_dir'], 'OPEN', fact['generation']): return self._close_opening(fact, 'fence')
+            opened, _f, why = self._window(fact, ('opening',), 'open', after=sample, until=until)  # 2. after OPEN + syncs
             if why: return self._close_opening(fact, why)
             fact = {**fact, 'state': 'armed', 'opened_at': opened.isoformat()}
-            sample, why = step(fact, 'absent', opened)  # 3. the open record is durable
+            sample, why = step(fact, ('armed',), 'open', opened)  # 3. the open record is durable
             if why: return self._close_opening(fact, why)
             card = self._send_card(fact['chat'], fact['code'], fact.get('summary') or 'the waiting change', challenge)
             if card is None: return self._close_opening(fact, 'card')
             fact = {**fact, 'card': card}
-            sample, why = step(fact, 'absent', sample)  # 4. the card id is durable, still in time
-            if why: return self._close_opening(fact, why)  # revoked: that card's challenge reserves nothing
+            sample, why = step(fact, ('armed',), 'open', sample)  # 4. the card id is durable, still in time
+            if why: return self._close_opening(fact, why)  # closed: that card's challenge reserves nothing
         return {'result': 'ok', 'code': fact['code'], 'expires': fact['expires'], 'generation': fact['generation'],
                 'opened': fact['opened_at']}
 
@@ -795,7 +820,7 @@ class LiveEditor(conversation.Editor):
         """Queue this generation's one card to the bound chat in the conversation's own outbox (the worker delivers it and
         records its receipt, outbox.sent_at). The outbox id, or None when it cannot be queued. The fixed words carry the
         challenge, which the chat's voice rules would replace as a long code, so they are not run here; the summary is the
-        draft's own, already shown to the owner.
+        draft's own, already shown to the owner. Reached only with HELD_CARD_READY (R6b replaces this ordinary row).
         """
         text = f'To put this one change on the website ({summary}), reply exactly: yes {ref} {challenge}'
         db = None
@@ -809,27 +834,30 @@ class LiveEditor(conversation.Editor):
             if db is not None: db.close()
 
     def unadmit(self):
-        """Revoke: the writer's FENCE is put down first, then an armed, opening or reserved admission is gone at once (the
-        record keeps only this session's spent changes); a push already launched cannot be recalled. STOP is not touched."""
+        """Revoke: the close row for the current generation (CLOSED.<g> in its own namespace, then revoked; the record keeps
+        only this session's spent changes); a push already launched cannot be recalled. STOP is not touched. No admission:
+        nothing to close; an unreadable admission is never removed or replaced (attended reconciliation)."""
         if not self.attended(): return {'result': 'refused', 'reason': 'no-admit-file'}
         with self._admit_lock():
-            fenced = bool(self._put_fence())
+            self.grant = None
+            if not os.path.lexists(self.cfg['admitFile']): return {'result': 'ok', 'admission': None}
             fact = self._read_admission()
-            if fact: journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'revoked', 'nonce': None})
-            else:
-                try: os.unlink(self.cfg['admitFile'])
-                except FileNotFoundError: pass
-        return {'result': 'ok'} if fenced else {'result': 'refused', 'reason': 'fence', 'revoked': True}
+            if not fact: return {'result': 'refused', 'reason': 'admission'}
+            closed = self._close(fact)
+        return {'result': 'ok'} if closed else {'result': 'refused', 'reason': 'fence', 'revoked': self._read_admission() is not None
+                                                and self._read_admission()['state'] == 'revoked'}
 
     def capability(self):
         """Read-only attended check for the runbook (no build, no publish path, no network): policy, the emergency STOP and the
-        writer's FENCE separately, whether every launch input can be proved now, and the admission's state. Opens nothing."""
+        current generation's physical phase separately ('armed', 'open', 'closed', 'unsafe', or 'unknown' with no admission),
+        whether every launch input can be proved now, and the admission's state. Opens and writes nothing."""
         fact = self._read_admission() if self.attended() else None
         shown = {k: fact.get(k) for k in ('state', 'code', 'expires', 'generation')} if fact else None
         if shown and fact: shown['cardQueued'], shown['opened'] = fact.get('card') is not None, fact.get('opened_at')
         launch = self.launch_inputs() if self.attended() else None
-        return {'result': 'ok', 'attended': self.attended(), 'stopped': self.stop_present(),
-                'fence': (self.fence_state() or 'unsafe') if self.attended() else None, 'pushAttempts': 1 if self.attended() else 4,
+        fence = None if not self.attended() else (self._phase(fact) or 'unsafe') if fact else 'unknown'
+        return {'result': 'ok', 'attended': self.attended(), 'stopped': self.stop_present(), 'fence': fence,
+                'pushAttempts': 1 if self.attended() else 4,
                 'launch': None if not self.attended() else {'url': launch['url'], 'ref': launch['ref']} if launch else 'refused',
                 'admission': shown, 'sessionEnd': self.cfg.get('sessionEnd')}
 

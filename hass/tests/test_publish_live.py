@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -605,9 +606,11 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.admit_path = self.hostdir / 'admit.json'
         self.cfg['admitFile'] = str(self.admit_path)
         self.cfg['sessionEnd'] = (self.now + timedelta(hours=2)).isoformat()  # R6: the attended session's hard end
-        self.fence = self.hostdir / p.FENCE_DIR / 'FENCE'
-        self.fence.parent.mkdir(mode=0o700)  # the writer's namespace (admit also creates it when absent: test_sandbox)
-        self.cfg['fenceFile'] = str(self.fence)  # R6 (DESIGN 697-R6): the writer's own arming fence, never the STOP
+        self.fence = self.hostdir / p.FENCE_DIR / 'FENCE'  # a locator only: the writer's first admit makes `hass-fence`
+        self.cfg['fenceFile'] = str(self.fence)  # R6 / 698-R3: the writer's own create-only marker namespace, never the STOP
+        held = mock.patch.object(p, 'HELD_CARD_READY', True)  # offline stand-in for R6b so the readers can be exercised
+        held.start()
+        self.addCleanup(held.stop)
         self.live = self.open()
         self.db = sqlite3.connect(Path(editor.open_state(self.repo.state)) / 'conversation.sqlite3')
         self.addCleanup(self.db.close)
@@ -691,6 +694,23 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
     def ns_identity(self):
         st = os.stat(self.fence.parent)
         return [st.st_dev, st.st_ino]
+
+    def phase(self):
+        """The current generation's physical phase in its bound namespace ('armed', 'open', 'closed' or None)."""
+        return self.live._phase(self.admission())
+
+    def marker(self, kind, fact=None):
+        return self.fence.parent / f"{kind}.{(fact or self.admission())['generation']}"
+
+    def entries(self, folder=None):
+        """Every entry of a namespace folder with its inode, bytes, mode and link count: what must survive untouched."""
+        folder = folder or self.fence.parent
+        out = {}
+        for name in sorted(os.listdir(folder)):
+            st = os.lstat(folder / name)
+            data = (folder / name).read_bytes() if stat.S_ISREG(st.st_mode) else os.readlink(folder / name)
+            out[name] = (st.st_ino, data, stat.S_IMODE(st.st_mode), st.st_nlink)
+        return out
 
     def assert_nothing_sent(self, before, pushes=0):
         self.assertEqual((self.push_calls, self.remote_head(), git(self.decoy, 'rev-parse', '--all')), (pushes, before, ''))
@@ -989,7 +1009,7 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         # A card that cannot be queued leaves an armed record with no card: nothing can reserve it.
         with mock.patch.object(p.LiveEditor, '_send_card', return_value=None):
             self.assertEqual(self.admit(self.offer(d), deliver=False), {'result': 'refused', 'reason': 'card', 'closed': True})
-        self.assertEqual((self.admission()['state'], self.live.fence_state()), ('revoked', 'present'))
+        self.assertEqual((self.admission()['state'], self.phase()), ('revoked', 'closed'))
         self.assertIsNone(self.admission()['card'])
         self.assertEqual(self.yes(d)['result'], 'refused')
         self.assert_nothing_sent(before)
@@ -1062,12 +1082,12 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
     def test_11_ssh_opens_the_identity_proved_at_arming_even_if_the_path_is_replaced_after_the_last_check(self):
         d, proved = self.draft(), self.identity.stat().st_ino
         self.arm(d)
-        real = self.live.stopped
-        def swap():  # runs after the spend, right before the push: the last moment the configured path could change
+        real = self.live.stop_present
+        def swap():  # STOP is read last of all storage in the guard, right before the push: the last moment the path could change
             if self.admission()['state'] == 'spent' and self.identity.stat().st_ino == proved:
                 self.identity.unlink(); self.identity.write_text('another key\n'); self.identity.chmod(0o600)
             return real()
-        self.live.stopped = swap
+        self.live.stop_present = swap
         self.assertEqual(self.yes(d)['result'], 'applied')
         self.assertNotEqual(self.identity.stat().st_ino, proved)  # the configured path now names another file ...
         self.assertEqual([c['ident_ino'] for c in self.ssh_calls()], [proved])  # ... and ssh still opened the proved one
@@ -1184,11 +1204,11 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
             with self.assertRaises(p.LaunchRefused): run('push', p.LAUNCH_URL, 'HEAD:refs/heads/main', guard=lambda: 'stopped')
         self.assertEqual((spawned, self.push_calls), ([], 0))
 
-    # ---- R6 (DESIGN 697-R6): only the writer's FENCE opens; STOP is emergency-only; in-time proof after every blocking step --
+    # ---- R6 (DESIGN 697-R6 + 698-R3): create-only generation markers; STOP is emergency-only; order W after every blocking step
 
     def assert_fenced(self, before, cards=0):
-        """FENCE down, no card (beyond `cards`) ever queued, nothing sent."""
-        self.assertEqual(self.live.fence_state(), 'present')
+        """Not physically granted (ARMED only, or CLOSED), no card (beyond `cards`) ever queued, nothing sent."""
+        self.assertIn(self.phase(), ('armed', 'closed'))
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], cards)
         self.assert_nothing_sent(before)
 
@@ -1201,45 +1221,69 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
     def assert_stop_untouched(self, stop, ino):
         self.assertEqual((os.lstat(stop).st_ino, stop.read_text()), (ino, 'operator\n'))
 
+    def fresh_namespace(self, name):
+        """A new private parent and no admission record: the next admit is a first admission that makes `hass-fence`."""
+        parent = self.hostdir / name
+        parent.mkdir(mode=0o700)
+        self.fence = parent / p.FENCE_DIR / 'FENCE'
+        self.live.cfg['fenceFile'] = self.cfg['fenceFile'] = str(self.fence)
+        if self.admit_path.exists(): self.admit_path.unlink()
+        self.db.execute('DELETE FROM outbox'); self.db.commit()
+
+    def swap_namespace(self, populated):
+        """Replace `hass-fence` by another 0700 folder: empty, or holding the very same marker files (moved, so even their
+        inodes match): only the folder identity tells them apart."""
+        ns = self.fence.parent
+        old = ns.parent / 'old-ns'
+        os.rename(ns, old)
+        ns.mkdir(mode=0o700)
+        if populated:
+            for leaf in os.listdir(old): os.rename(old / leaf, ns / leaf)
+        return old
+
     def test_19_arming_discloses_no_challenge_so_a_reply_before_open_can_never_reserve(self):
         listing, before = self.draft(), self.remote_head()
         self.last_code = self.offer(listing)
-        stop, ino = self.put_stop()  # STOP may be present while arming: the FENCE, not STOP, keeps the window shut
+        stop, ino = self.put_stop()  # STOP may be present while arming: the missing OPEN marker, not STOP, keeps it shut
+        self.assertFalse(self.fence.parent.exists())
         self.assertEqual(self.live.admit(self.last_code)['result'], 'ok')
         fact, cap = self.admission(), self.live.capability()
         self.assertEqual((fact['challenge_sha'], fact['card'], fact['opened_at']), (None, None, None))
+        self.assertRegex(fact['generation'], r'^[0-9a-f]{32}$')
+        self.assertEqual(sorted(os.listdir(self.fence.parent)), [f"ARMED.{fact['generation']}"])  # FENCE itself never exists
         self.assertEqual((cap['stopped'], cap['fence'], cap['admission']['state'], cap['admission']['cardQueued'], cap['admission']['opened']),
-                         (True, 'present', 'armed', False, None))
+                         (True, 'armed', 'armed', False, None))
         self.assert_fenced(before)
-        # The checker's case: an exact-looking reply processed after STOP is cleared by hand (no `open`): the FENCE still
-        # closes the window and no challenge exists, so it reserves nothing whatever token it carries.
+        # The checker's case: an exact-looking reply processed after STOP is cleared by hand (no `open`): no OPEN marker and
+        # no challenge exist, so it reserves nothing whatever token it carries.
         stop.unlink()
         for token in ('0' * 32, 'f' * 32):
             with self.subTest(token=token):
                 self.assertEqual(self.yes(listing, challenge=token)['result'], 'refused')
                 self.assertEqual(self.admission()['state'], 'armed')
                 self.reset_yes()
-        # STOP asserted again before open: open refuses, leaves STOP exactly as it was and revokes (never resumed later).
+        # STOP asserted again before open: open refuses, leaves STOP exactly as it was and closes (never resumed later).
         stop, ino = self.put_stop()
         self.assertEqual(self.live.open_window((self.now + timedelta(minutes=5)).isoformat()), {'result': 'refused', 'reason': 'stopped', 'closed': True})
         self.assert_stop_untouched(stop, ino)
-        self.assertEqual(self.admission()['state'], 'revoked')
+        self.assertEqual((self.admission()['state'], self.phase()), ('revoked', 'closed'))
         self.assert_fenced(before)
         stop.unlink()  # the operator's attended clear
         self.assertEqual(self.live.open_window((self.now + timedelta(minutes=5)).isoformat())['reason'], 'not-armed')  # clearing alone never opens
-        # The FENCE lifted outside `open`: open refuses, puts the FENCE back and revokes.
+        # An OPEN marker made outside `open`: open refuses and closes the generation; nothing is removed.
         self.assertEqual(self.live.admit(self.last_code)['result'], 'ok')
-        self.fence.unlink()
+        made = self.marker('OPEN')
+        made.touch(mode=0o600); os.chmod(made, 0o600)
         self.assertEqual(self.live.open_window((self.now + timedelta(minutes=5)).isoformat()), {'result': 'refused', 'reason': 'fence', 'closed': True})
-        self.assertEqual(self.admission()['state'], 'revoked')
+        self.assertEqual((self.admission()['state'], self.phase(), made.exists()), ('revoked', 'closed', True))
         self.assert_fenced(before)
         self.assertFalse(os.path.lexists(stop))  # the writer never creates STOP either
-        # Control: open lifts only the FENCE, then queues the one card; only its challenge, delivered after opened_at, reserves.
+        # Control: open creates OPEN, then queues the one card; only its challenge, delivered after opened_at, reserves.
         self.assertEqual(self.live.admit(self.last_code)['result'], 'ok')
         self.now += timedelta(seconds=1)
         out = self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
         self.assertEqual(out['result'], 'ok', out)
-        self.assertEqual((self.live.fence_state(), os.path.lexists(stop)), ('absent', False))
+        self.assertEqual((self.phase(), self.live.capability()['fence'], os.path.lexists(stop)), ('open', 'open', False))
         fact = self.admission()
         self.assertEqual((fact['opened_at'], fact['state']), (self.now.isoformat(), 'armed'))
         self.assertIsNotNone(fact['card'])
@@ -1255,11 +1299,12 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
     def test_20_a_generation_opens_once_and_an_earlier_window_challenge_never_reserves_a_later_one(self):
         listing, before = self.draft(), self.remote_head()
         self.arm(listing)
-        old = self.challenge
+        old, first = self.challenge, self.admission()
         self.assertEqual(self.live.open_window((self.now + timedelta(minutes=5)).isoformat()), {'result': 'refused', 'reason': 'not-armed'})
         # A reply carrying the first window's challenge, still queued when the operator re-arms and opens a new window.
         self.arm(listing)
         self.assertNotEqual(old, self.challenge)
+        self.assertEqual(self.live._phase(first), 'closed')  # re-arm retired the earlier generation first
         self.assertEqual(self.yes(listing, challenge=old)['result'], 'refused')
         self.assert_nothing_sent(before)
         self.reset_yes()
@@ -1286,10 +1331,11 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
             with self.subTest(reason=reason, delay=delay):
                 at = self.now
                 self.now = at + delay
-                self.assertEqual(self.live.open_window(until.isoformat()), {'result': 'refused', 'reason': reason})
-                self.assertEqual((self.admission()['opened_at'], self.admission()['card']), (None, None))
-                self.assert_fenced(before)
-                self.now = at
+                try:
+                    self.assertEqual(self.live.open_window(until.isoformat()), {'result': 'refused', 'reason': reason})
+                    self.assertEqual((self.admission()['opened_at'], self.admission()['card']), (None, None))
+                    self.assert_fenced(before)
+                finally: self.now = at
         self.assertEqual(self.live.open_window('not a time'), {'result': 'refused', 'reason': 'cutoff'})
         # The session end moved earlier than this generation's expiry (a shortened session): open refuses.
         self.live.cfg['sessionEnd'] = (end - timedelta(minutes=1)).isoformat()
@@ -1314,7 +1360,7 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.assertEqual(self.admission()['state'], 'revoked')
         self.assert_fenced(before)
         self.assertFalse(os.path.lexists(self.cfg['stopFile']))
-        # A slow card queue that crosses the expiry: refused and revoked (no longer `ok`), the FENCE back, the reply refused.
+        # A slow card queue that crosses the expiry: refused and closed (no longer `ok`), the reply refused.
         self.assertEqual(self.live.admit(code)['result'], 'ok')
         real = p.LiveEditor._send_card
         def slow(live, *a):
@@ -1323,9 +1369,9 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
             return out
         with mock.patch.object(p.LiveEditor, '_send_card', slow):
             self.assertEqual(self.live.open_window((self.now + timedelta(minutes=10)).isoformat()), {'result': 'refused', 'reason': 'expired', 'closed': True})
-        self.assertEqual((self.admission()['state'], self.live.fence_state()), ('revoked', 'present'))
+        self.assertEqual((self.admission()['state'], self.phase()), ('revoked', 'closed'))
         self.deliver()
-        self.fence.unlink()  # even with both markers cleared by hand, the revoked generation reserves nothing
+        self.marker('CLOSED').unlink()  # even with the veto removed by hand, the revoked generation reserves nothing
         self.assertEqual(self.yes(listing)['result'], 'refused')
         self.assert_nothing_sent(before)
 
@@ -1352,19 +1398,20 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.assertEqual(self.live.admit(code)['result'], 'ok')
         out, points = self.open_with(0, None, self.now + timedelta(minutes=2))
         self.assertEqual(out['result'], 'ok', out)
-        self.assertGreaterEqual(points, 7)  # opening write (2), unlink sync (1), open write (2), card (1), card-id write (2)
+        self.assertEqual(points, 9)  # opening write (2), OPEN file + folder sync (2), open write (2), card (1), card-id write (2)
         self.live.unadmit()
         self.db.execute("UPDATE drafts SET state = 'expired'"); self.db.execute('DELETE FROM outbox'); self.db.commit()
         return points
 
     def assert_no_use(self, listing, before, cards):
-        """Whatever the injected point: a refused open leaves the FENCE down, no live generation, at most the cards queued
-        after the queue point, and G's exact reply with any of them reserves nothing, even with both markers cleared."""
+        """Whatever the injected point: a refused open leaves the generation closed (CLOSED + revoked), at most the cards
+        queued after the queue point, and G's exact reply with any of them reserves nothing, even with STOP and the CLOSED
+        veto removed by hand."""
         fact = self.admission()
-        self.assertEqual((fact['state'], self.live.fence_state()), ('revoked', 'present'))
+        self.assertEqual((fact['state'], self.phase()), ('revoked', 'closed'))
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], cards)
         if os.path.lexists(self.cfg['stopFile']): os.unlink(self.cfg['stopFile'])
-        self.fence.unlink()
+        self.marker('CLOSED').unlink()
         for text, in self.db.execute('SELECT text FROM outbox').fetchall():
             self.db.execute('UPDATE outbox SET sent_at = ?', (self.now.isoformat(),)); self.db.commit()
             self.assertEqual(self.yes(listing, challenge=text.rsplit(' ', 1)[1])['result'], 'refused')
@@ -1407,27 +1454,25 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         points = self.opening_points()
         listing = self.draft()
         code = self.last_code = self.offer(listing)
-        queue_point, unlink_point = points - 2, 3  # the FENCE is unlinked after the opening write's two fsyncs
+        queue_point, grant_point = points - 2, 3  # OPEN is created after the opening write's two fsyncs
         for at in range(1, points + 1):
             for how in ('exactly-cutoff', 'past-cutoff', 'exactly-expiry', 'clock-back'):
                 with self.subTest(point=at, how=how):
                     self.assertEqual(self.live.admit(code, 2)['result'], 'ok')
                     start, expires = self.now, journal_instant(self.admission()['expires'])
                     cutoff = start + timedelta(minutes=1) if 'cutoff' in how else expires + timedelta(minutes=5)
-                    fence_ino = os.lstat(self.fence).st_ino
-                    lifts = []
-                    real_lift = p.LiveEditor._lift_fence
-                    def lift(live, identity):
-                        lifts.append(1)
-                        return real_lift(live, identity)
+                    grants, real_create = [], p.LiveEditor._create_marker
+                    def create(live, identity, kind, generation):
+                        if kind == 'OPEN': grants.append(1)
+                        return real_create(live, identity, kind, generation)
                     shift = {'exactly-cutoff': lambda: cutoff, 'past-cutoff': lambda: cutoff + timedelta(seconds=1),
                              'exactly-expiry': lambda: expires, 'clock-back': lambda: start - timedelta(seconds=1)}[how]
-                    with mock.patch.object(p.LiveEditor, '_lift_fence', lift):
+                    with mock.patch.object(p.LiveEditor, '_create_marker', create):
                         out, _ = self.open_with(at, lambda: setattr(self, 'now', shift()), cutoff)
                     reason = {'exactly-cutoff': 'cutoff', 'past-cutoff': 'cutoff', 'exactly-expiry': 'expired', 'clock-back': 'clock'}[how]
                     self.assertEqual(out, {'result': 'refused', 'reason': reason, 'closed': True})
-                    if at < unlink_point:  # late before the unlink: the FENCE was never lifted, no card row
-                        self.assertEqual((lifts, os.lstat(self.fence).st_ino), ([], fence_ino))
+                    if at < grant_point:  # late before the grant: OPEN never created, no card row
+                        self.assertEqual((grants, self.marker('OPEN').exists()), ([], False))
                     self.now = start
                     self.assert_no_use(listing, before, 1 if at >= queue_point else 0)
         self.assertFalse(os.path.lexists(self.cfg['stopFile']))  # the writer never put STOP down to close a late window
@@ -1435,57 +1480,63 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.assertEqual(self.yes(listing)['result'], 'applied')
         self.assertEqual(self.push_calls, 1)
 
-    def test_25_an_unsafe_missing_or_aliased_fence_closes_the_window_and_selects_nothing_permissive(self):
+    def test_25_unsafe_or_missing_storage_closes_the_window_and_selects_nothing_permissive(self):
         listing, before = self.draft(), self.remote_head()
         code = self.last_code = self.offer(listing)
         real = self.cfg['fenceFile']
         link = self.root / 'link-to-host'
         link.symlink_to(self.hostdir)
         loose = self.root / 'loose' / p.FENCE_DIR
-        loose.mkdir(mode=0o755, parents=True); os.chmod(loose, 0o755)
-        for name, path in (('missing folder', str(self.hostdir / 'nowhere' / p.FENCE_DIR / 'FENCE')),
-                           ('linked folder', str(link / p.FENCE_DIR / 'FENCE')),
+        loose.mkdir(mode=0o700, parents=True); os.chmod(loose.parent, 0o755)
+        for name, path in (('missing parent', str(self.hostdir / 'nowhere' / p.FENCE_DIR / 'FENCE')),
+                           ('linked parent', str(link / p.FENCE_DIR / 'FENCE')),
                            ('alias of STOP (config bypassed)', self.cfg['stopFile']),
-                           ('group/other folder', str(loose / 'FENCE')),
+                           ('group/other parent', str(loose / 'FENCE')),
                            ('no fenceFile', None)):
             with self.subTest(case=name):
                 if path is None: self.live.cfg.pop('fenceFile')
                 else: self.live.cfg['fenceFile'] = path
                 self.assertEqual(self.live.admit(code), {'result': 'refused', 'reason': 'fence'})
-                self.assertIsNone(self.live.fence_state())
+                self.assertFalse(self.admit_path.exists())
                 self.assertTrue(self.live.stopped())  # unsafe storage means closed, never unattended
-                self.assertEqual(self.live.capability()['fence'], 'unsafe')
+                self.assertEqual(self.live.capability()['fence'], 'unknown')  # no generation bound: never 'clear'
                 self.assertFalse(os.path.lexists(self.cfg['stopFile']))
                 self.live.cfg['fenceFile'] = real
-        # The FENCE leaf replaced by a link or given a second name after arming: closed; open cannot lift it and says so.
+        self.assertEqual(os.listdir(loose), [])  # an existing namespace is never adopted or written, even an empty one
+        # A marker replaced by a link, given a second name or another mode after arming: closed; open refuses; the
+        # close row cannot write into unsafe storage and says so; the bad entry is left exactly as it is.
         for how in ('symlink', 'hardlink', 'mode'):
             with self.subTest(leaf=how):
                 self.assertEqual(self.live.admit(code)['result'], 'ok')
+                armed = self.marker('ARMED')
                 if how == 'symlink':
-                    self.fence.unlink(); self.fence.symlink_to(self.root / 'elsewhere')
-                elif how == 'hardlink': os.link(self.fence, self.root / 'second-name')
-                else: os.chmod(self.fence, 0o644)
-                self.assertIsNone(self.live.fence_state())
+                    armed.unlink(); armed.symlink_to(self.root / 'elsewhere')
+                elif how == 'hardlink': os.link(armed, self.root / 'second-name')
+                else: os.chmod(armed, 0o644)
+                self.assertIsNone(self.phase())
+                self.assertEqual(self.live.capability()['fence'], 'unsafe')
+                kept = self.entries()
                 out = self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
-                self.assertEqual((out['result'], out['reason']), ('refused', 'fence'))
-                self.assertEqual(self.admission()['state'], 'revoked')
+                self.assertEqual((out['result'], out['reason'], out['closed']), ('refused', 'fence', False))
+                self.assertEqual((self.admission()['state'], self.entries()), ('revoked', kept))
                 self.assertEqual(self.yes(listing, challenge='0' * 32)['result'], 'refused')
                 self.reset_yes()
                 self.assert_nothing_sent(before)
                 self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
-                os.unlink(self.fence)
-                if how == 'hardlink': os.unlink(self.root / 'second-name')
+                if how == 'symlink': armed.unlink()  # the attended operator's own repair, outside any window
+                elif how == 'hardlink': os.unlink(self.root / 'second-name')
+                else: os.chmod(armed, 0o600)
         self.assertFalse(os.path.lexists(self.cfg['stopFile']))
-        self.assertEqual(self.live.unadmit(), {'result': 'ok'})  # unadmit puts the FENCE down
-        self.assertEqual(self.live.fence_state(), 'present')
-        # Outside an attended session the FENCE is not consulted: non-attended behaviour is unchanged.
+        self.assertEqual(self.live.unadmit(), {'result': 'ok'})  # the close row: CLOSED for the current generation
+        self.assertEqual(self.phase(), 'closed')
+        # Outside an attended session the markers are not consulted: non-attended behaviour is unchanged.
         self.live.cfg.pop('admitFile')
         self.assertFalse(self.live.stopped())
 
-    def test_26_a_file_the_writer_did_not_write_is_never_adopted_lifted_or_rewritten_as_its_fence(self):
+    def test_26_no_entry_the_writer_did_not_make_is_ever_adopted_moved_or_rewritten(self):
         listing, before = self.draft(), self.remote_head()
         code = self.last_code = self.offer(listing)
-        # Config: the reserved leaf only, so host.json (or any other control file) can never be named as the FENCE.
+        # Config: the reserved locator only, so host.json (or any other control file) can never be named as the namespace.
         host = self.hostdir / 'host.json'
         for bad in (str(host), str(self.hostdir / 'state.json'), str(self.hostdir / 'fence')):
             with self.subTest(config=bad), self.assertRaises(ValueError): p.release_config({**self.cfg, 'fenceFile': bad})
@@ -1495,155 +1546,239 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         real = self.live.cfg['fenceFile']
         self.live.cfg['fenceFile'] = str(host)
         self.assertEqual(self.live.admit(code), {'result': 'refused', 'reason': 'fence'})
-        self.assertIsNone(self.live.fence_state())
         self.live.cfg['fenceFile'] = real
         self.assertEqual((os.lstat(host).st_ino, host.read_bytes()), kept)
-        # A private single-link file the writer did not write, already at the reserved place (empty, other bytes, or the
-        # marker's bytes plus more): never adopted by admit, never lifted by open, never rewritten; the window stays closed.
-        for name, data in (('empty', b''), ('other bytes', b'{"fixture":true}\n'), ('marker plus more', p.FENCE_BYTES + b'x')):
-            with self.subTest(foreign=name):
-                self.fence.write_bytes(data); self.fence.chmod(0o600)
-                ino = os.lstat(self.fence).st_ino
-                self.assertEqual(self.live.admit(code), {'result': 'refused', 'reason': 'fence'})
-                self.assertIsNone(self.live.fence_state())
-                self.assertTrue(self.live.stopped())
-                self.assertFalse(self.live._lift_fence(self.ns_identity()))
-                self.assertEqual(self.live.capability()['fence'], 'unsafe')
-                self.assertEqual((os.lstat(self.fence).st_ino, self.fence.read_bytes()), (ino, data))
-                self.fence.unlink()
-        # The marker swapped for a foreign file after arming: open refuses, cannot lift it, leaves it as it is, revokes.
+        # After arming, an entry the writer did not make appears in its namespace (v1 files included): every later
+        # decision reads closed, open and re-arm refuse, and the entry (and every other) stays exactly as it was.
         self.assertEqual(self.live.admit(code)['result'], 'ok')
-        self.assertEqual(self.fence.read_bytes(), p.FENCE_BYTES)
-        self.fence.unlink(); self.fence.write_bytes(b'{"fixture":true}\n'); self.fence.chmod(0o600)
-        ino = os.lstat(self.fence).st_ino
-        out = self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
-        self.assertEqual((out['result'], out['reason'], out['closed']), ('refused', 'fence', False))
-        self.assertEqual((self.admission()['state'], os.lstat(self.fence).st_ino, self.fence.read_bytes()), ('revoked', ino, b'{"fixture":true}\n'))
-        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
-        self.assert_nothing_sent(before)
-        self.assertFalse([n for n in os.listdir(self.fence.parent) if n.startswith('.FENCE.')])  # no temporary marker left behind
+        for name, data in (('FENCE', b'hass attended writer fence v1\n'), ('.FENCE.0123456789abcdef', b''),
+                           ('lifted.0123456789abcdef', b''), ('notes.txt', b'keep\n'), ('OPEN', b'x'),
+                           (f'ARMED.{"a" * 31}', b'')):
+            with self.subTest(foreign=name):
+                self.assertEqual(self.live.admit(code)['result'], 'ok')  # a fresh armed generation in a clean namespace
+                gen = self.admission()['generation']
+                entry = self.fence.parent / (f'OPEN.{gen}' if name == 'OPEN' else name)  # OPEN: this generation's name, bytes
+                entry.write_bytes(data); entry.chmod(0o600)
+                try:
+                    kept = self.entries()
+                    self.assertIsNone(self.phase())
+                    self.assertTrue(self.live.stopped())
+                    self.assertEqual(self.live.capability()['fence'], 'unsafe')
+                    out = self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
+                    self.assertEqual((out['result'], out['reason'], out['closed']), ('refused', 'fence', False))
+                    self.assertEqual(self.admission()['state'], 'revoked')
+                    self.assertEqual(self.live.admit(code), {'result': 'refused', 'reason': 'fence'})
+                    self.assertEqual(self.admission()['generation'], gen)  # no new generation over unsafe storage
+                    self.assertEqual(self.entries(), kept)
+                    self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+                    self.assert_nothing_sent(before)
+                finally: entry.unlink()  # the attended operator's own clean-up, outside any window
+        # A valid marker of another generation is inert history: it neither opens nor closes this one.
+        other = self.fence.parent / f'OPEN.{"b" * 32}'
+        other.touch(mode=0o600); os.chmod(other, 0o600)
+        self.assertEqual(self.live.admit(code)['result'], 'ok')
+        self.assertEqual(self.phase(), 'armed')
+        self.assertTrue(other.exists())
 
-    def test_27_a_stop_asserted_while_the_fence_is_being_checked_still_wins_at_open_and_at_launch(self):
+    def test_27_a_stop_asserted_during_the_namespace_walk_still_wins_at_open_and_at_launch(self):
         draft, before = self.draft(), self.remote_head()
-        stop, fence_state = Path(str(self.cfg['stopFile'])), self.live.fence_state
-        # open: STOP asserted during the FENCE check of the first in-time proof (after the opening record's fsyncs).
+        stop, real_ns = Path(str(self.cfg['stopFile'])), self.live._ns
+        # open: STOP asserted during the namespace walk of the first window check (after the opening record's fsyncs).
         self.last_code = self.offer(draft)
         self.assertEqual(self.live.admit(self.last_code)['result'], 'ok')
         armed, hits = self.admission()['generation'], []
 
-        def stop_during_open_check(*identity):
+        def stop_during_open_walk(*a, **k):
             if not hits and self.admission().get('state') == 'opening':
                 hits.append(1)
                 stop.write_text('operator\n')
-            return fence_state(*identity)
-        with mock.patch.object(self.live, 'fence_state', stop_during_open_check):
+            return real_ns(*a, **k)
+        with mock.patch.object(self.live, '_ns', stop_during_open_walk):
             out = self.live.open_window((self.now + timedelta(minutes=2)).isoformat())
         self.assertEqual((hits, out['result'], out['reason']), ([1], 'refused', 'stopped'))
         self.assertEqual((self.admission()['generation'], self.admission()['state']), (armed, 'revoked'))
         self.assertEqual(stop.read_text(), 'operator\n')
         self.assert_fenced(before)
-        # launch: STOP asserted during the launch guard's (blocking) FENCE walk, after the admission is spent.
+        # launch: STOP asserted during the launch guard's (blocking) namespace walk, after the admission is spent.
         stop.unlink()  # the attended operator's own clear, before a fresh arm
         self.arm(draft)
         hits = []
 
-        def stop_during_launch_check(*identity):
+        def stop_during_launch_walk(*a, **k):
             if not hits and self.admission()['state'] == 'spent':
                 hits.append(1)
                 stop.write_text('operator\n')
-            return fence_state(*identity)
-        with mock.patch.object(self.live, 'fence_state', stop_during_launch_check):
+            return real_ns(*a, **k)
+        with mock.patch.object(self.live, '_ns', stop_during_launch_walk):
             self.yes(draft)  # the change is recorded; its one launch is refused at the guard
         self.assertEqual(hits, [1])
         self.assert_nothing_sent(before)  # zero push starts, the endpoint's ref unchanged
         self.assertEqual(stop.read_text(), 'operator\n')
 
-    def test_28_a_file_renamed_over_the_fence_at_the_lift_is_moved_aside_intact_never_deleted_and_nothing_opens(self):
-        # DISPOSITION 698-R2A: the comparison-to-removal boundary. Right after open has verified its marker, another file is
-        # renamed over FENCE. The lift moves whatever is there aside by one rename and proves the moved inode: the foreign file
-        # survives byte-for-byte, the writer's FENCE goes back, the generation is revoked, no card and no push.
-        listing, before = self.draft(), self.remote_head()
-        code = self.last_code = self.offer(listing)
-        self.assertEqual(self.live.admit(code)['result'], 'ok')
-        ns, foreign, data = self.fence.parent, self.hostdir / 'foreign', b'{"fixture":true}\n'
-        lifting, swapped = [False], []
-        real_lift, real_rename, real_unlink = self.live._lift_fence, os.rename, os.unlink
+    def test_27b_the_clock_is_read_after_stop_so_time_passing_during_the_last_storage_read_still_refuses(self):
+        later = self.draft(['Fixture later hours'])
+        self.last_code = self.offer(later)
+        self.assertEqual(self.live.admit(self.last_code)['result'], 'ok')
+        cutoff, real_stop, hits = self.now + timedelta(minutes=2), self.live.stop_present, []
 
-        def lift(identity):
-            lifting[0] = True
-            try: return real_lift(identity)
-            finally: lifting[0] = False
-
-        def swap_first(name):  # after every check of the lift, immediately before its removal call on FENCE
-            if lifting[0] and not swapped and name == p.FENCE_NAME:
-                foreign.write_bytes(data); foreign.chmod(0o600)
-                real_rename(foreign, self.fence)
-                swapped.append(os.lstat(self.fence).st_ino)
-
-        def rename(src, dst, *a, **k):
-            swap_first(src)
-            return real_rename(src, dst, *a, **k)
-
-        def unlink(path, *a, **k):
-            swap_first(path)
-            return real_unlink(path, *a, **k)
-        with mock.patch.object(self.live, '_lift_fence', lift), mock.patch.object(p.os, 'rename', rename), \
-                mock.patch.object(p.os, 'unlink', unlink):
-            out = self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
-        self.assertEqual(len(swapped), 1, 'the boundary was exercised')
-        self.assertEqual((out['result'], out['reason'], out['closed']), ('refused', 'fence', True))
-        aside = [n for n in os.listdir(ns) if n.startswith('lifted.')]
-        self.assertEqual(len(aside), 1)
-        self.assertEqual((os.lstat(ns / aside[0]).st_ino, (ns / aside[0]).read_bytes()), (swapped[0], data))  # never deleted
-        self.assertEqual(self.fence.read_bytes(), p.FENCE_BYTES)  # the writer's own marker is back: closed
-        self.assertEqual(self.live.fence_state(), 'present')
-        self.assertIn('fence-foreign', self.live.alerts)
-        self.assertEqual(self.admission()['state'], 'revoked')
+        def late_during_stop_read():
+            if not hits and self.admission().get('state') == 'opening':
+                hits.append(1)
+                self.now = cutoff
+            return real_stop()
+        with mock.patch.object(self.live, 'stop_present', late_during_stop_read):
+            out = self.live.open_window(cutoff.isoformat())
+        self.assertEqual((hits, out['result'], out['reason']), ([1], 'refused', 'cutoff'))
+        self.assertFalse(self.marker('OPEN').exists())
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
-        self.assertEqual(self.yes(listing, challenge='0' * 32)['result'], 'refused')
-        self.reset_yes()
-        self.assert_nothing_sent(before)
+
+    def test_28_an_entry_put_at_a_marker_name_just_before_its_exclusive_create_is_never_clobbered_or_adopted(self):
+        # DESIGN 698-R3: occupy the exact destination after the last validation, immediately before each exclusive create.
+        before, real_open = self.remote_head(), os.open
+        other = self.root / 'linked-target'
+        other.write_bytes(b'foreign\n'); other.chmod(0o600)
+        listing = self.draft()
+        code = self.last_code = self.offer(listing)
+        placed = []
+
+        def occupy(kind, variant):
+            def xopen(path, flags, mode=0o777, *, dir_fd=None):
+                found = p.MARKER.fullmatch(str(path)) if flags & os.O_EXCL else None
+                if found and found[1] == kind and not placed:
+                    if variant == 'link': os.link(other, path, dst_dir_fd=dir_fd)
+                    else:
+                        f = real_open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
+                        os.write(f, b'' if variant == 'valid-shaped' else b'foreign\n'); os.fchmod(f, 0o600); os.close(f)
+                    st = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+                    placed.append((str(path), st.st_ino, b'' if variant == 'valid-shaped' else b'foreign\n', st.st_nlink))
+                return real_open(path, flags, mode, dir_fd=dir_fd)
+            return mock.patch.object(p.os, 'open', xopen)
+
+        def first_arm():
+            return self.live.admit(code)
+
+        def re_arm():
+            self.assertEqual(self.live.admit(code)['result'], 'ok')
+            return lambda: self.live.admit(code)
+
+        def grant():
+            self.assertEqual(self.live.admit(code)['result'], 'ok')
+            return lambda: self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
+
+        def late_close():
+            self.assertEqual(self.live.admit(code)['result'], 'ok')
+            def run():
+                with mock.patch.object(p.LiveEditor, '_send_card', return_value=None):
+                    return self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
+            return run
+        cases = (('ARMED', 'first arm', None), ('ARMED', 're-arm', re_arm), ('OPEN', 'grant', grant),
+                 ('CLOSED', 're-arm retirement', re_arm), ('CLOSED', 'unadmit', lambda: (self.assertEqual(
+                     self.live.admit(code)['result'], 'ok'), self.live.unadmit)[1]), ('CLOSED', 'late close', late_close))
+        for n, (kind, when, setup) in enumerate(cases):
+            for variant in ('valid-shaped', 'foreign bytes', 'link'):
+                with self.subTest(kind=kind, when=when, variant=variant):
+                    self.fresh_namespace(f'ns{n}-{variant[0]}')
+                    run = setup() if setup else first_arm
+                    first = self.admission() if self.admit_path.exists() else None
+                    placed.clear()
+                    with occupy(kind, variant): out = run()
+                    self.assertEqual(len(placed), 1, 'the boundary was exercised')
+                    name, ino, data, links = placed[0]
+                    st = os.lstat(self.fence.parent / name)
+                    self.assertEqual((st.st_ino, (self.fence.parent / name).read_bytes(), st.st_nlink), (ino, data, links))
+                    self.assertEqual(out['result'], 'refused', out)
+                    if first:  # the generation armed before the collision was retired or stays unusable; none is new
+                        fact = self.admission()
+                        self.assertEqual(fact['generation'], first['generation'])
+                        self.assertNotEqual(fact['state'], 'reserved')
+                    else: self.assertFalse(self.admit_path.exists())
+                    self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0 if kind != 'CLOSED' or when != 'late close' else 0)
+                    self.assertEqual(self.yes(listing, challenge='0' * 32)['result'], 'refused')
+                    self.reset_yes()
+                    self.assert_nothing_sent(before)
         self.assertFalse(os.path.lexists(self.cfg['stopFile']))
 
-    def test_29_the_fence_namespace_is_the_writers_alone_and_bound_to_the_generation(self):
+    def test_29_the_namespace_folder_identity_is_checked_at_every_boundary_including_reserve_and_the_last_launch_check(self):
         listing, before = self.draft(), self.remote_head()
         code = self.last_code = self.offer(listing)
-        ns = self.fence.parent
-        # A stray entry in the namespace: closed, nothing armed, the entry untouched.
-        stray = ns / 'notes.txt'
-        stray.write_bytes(b'keep\n'); stray.chmod(0o600)
-        self.assertEqual(self.live.admit(code), {'result': 'refused', 'reason': 'fence'})
-        self.assertIsNone(self.live.fence_state())
-        self.assertTrue(self.live.stopped())
-        self.assertEqual(stray.read_bytes(), b'keep\n')
-        stray.unlink()
-        # A namespace that is not exactly 0700: closed.
-        os.chmod(ns, 0o750)
-        self.assertIsNone(self.live.fence_state())
-        os.chmod(ns, 0o700)
-        # The namespace folder swapped after arming (a look-alike with a copy of the marker): open refuses, revokes, no card.
-        self.assertEqual(self.live.admit(code)['result'], 'ok')
-        old = self.hostdir / 'old-fence-ns'
-        os.rename(ns, old)
-        ns.mkdir(mode=0o700)
-        (ns / 'FENCE').write_bytes(p.FENCE_BYTES); (ns / 'FENCE').chmod(0o600)
-        self.assertEqual(self.live.fence_state(), 'present')  # looks right on its own ...
-        self.assertIsNone(self.live.fence_state(self.admission()['fence_dir']))  # ... but is not this generation's folder
-        out = self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
-        self.assertEqual((out['result'], out['reason']), ('refused', 'fence'))
-        self.assertEqual(self.admission()['state'], 'revoked')
-        self.assertEqual(((old / 'FENCE').read_bytes(), (ns / 'FENCE').read_bytes()), (p.FENCE_BYTES, p.FENCE_BYTES))
-        self.assertFalse([n for n in os.listdir(ns) if n.startswith('lifted.')])
-        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+        for populated in (False, True):
+            with self.subTest(at='before open', populated=populated):
+                self.fresh_namespace(f'pre-{populated}')
+                self.assertEqual(self.live.admit(code)['result'], 'ok')
+                old = self.swap_namespace(populated)
+                kept_old, kept_new = self.entries(old), self.entries()
+                self.assertIsNone(self.phase())
+                self.assertEqual(self.live.capability()['fence'], 'unsafe')
+                out = self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
+                self.assertEqual((out['result'], out['reason'], out['closed']), ('refused', 'fence', False))
+                self.assertEqual((self.entries(old), self.entries()), (kept_old, kept_new))  # never written into either
+                self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+                self.assert_nothing_sent(before)
+            with self.subTest(at='after open, before reserve', populated=populated):
+                self.fresh_namespace(f'open-{populated}')
+                self.arm(listing)
+                self.swap_namespace(populated)
+                self.assertTrue(self.live.stopped())
+                self.assertEqual(self.yes(listing)['result'], 'refused')
+                self.assertEqual(self.admission()['state'], 'armed')  # zero reservations
+                self.reset_yes()
+                self.assert_nothing_sent(before)
+            with self.subTest(at='inside reserve, after its approval read', populated=populated):
+                self.fresh_namespace(f'reserve-{populated}')
+                self.arm(listing)
+                real_approval, calls = self.live.approval, []
+
+                def approval(*a, **k):  # admitted() reads it first; the second read is reserve's own, under the lock
+                    calls.append(1)
+                    out = real_approval(*a, **k)
+                    if len(calls) == 2: self.swap_namespace(populated)
+                    return out
+                with mock.patch.object(self.live, 'approval', approval):
+                    self.assertEqual(self.yes(listing)['result'], 'refused')
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(self.admission()['state'], 'armed')  # the reservation was never written
+                self.reset_yes()
+                self.assert_nothing_sent(before)
+        # Control first: in a fresh namespace the same steps push once.
+        self.fresh_namespace('control')
+        self.arm(listing)
+        self.assertEqual(self.yes(listing)['result'], 'applied')
+        self.assertEqual(self.push_calls, 1)
+        self.settle()
+        before = self.remote_head()
+        # After the spend, immediately before the last launch check: the populated look-alike (same marker inodes) must
+        # still refuse the one push: no further push start and the endpoint's ref unchanged.
+        other = self.draft(['Fixture other hours'])
+        self.last_code = self.offer(other)
+        self.fresh_namespace('spent')
+        self.arm(other)
+        real_window, swapped = self.live._window, []
+
+        def window(expect, *a, **k):
+            if expect.get('state') == 'spent' and not swapped:
+                swapped.append(self.swap_namespace(True))
+            return real_window(expect, *a, **k)
+        with mock.patch.object(self.live, '_window', window):
+            self.yes(other)
+        self.assertEqual(len(swapped), 1)
+        self.assertEqual(self.admission()['state'], 'spent')
+        self.assert_nothing_sent(before, pushes=1)
+
+    def test_30_until_the_held_card_exists_no_challenge_is_disclosed_and_nothing_is_reserved_or_launched(self):
+        listing, before = self.draft(), self.remote_head()
+        code = self.last_code = self.offer(listing)
+        with mock.patch.object(p, 'HELD_CARD_READY', False):
+            self.assertEqual(self.live.admit(code)['result'], 'ok')  # arming is offline and discloses nothing
+            self.assertEqual(self.live.open_window((self.now + timedelta(minutes=5)).isoformat()), {'result': 'refused', 'reason': 'held-card'})
+            self.assertEqual((self.admission()['state'], self.phase()), ('armed', 'armed'))
+            self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+        self.arm(listing)  # opened with the offline stand-in ...
+        with mock.patch.object(p, 'HELD_CARD_READY', False):  # ... a reply finds no reservation and no launch
+            self.assertEqual(self.yes(listing)['result'], 'refused')
+            self.assertEqual(self.admission()['state'], 'armed')
+            self.assertFalse(self.live.push_allowed({'kind': 'change', 'change_id': listing['change_id'], 'draft_hash': listing['draft_hash']}))
         self.assert_nothing_sent(before)
-        # Control: a fresh generation in this folder opens, and its marker is moved aside (kept), never unlinked.
-        self.assertEqual(self.live.admit(code)['result'], 'ok')
-        marker = os.lstat(self.fence).st_ino
-        out = self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
-        self.assertEqual(out['result'], 'ok')
-        aside = [n for n in os.listdir(ns) if n.startswith('lifted.')]
-        self.assertEqual((len(aside), os.lstat(ns / aside[0]).st_ino, (ns / aside[0]).read_bytes()), (1, marker, p.FENCE_BYTES))
-        self.assertEqual(self.live.fence_state(self.admission()['fence_dir']), 'absent')
+        self.assertIn('\nHELD_CARD_READY = False\n', Path(p.__file__).read_text())  # the shipped value (setUp patches it)
 
     def test_release_config_requires_a_distinct_absolute_fence_with_the_admit_file(self):
         cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP',

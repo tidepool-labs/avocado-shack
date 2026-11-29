@@ -234,7 +234,9 @@ class ProductionStages(Stages):
                                        owner_texts=texts, products=content.products, makers=content.makers,
                                        clover=self.clover(), ask_counts=work.ask_counts, answered=work.answered,
                                        duplicate_confirmed=work.answers.get('duplicate') is True,
-                                       near_maker_confirmed=work.answers.get('near_maker'))
+                                       near_maker_confirmed=work.answers.get('near_maker'),
+                                       count_known=bool(slot.get('qty_known')) if self.c.settings.get('tillSummary') is True
+                                       else None)
         if not decision.ready:
             if decision.missing == ('identity',) and shas:
                 # He gave a price and only the item is unknown: when the photo itself cannot be used (screen or

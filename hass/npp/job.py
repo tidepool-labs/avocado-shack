@@ -13,8 +13,9 @@ from decimal import Decimal
 import hashlib
 import json
 import re
+import sqlite3
 
-from hass import photo_polish, transcript
+from hass import photo_polish, transcript, voice
 from hass.npp.receipt import Artifacts, confirmation, instant, read_artifact
 from hass.skills import openreq
 
@@ -55,6 +56,8 @@ ACTIVE = "'working','asking','card_out','editing','retake'"
 YES = re.compile(r"yes ([0-9a-f]{4,12})(?:-([1-9][0-9]{0,8}))?", re.I)
 NO = re.compile(r"(?:no|cancel)(?: ([0-9a-f]{4,12})(?:-[1-9][0-9]{0,8})?)?", re.I)
 EXPIRED = "That question expired. Please send the photo again to start over."
+# Owner-only line under the ready prompt (host setting tillSummary). The till is written only by its own coded yes.
+TILL_LINE = "Till: {name}, ${price}, {count} (this yes does not change the till yet)."
 ITEM_IDENTITY = re.compile(r"\s*(?:it(?: is|[’']s)|(?:the )?(?:item|product)(?: is|:))\s+([^;\n]+)", re.I)
 
 
@@ -229,6 +232,8 @@ class Jobs:
             "has_cost": bool(old.get("has_cost") or finance.has_cost),
             "has_qty": bool(old.get("has_qty") or finance.has_qty),
         }
+        if self.c.settings.get("tillSummary") is True:  # only that a count is settled; the number waits in private state
+            private["qty_known"] = finance.qty is not None if finance.has_qty else bool(old.get("qty_known"))
         req_id = self.c.requests.put(msg.chat, msg.provider_id, accepted, skill="npp", request_id=req["request_id"],
                                      texts=[*req["texts"], finance.public_words], slots={"intake": private}, turns=8,
                                      attachments=photos or req["attachments"])
@@ -334,6 +339,9 @@ class Jobs:
                 text = self.replies["prompts"]["ready"].format(code=jid, n=version["n"])
                 if result.note and len(result.note) + 2 <= self.replies["caps"]["bracket_max_chars"]:
                     text += f" ({result.note})"
+                if self.c.settings.get("tillSummary") is True and (till := self._till_line(jid, draft)) \
+                        and not voice.check(f"{text}\n{till}", ids_ok=True):
+                    text += "\n" + till  # a name that breaks a voice rule drops only this line, never the prompt
                 row = self.reply(job, text, pid, [str(card_path)], link=f"{jid}-{version['n']}")
                 self.db.execute("UPDATE npp_versions SET image_variant=?,image_path=?,image_sha256=?,change_id=?,draft_hash=?,base=?,"
                                 "card_png_sha=?,outbox_id=?,queued_at=?,state='queued' WHERE job_id=? AND n=?",
@@ -365,6 +373,20 @@ class Jobs:
             self.db.execute("UPDATE npp_versions SET state='superseded' WHERE job_id=? AND n=?", (jid, version["n"]))
         self.db.execute("UPDATE npp_jobs SET state=? WHERE job_id=?", (state, jid))
         self.end(seg, now, outcome)
+
+    def _till_line(self, jid, draft):
+        """The owner-only till summary under the ready prompt: the card's own product name and selling price and his
+        private count (the job's waiting intake record, never the card or site). None when the draft adds no single product."""
+        added = [r.get("after") or {} for r in draft.get("records") or () if r.get("collection") == "products" and not r.get("before")]
+        if len(added) != 1 or not added[0].get("name") or not added[0].get("sellingPrice"):
+            return None
+        try:
+            row = self.db.execute("SELECT record_json FROM intake_pending WHERE code=?", ("npp:" + jid,)).fetchone()
+            qty = json.loads(row[0]).get("answers", {}).get("qty") if row else None
+        except (sqlite3.Error, ValueError, TypeError, AttributeError):
+            qty = None
+        count = f"{qty} in stock" if type(qty) is int else "count not given"
+        return TILL_LINE.format(name=added[0]["name"], price=added[0]["sellingPrice"], count=count)
 
     def answer_questions(self, jid, pid, now, still_open):
         for row in self.db.execute("SELECT DISTINCT qid FROM npp_questions WHERE job_id=? AND state='open'", (jid,)).fetchall():

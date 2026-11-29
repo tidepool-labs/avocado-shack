@@ -14,6 +14,9 @@ from hass import claims, label_reader, live_policy
 RULES = "hass-missing-info/missing-info.json"
 # The pinned duplicate rule prescribes this question but does not give it a template ID.
 DUPLICATE = "That looks like an existing listing. Do you want to add another?"
+# The till summary (host setting tillSummary) needs his stock count: asked alone, once item, price and unit are settled,
+# so a bare number in the reply can only be the count. The count itself stays private.
+COUNT = "How many do you have in stock?"
 # Shelves a non-food item may use; every other category is a food shelf.
 NON_FOOD_CATEGORIES = ("flowers", "general")
 
@@ -367,7 +370,8 @@ class MissingInfo:
 
     def decide(self, reading=None, *, price=OwnerPrice(), owner_item=None, owner_named=None, owner_after_maker=None,
                owner_texts=(), products=(),
-               makers=None, clover=None, ask_counts=None, answered=(), duplicate_confirmed=False, near_maker_confirmed=None):
+               makers=None, clover=None, ask_counts=None, answered=(), duplicate_confirmed=False, near_maker_confirmed=None,
+               count_known=None):
         """Return a pure decision over S2 evidence and projected inputs.
 
         `clover` is an optional already-loaded local Snapshot, not a client; only
@@ -385,6 +389,8 @@ class MissingInfo:
         History inputs are durable question IDs supplied by the composer.
         `near_maker_confirmed` is the owner's answer to the near_maker question: True reuses the matched record,
         False keeps the owner-named maker as new, None (unanswered) asks once.
+        `count_known` is None when the till summary is off (never asked); False asks COUNT alone, only when nothing else
+        is missing or asked, at most max_asks_per_essential times (then the card goes out with no count).
         """
         evidence, makers, ask_counts = reading or {}, makers or {}, ask_counts or {}
         templates = self.replies["questions"]
@@ -461,5 +467,8 @@ class MissingInfo:
                 maker = Maker("near", maker.phrase)
         if maker.state == "contradictory":
             note = self.replies["brackets"]["parts"]["maker_left_off_label"].format(brand=evidence["brand_on_label"])
+        if count_known is False and item and not missing and not questions \
+                and add("stock_qty", COUNT, self.rules["max_asks_per_essential"]):
+            missing += ("stock_qty",)
         return Decision(bool(item), item, category, OwnerPrice(amount, unit, price.unresolved), maker, duplicates,
                         missing, tuple(questions), note, name_from_photo)

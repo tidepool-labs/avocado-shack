@@ -164,7 +164,7 @@ CREATE TABLE IF NOT EXISTS drafts(row_id INTEGER PRIMARY KEY, change_id TEXT, co
   screenshot TEXT, checked_at TEXT, proposed_at TEXT, missing_json TEXT);
 CREATE TABLE IF NOT EXISTS approvals(id INTEGER PRIMARY KEY, sender TEXT NOT NULL, chat TEXT NOT NULL,
   provider_id TEXT NOT NULL, change_id TEXT NOT NULL, draft_hash TEXT NOT NULL, base TEXT NOT NULL,
-  expires_at TEXT NOT NULL, approved_at TEXT NOT NULL, sent_at TEXT, named TEXT);
+  expires_at TEXT NOT NULL, approved_at TEXT NOT NULL, sent_at TEXT, named TEXT, proof TEXT);
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, chat TEXT NOT NULL, text TEXT NOT NULL,
   attachments TEXT NOT NULL, created_at TEXT NOT NULL, sent_at TEXT, reply_to TEXT);
 """
@@ -352,11 +352,22 @@ def _missing_ids(missing_json) -> list:  # AV0007-03: stored argument ids of a q
 
 
 def _sent_at(msg, now: datetime) -> str | None:
-    """MP-C: when the owner sent this message, as recorded on an approval row; None when empty, naive, bad or after now (never
-    replaced by the processing time: the live writer refuses a yes whose own send time it cannot prove came after arming)."""
+    """MP-C: when the owner sent this message, as recorded on an approval row (audit data only since R4; the live writer's
+    authority is the challenge in approvals.proof); None when empty, naive, bad or after now."""
     try: sent = datetime.fromisoformat(msg.received_at or "")
     except (TypeError, ValueError): return None
     return _iso(sent) if sent.tzinfo is not None and sent <= now else None
+
+
+ARMED_YES = re.compile(r"\s*yes\s+(\S+)\s+([0-9a-f]{32})\s*", re.I)  # a phone may capitalise the Yes
+
+
+def armed_reply(msg):
+    """DESIGN 687-R4: (sha256 of the challenge, the message as plain `yes <card>`) for an attended-session reply
+    `yes <card> <challenge>` (the card publish_live's admit sent); (None, msg) for anything else. Only the hash is kept."""
+    found = ARMED_YES.fullmatch(msg.text or "") if msg.attachments <= 0 else None
+    if found is None: return None, msg
+    return hashlib.sha256(found[2].lower().encode()).hexdigest(), replace(msg, text=f"yes {found[1]}")
 
 
 def _answered_at(msg, now: datetime) -> datetime:
@@ -546,7 +557,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         if "reply_to" not in {r["name"] for r in self.db.execute("PRAGMA table_info(outbox)")}:  # AV0022-10 (H16)
             self.db.execute("ALTER TABLE outbox ADD COLUMN reply_to TEXT")
         columns = {r["name"] for r in self.db.execute("PRAGMA table_info(approvals)")}
-        for column in ("sent_at", "named"):  # MP-C: the yes's own send time and the code it named (the live writer's binding)
+        for column in ("sent_at", "named", "proof"):  # MP-C / R4: send time (audit only), the code it named, the challenge hash
             if column not in columns: self.db.execute(f"ALTER TABLE approvals ADD COLUMN {column} TEXT")
         # AVB-03 (H05): an open draft from before proposed_at has no recoverable proposal instant (a filled question
         # keeps its question's created_at), so it counts as proposed when this store is opened: a yes sent earlier is
@@ -1097,6 +1108,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
     _forwarded = None  # HASS-SEC-2 (L5): when the message reached the inbox (inbox.Inbox.forwarded_at); None when not known
 
     def handle(self, msg: Inbound, last_try=False, apply=True, forwarded_at=None) -> str:
+        self._proof, msg = armed_reply(msg)  # R4: an attended-session reply's challenge is kept only as its hash, never logged
         self._answering, self._forwarded = msg.received_at, forwarded_at
         self._to = msg.chat if self._is_owner(msg) else None
         self._asker = sender_key(msg.sender)
@@ -1107,8 +1119,9 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 return record.result
         finally:
             self._answering, self._forwarded, self._to, self._asker, self.outbox.msg_id, self.outbox.emoji_ok = None, None, None, None, None, False
-            self._pages = {}
+            self._pages, self._proof = {}, None
 
+    _proof = None  # R4: sha256 of the challenge in the reply being handled (`yes <card> <challenge>`), for its approvals row
     _pages: dict = {}  # HASS-SEC-3 (M2): the maker websites read for the message being handled, BEFORE its write transaction
     early_flush = None  # HASS-INTAKE-2: fn() that sends the queued replies now (host.Worker sets it); None = they go out after the message
     answer_reader = None  # HASS-INTAKE-2: an answer_reader.AnswerReader for an intake answer fixed code cannot read; None = ask again
@@ -1486,10 +1499,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             self._record(msg, "no-target")
             return "no-target", None
         self.db.execute(
-            "INSERT INTO approvals(sender, chat, provider_id, change_id, draft_hash, base, expires_at, approved_at, sent_at, named)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (msg.sender, msg.chat, msg.provider_id, target["change_id"],
+            "INSERT INTO approvals(sender, chat, provider_id, change_id, draft_hash, base, expires_at, approved_at, sent_at, named, proof)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (msg.sender, msg.chat, msg.provider_id, target["change_id"],
                                                  target["draft_hash"], target["base"], target["expires_at"], _iso(now),
-                                                 _sent_at(msg, now), code))
+                                                 _sent_at(msg, now), code, self._proof))
         self._move(target, "approved")
         self._audit("approved", target, approval="A1", approved_by=self._audit_role(msg.chat))  # AVB-10: msg is the yes
         self.requests.close_drafted(self._chat(), now)  # SKILLS-FW-3: the request that made this draft is finished
@@ -1645,10 +1658,11 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 row = self._propose(draft, msg.sender, now)
                 self._npp_bind_private(job, row, draft, now)
                 cur = self.db.execute(
-                    "INSERT INTO approvals(sender,chat,provider_id,change_id,draft_hash,base,expires_at,approved_at,sent_at,named)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO approvals(sender,chat,provider_id,change_id,draft_hash,base,expires_at,approved_at,sent_at,named,proof)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (msg.sender, msg.chat, msg.provider_id, version["change_id"], version["draft_hash"], version["base"],
-                     _iso(expires), _iso(now), _sent_at(msg, now), f"{job['job_id']}-{n}" if n == version["n"] else None))
+                     _iso(expires), _iso(now), _sent_at(msg, now), f"{job['job_id']}-{n}" if n == version["n"] else None,
+                     self._proof))
                 jobs.approve(job, version, cur.lastrowid, row["row_id"], now)
                 self._move(row, "approved")
                 self._audit("approved", row, approval="A1", approved_by=self._audit_role(msg.chat))

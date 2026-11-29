@@ -1,27 +1,33 @@
 """Fixture-tested live release engine. Installing this module does not enable live use.
 Attended operations: python3 -m hass.publish_live COMMAND --host host.json.
-Attended session with `release.admitFile`: `admit <chat code|job-n card> --minutes N` arms exactly one admission for N (1-15)
-minutes; only G's coded yes for that change, made after arming, can then use it, once; `unadmit` revokes it; `capability` reads
-the attended policy, STOP and the admission's state without touching any publish path. At dispatch (the one `git push`, one
-attempt) the reserved admission, the exact built site commit, STOP and the deadline are checked under the admission lock and
-the admission is spent. `baseline`, `retry` and `revert-last` are refused while admitFile is set.
+Attended session with `release.admitFile` (DESIGN 687-R4): with STOP present, `admit <chat code|job-n card> --minutes N` arms
+one generation for N (1-15) minutes and sends G one new card naming the change and `yes <card> <challenge>` (a fresh 128-bit
+challenge, stored only as its hash); only G's reply carrying that challenge can reserve it, once; `unadmit` revokes it;
+`capability` reads the policy, STOP, the launch inputs and the admission without touching any publish path. At dispatch the
+reserved generation and the exact verified commit are matched and spent under the admission lock, STOP and the deadline are
+checked, and one non-forced push of `<sha>:refs/heads/main` goes from a gate-private repo to the fixed SSH endpoint (pinned host
+key, the configured existing identity, no ambient Git/SSH config), read back with `ls-remote` in the same isolated context.
+`baseline`, `retry` and `revert-last` are refused while admitFile is set.
 """
 import argparse
 import contextlib
 import fcntl
 import hashlib
+import hmac
 import io
 import json
 import logging
 import os
 import re
 import secrets
+import shlex
 import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -49,6 +55,15 @@ BOOK_REASON = 'the website record needs G to check it'
 # draft hash, short expiry, used once) can be applied; any other approved change, an expired or reused admission is refused.
 NOT_ADMITTED = 'that change was not let through for this attended session'
 ADMIT_MAX_MINUTES = 15
+# DESIGN 687-R4 launch policy, fixed here: never derived from `origin`, an SSH alias or any Git/SSH config file.
+LAUNCH_USER, LAUNCH_HOST, LAUNCH_PORT, LAUNCH_PATH = 'git', 'github.com', 22, '/Grahammmm/theavocadoman-site.git'
+LAUNCH_URL = f'ssh://{LAUNCH_USER}@{LAUNCH_HOST}:{LAUNCH_PORT}{LAUNCH_PATH}'
+LAUNCH_REF = 'refs/heads/main'
+LAUNCH_HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'  # github.com, published
+TRUSTED_GIT, TRUSTED_SSH = '/usr/bin/git', '/usr/bin/ssh'
+LAUNCH_ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'LC_ALL': 'C', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
+              'GIT_TERMINAL_PROMPT': '0', 'GIT_ATTR_NOSYSTEM': '1', 'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_PROTOCOL_FROM_USER': '0'}
+CHALLENGE = re.compile(r'[0-9a-f]{32}')
 UNDO_NOT_LIVE = 'that undo takes back a change that never went on the website from chat'  # HASS-SEC-2 (M1)
 # The publish screen's email shape (stricter than live_policy.EMAIL, which checks typed owner text): a local part of 2 or more
 # characters that begins and ends with a letter or digit, a domain whose labels begin and end with one, a final label of 2 or
@@ -63,15 +78,18 @@ PATTERNS.update({name: re.compile(rx) for name, rx in {
 
 
 def release_config(raw):
-    keys = {'siteCheckout', 'siteRemote', 'liveUrl', 'stopFile', 'dailyCap', 'minIntervalSeconds', 'verifyMinutes', 'admitFile'}
-    if not isinstance(raw, dict) or set(raw) - keys or not keys - {'dailyCap', 'minIntervalSeconds', 'verifyMinutes', 'admitFile'} <= raw.keys():
+    keys = {'siteCheckout', 'siteRemote', 'liveUrl', 'stopFile', 'dailyCap', 'minIntervalSeconds', 'verifyMinutes', 'admitFile',
+            'launchIdentity'}
+    if not isinstance(raw, dict) or set(raw) - keys or not keys - {'dailyCap', 'minIntervalSeconds', 'verifyMinutes', 'admitFile',
+                                                                    'launchIdentity'} <= raw.keys():
         raise ValueError('release')
+    if 'admitFile' in raw and 'launchIdentity' not in raw: raise ValueError('launchIdentity')  # R4: the existing site key, named
     cfg = {'dailyCap': 10, 'minIntervalSeconds': 120, 'verifyMinutes': 15, **raw}
     for key, low, high in [('dailyCap', 1, 50), ('minIntervalSeconds', 60, 3600), ('verifyMinutes', 5, 60)]:
         if type(cfg[key]) is not int or not low <= cfg[key] <= high: raise ValueError(key)
     if cfg['siteRemote'] != REMOTE: raise ValueError('siteRemote')
     if cfg['liveUrl'] != URL: raise ValueError('liveUrl')
-    for key in ('siteCheckout', 'stopFile', *(('admitFile',) if 'admitFile' in cfg else ())):
+    for key in ('siteCheckout', 'stopFile', *(k for k in ('admitFile', 'launchIdentity') if k in cfg)):
         if not isinstance(cfg[key], str) or not Path(cfg[key]).is_absolute(): raise ValueError(key)
     return cfg
 
@@ -208,12 +226,13 @@ class LiveEditor(conversation.Editor):
         try: os.lstat(self.cfg['stopFile']); return True
         except FileNotFoundError: return False
 
-    # ---- Attended admission (ASTRA-PUBLISH-GATE invariant) ------------------------------------------------------------------
-    # Hass may start one site push only when, at dispatch, STOP is absent and a single unspent, unrevoked admission within its
-    # deadline binds G's authenticated coded yes (an approvals row the conversation wrote after the admission was armed) to this
-    # change id, draft hash and the exact site commit built for it; dispatch spends it whether or not a reply comes back.
-    # The admission file is one private record per generation: armed (operator) -> reserved (by that one yes, in apply) -> spent
-    # (at dispatch). Every change of it happens under the admission lock shared by admit, unadmit and dispatch.
+    # ---- Attended admission (DESIGN 687-R4: one G reply buys one launch) --------------------------------------------------
+    # One private record per generation, every change of it under the admission lock shared by admit, unadmit and dispatch:
+    # armed (operator, under STOP: a fresh generation and the hash of a 128-bit challenge are persisted, THEN one new card naming
+    # the change and `yes <card> <challenge>` is queued to the bound chat) -> reserved (in apply, by the one authenticated reply
+    # that carried that challenge, after the card's delivery receipt) -> spent (at dispatch, before STOP, the deadline and the
+    # one launch) | revoked (`unadmit`). A queued reply written before the card went out can only succeed by guessing.
+    # `session` lists this session's spent changes: an undo is admitted only for one of them.
 
     def attended(self): return 'admitFile' in self.cfg
 
@@ -232,9 +251,12 @@ class LiveEditor(conversation.Editor):
             if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != os.getuid(): return None
             fact = json.loads(Path(self.cfg['admitFile']).read_text())
             armed, expires = journal.instant(fact['armed_at']), journal.instant(fact['expires'])
-            if (not isinstance(fact.get('generation'), str) or fact.get('state') not in ('armed', 'reserved', 'spent')
+            if (not isinstance(fact.get('generation'), str) or fact.get('state') not in ('armed', 'reserved', 'spent', 'revoked')
                     or not journal.CID.fullmatch(str(fact.get('change_id'))) or not isinstance(fact.get('draft_hash'), str)
                     or not isinstance(fact.get('code'), str) or not fact['code'] or not isinstance(fact.get('chat'), str)
+                    or not re.fullmatch(r'[0-9a-f]{64}', str(fact.get('challenge_sha'))) or not isinstance(fact.get('launch'), dict)
+                    or not (fact.get('card') is None or type(fact['card']) is int)
+                    or not isinstance(fact.get('session'), list) or not all(journal.CID.fullmatch(str(c)) for c in fact['session'])
                     or not armed < expires <= armed + timedelta(minutes=ADMIT_MAX_MINUTES)): return None
         except (OSError, ValueError, KeyError, TypeError, AttributeError, journal.BooksError): return None
         return fact
@@ -247,10 +269,10 @@ class LiveEditor(conversation.Editor):
         st = self.settings
         return {st['ownerChat'], *st.get('ownerChats', ()), *((st['gChat'],) if st.get('gOwner') and st.get('gChat') else ())}
 
-    def _conversation_db(self):
+    def _conversation_db(self, write=False):
         path = Path(editor.open_state(self.state_dir)) / 'conversation.sqlite3'
         if not path.is_file(): return None
-        db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=10)
+        db = sqlite3.connect(path if write else f'file:{path}?mode=ro', uri=not write, timeout=10)
         db.row_factory = sqlite3.Row
         return db
 
@@ -261,36 +283,39 @@ class LiveEditor(conversation.Editor):
         return key in st['ownerKeys']
 
     def approval(self, fact, chat):
-        """The id of G's one coded yes for exactly the admitted card or undo: an approvals row the conversation's authenticated
-        yes handler wrote in the admission's own owner chat, from that chat's owner, naming the admitted code (`yes <code>` /
-        `yes <job>-<n>`; a bare yes names nothing), for this change id and draft hash, whose message was SENT after the
-        admission was armed (its own send time, not when the worker read it) and approved before the admission expires, from
-        a message id no other approval row carries; its draft is in state approved now. None when absent, ambiguous or reused."""
-        if not fact or not chat or chat != fact.get('chat') or chat not in self._owner_chats(): return None
+        """The id of the one approvals row that carries this generation's challenge: written by the conversation's authenticated
+        yes handler in the admission's own owner chat, from that chat's owner, naming the admitted card or undo code, for this
+        change id and draft hash, after this generation's card was delivered to that chat (its outbox receipt) and before the
+        admission expires, from a message id no other approval row carries; its draft is in state approved now. The message's
+        provider send time is audit data, never authority. None when absent, ambiguous, reused or undelivered."""
+        if not fact or not chat or chat != fact.get('chat') or chat not in self._owner_chats() or type(fact.get('card')) is not int:
+            return None
         try:
             db = self._conversation_db()
             if db is None: return None
             try:
-                rows = db.execute('SELECT id, sender, provider_id, approved_at, sent_at, named FROM approvals'
+                card = db.execute('SELECT chat, sent_at FROM outbox WHERE id = ?', (fact['card'],)).fetchone()
+                rows = db.execute('SELECT id, sender, provider_id, approved_at, named, proof FROM approvals'
                                   ' WHERE change_id = ? AND draft_hash = ? AND chat = ?',
                                   (fact['change_id'], fact['draft_hash'], chat)).fetchall()
                 waiting = db.execute("SELECT 1 FROM drafts WHERE change_id = ? AND draft_hash = ? AND chat = ? AND state = 'approved'",
                                      (fact['change_id'], fact['draft_hash'], chat)).fetchall()
                 reused = {r['provider_id'] for r in db.execute('SELECT provider_id FROM approvals GROUP BY provider_id HAVING COUNT(*) > 1')}
             finally: db.close()
-            armed, expires, now = journal.instant(fact['armed_at']), journal.instant(fact['expires']), self.clock()
-            fresh = []
-            for r in rows:
-                if not r['sent_at'] or not isinstance(r['named'], str) or r['named'].casefold() != fact['code'].casefold(): continue
-                sent, approved = journal.instant(r['sent_at']), journal.instant(r['approved_at'])
-                if armed < sent <= approved <= now and approved < expires and r['provider_id'] not in reused \
-                        and self._owner_sender(r['sender'], chat):
-                    fresh.append(r['id'])
-        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, journal.BooksError, editor.UnsafeState): return None
+            if card is None or card['chat'] != chat or not card['sent_at']: return None  # no delivery receipt, no reservation
+            armed, delivered = journal.instant(fact['armed_at']), journal.instant(card['sent_at'])
+            expires, now = journal.instant(fact['expires']), self.clock()
+            if not armed <= delivered: return None
+            fresh = [r['id'] for r in rows
+                     if isinstance(r['proof'], str) and hmac.compare_digest(r['proof'], fact['challenge_sha'])
+                     and isinstance(r['named'], str) and r['named'].casefold() == fact['code'].casefold()
+                     and delivered <= journal.instant(r['approved_at']) <= now and journal.instant(r['approved_at']) < expires
+                     and r['provider_id'] not in reused and self._owner_sender(r['sender'], chat)]
+        except (OSError, ValueError, TypeError, KeyError, IndexError, sqlite3.Error, journal.BooksError, editor.UnsafeState): return None
         return fresh[0] if len(fresh) == 1 and waiting else None
 
     def admitted(self, change_id, draft_hash, chat=None):
-        """True when not attended, or when an armed admission of exactly this change has G's fresh coded yes (see approval)."""
+        """True when not attended, or when an armed admission of exactly this change has G's challenge reply (see approval)."""
         if not self.attended(): return True
         fact = self._read_admission()
         return self._live_admission(fact, change_id, draft_hash, 'armed') and self.approval(fact, chat) is not None
@@ -319,51 +344,123 @@ class LiveEditor(conversation.Editor):
         return bool(grant) and j['kind'] != 'baseline' and self._live_admission(fact, j['change_id'], j['draft_hash'], 'reserved') \
             and (fact['generation'], fact.get('nonce')) == grant
 
-    def _exact_commit(self, j):
-        try: return self.git('rev-parse', 'HEAD') == j['site_commit'] and self.git('rev-parse', j['site_commit'] + '^') == j['site_before']
-        except (OSError, subprocess.SubprocessError, KeyError): return False
+    # ---- Sealed launch (R4): fixed endpoint, pinned host key, the existing identity, a gate-private repo, no ambient config --
 
-    def push_destination(self):
-        """MP-C: the one effective push destination of `origin`, proved: `git remote get-url --push --all origin` (git expands
-        pushurl, insteadOf and pushInsteadOf there exactly as `git push origin` will) must print exactly one URL, the configured
-        site remote. Anything else (a different pushurl, a rewrite, several URLs, an unreadable config) is None: no push."""
-        try: urls = self.git('remote', 'get-url', '--push', '--all', 'origin').splitlines()
-        except (OSError, subprocess.SubprocessError): return None
-        return urls[0] if urls == [self.cfg['siteRemote']] else None
+    def launch_inputs(self):
+        """Every input of an attended launch, from the fixed policy above and the configured existing identity, proved now: the
+        trusted git and ssh are regular files no group/other can write; the identity is a private regular file of this user
+        (named by its device, inode, size and change time, never read). None when any cannot be proved: no launch."""
+        try:
+            for binary in (TRUSTED_GIT, TRUSTED_SSH):
+                st = os.lstat(binary)
+                if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022 or st.st_uid not in (0, os.getuid()): return None
+            path = self.cfg['launchIdentity']
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != os.getuid(): return None
+        except (OSError, KeyError): return None
+        return dict(url=LAUNCH_URL, ref=LAUNCH_REF, host_key=LAUNCH_HOST_KEY, git=TRUSTED_GIT, ssh=TRUSTED_SSH, identity=path,
+                    identity_id=[st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns])
+
+    @contextlib.contextmanager
+    def _launch_context(self, inputs):
+        """A fresh private folder under the host's gate/ with an empty HOME, a known_hosts holding only the pinned key and an
+        allowlisted environment; yields run(*git args, repo=None). Git reads no system, global or HOME config, no hooks and no
+        URL rewrites; ssh reads no config file, agent, proxy or shared connection, and accepts only the pinned host key."""
+        if inputs is None: raise OSError('launch-inputs')
+        gate = self.root / 'gate'
+        gate.mkdir(mode=0o700, exist_ok=True)
+        if gate.is_symlink() or os.lstat(gate).st_mode & 0o077: raise OSError('gate')
+        folder = Path(tempfile.mkdtemp(dir=gate))
+        try:
+            home, template, known = folder / 'home', folder / 'template', folder / 'known_hosts'
+            home.mkdir(mode=0o700); template.mkdir(mode=0o700)
+            host = inputs['url'].split('@', 1)[1].split('/', 1)[0].rsplit(':', 1)[0]
+            known.write_text(f"{host} {inputs['host_key']}\n")
+            ssh = shlex.join([inputs['ssh'], '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+                              '-o', f'UserKnownHostsFile={known}', '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'IdentitiesOnly=yes',
+                              '-o', 'IdentityAgent=none', '-o', f"IdentityFile={inputs['identity']}", '-o', 'ControlMaster=no',
+                              '-o', 'ControlPath=none', '-o', 'ProxyCommand=none', '-o', 'ProxyJump=none', '-o', 'ForwardAgent=no',
+                              '-o', 'CanonicalizeHostname=no', '-o', 'UpdateHostKeys=no', '-o', 'PasswordAuthentication=no'])
+            env = {**LAUNCH_ENV, 'HOME': str(home), 'GIT_SSH_COMMAND': ssh, 'GIT_SSH_VARIANT': 'ssh', 'GIT_TEMPLATE_DIR': str(template)}
+            repo = folder / 'gate.git'
+
+            def run(*args, local=False, raw=False):
+                allow = ('-c', 'protocol.file.allow=always') if local else ('-c', 'protocol.ssh.allow=always')
+                where = ('--git-dir', str(repo)) if repo.exists() else ()
+                out = subprocess.run([inputs['git'], '-c', 'protocol.allow=never', *allow, '-c', 'core.hooksPath=/dev/null',
+                                      '-c', 'credential.helper=', *where, *args], env=env, cwd=folder, capture_output=True,
+                                     timeout=60, check=True).stdout
+                return out if raw else out.decode().strip()
+            yield run, repo
+        finally: shutil.rmtree(folder, ignore_errors=True)
+
+    def _gate_commit(self, run, repo, j):
+        """Copy the built site commit into the gate-private repo (fixed minimal config, never the checkout's) and verify it:
+        exactly j's full SHA with the one parent j's site_before, and its changed paths exactly the release manifest with the
+        same bytes. False when anything differs: no launch."""
+        run('init', '-q', '--bare', str(repo))
+        (repo / 'config').write_text('[core]\n\trepositoryformatversion = 0\n\tbare = true\n')
+        run('fetch', '-q', '--no-tags', '--no-recurse-submodules', str(self.site), '+HEAD:refs/gate/launch', local=True)
+        commit = j['site_commit']
+        if run('rev-parse', '--verify', 'refs/gate/launch^{commit}') != commit: return False
+        if run('rev-list', '--parents', '-n', '1', commit).split() != [commit, j['site_before']]: return False
+        changed = set(run('diff-tree', '--no-commit-id', '--name-only', '-r', '-z', j['site_before'], commit).split('\0')) - {''}
+        return changed == set(j['manifest']) and all(sha(run('cat-file', 'blob', f'{commit}:{rel}', raw=True)) == digest
+                                                      for rel, digest in j['manifest'].items())
 
     def dispatch(self, j):
-        """The sole caller of `git push`. Attended: under the admission lock the reserved generation, change, draft hash,
-        exact built commit and the admitted push destination must match; the admission is marked spent; then STOP and the
-        deadline are checked with nothing in between and the push to that proved destination starts (one network attempt).
-        Returns a not-published step, or None once the push ran."""
+        """The sole caller of the site push. Attended: under the admission lock the built commit is copied into a fresh
+        gate-private repo and verified (full SHA, single parent, changed paths and bytes), the reserved generation and the
+        launch inputs bound at arming must match, the admission is marked spent (and this change added to the session), then STOP and the
+        deadline are checked with nothing in between and one non-forced push of exactly `<sha>:refs/heads/main` goes to the
+        fixed endpoint; `ls-remote` in the same context reads it back. Returns a not-published step (positive proof nothing
+        was sent), True/False (pushed; read back exactly or not), or None (unattended: the push ran)."""
         if not self.attended():
             self.git('push', 'origin', j['site_commit'] + ':refs/heads/main')
             return None
-        with self._admit_lock():
-            if not self.push_allowed(j) or not self._exact_commit(j): return 'not-admitted'
-            fact = self._read_admission()
-            if not fact or fact.get('destination') != self.cfg['siteRemote'] or self.push_destination() != fact['destination']: return 'not-admitted'
-            journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'spent', 'site_commit': j['site_commit'], 'spent_at': self.clock().isoformat()})
-            self.grant = None  # spent: never re-armed or reused, even when the check below refuses
-            if self.stopped(): return 'stopped'
-            if not self.clock() < journal.instant(fact['expires']): return 'not-admitted'
-            # `origin`, not the URL string: git would apply insteadOf/pushInsteadOf to a URL given here too; origin's expansion
-            # is the one just proved, so this push goes to exactly the admitted destination.
-            self.git('push', 'origin', j['site_commit'] + ':refs/heads/main')
-        return None
+        fact = self._read_admission()
+        inputs = self.launch_inputs()
+        if not fact or not self.push_allowed(j) or inputs is None or inputs != fact['launch']: return 'not-admitted'
+        with contextlib.ExitStack() as stack:
+            try: run, repo = stack.enter_context(self._launch_context(inputs))
+            except OSError: return 'not-admitted'  # no private launch context: nothing was sent
+            with self._admit_lock():
+                try: verified = self._gate_commit(run, repo, j)
+                except (OSError, subprocess.SubprocessError, ValueError): verified = False
+                fact = self._read_admission()
+                if not verified or not fact or not self.push_allowed(j) or self.launch_inputs() != fact['launch']: return 'not-admitted'
+                journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'spent', 'site_commit': j['site_commit'],
+                                                       'session': [*fact['session'], j['change_id']], 'spent_at': self.clock().isoformat()})
+                self.grant = None  # spent: never re-armed or reused, even when the check below refuses
+                if self.stopped(): return 'stopped'
+                if not self.clock() < journal.instant(fact['expires']): return 'not-admitted'
+                run('push', '--porcelain', '--no-verify', inputs['url'], f"{j['site_commit']}:{inputs['ref']}")  # fixed policy, in-process
+            try: return self._read_back(run, inputs) == j['site_commit']
+            except (OSError, subprocess.SubprocessError, ValueError): return False
+
+    @staticmethod
+    def _read_back(run, launch):
+        """The one ref's SHA on the endpoint, read with `ls-remote` in the launch's own isolated context; ValueError unless the
+        answer is exactly one line for that ref."""
+        lines = run('ls-remote', launch['url'], launch['ref']).splitlines()
+        if len(lines) != 1 or len(lines[0].split('\t')) != 2 or lines[0].split('\t')[1] != launch['ref']: raise ValueError('ls-remote')
+        return lines[0].split('\t')[0]
 
     ATTENDED_REFUSED = ('baseline', 'retry', 'revert-last')  # entries into the publishing pipeline with no admission of their own
 
     def admit(self, ref, minutes=3):
-        """Operator: arm one admission for `minutes` (1..15) for the change behind `ref`, a waiting chat draft code (also a
-        receipt-bound undo) or a delivered listing card `<job>-<n>`. A bare change id is refused. Arming never applies and
-        never counts as a yes: G's coded yes must come after it. A new admission replaces (revokes) any earlier one."""
+        """Operator, with STOP present: arm one generation for `minutes` (1..15) for the change behind `ref`, a waiting chat
+        draft code (also an undo of a change spent in this session) or a delivered listing card `<job>-<n>`. A bare change id
+        is refused. The generation and the challenge's hash are persisted BEFORE the one new card carrying the challenge is
+        queued to the bound chat; the challenge itself is never returned, logged or stored here. Arming never applies and never
+        counts as a yes. A new admission replaces (revokes) any earlier one."""
         if not self.attended(): return {'result': 'refused', 'reason': 'no-admit-file'}
         if type(minutes) is not int or not 1 <= minutes <= ADMIT_MAX_MINUTES: return {'result': 'refused', 'reason': 'minutes'}
         if journal.CID.fullmatch(str(ref or '')): return {'result': 'refused', 'reason': 'bare-id'}
+        if not self.stopped(): return {'result': 'refused', 'reason': 'stop-first'}
         found = self._waiting_ref(ref)
         if not found: return {'result': 'not-found'}
-        change_id, draft_hash, chat = found
+        change_id, draft_hash, chat, summary = found
         with self.books.lock() as held:
             if not held: return {'result': 'busy'}
             try: _books, entries = self.load()
@@ -372,33 +469,65 @@ class LiveEditor(conversation.Editor):
             if any(j['change_id'] == change_id for j in entries): return {'result': 'refused', 'reason': 'already-released'}
             draft = self.show(change_id).get('draft')
             if not draft or draft.get('draft_hash') != draft_hash: return {'result': 'not-found'}
-            destination = self.push_destination()
-            if destination is None: return {'result': 'refused', 'reason': 'destination'}
-            now = self.clock()
-            fact = dict(generation=secrets.token_hex(8), change_id=change_id, draft_hash=draft_hash, code=str(ref), chat=chat,
-                        destination=destination, state='armed',
-                        armed_at=now.isoformat(), expires=(now + timedelta(minutes=minutes)).isoformat(), nonce=None)
-            with self._admit_lock(): journal.atomic(self.cfg['admitFile'], fact)
+            launch = self.launch_inputs()
+            if launch is None: return {'result': 'refused', 'reason': 'launch'}
+            with self._admit_lock():
+                session = (self._read_admission() or {}).get('session', [])
+                if live_policy.is_undo(draft) and not all(cid in session for cid in live_policy.undone(draft)):
+                    return {'result': 'refused', 'reason': 'undo-not-this-session'}
+                challenge, now = secrets.token_hex(16), self.clock()
+                fact = dict(generation=secrets.token_hex(8), change_id=change_id, draft_hash=draft_hash, code=str(ref), chat=chat,
+                            challenge_sha=sha(challenge.encode()), launch=launch, card=None, session=session, state='armed',
+                            armed_at=now.isoformat(), expires=(now + timedelta(minutes=minutes)).isoformat(), nonce=None)
+                journal.atomic(self.cfg['admitFile'], fact)  # persisted before the challenge is revealed
+                card = self._send_card(chat, ref, summary, challenge)
+                if card is None: return {'result': 'refused', 'reason': 'card'}
+                journal.atomic(self.cfg['admitFile'], {**fact, 'card': card})
             return {'result': 'ok', 'change_id': change_id, 'code': str(ref), 'expires': fact['expires'], 'generation': fact['generation']}
 
+    def _send_card(self, chat, ref, summary, challenge):
+        """Queue this generation's one card to the bound chat in the conversation's own outbox (the worker delivers it and
+        records its receipt, outbox.sent_at). The outbox id, or None when it cannot be queued. The fixed words carry the
+        challenge, which the chat's voice rules would replace as a long code, so they are not run here; the summary is the
+        draft's own, already shown to the owner.
+        """
+        text = f'To put this one change on the website ({summary}), reply exactly: yes {ref} {challenge}'
+        db = None
+        try:
+            db = self._conversation_db(write=True)
+            if db is None: return None
+            with db: return db.execute("INSERT INTO outbox(chat, text, attachments, created_at) VALUES (?, ?, '[]', ?)",
+                                       (chat, text, self.clock().isoformat())).lastrowid
+        except (OSError, sqlite3.Error, editor.UnsafeState): return None
+        finally:
+            if db is not None: db.close()
+
     def unadmit(self):
-        """Revoke: an armed or reserved admission is gone at once; a push already launched cannot be recalled."""
+        """Revoke: an armed or reserved admission is gone at once (the record keeps only this session's spent changes); a push
+        already launched cannot be recalled."""
         if not self.attended(): return {'result': 'refused', 'reason': 'no-admit-file'}
         with self._admit_lock():
-            try: os.unlink(self.cfg['admitFile'])
-            except FileNotFoundError: pass
+            fact = self._read_admission()
+            if fact: journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'revoked', 'nonce': None})
+            else:
+                try: os.unlink(self.cfg['admitFile'])
+                except FileNotFoundError: pass
         return {'result': 'ok'}
 
     def capability(self):
-        """Read-only attended check for the runbook (no build, no publish path): policy, STOP and the admission's state."""
+        """Read-only attended check for the runbook (no build, no publish path, no network): policy, STOP, whether every launch
+        input can be proved now, and the admission's state."""
         fact = self._read_admission() if self.attended() else None
-        shown = {k: fact.get(k) for k in ('state', 'code', 'expires', 'generation', 'destination')} if fact else None
+        shown = {k: fact.get(k) for k in ('state', 'code', 'expires', 'generation')} if fact else None
+        if shown: shown['cardQueued'] = fact.get('card') is not None
+        launch = self.launch_inputs() if self.attended() else None
         return {'result': 'ok', 'attended': self.attended(), 'stopped': self.stopped(), 'pushAttempts': 1 if self.attended() else 4,
+                'launch': None if not self.attended() else {'url': launch['url'], 'ref': launch['ref']} if launch else 'refused',
                 'admission': shown}
 
     def _waiting_ref(self, ref):
-        """(change id, draft hash) behind an owner-chat code still waiting for its yes, or behind the current delivered card
-        `<job>-<n>` of a listing job whose card is out; None when absent, ambiguous, stale or in another chat."""
+        """(change id, draft hash, chat, summary) behind an owner-chat code still waiting for its yes, or behind the current
+        delivered card `<job>-<n>` of a listing job whose card is out; None when absent, ambiguous, stale or in another chat."""
         if not isinstance(ref, str) or not ref: return None
         try:
             db = self._conversation_db()
@@ -406,15 +535,16 @@ class LiveEditor(conversation.Editor):
             try:
                 job, _, n = ref.rpartition('-')
                 if job and n.isdigit() and db.execute("SELECT 1 FROM sqlite_master WHERE name = 'npp_versions'").fetchone():
-                    rows = db.execute("SELECT v.change_id, v.draft_hash, j.chat FROM npp_versions v JOIN npp_jobs j ON j.job_id = v.job_id"
+                    rows = db.execute("SELECT v.change_id, v.draft_hash, j.chat, 'listing card ' || ? AS summary FROM npp_versions v"
+                                      " JOIN npp_jobs j ON j.job_id = v.job_id"
                                       " WHERE v.job_id = ? AND v.n = ? AND j.current_version = v.n AND j.state = 'card_out'"
-                                      " AND v.state = 'delivered' AND v.delivered_at IS NOT NULL", (job, int(n))).fetchall()
+                                      " AND v.state = 'delivered' AND v.delivered_at IS NOT NULL", (ref, job, int(n))).fetchall()
                 else:
-                    rows = db.execute("SELECT change_id, draft_hash, chat FROM drafts WHERE code = ? AND state = 'proposed'", (ref,)).fetchall()
+                    rows = db.execute("SELECT change_id, draft_hash, chat, summary FROM drafts WHERE code = ? AND state = 'proposed'", (ref,)).fetchall()
             finally: db.close()
         except (OSError, ValueError, sqlite3.Error, editor.UnsafeState): return None  # an unreadable chat record admits nothing
         if len(rows) != 1 or not rows[0]['change_id'] or not rows[0]['draft_hash'] or rows[0]['chat'] not in self._owner_chats(): return None
-        return rows[0]['change_id'], rows[0]['draft_hash'], rows[0]['chat']
+        return rows[0]['change_id'], rows[0]['draft_hash'], rows[0]['chat'], str(rows[0]['summary'] or 'the waiting change')[:160]
 
     def refuse(self, reason): return {'result': 'refused', 'reason': reason + '. The website is unchanged.'}
 
@@ -627,10 +757,18 @@ class LiveEditor(conversation.Editor):
         self.books.write(j, 'not-published', step=step, reason=reason)
         self.alert('not-published')
 
-    def remote(self): return self.git('ls-remote', 'origin', 'refs/heads/main').split()[0]
+    def remote(self):
+        """The site's main SHA: attended, read with `ls-remote` from the fixed endpoint in an isolated launch context (never
+        through `origin`); otherwise through the checkout's origin."""
+        if self.attended():
+            try:
+                with self._launch_context(self.launch_inputs()) as (run, _repo): return self._read_back(run, {'url': LAUNCH_URL, 'ref': LAUNCH_REF})
+            except ValueError as exc: raise OSError('ls-remote') from exc
+        return self.git('ls-remote', 'origin', 'refs/heads/main').split()[0]
 
     def landed(self, j, remote):
         if remote == j.get('site_commit'): return True
+        if self.attended(): return False  # only the exact SHA counts; nothing is fetched through a mutable origin
         self.git('fetch', 'origin')
         # Verify an exact subject, never trust a substring grep of an unrelated message.
         subjects = self.git('log', 'origin/main', '--format=%s').splitlines()
@@ -648,7 +786,8 @@ class LiveEditor(conversation.Editor):
                 return
             self.books.write(j, 'pushing', push_attempts=[*j['push_attempts'], self.clock().isoformat()])
             try:
-                if step := self.dispatch(j):  # refused before any push started: positive proof of no send
+                step = self.dispatch(j)
+                if isinstance(step, str):  # refused before any push started: positive proof of no send
                     self.fail(j, step)
                     return
             except subprocess.CalledProcessError as exc:
@@ -663,8 +802,10 @@ class LiveEditor(conversation.Editor):
             except (OSError, subprocess.SubprocessError):
                 self.books.write(j, 'unknown')
                 return
-            try: landed = self.remote() == j['site_commit']
-            except (OSError, subprocess.SubprocessError, IndexError): landed = False
+            if isinstance(step, bool): landed = step  # attended: read back in the launch's own isolated context
+            else:
+                try: landed = self.remote() == j['site_commit']
+                except (OSError, subprocess.SubprocessError, IndexError): landed = False
             self.books.write(j, 'pushed' if landed else 'unknown', pushed_at=self.clock().isoformat())
             return
 

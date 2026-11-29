@@ -6,6 +6,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -67,7 +68,6 @@ class ReleaseCase(unittest.TestCase):
 
     def wrapper(self, cwd, *args):
         if args == ('remote', 'get-url', 'origin'): return p.REMOTE
-        if args == ('remote', 'get-url', '--push', '--all', 'origin'): return getattr(self, 'push_urls', p.REMOTE)
         if args[0] == 'push':
             self.push_calls += 1
             # The pushing record must already exist before exec starts.
@@ -525,12 +525,78 @@ class ReleaseCase(unittest.TestCase):
         self.assertNotIn('community-server.py', files)
 
 
-class AdmittedSession(ReleaseCase):
-    """ASTRA-PUBLISH-GATE invariant: with `admitFile` set, one site push starts only when, at dispatch, STOP is absent and one
-    unspent, unrevoked admission within its deadline binds G's fresh coded yes to this change, draft hash and exact built commit."""
+FAKE_SSH = r'''#!{python}
+"""Recording SSH fixture (no network): maps user@host:port/path to a local bare repo and runs git's own service there."""
+import json, os, sys
+LOG, MODE, MAP = {log!r}, {mode!r}, {mapping!r}
+args, opts, port, i = sys.argv[1:], [], None, 0
+while i < len(args) and args[i].startswith('-'):
+    if args[i] == '-p': port = args[i + 1]; i += 2; continue
+    if args[i] in ('-o', '-F', '-i'): opts.append(args[i] + ' ' + args[i + 1]); i += 2; continue
+    opts.append(args[i]); i += 1
+dest, command = args[i], ' '.join(args[i + 1:])
+user, _, host = dest.rpartition('@')
+service, _, path = command.partition(' ')
+path = path.strip("'")
+known = next((o.split('=', 1)[1] for o in opts if o.startswith('-o UserKnownHostsFile=')), None)
+mode = open(MODE).read().strip() if os.path.exists(MODE) else 'ok'
+target = MAP.get(f'{{user}}@{{host}}:{{port}}{{path}}')
+with open(LOG, 'a') as f:
+    f.write(json.dumps(dict(user=user, host=host, port=port, path=path, service=service, opts=opts, target=target,
+                            known=open(known).read() if known and os.path.exists(known) else None)) + '\n')
+if target is None:
+    sys.stderr.write(f'ssh: Could not resolve hostname {{host}}: Name or service not known\n'); sys.exit(255)
+if service == 'git-receive-pack' and mode == 'refuse-push':
+    sys.stderr.write(f'ssh: connect to host {{host}} port {{port}}: Connection refused\n'); sys.exit(255)
+if service == 'git-upload-pack' and mode == 'lose-readback':
+    sys.stderr.write('Connection closed by remote host\n'); sys.exit(255)
+os.execv('/usr/bin/git', ['git', service.removeprefix('git-'), target])
+'''
+
+
+class SealedLaunch:
+    """DESIGN 687-R4 offline launch fixture: a recording SSH stand-in (the trusted ssh, patched) in front of two disposable
+    receivers: the approved one (the site's bare repo, at the fixed endpoint) and a decoy (another repo on the same host and
+    another host). Launches are counted from what the receivers' SSH side actually saw, not from proposed argv."""
+
+    def seal(self):
+        self.decoy = self.root / 'decoy.git'
+        git(self.root, 'init', '--bare', '-q', '-b', 'main', str(self.decoy))
+        self.ssh_log, self.ssh_mode = self.root / 'ssh.log', self.root / 'ssh.mode'
+        mapping = {f'{p.LAUNCH_USER}@{p.LAUNCH_HOST}:{p.LAUNCH_PORT}{p.LAUNCH_PATH}': str(self.bare),
+                   f'{p.LAUNCH_USER}@{p.LAUNCH_HOST}:{p.LAUNCH_PORT}/Grahammmm/other.git': str(self.decoy),
+                   'git@decoy.example:22/Grahammmm/theavocadoman-site.git': str(self.decoy)}
+        fake = self.root / 'fake-ssh'
+        fake.write_text(FAKE_SSH.format(python=sys.executable, log=str(self.ssh_log), mode=str(self.ssh_mode), mapping=mapping))
+        fake.chmod(0o755)
+        patcher = mock.patch.object(p, 'TRUSTED_SSH', str(fake))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.identity = self.root / 'site-identity'
+        self.identity.write_text('fixture identity, never a real key\n')
+        self.identity.chmod(0o600)
+        self.cfg['launchIdentity'] = str(self.identity)
+
+    def ssh_calls(self, service='git-receive-pack'):
+        if not self.ssh_log.exists(): return []
+        return [c for c in map(json.loads, self.ssh_log.read_text().splitlines()) if c['service'] == service]
+
+    @property
+    def push_calls(self):
+        return len(self.ssh_calls()) if hasattr(self, 'ssh_log') else getattr(self, '_wrapper_pushes', 0)
+
+    @push_calls.setter
+    def push_calls(self, value): self._wrapper_pushes = value  # ReleaseCase's checkout wrapper; attended pushes never use it
+
+
+class AdmittedSession(SealedLaunch, ReleaseCase):
+    """DESIGN 687-R4: with `admitFile` set, one G reply buys one launch: the reply carrying this generation's challenge (shown
+    only on the card sent after arming) reserves it; dispatch spends it under the admission lock, checks STOP and the deadline
+    and pushes exactly the verified commit to the fixed endpoint from a gate-private repo, reading it back there."""
 
     def setUp(self):
         super().setUp()
+        self.seal()
         self.admit_path = self.hostdir / 'admit.json'
         self.cfg['admitFile'] = str(self.admit_path)
         self.live = self.open()
@@ -558,32 +624,54 @@ class AdmittedSession(ReleaseCase):
 
     def remote_head(self): return git(self.bare, 'rev-parse', 'main')
 
-    # What the conversation's yes handler writes: the draft row G was shown (proposed, coded) and, on G's coded yes, an
-    # approvals row with the draft moved to approved, committed before editor.apply is called.
+    # What the conversation's yes handler writes: the draft row G was shown (proposed, coded) and, on G's reply, an approvals
+    # row (with the hash of the challenge the reply carried) and the draft moved to approved, committed before editor.apply.
     def offer(self, draft, chat=CHAT):
         self.n += 1
-        code = f'C{self.n:03d}'
+        code = f'c{self.n:03d}'
         self.db.execute("INSERT INTO drafts(change_id, code, state, draft_hash, base, ops_json, summary, sender, chat, created_at)"
-                        " VALUES (?, ?, 'proposed', ?, '', '[]', 'fixture', ?, ?, ?)",
+                        " VALUES (?, ?, 'proposed', ?, '', '[]', 'fixture hours', ?, ?, ?)",
                         (draft['change_id'], code, draft['draft_hash'], OWNER, chat, self.now.isoformat()))
         self.db.commit()
         return code
 
+    def admit(self, ref, minutes=3, deliver=True):
+        """The operator's arming under STOP (touch S, admit, remove S); the worker then delivers the card (its receipt)."""
+        stop = Path(self.cfg['stopFile'])
+        stop.touch()
+        try: out = self.live.admit(ref, minutes)
+        finally: stop.unlink()
+        if out['result'] == 'ok' and deliver: self.deliver()
+        return out
+
+    def card(self):
+        row = self.db.execute('SELECT id, chat, text, sent_at FROM outbox WHERE id = ?', (self.admission()['card'],)).fetchone()
+        return dict(zip(('id', 'chat', 'text', 'sent_at'), row))
+
+    def deliver(self):
+        self.now += timedelta(seconds=1)
+        self.db.execute('UPDATE outbox SET sent_at = ? WHERE id = ?', (self.now.isoformat(), self.admission()['card']))
+        self.db.commit()
+        self.challenge = self.card()['text'].rsplit(' ', 1)[1]
+
     def arm(self, draft, minutes=3, chat=CHAT):
         self.last_code = self.offer(draft, chat)
-        out = self.live.admit(self.last_code, minutes)
+        out = self.admit(self.last_code, minutes)
         self.assertEqual(out['result'], 'ok', out)
         return out
 
-    def yes(self, draft, chat=CHAT, at=None, draft_hash=None, sent=None, named=None, sender=OWNER, provider=None):
-        """G's coded yes as the conversation records it: who sent it, from which chat, its message id, the code it named and
-        the message's own send time (`sent`, default: when it was processed)."""
-        if at is None: self.now += timedelta(seconds=1)  # G answers after the card and the arming, never at the same instant
+    def yes(self, draft, chat=CHAT, at=None, draft_hash=None, sent=None, named=None, sender=OWNER, provider=None, challenge=None):
+        """G's reply as the conversation records it: sender, chat, message id, the code it named, the message's own send time
+        (audit only) and the hash of the challenge it carried (default: this generation's; '' = none)."""
+        if at is None: self.now += timedelta(seconds=1)  # G answers after the card arrived, never at the same instant
         when = at or self.now
-        self.db.execute("INSERT INTO approvals(sender, chat, provider_id, change_id, draft_hash, base, expires_at, approved_at, sent_at, named)"
-                        " VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?)", (sender, chat, provider or f'p{self.n}-{self.now.isoformat()}', draft['change_id'],
-                        draft_hash or draft['draft_hash'], (self.now + timedelta(minutes=10)).isoformat(), when.isoformat(),
-                        (sent or when).isoformat(), getattr(self, 'last_code', None) if named is None else named or None))
+        token = getattr(self, 'challenge', None) if challenge is None else challenge
+        self.db.execute("INSERT INTO approvals(sender, chat, provider_id, change_id, draft_hash, base, expires_at, approved_at, sent_at,"
+                        " named, proof) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)",
+                        (sender, chat, provider or f'p{self.n}-{self.now.isoformat()}', draft['change_id'],
+                         draft_hash or draft['draft_hash'], (self.now + timedelta(minutes=10)).isoformat(), when.isoformat(),
+                         (sent or when).isoformat(), getattr(self, 'last_code', None) if named is None else named or None,
+                         p.sha(token.encode()) if token else None))
         self.db.execute("UPDATE drafts SET state = 'approved' WHERE change_id = ? AND chat = ?", (draft['change_id'], chat))
         self.db.commit()
         return self.live.apply(draft['change_id'], draft['draft_hash'], chat=chat)
@@ -591,33 +679,37 @@ class AdmittedSession(ReleaseCase):
     def admission(self): return json.loads(self.admit_path.read_text())
 
     def assert_nothing_sent(self, before, pushes=0):
-        self.assertEqual((self.push_calls, self.remote_head()), (pushes, before))
+        self.assertEqual((self.push_calls, self.remote_head(), git(self.decoy, 'rev-parse', '--all')), (pushes, before, ''))
 
     def assert_not_published(self, step):
         self.assertEqual((self.entry()['state'], self.entry()['step']), ('not-published', step))
         self.assertEqual(git(self.site, 'rev-parse', 'HEAD'), self.site_before)
 
-    def test_1_only_gs_fresh_coded_yes_after_arming_publishes_and_only_once(self):
+    def reset_yes(self):
+        self.db.execute("DELETE FROM approvals"); self.db.execute("UPDATE drafts SET state = 'proposed'"); self.db.commit()
+
+    def test_1_only_gs_reply_with_this_generations_challenge_publishes_and_only_once(self):
         listing, before = self.draft(), self.remote_head()
-        self.assertEqual(self.live.admit(listing['change_id']), {'result': 'refused', 'reason': 'bare-id'})
+        self.assertEqual(self.admit(listing['change_id']), {'result': 'refused', 'reason': 'bare-id'})
         self.assert_refused_unchanged(listing)  # nothing armed: refused
         armed = self.arm(listing)
-        self.assert_refused_unchanged(listing)  # a direct editor call (the stock queue's form): no chat, no yes
-        self.assertEqual(self.yes(listing, at=self.now - timedelta(seconds=1))['result'], 'refused')  # a yes from before arming
-        self.db.execute("DELETE FROM approvals"); self.db.execute("UPDATE drafts SET state = 'proposed'"); self.db.commit()
+        self.assert_refused_unchanged(listing)  # a direct editor call (the stock queue's form): no chat, no reply
+        self.assertEqual(self.yes(listing, challenge='')['result'], 'refused')  # G's coded yes without the challenge
+        self.reset_yes()
         self.assertEqual(self.yes(listing, chat=GROUP)['result'], 'refused')  # not an owner chat
-        self.assertEqual(self.yes(listing, draft_hash='0' * 64)['result'], 'refused')  # a yes for another version of it
+        self.assertEqual(self.yes(listing, draft_hash='0' * 64)['result'], 'refused')  # a reply for another version of it
         self.assert_nothing_sent(before)
-        self.db.execute("DELETE FROM approvals"); self.db.execute("UPDATE drafts SET state = 'proposed'"); self.db.commit()
+        self.reset_yes()
         self.assertEqual(self.admission()['state'], 'armed')
-        self.now += timedelta(seconds=5)
         self.assertEqual(self.yes(listing)['result'], 'applied')
         self.assertEqual(self.push_calls, 1)
         self.assertEqual(git(self.bare, 'log', '-1', '--format=%s'), 'hass live: ' + listing['change_id'] + f" ({listing['change_id'][-4:]})")
         fact = self.admission()
-        self.assertEqual((fact['state'], fact['generation'], fact['site_commit']), ('spent', armed['generation'], self.remote_head()))
+        self.assertEqual((fact['state'], fact['generation'], fact['site_commit'], fact['session']),
+                         ('spent', armed['generation'], self.remote_head(), [listing['change_id']]))
+        self.assertEqual(self.entry()['state'], 'pushed')  # read back exactly by ls-remote in the launch's own context
         self.settle()
-        self.assertEqual(self.entry()['state'], 'live')
+        self.assertEqual(self.entry()['state'], 'live')  # ... and then the served bytes
         self.assertEqual(self.live.apply(listing['change_id'], listing['draft_hash'], chat=CHAT)['result'], 'refused')  # replay
         self.assertEqual(self.push_calls, 1)
 
@@ -626,14 +718,15 @@ class AdmittedSession(ReleaseCase):
         self.arm(listing)
         self.offer(other)
         before = self.remote_head()
-        self.assertEqual(self.yes(other)['result'], 'refused')  # G's genuine yes, but for a change that was not armed
+        self.assertEqual(self.yes(other)['result'], 'refused')  # G's genuine reply, even with the challenge, for another change
         self.assertEqual(self.admission()['state'], 'armed')
         self.assert_nothing_sent(before)
-        self.now += timedelta(seconds=1)
-        for _ in range(2):  # two yes rows for the admitted change (should never happen): ambiguous, refused
-            self.db.execute("INSERT INTO approvals(sender, chat, provider_id, change_id, draft_hash, base, expires_at, approved_at)"
-                            " VALUES (?, ?, ?, ?, ?, '', ?, ?)", (OWNER, CHAT, f'dup-{_}', listing['change_id'], listing['draft_hash'],
-                            (self.now + timedelta(minutes=10)).isoformat(), self.now.isoformat()))
+        for _ in range(2):  # two challenge rows for the admitted change (should never happen): ambiguous, refused
+            self.now += timedelta(seconds=1)
+            self.db.execute("INSERT INTO approvals(sender, chat, provider_id, change_id, draft_hash, base, expires_at, approved_at,"
+                            " named, proof) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?)",
+                            (OWNER, CHAT, f'dup-{_}', listing['change_id'], listing['draft_hash'],
+                             (self.now + timedelta(minutes=10)).isoformat(), self.now.isoformat(), self.last_code, p.sha(self.challenge.encode())))
         self.db.execute("UPDATE drafts SET state = 'approved' WHERE change_id = ?", (listing['change_id'],)); self.db.commit()
         self.assertEqual(self.live.apply(listing['change_id'], listing['draft_hash'], chat=CHAT)['result'], 'refused')
         self.assert_nothing_sent(before)
@@ -653,7 +746,7 @@ class AdmittedSession(ReleaseCase):
                     self.live.build = slow
                 else:
                     self.on_pushing = lambda: setattr(self, 'now', expires if when == 'pushing-at-expiry' else expires + timedelta(seconds=30))
-                self.assertEqual(self.yes(d)['result'], 'applied')  # the writer took the yes; the site remote did not
+                self.assertEqual(self.yes(d)['result'], 'applied')  # the writer took the reply; the site remote did not
                 self.live.build, self.on_pushing = real, None
                 self.assert_not_published('not-admitted')
                 self.assert_nothing_sent(before)
@@ -681,8 +774,9 @@ class AdmittedSession(ReleaseCase):
 
     def test_5_no_side_doors_and_the_read_only_capability_check(self):
         self.live.cfg.pop('admitFile')
+        self.push_calls = 0
         earlier = self.draft(['Earlier fixture hours'])
-        self.assertEqual(self.apply(earlier)['result'], 'applied'); self.settle()  # a live change revert-last could take back
+        self.assertEqual(self.apply(earlier)['result'], 'applied'); self.settle()  # unattended: a live change revert-last could take back
         self.live.cfg['admitFile'] = str(self.admit_path)
         self.now += timedelta(seconds=61)
         unrelated, before, pushes = self.draft(), self.remote_head(), self.push_calls
@@ -690,83 +784,96 @@ class AdmittedSession(ReleaseCase):
         refused = {'result': 'refused', 'reason': 'attended-session'}
         for args in (('baseline',), ('baseline', None, 'anything'), ('retry', earlier['change_id']), ('revert-last',)):
             with self.subTest(args=args): self.assertEqual(self.live.operate(*args), refused)
-        self.assertEqual(self.live.revert_last()['result'], 'refused')  # called directly: no chat yes behind it
-        self.assertEqual(self.apply(unrelated)['result'], 'refused')  # the stock queue's live.apply(cid, hash): no yes
+        self.assertEqual(self.live.revert_last()['result'], 'refused')  # called directly: no chat reply behind it
+        self.assertEqual(self.apply(unrelated)['result'], 'refused')  # the stock queue's live.apply(cid, hash): no reply
         self.assert_nothing_sent(before, pushes)
         self.assertEqual(self.admission()['state'], 'armed')  # the unrelated admission is untouched
         cap = self.live.capability()
-        self.assertEqual((cap['attended'], cap['stopped'], cap['pushAttempts'], cap['admission']['state']), (True, False, 1, 'armed'))
+        self.assertEqual((cap['attended'], cap['stopped'], cap['pushAttempts'], cap['admission']['state'], cap['admission']['cardQueued']),
+                         (True, False, 1, 'armed', True))
+        self.assertEqual(cap['launch'], {'url': p.LAUNCH_URL, 'ref': 'refs/heads/main'})
+        self.assertNotIn(self.challenge, json.dumps(cap))
         self.assertEqual(self.live.operate('status')['result'], 'ok')
         self.live.cfg.pop('admitFile')  # control: outside an attended session the operator commands still run
         self.assertEqual(self.live.operate('baseline')['result'], 'preview')
         self.assertEqual(self.live.capability()['attended'], False)
 
-    def test_6_uncertain_delivery_and_a_crash_after_spend_never_send_twice(self):
+    def test_6_uncertain_readback_and_a_crash_after_spend_never_send_twice(self):
         d, before = self.draft(), self.remote_head()
         self.arm(d)
-        def lost_reply(cwd, args):
-            if args[0] == 'push':
-                git(cwd, *args)  # the remote accepted it ...
-                raise subprocess.CalledProcessError(128, 'git', stderr=b'fatal: the remote end hung up unexpectedly')  # ... reply lost
-        self.fault = lost_reply
+        self.ssh_mode.write_text('lose-readback')  # the endpoint took the push; its ls-remote answer is lost
         self.assertEqual(self.yes(d)['result'], 'applied')
-        self.fault = None
         self.assertEqual((self.entry()['state'], self.push_calls), ('unknown', 1))
-        self.assertEqual(self.live.apply(d['change_id'], d['draft_hash'], chat=CHAT)['result'], 'refused')  # the yes replayed
+        self.assertEqual(self.live.apply(d['change_id'], d['draft_hash'], chat=CHAT)['result'], 'refused')  # the reply replayed
         self.assertEqual(self.live.operate('retry', d['change_id']), {'result': 'refused', 'reason': 'attended-session'})
         self.restart()
+        self.assertEqual(self.entry()['state'], 'unknown')  # read-only reconciliation, still blind: held, never resent
+        self.ssh_mode.write_text('ok')
+        self.now += timedelta(minutes=11)
+        self.restart()
         self.assertEqual(self.push_calls, 1)
-        self.assertIn(self.entry()['state'], r.LANDED)  # settled from the remote + served bytes, never by sending again
-        # A crash after spend, before launch: the restarted engine holds no reservation and sends nothing.
+        self.assertIn(self.entry()['state'], r.LANDED)  # settled from the exact ref + served bytes, never by sending again
+        # A crash after spend, at launch: the restarted engine holds no reservation and sends nothing.
         self.now += timedelta(seconds=61)
         e, head = self.draft(['Fixture crash hours']), self.remote_head()
         self.arm(e)
-        def crash(cwd, args):
-            if args[0] == 'push': raise KeyboardInterrupt  # the process dies at launch, after the admission was spent
-        self.fault = crash
-        with self.assertRaises(KeyboardInterrupt): self.yes(e)
-        self.fault = None
+        real = subprocess.run
+        def crash(argv, *a, **kw):
+            if 'push' in argv and '--porcelain' in argv: raise KeyboardInterrupt  # the process dies at launch, after the spend
+            return real(argv, *a, **kw)
+        with mock.patch.object(p.subprocess, 'run', side_effect=crash), self.assertRaises(KeyboardInterrupt): self.yes(e)
         self.assertEqual(self.admission()['state'], 'spent')
         self.live = self.open()
         self.live.pipeline({**self.entry(), 'state': 'applied'})
-        self.assertEqual(self.remote_head(), head)
+        self.assertEqual((self.remote_head(), self.push_calls), (head, 1))
         self.assertEqual(self.live.apply(e['change_id'], e['draft_hash'], chat=CHAT)['result'], 'refused')
 
     def test_attended_connect_refused_is_one_attempt(self):
         d, before = self.draft(), self.remote_head()
         self.arm(d)
-        def refuse_connect(cwd, args):
-            if args[0] == 'push': raise subprocess.CalledProcessError(128, 'git', stderr=b'connect to host fixture port 22: Connection refused')
-        self.fault = refuse_connect
+        self.ssh_mode.write_text('refuse-push')
         self.yes(d)
         self.assertEqual((self.entry()['step'], self.push_calls, self.remote_head()), ('connect', 1, before))
 
-    def test_a_receipt_bound_undo_needs_its_own_admission_and_yes(self):
+    def test_a_receipt_bound_undo_needs_its_own_challenge_and_this_sessions_listing(self):
         listing = self.draft()
         self.arm(listing)
+        first = self.challenge
         self.assertEqual(self.yes(listing)['result'], 'applied'); self.settle()
         undo = editor.prepare(_req(('history.revert', {'changeId': listing['change_id']})), state=self.repo.state, registry=self.live.registry)['draft']
         self.now += timedelta(seconds=61)
         pushes = self.push_calls
         self.offer(undo)
-        self.assertEqual(self.yes(undo)['result'], 'refused')  # G's yes alone: the undo was not armed
+        self.assertEqual(self.yes(undo)['result'], 'refused')  # G's reply alone (the listing's old challenge): the undo was not armed
         self.db.execute("DELETE FROM approvals WHERE change_id = ?", (undo['change_id'],))
         self.db.execute("UPDATE drafts SET state = 'expired' WHERE change_id = ?", (undo['change_id'],)); self.db.commit()
         self.arm(undo)
+        self.assertNotEqual(self.challenge, first)
+        self.assertEqual(self.yes(undo, challenge=first)['result'], 'refused')  # the listing's challenge cannot buy the undo
+        self.reset_yes()
         self.assertEqual(self.push_calls, pushes)
-        self.now += timedelta(seconds=1)
         self.assertEqual(self.yes(undo)['result'], 'applied')
         self.assertEqual((self.entry()['kind'], self.entry()['orig'], self.push_calls), ('undo', listing['change_id'], pushes + 1))
 
+    def test_an_undo_of_a_change_outside_this_session_is_not_armed(self):
+        self.live.cfg.pop('admitFile')
+        earlier = self.draft(['Earlier fixture hours'])
+        self.assertEqual(self.apply(earlier)['result'], 'applied'); self.settle()  # went live, but not in this attended session
+        self.live.cfg['admitFile'] = str(self.admit_path)
+        undo = editor.prepare(_req(('history.revert', {'changeId': earlier['change_id']})), state=self.repo.state, registry=self.live.registry)['draft']
+        self.assertEqual(self.admit(self.offer(undo)), {'result': 'refused', 'reason': 'undo-not-this-session'})
+        self.assertFalse(self.admit_path.exists())
+
     def test_admit_refuses_malformed_records_unknown_refs_and_an_open_release(self):
         d = self.draft()
-        self.assertEqual(self.live.admit('ZZZZ'), {'result': 'not-found'})
+        self.assertEqual(self.admit('ZZZZ'), {'result': 'not-found'})
         for minutes in (0, p.ADMIT_MAX_MINUTES + 1, '3'):
-            self.assertEqual(self.live.admit(self.offer(d), minutes), {'result': 'refused', 'reason': 'minutes'})
+            self.assertEqual(self.admit(self.offer(d), minutes), {'result': 'refused', 'reason': 'minutes'})
         self.arm(d)
         good = self.admission()
         rows = [dict(good, expires=(self.now + timedelta(minutes=p.ADMIT_MAX_MINUTES + 1)).isoformat()), dict(good, state='weird'),
-                {k: v for k, v in good.items() if k != 'generation'}, dict(good, expires='2026-01-01T00:00:00')]
+                {k: v for k, v in good.items() if k != 'generation'}, dict(good, expires='2026-01-01T00:00:00'),
+                dict(good, challenge_sha='0' * 63), {k: v for k, v in good.items() if k != 'launch'}, dict(good, card='1')]
         for row in rows:
             with self.subTest(row=row):
                 r.atomic(self.admit_path, row)
@@ -777,9 +884,9 @@ class AdmittedSession(ReleaseCase):
         os.chmod(self.admit_path, 0o600)
         self.assertEqual(self.yes(d)['result'], 'applied')
         self.settle()
-        self.assertEqual(self.live.admit(self.offer(d))['result'], 'refused')  # already released
+        self.assertEqual(self.admit(self.offer(d))['result'], 'refused')  # already released
         open_cfg = dict(self.cfg); open_cfg.pop('admitFile')
-        self.assertEqual(p.LiveEditor(self.repo.state, open_cfg, self.hostdir).admit('C001'), {'result': 'refused', 'reason': 'no-admit-file'})
+        self.assertEqual(p.LiveEditor(self.repo.state, open_cfg, self.hostdir).admit('c001'), {'result': 'refused', 'reason': 'no-admit-file'})
 
     def test_a_delivered_listing_card_is_admitted_by_its_job_version_and_nothing_stale_is(self):
         from hass.npp import job as npp_job
@@ -798,94 +905,152 @@ class AdmittedSession(ReleaseCase):
         card('job-group', 1, 1, chat=GROUP)  # not an owner chat
         card('job-done', 1, 1, state='published')
         for ref in ('job-old-1', 'job-queued-1', 'job-group-1', 'job-done-1', 'job-none-1'):
-            with self.subTest(ref=ref): self.assertEqual(self.live.admit(ref), {'result': 'not-found'})
+            with self.subTest(ref=ref): self.assertEqual(self.admit(ref), {'result': 'not-found'})
         card('job-ok', 1, 1)
-        self.assertEqual(self.live.admit('job-ok-1')['change_id'], listing['change_id'])
+        self.assertEqual(self.admit('job-ok-1')['change_id'], listing['change_id'])
+        self.assertIn('listing card job-ok-1', self.card()['text'])
+        self.assertTrue(self.card()['text'].endswith(f'yes job-ok-1 {self.challenge}'))
         self.last_code = 'job-ok-1'
         self.assert_refused_unchanged(listing)  # armed is not a yes
-        # G's yes on the card: the conversation writes the draft row (approved) and the approvals row, then applies.
+        # G's reply on the card: the conversation writes the draft row (approved) and the approvals row, then applies.
         self.offer(listing)
         self.assertEqual(self.yes(listing)['result'], 'applied')
         self.assertEqual((self.push_calls, self.admission()['state']), (1, 'spent'))
         self.assertNotEqual(self.remote_head(), before)
 
-    def reset_yes(self):
-        self.db.execute("DELETE FROM approvals"); self.db.execute("UPDATE drafts SET state = 'proposed'"); self.db.commit()
-
-    def test_7_the_yes_itself_must_be_sent_after_arming_name_the_card_and_come_from_its_owner(self):
+    def test_7_a_reply_queued_before_the_card_or_without_its_challenge_never_reserves(self):
+        # R4 table row 1: provider time is audit data, not authority; only the challenge shown on the card sent after arming counts.
         listing, before = self.draft(), self.remote_head()
-        armed_at = journal_instant(self.arm(listing)['expires']) - timedelta(minutes=3)
+        self.arm(listing)
+        delivered = journal_instant(self.card()['sent_at'])
         self.now += timedelta(seconds=20)
-        cases = {  # each one a yes the conversation could have recorded after arming; none may publish
-            'sent-before-arming': dict(sent=armed_at - timedelta(seconds=1)),  # already sent, only read after arming (#687 r3 item 1)
-            'sent-at-arming': dict(sent=armed_at),
-            'no-send-time': dict(sent=None, named=None, at=None),
+        cases = {
+            'queued-before-arming-delivered-now': dict(challenge='', sent=delivered - timedelta(minutes=5)),
+            'provider-clock-ahead-inside-the-old-window': dict(challenge='', sent=delivered + timedelta(seconds=10)),
+            'processed-before-the-card-went-out': dict(at=delivered - timedelta(milliseconds=1)),
+            'wrong-challenge': dict(challenge='0' * 32),
             'bare-yes': dict(named=''),
             'other-code': dict(named='zzzz'),
-            'other-version': dict(named='job-x-2'),
-            'not-the-owner': dict(sender='+15550000000'),
+            'stale-version': dict(named='job-x-2'),
+            'not-the-owner': dict(sender='+155****0000'),
+            'wrong-chat': dict(chat=GROUP),
         }
         for name, kw in cases.items():
             with self.subTest(case=name):
-                if name == 'no-send-time':  # the conversation stores no send time it cannot prove
-                    self.now += timedelta(seconds=1)
-                    self.db.execute("INSERT INTO approvals(sender, chat, provider_id, change_id, draft_hash, base, expires_at, approved_at)"
-                                    " VALUES (?, ?, 'p-none', ?, ?, '', ?, ?)", (OWNER, CHAT, listing['change_id'], listing['draft_hash'],
-                                    (self.now + timedelta(minutes=10)).isoformat(), self.now.isoformat()))
-                    self.db.execute("UPDATE drafts SET state = 'approved'"); self.db.commit()
-                    self.assertEqual(self.live.apply(listing['change_id'], listing['draft_hash'], chat=CHAT)['result'], 'refused')
-                else:
-                    self.assertEqual(self.yes(listing, **kw)['result'], 'refused')
+                self.assertEqual(self.yes(listing, **kw)['result'], 'refused')
                 self.assert_nothing_sent(before)
                 self.assertEqual(self.admission()['state'], 'armed')
                 self.reset_yes()
-        # A message id that already carries another approval (a redelivered or replayed yes) is not a fresh yes.
+        # The old generation's challenge after a re-arm: the new card carries a new one.
+        old = self.challenge
+        self.db.execute("UPDATE drafts SET state = 'expired'"); self.db.commit()
+        self.arm(listing)
+        self.assertEqual(self.yes(listing, challenge=old)['result'], 'refused')
+        self.reset_yes()
+        # A message id that already carries another approval (a redelivered or replayed reply) is not a fresh reply.
         other = self.draft(['Fixture replay hours'])
-        self.yes(other, provider='p-replayed', named=self.offer(other))  # that yes was for another change (not armed: refused)
+        self.yes(other, provider='p-replayed', named=self.offer(other))  # that reply was for another change (not armed: refused)
         self.assertEqual(self.yes(listing, provider='p-replayed')['result'], 'refused')
         self.assert_nothing_sent(before)
         self.reset_yes()
-        self.assertEqual(self.yes(listing)['result'], 'applied')  # control: G's fresh coded yes from the card's chat
+        sent = self.now + timedelta(hours=3)  # control: any provider send time at all; the challenge is the authority
+        self.assertEqual(self.yes(listing, sent=sent)['result'], 'applied')
         self.assertEqual((self.push_calls, self.admission()['state']), (1, 'spent'))
 
-    def test_8_the_push_goes_only_to_the_one_proved_destination(self):
+    def test_8_no_card_receipt_no_reservation_and_the_challenge_stays_out_of_the_records(self):
         d, before = self.draft(), self.remote_head()
-        for urls in ('git@example.invalid:other/site.git', p.REMOTE + '\n' + p.REMOTE, ''):
-            with self.subTest(urls=urls):
-                self.push_urls = urls  # a different pushurl or a rewrite (as git expands it), several push URLs, none
-                self.assertEqual(self.live.admit(self.offer(d)), {'result': 'refused', 'reason': 'destination'})
-        self.push_urls = p.REMOTE
-        self.assertEqual(self.arm(d)['result'], 'ok')
-        self.assertEqual(self.admission()['destination'], p.REMOTE)
-        self.on_pushing = lambda: setattr(self, 'push_urls', 'git@example.invalid:other/site.git')  # changed after arming
-        self.assertEqual(self.yes(d)['result'], 'applied')
-        self.on_pushing = None
-        self.assert_not_published('not-admitted')
+        code = self.last_code = self.offer(d)
+        self.assertEqual(self.live.admit(code), {'result': 'refused', 'reason': 'stop-first'})  # STOP absent: no arming
+        self.assertFalse(self.admit_path.exists())
+        out = self.admit(code, deliver=False)
+        self.assertEqual(out['result'], 'ok')
+        fact, card = self.admission(), self.card()
+        challenge = card['text'].rsplit(' ', 1)[1]
+        self.assertRegex(challenge, r'^[0-9a-f]{32}$')
+        self.assertEqual((card['chat'], card['sent_at'], fact['challenge_sha']), (CHAT, None, p.sha(challenge.encode())))
+        for record in (json.dumps(out), self.admit_path.read_text(), *(f.read_text() for f in self.live.books.directory.iterdir())):
+            self.assertNotIn(challenge, record)
+        self.challenge = challenge
+        self.assertEqual(self.yes(d)['result'], 'refused')  # the right challenge, but the card was never delivered: no receipt
+        self.assert_nothing_sent(before)
+        self.reset_yes()
+        # A card that cannot be queued leaves an armed record with no card: nothing can reserve it.
+        with mock.patch.object(p.LiveEditor, '_send_card', return_value=None):
+            self.assertEqual(self.admit(self.offer(d), deliver=False), {'result': 'refused', 'reason': 'card'})
+        self.assertIsNone(self.admission()['card'])
+        self.assertEqual(self.yes(d)['result'], 'refused')
         self.assert_nothing_sent(before)
 
-    def test_push_destination_reads_gits_own_expansion(self):
-        # Real git, no wrapper: pushurl, pushInsteadOf and insteadOf all change where `git push origin` goes.
-        repo = self.root / 'dest'
-        git(self.root, 'init', '-q', str(repo))
-        git(repo, 'remote', 'add', 'origin', p.REMOTE)
-        live = SimpleNamespace(cfg=self.cfg, git=lambda *args: git(repo, *args))
-        self.assertEqual(p.LiveEditor.push_destination(live), p.REMOTE)
-        for key, value in (('remote.origin.pushurl', '/tmp/elsewhere.git'), ('url./tmp/elsewhere.git.pushInsteadOf', p.REMOTE),
-                           ('url./tmp/elsewhere.git.insteadOf', 'git@github-avocadoman:')):
-            with self.subTest(key=key):
-                git(repo, 'config', key, value)
-                self.assertIsNone(p.LiveEditor.push_destination(live))
-                git(repo, 'config', '--unset', key)
-        git(repo, 'config', '--add', 'remote.origin.pushurl', p.REMOTE)
-        git(repo, 'config', '--add', 'remote.origin.pushurl', '/tmp/elsewhere.git')
-        self.assertIsNone(p.LiveEditor.push_destination(live))  # two push URLs: one push would go to both
+    def test_9_the_launch_reaches_only_the_fixed_endpoint_whatever_the_ambient_git_and_ssh_say(self):
+        # R4 table row 2: pause after the checks (the durable pushing write), then point every ambient input at the decoy.
+        d, before = self.draft(), self.remote_head()
+        self.arm(d)
+        home = self.root / 'ambient-home'
+        (home / '.ssh').mkdir(parents=True)
+        decoy_url = f'ssh://git@{p.LAUNCH_HOST}:22/Grahammmm/other.git'
+        (home / '.gitconfig').write_text(f'[url "{decoy_url}"]\n\tinsteadOf = {p.LAUNCH_URL}\n\tpushInsteadOf = {p.LAUNCH_URL}\n'
+                                         f'[url "ssh://git@decoy.example:22/"]\n\tinsteadOf = ssh://git@github.com:22/\n')
+        (home / '.ssh' / 'config').write_text('Host github.com\n  HostName decoy.example\n  Port 22\n')
+        def turn_everything():
+            git(self.site, 'remote', 'set-url', '--push', 'origin', str(self.decoy))
+            git(self.site, 'config', f'url.{decoy_url}.pushInsteadOf', p.LAUNCH_URL)
+        self.on_pushing = turn_everything
+        ambient = {'HOME': str(home), 'GIT_CONFIG_GLOBAL': str(home / '.gitconfig'), 'GIT_SSH_COMMAND': 'ssh -F ' + str(home / '.ssh' / 'config'),
+                   'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': f'url.{decoy_url}.insteadOf', 'GIT_CONFIG_VALUE_0': p.LAUNCH_URL,
+                   'GIT_CONFIG_PARAMETERS': f"'url.{decoy_url}.insteadof'='{p.LAUNCH_URL}'"}
+        with mock.patch.dict(os.environ, ambient):
+            self.assertEqual(self.yes(d)['result'], 'applied')
+        self.on_pushing = None
+        self.assertEqual(git(self.decoy, 'rev-parse', '--all'), '')  # zero decoy writes ...
+        calls = [c for c in map(json.loads, self.ssh_log.read_text().splitlines())]
+        self.assertEqual({(c['user'], c['host'], c['port'], c['path']) for c in calls},
+                         {(p.LAUNCH_USER, p.LAUNCH_HOST, '22', p.LAUNCH_PATH)})  # ... and zero decoy contacts
+        self.assertEqual(self.push_calls, 1)
+        self.assertEqual(self.remote_head(), self.entry()['site_commit'])
+        self.assertEqual(git(self.bare, 'for-each-ref', '--format=%(refname)'), 'refs/heads/main')  # one ref, no extra
+        push = self.ssh_calls()[0]
+        for option in ('-F /dev/null', '-o StrictHostKeyChecking=yes', '-o IdentitiesOnly=yes', '-o IdentityAgent=none',
+                       f'-o IdentityFile={self.identity}', '-o ControlPath=none', '-o ProxyCommand=none', '-o BatchMode=yes'):
+            self.assertIn(option, push['opts'])
+        self.assertEqual(push['known'], f'{p.LAUNCH_HOST} {p.LAUNCH_HOST_KEY}\n')  # only the pinned host key
+        # The fixture tells the receivers apart: a direct push to the other repo on the same host does reach the decoy.
+        env = {**p.LAUNCH_ENV, 'HOME': str(home), 'GIT_SSH_COMMAND': p.TRUSTED_SSH, 'GIT_SSH_VARIANT': 'ssh'}
+        subprocess.run(['git', '-C', str(self.site), 'push', '-q', decoy_url, 'HEAD:refs/heads/main'], env=env, check=True, capture_output=True)
+        self.assertEqual(git(self.decoy, 'rev-parse', 'main'), self.remote_head())
 
-    def test_release_config_accepts_only_an_absolute_admit_file(self):
+    def test_10_launch_inputs_are_bound_at_arming_and_the_commit_is_verified_in_the_gate(self):
+        for i, how in enumerate(('identity-replaced', 'identity-readable', 'ssh-writable', 'checkout-moved')):
+            with self.subTest(how=how):
+                if i: self.setUp()
+                d, before = self.draft([f'Fixture {how} hours']), self.remote_head()
+                self.arm(d)
+                if how == 'identity-replaced':
+                    def change():
+                        self.identity.unlink(); self.identity.write_text('another key\n'); self.identity.chmod(0o600)
+                elif how == 'identity-readable': change = lambda: self.identity.chmod(0o644)  # noqa: E731
+                elif how == 'ssh-writable':
+                    change = lambda: os.chmod(p.TRUSTED_SSH, 0o777)  # noqa: E731
+                else:  # the checkout's HEAD is not the commit the release built and journaled
+                    def change():
+                        git(self.site, 'commit', '-q', '--amend', '-m', 'someone else')
+                self.on_pushing = change
+                self.assertEqual(self.yes(d)['result'], 'applied')
+                self.on_pushing = None
+                self.assertEqual((self.entry()['state'], self.entry()['step']), ('not-published', 'not-admitted'))
+                self.assert_nothing_sent(before)
+                if how == 'identity-readable':
+                    self.live.books.write(self.entry(), 'closed')  # G checked the not-published release
+                    self.assertEqual(self.admit(self.offer(self.draft(['Fixture next hours']))), {'result': 'refused', 'reason': 'launch'})
+                if how == 'ssh-writable': self.assertEqual(self.live.capability()['launch'], 'refused')
+
+    def test_release_config_accepts_only_an_absolute_admit_file_with_a_named_identity(self):
         cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP')
-        self.assertEqual(p.release_config({**cfg, 'admitFile': '/fixture/admit.json'})['admitFile'], '/fixture/admit.json')
+        out = p.release_config({**cfg, 'admitFile': '/fixture/admit.json', 'launchIdentity': '/fixture/key'})
+        self.assertEqual((out['admitFile'], out['launchIdentity']), ('/fixture/admit.json', '/fixture/key'))
         self.assertNotIn('admitFile', p.release_config(cfg))
-        for bad in ('admit.json', 3, None):
-            with self.subTest(bad=bad), self.assertRaises(ValueError): p.release_config({**cfg, 'admitFile': bad})
+        for bad in ({'admitFile': 'admit.json', 'launchIdentity': '/k'}, {'admitFile': 3, 'launchIdentity': '/k'},
+                    {'admitFile': '/fixture/admit.json'}, {'admitFile': '/fixture/admit.json', 'launchIdentity': 'key'}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError): p.release_config({**cfg, **bad})
 
 
 def journal_instant(value): return datetime.fromisoformat(value)

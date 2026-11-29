@@ -354,14 +354,20 @@ class LiveRoutingTests(pl.ReleaseCase):
         self.assertEqual(result['undid'], draft['change_id'])
         self.assertEqual(self.push_calls, pushes + 1)
 
-    def test_cli_admit_then_gs_real_chat_yes_publishes_exactly_that_change_once(self):
-        # The actual route: G's coded yes goes through the real Conversation's yes handler and the SiteEditor to LiveEditor.
+    def test_cli_admit_then_gs_real_chat_reply_with_the_challenge_publishes_exactly_that_change_once(self):
+        # The actual route (DESIGN 687-R4): the operator arms under STOP, the real worker outbox delivers the new card, and
+        # G's reply `yes <code> <challenge>` goes through the real Conversation's yes handler and the SiteEditor to LiveEditor,
+        # whose launch reaches the fixed endpoint through the recording SSH fixture.
+        from pathlib import Path
         from hass import conversation
         from hass.fixture_chat import FixtureAdapter
         from hass.tests.test_conversation import CHAT, OWNER, _ops
+        pl.SealedLaunch.seal(self)
+        launches = lambda: len(pl.SealedLaunch.ssh_calls(self))  # noqa: E731
         mode = {'approvals': 'live', 'live': ['site']}
         ids = {('site', 'sandbox'): str(self.repo.wt), ('site', 'live'): 'fixture-remote-main'}
         self.cfg['admitFile'] = str(self.hostdir / 'admit.json')
+        stop = Path(self.cfg['stopFile'])
         ed = self.adapter(mode)
         interp = conversation.FixtureInterpreter({'hours': _ops((HOURS, {'hours': NEW_HOURS})),
                                                   'other': _ops((HOURS, {'hours': ['Fixture other hours']}))})
@@ -371,28 +377,34 @@ class LiveRoutingTests(pl.ReleaseCase):
         code_of = lambda: conv.db.execute('SELECT code FROM drafts ORDER BY row_id DESC LIMIT 1').fetchone()[0]  # noqa: E731
         self.assertEqual(say('hours'), 'proposed')
         listing = code_of()
-        conv.flush(FixtureAdapter())
-        self.now += timedelta(seconds=5)
-        self.assertEqual(self.cli_run(mode, ids, 'admit', ed.prepare([{'op': HOURS, 'args': {'hours': NEW_HOURS}}])['draft']['change_id'])[1],
-                         {'result': 'refused', 'reason': 'bare-id'})
-        self.assertEqual(say('yes ' + listing), 'approved')  # G's yes before the operator armed it: refused, nothing sent
-        self.assertEqual(self.push_calls, 0)
-        self.now += timedelta(seconds=5)
-        self.assertEqual(say('hours'), 'proposed')  # written up again; armed this time, then G's fresh yes
-        listing = code_of()
         self.assertEqual(say('other'), 'proposed')
         other = code_of()
         conv.flush(FixtureAdapter())
-        code, result = self.cli_run(mode, ids, 'admit', listing, '--minutes', '2')
-        self.assertEqual((code, result['result'], result['code']), (0, 'ok', listing))
-        self.assertEqual(self.cli_run(mode, ids, 'capability')[1]['admission']['state'], 'armed')
         self.now += timedelta(seconds=5)
-        say('yes ' + other)  # a genuine yes for a change that was not armed
-        self.assertEqual(self.push_calls, 0)
-        self.assertEqual(say('yes ' + listing), 'approved')
-        self.assertEqual(self.push_calls, 1)
-        row = conv.db.execute('SELECT named, sent_at FROM approvals ORDER BY id DESC LIMIT 1').fetchone()
-        self.assertEqual((row[0], row[1]), (listing, conversation._iso(self.now)))  # the code G typed and the message's own send time
+        self.assertEqual(self.cli_run(mode, ids, 'admit', listing, '--minutes', '2')[1], {'result': 'refused', 'reason': 'stop-first'})
+        stop.touch()
+        self.assertEqual(self.cli_run(mode, ids, 'admit', ed.prepare([{'op': HOURS, 'args': {'hours': NEW_HOURS}}])['draft']['change_id'])[1],
+                         {'result': 'refused', 'reason': 'bare-id'})
+        code, result = self.cli_run(mode, ids, 'admit', listing, '--minutes', '2')
+        stop.unlink()
+        self.assertEqual((code, result['result'], result['code']), (0, 'ok', listing))
+        armed = self.cli_run(mode, ids, 'capability')[1]['admission']
+        self.assertEqual((armed['state'], armed['cardQueued']), ('armed', True))
+        self.assertEqual(conv.flush(FixtureAdapter()), 1)  # the worker delivers the card (its receipt: outbox.sent_at)
+        card = conv.db.execute('SELECT text, sent_at FROM outbox ORDER BY id DESC LIMIT 1').fetchone()
+        challenge = card[0].rsplit(' ', 1)[1]
+        self.assertTrue(card[1] and card[0].endswith(f'yes {listing} {challenge}'))
+        self.now += timedelta(seconds=5)
+        say(f'yes {other} {challenge}')  # G's genuine reply with the challenge, but naming a change that was not armed
+        self.assertEqual(launches(), 0)
+        self.assertEqual(say(f'Yes {listing} {challenge}'), 'approved')
+        self.assertEqual(launches(), 1)
+        self.assertEqual(git(self.bare, 'rev-parse', 'main'), git(self.site, 'rev-parse', 'HEAD'))
+        row = conv.db.execute('SELECT named, sent_at, proof FROM approvals ORDER BY id DESC LIMIT 1').fetchone()
+        self.assertEqual(tuple(row), (listing, conversation._iso(self.now), pl.p.sha(challenge.encode())))  # only the hash is kept
+        state = Path(self.repo.state)
+        for path in [f for f in state.rglob('*') if f.is_file() and not f.name.startswith('conversation.sqlite3')]:
+            self.assertNotIn(challenge.encode(), path.read_bytes(), path.name)  # no transcript or log holds the challenge
         self.assertEqual(self.cli_run(mode, ids, 'capability')[1]['admission']['state'], 'spent')
         self.assertEqual(self.cli_run(mode, ids, 'admit', listing, '--minutes', '60')[1], {'result': 'refused', 'reason': 'minutes'})
         self.assertEqual(self.cli_run(mode, ids, 'unadmit'), (0, {'result': 'ok'}))

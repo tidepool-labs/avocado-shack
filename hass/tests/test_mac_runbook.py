@@ -108,11 +108,12 @@ class MacRunbookTests(unittest.TestCase):
         tree = ast.parse(inspect.getsource(publish_live.release_config))
         release_keys = next(n.value for n in ast.walk(tree) if isinstance(n, ast.Assign)
                             and any(isinstance(t, ast.Name) and t.id == 'keys' for t in n.targets))
-        # admitFile + launchIdentity are optional (the attended session): documented in PUBLISHING.md, absent from the first-install example
+        # admitFile + launchIdentity + sessionEnd are optional (the attended session): documented in PUBLISHING.md, absent from the first-install example
         doc = (ROOT / 'docs/hass/PUBLISHING.md').read_text(encoding='utf-8')
         self.assertIn('`admitFile`', doc)
         self.assertIn('`launchIdentity`', doc)
-        self.assertEqual(names(blocks[2]), set(ast.literal_eval(release_keys)) - {'admitFile', 'launchIdentity'})
+        self.assertIn('`sessionEnd`', doc)
+        self.assertEqual(names(blocks[2]), set(ast.literal_eval(release_keys)) - {'admitFile', 'launchIdentity', 'sessionEnd'})
         source = inspect.getsource(conversation.load_settings)
         for key in ['ownerSenders', 'ownerChat', 'approvalTtlSeconds', 'interpreterDailyCap', 'liveSite', 'approvalNeedsCode']:
             self.assertIn('"' + key + '"', source)

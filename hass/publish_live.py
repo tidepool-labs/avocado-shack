@@ -1,8 +1,10 @@
 """Fixture-tested live release engine. Installing this module does not enable live use.
 Attended operations: python3 -m hass.publish_live COMMAND --host host.json.
 Attended session with `release.admitFile` (DESIGN 687-R4): with STOP present, `admit <chat code|job-n card> --minutes N` arms
-one generation for N (1-15) minutes and sends G one new card naming the change and `yes <card> <challenge>` (a fresh 128-bit
-challenge, stored only as its hash); only G's reply carrying that challenge can reserve it, once; `unadmit` revokes it;
+one generation for N (1-15) minutes, ending no later than `release.sessionEnd`, and discloses nothing; `open --cutoff <instant>`
+(R6) then, under the admission lock and only before the cutoff, the expiry and the session end, removes STOP and only after that
+sends G one new card naming the change and `yes <card> <challenge>` (a fresh 128-bit challenge, stored only as its hash), so no
+challenge exists before the window is open; only G's reply carrying that challenge can reserve it, once; `unadmit` revokes it;
 `capability` reads the policy, STOP, the launch inputs and the admission without touching any publish path. At dispatch the
 reserved generation and the exact verified commit are matched and spent under the admission lock, STOP and the deadline are
 checked, and one push of `<sha>:refs/heads/main`, leased on the journaled parent, goes from a gate-private repo to the fixed SSH
@@ -88,11 +90,14 @@ PATTERNS.update({name: re.compile(rx) for name, rx in {
 
 def release_config(raw):
     keys = {'siteCheckout', 'siteRemote', 'liveUrl', 'stopFile', 'dailyCap', 'minIntervalSeconds', 'verifyMinutes', 'admitFile',
-            'launchIdentity'}
+            'launchIdentity', 'sessionEnd'}
     if not isinstance(raw, dict) or set(raw) - keys or not keys - {'dailyCap', 'minIntervalSeconds', 'verifyMinutes', 'admitFile',
-                                                                    'launchIdentity'} <= raw.keys():
+                                                                    'launchIdentity', 'sessionEnd'} <= raw.keys():
         raise ValueError('release')
     if 'admitFile' in raw and 'launchIdentity' not in raw: raise ValueError('launchIdentity')  # R4: the existing site key, named
+    if 'sessionEnd' in raw:  # R6: the attended session's hard end (an instant with its offset); no admission outlives it
+        try: journal.instant(raw['sessionEnd'])
+        except (TypeError, ValueError): raise ValueError('sessionEnd') from None
     cfg = {'dailyCap': 10, 'minIntervalSeconds': 120, 'verifyMinutes': 15, **raw}
     for key, low, high in [('dailyCap', 1, 50), ('minIntervalSeconds', 60, 3600), ('verifyMinutes', 5, 60)]:
         if type(cfg[key]) is not int or not low <= cfg[key] <= high: raise ValueError(key)
@@ -237,10 +242,12 @@ class LiveEditor(conversation.Editor):
 
     # ---- Attended admission (DESIGN 687-R4: one G reply buys one launch) --------------------------------------------------
     # One private record per generation, every change of it under the admission lock shared by admit, unadmit and dispatch:
-    # armed (operator, under STOP: a fresh generation and the hash of a 128-bit challenge are persisted, THEN one new card naming
-    # the change and `yes <card> <challenge>` is queued to the bound chat) -> reserved (in apply, by the one authenticated reply
-    # that carried that challenge, after the card's delivery receipt) -> spent (at dispatch, before STOP, the deadline and the
-    # one launch) | revoked (`unadmit`). A queued reply written before the card went out can only succeed by guessing.
+    # armed (operator, under STOP: a fresh generation bounded by the session end, no challenge yet) -> opened (R6 `open`, still
+    # armed: under the lock and before the cutoff, expiry and session end, `opened_at` is persisted, STOP removed, THEN the hash
+    # of a 128-bit challenge is persisted and one new card naming the change and `yes <card> <challenge>` is queued to the bound
+    # chat) -> reserved (in apply, by the one authenticated reply that carried that challenge, after the card's delivery receipt)
+    # -> spent (at dispatch, before STOP, the deadline and the one launch) | revoked (`unadmit`). No challenge exists while STOP
+    # is down for arming, so any reply that carries one was written inside the open window; a guess is the only other way.
     # `session` lists this session's spent changes: an undo is admitted only for one of them.
 
     def attended(self): return 'admitFile' in self.cfg
@@ -263,10 +270,15 @@ class LiveEditor(conversation.Editor):
             if (not isinstance(fact.get('generation'), str) or fact.get('state') not in ('armed', 'reserved', 'spent', 'revoked')
                     or not journal.CID.fullmatch(str(fact.get('change_id'))) or not isinstance(fact.get('draft_hash'), str)
                     or not isinstance(fact.get('code'), str) or not fact['code'] or not isinstance(fact.get('chat'), str)
-                    or not re.fullmatch(r'[0-9a-f]{64}', str(fact.get('challenge_sha'))) or not isinstance(fact.get('launch'), dict)
-                    or not (fact.get('card') is None or type(fact['card']) is int)
+                    or not isinstance(fact.get('launch'), dict) or not (fact.get('card') is None or type(fact['card']) is int)
                     or not isinstance(fact.get('session'), list) or not all(journal.CID.fullmatch(str(c)) for c in fact['session'])
                     or not armed < expires <= armed + timedelta(minutes=ADMIT_MAX_MINUTES)): return None
+            # R6: a challenge (and so a card) exists only after `open`; opened_at lies inside the generation's own lifetime.
+            opened = fact.get('opened_at')
+            if opened is None:
+                if fact.get('challenge_sha') is not None or fact.get('card') is not None: return None
+            elif not (armed <= journal.instant(opened) < expires and re.fullmatch(r'[0-9a-f]{64}', str(fact.get('challenge_sha')))):
+                return None
         except (OSError, ValueError, KeyError, TypeError, AttributeError, journal.BooksError): return None
         return fact
 
@@ -314,7 +326,7 @@ class LiveEditor(conversation.Editor):
             if card is None or card['chat'] != chat or not card['sent_at']: return None  # no delivery receipt, no reservation
             armed, delivered = journal.instant(fact['armed_at']), journal.instant(card['sent_at'])
             expires, now = journal.instant(fact['expires']), self.clock()
-            if not armed <= delivered: return None
+            if not fact.get('opened_at') or not armed <= journal.instant(fact['opened_at']) <= delivered: return None  # R6
             fresh = [r['id'] for r in rows
                      if isinstance(r['proof'], str) and hmac.compare_digest(r['proof'], fact['challenge_sha'])
                      and isinstance(r['named'], str) and r['named'].casefold() == fact['code'].casefold()
@@ -493,15 +505,16 @@ class LiveEditor(conversation.Editor):
     ATTENDED_REFUSED = ('baseline', 'retry', 'revert-last')  # entries into the publishing pipeline with no admission of their own
 
     def admit(self, ref, minutes=3):
-        """Operator, with STOP present: arm one generation for `minutes` (1..15) for the change behind `ref`, a waiting chat
-        draft code (also an undo of a change spent in this session) or a delivered listing card `<job>-<n>`. A bare change id
-        is refused. The generation and the challenge's hash are persisted BEFORE the one new card carrying the challenge is
-        queued to the bound chat; the challenge itself is never returned, logged or stored here. Arming never applies and never
-        counts as a yes. A new admission replaces (revokes) any earlier one."""
+        """Operator, with STOP present: arm one generation for `minutes` (1..15), ending no later than `release.sessionEnd`, for
+        the change behind `ref`, a waiting chat draft code (also an undo of a change spent in this session) or a delivered
+        listing card `<job>-<n>`. A bare change id is refused. Arming discloses nothing (R6): no challenge and no card exist until
+        `open`. Arming never applies and never counts as a yes. A new admission replaces (revokes) any earlier one."""
         if not self.attended(): return {'result': 'refused', 'reason': 'no-admit-file'}
         if type(minutes) is not int or not 1 <= minutes <= ADMIT_MAX_MINUTES: return {'result': 'refused', 'reason': 'minutes'}
         if journal.CID.fullmatch(str(ref or '')): return {'result': 'refused', 'reason': 'bare-id'}
         if not self.stopped(): return {'result': 'refused', 'reason': 'stop-first'}
+        end = self._session_end()
+        if end is None: return {'result': 'refused', 'reason': 'session-end'}
         found = self._waiting_ref(ref)
         if not found: return {'result': 'not-found'}
         change_id, draft_hash, chat, summary = found
@@ -519,15 +532,61 @@ class LiveEditor(conversation.Editor):
                 session = (self._read_admission() or {}).get('session', [])
                 if live_policy.is_undo(draft) and not all(cid in session for cid in live_policy.undone(draft)):
                     return {'result': 'refused', 'reason': 'undo-not-this-session'}
-                challenge, now = secrets.token_hex(16), self.clock()
+                now = self.clock()
+                expires = now + timedelta(minutes=minutes)
+                if expires > end: return {'result': 'refused', 'reason': 'session-end'}  # nothing armed; any earlier one stands
                 fact = dict(generation=secrets.token_hex(8), change_id=change_id, draft_hash=draft_hash, code=str(ref), chat=chat,
-                            challenge_sha=sha(challenge.encode()), launch=launch, card=None, session=session, state='armed',
-                            armed_at=now.isoformat(), expires=(now + timedelta(minutes=minutes)).isoformat(), nonce=None)
-                journal.atomic(self.cfg['admitFile'], fact)  # persisted before the challenge is revealed
-                card = self._send_card(chat, ref, summary, challenge)
-                if card is None: return {'result': 'refused', 'reason': 'card'}
-                journal.atomic(self.cfg['admitFile'], {**fact, 'card': card})
+                            summary=summary, challenge_sha=None, launch=launch, card=None, session=session, state='armed',
+                            armed_at=now.isoformat(), expires=expires.isoformat(), opened_at=None, nonce=None)
+                journal.atomic(self.cfg['admitFile'], fact)
             return {'result': 'ok', 'change_id': change_id, 'code': str(ref), 'expires': fact['expires'], 'generation': fact['generation']}
+
+    def _session_end(self):
+        try: return journal.instant(self.cfg['sessionEnd'])
+        except (KeyError, TypeError, ValueError): return None
+
+    def _put_stop(self):
+        """Put STOP back (best effort; the window guard timer and the dispatch guard stay the backstops)."""
+        try: os.close(os.open(self.cfg['stopFile'], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+        except OSError: pass
+
+    def open_window(self, cutoff):
+        """Operator (R6): open the window for the armed generation and only then disclose its challenge. Under the admission lock,
+        refused (nothing changed, STOP kept) unless the generation is armed and never opened, STOP is present, and now is before
+        the step's `cutoff`, the generation's expiry and the session end (and that expiry is not past the session end). Then
+        `opened_at` and the hash of a fresh 128-bit challenge are persisted, STOP is removed, and one new card carrying the
+        challenge is queued to the bound chat. A card that cannot be queued puts STOP back and revokes the generation."""
+        if not self.attended(): return {'result': 'refused', 'reason': 'no-admit-file'}
+        try: until = journal.instant(cutoff)
+        except (TypeError, ValueError): return {'result': 'refused', 'reason': 'cutoff'}
+        end = self._session_end()
+        if end is None: return {'result': 'refused', 'reason': 'session-end'}
+        with self._admit_lock():
+            fact = self._read_admission()
+            if not fact or fact['state'] != 'armed' or fact.get('opened_at') is not None: return {'result': 'refused', 'reason': 'not-armed'}
+            expires, now = journal.instant(fact['expires']), self.clock()
+            if not now < expires: return {'result': 'refused', 'reason': 'expired'}
+            if not now < until: return {'result': 'refused', 'reason': 'cutoff'}
+            if expires > end or not now < end: return {'result': 'refused', 'reason': 'session-end'}
+            if not self.stopped():  # someone else lifted STOP outside `open`: fail closed and put it back
+                self._put_stop()
+                return {'result': 'refused', 'reason': 'stop-missing'}
+            challenge = secrets.token_hex(16)
+            fact = {**fact, 'opened_at': now.isoformat(), 'challenge_sha': sha(challenge.encode())}
+            journal.atomic(self.cfg['admitFile'], fact)  # persisted before STOP is lifted and before the challenge is revealed
+            try: os.unlink(self.cfg['stopFile'])
+            except OSError:
+                journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'revoked'})
+                return {'result': 'refused', 'reason': 'stop'}
+            card = self._send_card(fact['chat'], fact['code'], fact.get('summary') or 'the waiting change', challenge)
+            if card is None:
+                self._put_stop()
+                journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'revoked'})
+                return {'result': 'refused', 'reason': 'card'}
+            journal.atomic(self.cfg['admitFile'], {**fact, 'card': card})
+            if not self.clock() < expires: self._put_stop()  # the lock was slow: no window is left, so STOP goes straight back
+        return {'result': 'ok', 'code': fact['code'], 'expires': fact['expires'], 'generation': fact['generation'],
+                'opened': fact['opened_at']}
 
     def _send_card(self, chat, ref, summary, challenge):
         """Queue this generation's one card to the bound chat in the conversation's own outbox (the worker delivers it and
@@ -563,11 +622,11 @@ class LiveEditor(conversation.Editor):
         input can be proved now, and the admission's state."""
         fact = self._read_admission() if self.attended() else None
         shown = {k: fact.get(k) for k in ('state', 'code', 'expires', 'generation')} if fact else None
-        if shown: shown['cardQueued'] = fact.get('card') is not None
+        if shown and fact: shown['cardQueued'], shown['opened'] = fact.get('card') is not None, fact.get('opened_at')
         launch = self.launch_inputs() if self.attended() else None
         return {'result': 'ok', 'attended': self.attended(), 'stopped': self.stopped(), 'pushAttempts': 1 if self.attended() else 4,
                 'launch': None if not self.attended() else {'url': launch['url'], 'ref': launch['ref']} if launch else 'refused',
-                'admission': shown}
+                'admission': shown, 'sessionEnd': self.cfg.get('sessionEnd')}
 
     def _waiting_ref(self, ref):
         """(change id, draft hash, chat, summary) behind an owner-chat code still waiting for its yes, or behind the current
@@ -1104,13 +1163,14 @@ def main(argv=None):
     from hass import host
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('command', choices=['status', 'adopt', 'baseline', 'retry', 'resolve', 'unblock', 'revert-last', 'admit', 'unadmit',
-                                        'capability'])
+                                        'capability', 'open'])
     ap.add_argument('change_id', nargs='?')
     ap.add_argument('--host', required=True)
     ap.add_argument('--confirm')
     ap.add_argument('--as', dest='resolution', choices=['live', 'reverted'])
     ap.add_argument('--from-remote', action='store_true')
     ap.add_argument('--minutes', type=int, default=3)
+    ap.add_argument('--cutoff')  # `open`: the step's latest-start instant with its offset, e.g. 2026-11-30T07:55:00-08:00
     args = ap.parse_args(argv)
     try:
         cfg = host.load_host(args.host)
@@ -1126,6 +1186,7 @@ def main(argv=None):
         live.undo_preparer = site.prepare  # the operator's undo carries the recorded target binding
         if args.command == 'admit': out = live.admit(args.change_id, args.minutes)
         elif args.command == 'unadmit': out = live.unadmit()
+        elif args.command == 'open': out = live.open_window(args.cutoff)
         elif args.command == 'capability': out = live.capability()
         else: out = live.operate(args.command, args.change_id, args.confirm, args.resolution, args.from_remote)
         # CLI never emits paths, sender, owner text or push history.

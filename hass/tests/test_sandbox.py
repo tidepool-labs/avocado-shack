@@ -367,6 +367,7 @@ class LiveRoutingTests(pl.ReleaseCase):
         mode = {'approvals': 'live', 'live': ['site']}
         ids = {('site', 'sandbox'): str(self.repo.wt), ('site', 'live'): 'fixture-remote-main'}
         self.cfg['admitFile'] = str(self.hostdir / 'admit.json')
+        self.cfg['sessionEnd'] = (self.now + timedelta(hours=2)).isoformat()
         stop = Path(self.cfg['stopFile'])
         ed = self.adapter(mode)
         interp = conversation.FixtureInterpreter({'hours': _ops((HOURS, {'hours': NEW_HOURS})),
@@ -386,10 +387,15 @@ class LiveRoutingTests(pl.ReleaseCase):
         self.assertEqual(self.cli_run(mode, ids, 'admit', ed.prepare([{'op': HOURS, 'args': {'hours': NEW_HOURS}}])['draft']['change_id'])[1],
                          {'result': 'refused', 'reason': 'bare-id'})
         code, result = self.cli_run(mode, ids, 'admit', listing, '--minutes', '2')
-        stop.unlink()
         self.assertEqual((code, result['result'], result['code']), (0, 'ok', listing))
         armed = self.cli_run(mode, ids, 'capability')[1]['admission']
-        self.assertEqual((armed['state'], armed['cardQueued']), ('armed', True))
+        self.assertEqual((armed['state'], armed['cardQueued'], armed['opened']), ('armed', False, None))  # R6: nothing disclosed yet
+        self.assertEqual(conv.flush(FixtureAdapter()), 0)  # no card to deliver before the window opens
+        cutoff = (self.now + timedelta(minutes=1)).isoformat()
+        self.assertEqual(self.cli_run(mode, ids, 'open', '--cutoff', cutoff)[0], 0)  # lifts STOP, then queues the one card
+        self.assertFalse(stop.exists())
+        armed = self.cli_run(mode, ids, 'capability')[1]['admission']
+        self.assertEqual((armed['state'], armed['cardQueued'], armed['opened'] is not None), ('armed', True, True))
         self.assertEqual(conv.flush(FixtureAdapter()), 1)  # the worker delivers the card (its receipt: outbox.sent_at)
         card = conv.db.execute('SELECT text, sent_at FROM outbox ORDER BY id DESC LIMIT 1').fetchone()
         challenge = card[0].rsplit(' ', 1)[1]

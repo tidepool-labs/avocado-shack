@@ -323,11 +323,10 @@ class LiveEditor(conversation.Editor):
             pst = os.fstat(fd)
             if pst.st_uid != os.getuid() or stat.S_IMODE(pst.st_mode) & 0o077: raise OSError('fence-parent')
             if create:
-                # Exclusive: an existing namespace is never adopted (FileExistsError). Nothing found under the name afterwards
-                # is ever changed: no chmod, so a folder whose mode or owner is not exactly right is refused untouched below.
-                os.mkdir(ns, 0o700, dir_fd=fd)
-                os.fsync(fd)
-            nxt = os.open(ns, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                from hass.fence_bootstrap import create_directory
+                nxt = create_directory(fd, ns)
+            else:
+                nxt = os.open(ns, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = nxt
             st = os.fstat(fd)
@@ -422,17 +421,18 @@ class LiveEditor(conversation.Editor):
         new receipt, except for a generation already proved closed and revoked before (read-only, idempotent)."""
         self.grant = None
         before = self._phase(fact)
-        # An unproved closure is recorded (close_fault) and stays faulted across restarts: a CLOSED that is visible but was
-        # never proved is not a receipt (attended reconciliation outside the writer). Only when no CLOSED exists yet (e.g. the
-        # storage was unsafe and has been repaired) can a fresh, proved create settle it.
-        if fact.get('close_fault') and before == 'closed': return False
-        if before == 'closed' and fact['state'] == 'revoked': return True
+        if fact['state'] == 'revoked':
+            return before == 'closed' and fact.get('proved_close') == fact['generation']
         marked = before != 'closed' and self._create_marker(fact['fence_dir'], 'CLOSED', fact['generation'])
-        try:  # revoked either way; a CLOSED this call could not prove is recorded, so a visible marker never becomes a receipt
-            journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'revoked', 'nonce': None, 'close_fault': not marked})
-            revoked = True
-        except (OSError, ValueError, journal.BooksError): revoked = False
-        return marked and revoked
+        revoked = {**fact, 'state': 'revoked', 'nonce': None, 'proved_close': None}
+        try:
+            journal.atomic(self.cfg['admitFile'], revoked)
+            if not marked or self._phase(revoked) != 'closed': return False
+            # Record proof only AFTER both vetoes are durable. A crash before this
+            # receipt leaves a permanent veto, not authority to re-arm on restart.
+            journal.atomic(self.cfg['admitFile'], {**revoked, 'proved_close': fact['generation']})
+        except (OSError, ValueError, journal.BooksError): return False
+        return True
 
     @contextlib.contextmanager
     def _admit_lock(self):
@@ -456,9 +456,7 @@ class LiveEditor(conversation.Editor):
                     or not isinstance(fact.get('session'), list) or not all(journal.CID.fullmatch(str(c)) for c in fact['session'])
                     or not (isinstance(fact.get('fence_dir'), list) and len(fact['fence_dir']) == 2
                             and all(type(v) is int for v in fact['fence_dir']))
-                    or not armed < expires <= armed + timedelta(minutes=ADMIT_MAX_MINUTES)
-                    or type(fact.get('close_fault', False)) is not bool or (fact.get('close_fault') and fact['state'] != 'revoked')):
-                return None
+                    or not armed < expires <= armed + timedelta(minutes=ADMIT_MAX_MINUTES)): return None
             # R6: a challenge (and so a card) exists only after `open`; opened_at lies inside the generation's own lifetime and
             # before its bound cutoff. `opening` (and a revoked opening) carries the hash but no opened_at and no card.
             opened, hexed = fact.get('opened_at'), re.fullmatch(r'[0-9a-f]{64}', str(fact.get('challenge_sha')))
@@ -857,9 +855,10 @@ class LiveEditor(conversation.Editor):
         fact = self._read_admission() if self.attended() else None
         shown = {k: fact.get(k) for k in ('state', 'code', 'expires', 'generation')} if fact else None
         if shown and fact: shown['cardQueued'], shown['opened'] = fact.get('card') is not None, fact.get('opened_at')
-        if shown and fact: shown['closeFault'] = bool(fact.get('close_fault'))
         launch = self.launch_inputs() if self.attended() else None
         fence = None if not self.attended() else (self._phase(fact) or 'unsafe') if fact else 'unknown'
+        if shown and fact and fact['state'] == 'revoked':
+            shown['closureProved'] = fence == 'closed' and fact.get('proved_close') == fact['generation']
         return {'result': 'ok', 'attended': self.attended(), 'stopped': self.stop_present(), 'fence': fence,
                 'pushAttempts': 1 if self.attended() else 4,
                 'launch': None if not self.attended() else {'url': launch['url'], 'ref': launch['ref']} if launch else 'refused',

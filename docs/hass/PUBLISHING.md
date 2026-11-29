@@ -29,8 +29,11 @@ it nothing is armed). `fenceFile` (absolute, normalized, exactly
 key may not be in `hass-fence`) only locates the writer's own marker
 namespace: `FENCE` itself is a reserved spelling, never a file. The first
 `admit` (no admission record at all) makes `hass-fence` by one exclusive mkdir
-(mode 0700) in a private parent; an existing folder is never adopted, even an
-empty one. Each generation (a fresh 128-bit id) is bound to that folder's
+(mode 0700) in a quiet private parent on local Linux storage. A parent watch
+must show exactly the writer's directory creation through acquisition of the
+child fd. A missing watch, unexpected event, or wrong mode refuses first arm;
+no folder is chmodded, removed, or adopted to recover. Each generation (a fresh
+128-bit id) is bound to that folder's
 identity, and every decision re-resolves it from `/` with no link on the path
 and compares that identity. The folder holds only empty 0600 single-link
 markers named `ARMED.<g>` (armed), `OPEN.<g>` (the window granted) and
@@ -54,7 +57,10 @@ STOP and the time after every fsync, creates `OPEN.<g>` and only after another
 check queues one new card to its owner chat ending `yes <card> <challenge>`
 (128 random bits; only its hash is stored, never printed). Any late or failed
 step creates `CLOSED.<g>` and revokes the generation (`closed: false` = could
-not be shown; hold for attended reconciliation). Until the held challenge card
+not be shown; hold for attended reconciliation). A fresh process can report an
+already closed generation only with its physical veto and its journal receipt,
+written after both that veto and revocation were synced. A visible marker alone
+never permits a new admission. Until the held challenge card
 (R6b) is built, `open`, the reservation and the launch all refuse
 (`held-card`): no challenge is disclosed. No challenge exists before the window
 is open, so no reply written earlier can carry one. Only the reply carrying

@@ -1,6 +1,5 @@
 """Fixture-only release integration: local bare Git, real editor, injected clock/fetch/faults."""
 import contextlib
-import errno
 import io
 import json
 import os
@@ -1242,6 +1241,32 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
             for leaf in os.listdir(old): os.rename(old / leaf, ns / leaf)
         return old
 
+    def test_first_arm_requires_quiet_parent_and_never_repairs_permissions(self):
+        # A successful mkdir alone doesn't prove the fd opened next belongs to that mkdir.
+        code = self.offer(self.draft())
+        mkdir = os.mkdir
+        def noisy_parent(name, mode=0o777, *, dir_fd=None):
+            mkdir(name, mode, dir_fd=dir_fd)
+            if name == p.FENCE_DIR and dir_fd is not None:
+                mkdir('maintenance', 0o700, dir_fd=dir_fd)
+        with mock.patch.object(os, 'mkdir', noisy_parent):
+            self.assertEqual(self.live.admit(code)['result'], 'refused')
+        self.assertEqual(list(self.fence.parent.iterdir()), [])
+        self.assertFalse(self.admit_path.exists())
+
+    def test_unproved_close_remains_a_fault_in_a_new_editor(self):
+        # A visible veto is not evidence its create and sync succeeded. Never reopen on sight alone.
+        code = self.offer(self.draft())
+        self.assertEqual(self.live.admit(code)['result'], 'ok')
+        generation = self.admission()['generation']
+        marker = self.marker('CLOSED')
+        marker.touch(mode=0o600)  # visible without this writer's successful close
+        self.assertEqual(self.live.unadmit()['result'], 'refused')
+        self.assertFalse(self.open().capability()['admission']['closureProved'])
+        self.assertEqual(self.open().unadmit()['result'], 'refused')
+        self.assertEqual(self.open().admit(code)['result'], 'refused')
+        self.assertEqual(self.admission()['generation'], generation)
+
     def test_19_arming_discloses_no_challenge_so_a_reply_before_open_can_never_reserve(self):
         listing, before = self.draft(), self.remote_head()
         self.last_code = self.offer(listing)
@@ -1421,6 +1446,10 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.reset_yes()
         self.assert_nothing_sent(before)
         self.db.execute('DELETE FROM outbox'); self.db.commit()
+        # Removing the proved veto above damages this fixture permanently. Never
+        # treat it as reconciled just to start the next independent schedule.
+        self.assertEqual(self.live.unadmit()['result'], 'refused')
+        self.fresh_namespace('next-' + fact['generation'])
 
     def test_23_a_stop_asserted_at_any_blocking_point_of_open_survives_and_nothing_opens(self):
         before = self.remote_head()
@@ -1527,7 +1556,10 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
                 if how == 'symlink': armed.unlink()  # the attended operator's own repair, outside any window
                 elif how == 'hardlink': os.unlink(self.root / 'second-name')
                 else: os.chmod(armed, 0o600)
+                self.assertEqual(self.live.unadmit()['result'], 'refused')
+                self.fresh_namespace('after-' + how)
         self.assertFalse(os.path.lexists(self.cfg['stopFile']))
+        self.assertEqual(self.live.admit(code)['result'], 'ok')
         self.assertEqual(self.live.unadmit(), {'result': 'ok'})  # the close row: CLOSED for the current generation
         self.assertEqual(self.phase(), 'closed')
         # Outside an attended session the markers are not consulted: non-attended behaviour is unchanged.
@@ -1574,7 +1606,10 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
                     self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
                     self.assert_nothing_sent(before)
                 finally: entry.unlink()  # the attended operator's own clean-up, outside any window
+                self.assertEqual(self.live.unadmit()['result'], 'refused')
+                self.fresh_namespace('after-' + gen)
         # A valid marker of another generation is inert history: it neither opens nor closes this one.
+        self.assertEqual(self.live.admit(code)['result'], 'ok')
         other = self.fence.parent / f'OPEN.{"b" * 32}'
         other.touch(mode=0o600); os.chmod(other, 0o600)
         self.assertEqual(self.live.admit(code)['result'], 'ok')
@@ -1781,64 +1816,6 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
             self.assertFalse(self.live.push_allowed({'kind': 'change', 'change_id': listing['change_id'], 'draft_hash': listing['draft_hash']}))
         self.assert_nothing_sent(before)
         self.assertIn('\nHELD_CARD_READY = False\n', Path(p.__file__).read_text())  # the shipped value (setUp patches it)
-
-    def test_31_first_arm_never_changes_or_adopts_a_folder_swapped_in_after_its_mkdir(self):
-        code, before = self.offer(self.draft()), self.remote_head()
-        namespace = self.fence.parent
-        unrelated = namespace.with_name('unrelated')
-        unrelated.mkdir(mode=0o750)
-        unrelated.chmod(0o750)
-        foreign = unrelated.stat().st_ino
-        real_mkdir, swapped = os.mkdir, []
-
-        def mkdir(name, mode=0o777, *, dir_fd=None):
-            real_mkdir(name, mode, dir_fd=dir_fd)
-            if name == p.FENCE_DIR and dir_fd is not None:
-                namespace.rename(namespace.with_name('created-by-writer'))
-                unrelated.rename(namespace)
-                swapped.append(True)
-
-        with mock.patch.object(p, 'HELD_CARD_READY', False), mock.patch.object(p.os, 'mkdir', mkdir):
-            result = self.live.admit(code)
-        self.assertEqual(swapped, [True])
-        self.assertEqual((result['result'], namespace.stat().st_ino, stat.S_IMODE(namespace.stat().st_mode),
-                          list(namespace.iterdir()), self.admit_path.exists()), ('refused', foreign, 0o750, [], False))
-        self.assert_nothing_sent(before)
-
-    def test_32_an_unproved_closure_stays_faulted_across_restart_for_unadmit_and_re_arm(self):
-        code, before = self.offer(self.draft()), self.remote_head()
-        real_sync, failed = os.fsync, []
-        with mock.patch.object(p, 'HELD_CARD_READY', False):
-            self.assertEqual(self.live.admit(code)['result'], 'ok')
-            first, marker = self.admission()['generation'], self.marker('CLOSED')
-
-            def fsync(fd):
-                if not failed and os.readlink(f'/proc/self/fd/{fd}') == str(marker):
-                    failed.append(True)
-                    raise OSError(errno.EIO, 'fixture closed-marker sync failure')
-                real_sync(fd)
-
-            with mock.patch.object(p.os, 'fsync', fsync): closed = self.live.unadmit()
-            self.assertEqual((failed, closed['result'], marker.is_file()), ([True], 'refused', True))
-            self.assertEqual((self.admission()['state'], self.admission()['close_fault'], self.admission()['nonce']), ('revoked', True, None))
-            fresh = self.open()
-            self.assertEqual((fresh.capability()['admission']['closeFault'], fresh.capability()['fence']), (True, 'closed'))
-            self.assertEqual(fresh.unadmit()['result'], 'refused')  # a visible CLOSED + revoked is not a terminal receipt
-            self.assertEqual(self.open().unadmit()['result'], 'refused')
-            self.assertEqual(self.open().admit(code)['result'], 'refused')  # no new generation until attended reconciliation
-        self.assertEqual((self.admission()['generation'], self.admission()['close_fault']), (first, True))
-        self.assert_nothing_sent(before)
-
-    def test_33_a_proved_closure_is_a_receipt_and_re_arm_still_works(self):
-        code = self.offer(self.draft())
-        with mock.patch.object(p, 'HELD_CARD_READY', False):
-            self.assertEqual(self.live.admit(code)['result'], 'ok')
-            first = self.admission()['generation']
-            self.assertEqual(self.live.unadmit(), {'result': 'ok'})
-            self.assertIs(self.admission()['close_fault'], False)
-            self.assertEqual(self.open().unadmit(), {'result': 'ok'})  # idempotent, read-only
-            self.assertEqual(self.open().admit(code)['result'], 'ok')
-        self.assertNotEqual(self.admission()['generation'], first)
 
     def test_release_config_requires_a_distinct_absolute_fence_with_the_admit_file(self):
         cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP',

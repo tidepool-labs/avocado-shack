@@ -30,6 +30,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
@@ -64,6 +65,7 @@ LAUNCH_HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsab
 TRUSTED_GIT, TRUSTED_SSH = '/usr/bin/git', '/usr/bin/ssh'
 LAUNCH_ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'LC_ALL': 'C', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
               'GIT_TERMINAL_PROMPT': '0', 'GIT_ATTR_NOSYSTEM': '1', 'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_PROTOCOL_FROM_USER': '0'}
+SEALED_GIT_CONFIG = b'[core]\n\trepositoryformatversion = 0\n\tbare = true\n'  # the gate repo's whole config, re-checked per command
 CHALLENGE = re.compile(r'[0-9a-f]{32}')
 UNDO_NOT_LIVE = 'that undo takes back a change that never went on the website from chat'  # HASS-SEC-2 (M1)
 # The publish screen's email shape (stricter than live_policy.EMAIL, which checks typed owner text): a local part of 2 or more
@@ -395,15 +397,22 @@ class LiveEditor(conversation.Editor):
                               '-o', 'IdentityAgent=none', '-o', f"IdentityFile={key}", '-o', 'ControlMaster=no',
                               '-o', 'ControlPath=none', '-o', 'ProxyCommand=none', '-o', 'ProxyJump=none', '-o', 'ForwardAgent=no',
                               '-o', 'CanonicalizeHostname=no', '-o', 'UpdateHostKeys=no', '-o', 'PasswordAuthentication=no'])
-            env = {**LAUNCH_ENV, 'HOME': str(home), 'GIT_SSH_COMMAND': ssh, 'GIT_SSH_VARIANT': 'ssh', 'GIT_TEMPLATE_DIR': str(template)}
+            env = {**LAUNCH_ENV, 'HOME': str(home), 'GIT_SSH_COMMAND': ssh, 'GIT_SSH_VARIANT': 'ssh', 'GIT_TEMPLATE_DIR': str(template),
+                   'GIT_CEILING_DIRECTORIES': str(folder)}
+            # Every git command of the launch (preflight, reconciliation, push, readback) names this gate-private repo:
+            # Git never discovers an enclosing repository, so no local config outside the gate can rewrite the endpoint.
             repo = folder / 'gate.git'
+            try: subprocess.run([inputs['git'], 'init', '-q', '--bare', str(repo)], env=env, cwd=folder, capture_output=True,
+                                timeout=60, check=True)
+            except subprocess.SubprocessError as exc: raise OSError('gate-init') from exc  # nothing sent: no private repo
+            (repo / 'config').write_bytes(SEALED_GIT_CONFIG)
 
             def run(*args, local=False, raw=False):
+                if repo.is_symlink() or (repo / 'config').read_bytes() != SEALED_GIT_CONFIG: raise OSError('gate-config')
                 allow = ('-c', 'protocol.file.allow=always') if local else ('-c', 'protocol.ssh.allow=always')
-                where = ('--git-dir', str(repo)) if repo.exists() else ()
                 out = subprocess.run([inputs['git'], '-c', 'protocol.allow=never', *allow, '-c', 'core.hooksPath=/dev/null',
-                                      '-c', 'credential.helper=', *where, *args], env=env, cwd=folder, capture_output=True,
-                                     timeout=60, check=True).stdout
+                                      '-c', 'credential.helper=', '--git-dir', str(repo), *args], env=env, cwd=folder,
+                                     capture_output=True, timeout=60, check=True).stdout
                 return out if raw else out.decode().strip()
             yield run, repo
         finally: shutil.rmtree(folder, ignore_errors=True)
@@ -413,8 +422,6 @@ class LiveEditor(conversation.Editor):
         exactly j's full SHA with the one parent j's site_before, and its changed paths exactly the release manifest with the
         same bytes plus the journaled removals, each present in that parent and absent from the commit. False when anything
         differs: no launch."""
-        run('init', '-q', '--bare', str(repo))
-        (repo / 'config').write_text('[core]\n\trepositoryformatversion = 0\n\tbare = true\n')
         run('fetch', '-q', '--no-tags', '--no-recurse-submodules', str(self.site), '+HEAD:refs/gate/launch', local=True)
         commit, parent, removed = j['site_commit'], j['site_before'], set(j.get('removed', ()))
         if run('rev-parse', '--verify', 'refs/gate/launch^{commit}') != commit: return False
@@ -454,8 +461,9 @@ class LiveEditor(conversation.Editor):
                 if not self.clock() < journal.instant(fact['expires']): return 'not-admitted'
                 # Fixed policy, in-process. The lease makes the endpoint update the ref only if it still holds the journaled
                 # parent (an atomic old-value check); with the verified single parent that is a fast-forward, never a force.
-                run('push', '--porcelain', '--no-verify', f"--force-with-lease={inputs['ref']}:{j['site_before']}", inputs['url'],
-                    f"{j['site_commit']}:{inputs['ref']}")
+                try: run('push', '--porcelain', '--no-verify', f"--force-with-lease={inputs['ref']}:{j['site_before']}",
+                         inputs['url'], f"{j['site_commit']}:{inputs['ref']}")
+                except OSError: return 'not-admitted'  # gate repo config changed or git not started: nothing was sent
             try: return self._read_back(run, inputs) == j['site_commit']
             except (OSError, subprocess.SubprocessError, ValueError): return False
 
@@ -845,15 +853,27 @@ class LiveEditor(conversation.Editor):
         if rel.endswith('.html'): return rel[:-len('.html')]
         return rel
 
+    def live_url(self, rel, j):
+        return self.cfg['liveUrl'] + '/' + urllib.parse.quote(self.served_path(rel), safe='/') + '?hass=' + j['change_id']
+
     def live_matches(self, j):
-        paths = sorted(j['manifest'])
+        """Every published file serves its manifest bytes and every journaled removal is gone (404/410, or no longer the
+        bytes it had in the release's parent): an undo is only confirmed once the taken-down files have left the site."""
+        paths, removed = sorted(j['manifest']), sorted(j.get('removed', ()))
         matched = True
         for rel in paths[:10]:
             try:
-                url = self.cfg['liveUrl'] + '/' + urllib.parse.quote(self.served_path(rel), safe='/') + '?hass=' + j['change_id']
-                if sha(self.fetch(url, self.cfg['liveUrl'])) != j['manifest'][rel]: matched = False
+                if sha(self.fetch(self.live_url(rel, j), self.cfg['liveUrl'])) != j['manifest'][rel]: matched = False
             except (OSError, ValueError): matched = False
-        return matched and len(paths) <= 10
+        for rel in removed[:10]:
+            try:
+                old = subprocess.run(['git', '-C', str(self.site), 'show', f"{j['site_before']}:{rel}"], capture_output=True,
+                                     timeout=60, check=True).stdout  # the local checkout's parent blob; no network
+                if sha(self.fetch(self.live_url(rel, j), self.cfg['liveUrl'])) == sha(old): matched = False
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (404, 410): matched = False
+            except (OSError, ValueError, subprocess.SubprocessError): matched = False
+        return matched and len(paths) <= 10 and len(removed) <= 10
 
     def _reconcile(self, notify=True):
         _books, entries = self.load()

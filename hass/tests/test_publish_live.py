@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -80,7 +81,9 @@ class ReleaseCase(unittest.TestCase):
         if rel == 'index.html' or rel.endswith('/index.html'): raise ValueError('redirect')  # Pages answers 308
         if rel == '' or rel.endswith('/'): rel += 'index.html'
         elif '.' not in rel.rsplit('/', 1)[-1]: rel += '.html'
-        return subprocess.run(['git', '-C', str(self.bare), 'show', 'main:' + rel], capture_output=True, check=True).stdout
+        out = subprocess.run(['git', '-C', str(self.bare), 'show', 'main:' + rel], capture_output=True)
+        if out.returncode: raise urllib.error.HTTPError(url, 404, 'Not Found', None, None)  # the site answers 404
+        return out.stdout
 
     def open(self):
         live = p.LiveEditor(self.repo.state, self.cfg, self.hostdir, registry={**fixture_ops.registry(), 'history.revert': load_registry()['history.revert']},
@@ -1099,6 +1102,44 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.assertEqual((self.entry()['state'], self.remote_head(), self.push_calls), ('unknown', rolled_back, 2))
         self.assertEqual(git(self.decoy, 'rev-parse', '--all'), '')
 
+    def test_14_an_enclosing_repository_never_steers_the_preflight_reconciliation_or_push(self):
+        # The host folder (and so every launch folder under gate/) sits inside a repository whose local config rewrites the
+        # fixed endpoint to the decoy; only explicit discovery of that repo would apply it.
+        d, before = self.draft(), self.remote_head()
+        decoy_url = f'ssh://git@{p.LAUNCH_HOST}:22/Grahammmm/other.git'
+        git(self.root, 'init', '-q', str(self.hostdir))
+        git(self.hostdir, 'config', f'url.{decoy_url}.insteadOf', p.LAUNCH_URL)
+        git(self.hostdir, 'config', f'url.{decoy_url}.pushInsteadOf', p.LAUNCH_URL)
+        self.arm(d)
+        self.assertEqual(self.yes(d)['result'], 'applied')
+        self.settle()
+        self.assertEqual(self.entry()['state'], 'live')
+        calls = [c for c in map(json.loads, self.ssh_log.read_text().splitlines())]
+        self.assertEqual({c['path'] for c in calls}, {p.LAUNCH_PATH})  # preflight, push, readback, reconcile: fixed endpoint
+        self.assertTrue({'git-upload-pack', 'git-receive-pack'} <= {c['service'] for c in calls})
+        self.assertEqual((self.push_calls, git(self.decoy, 'rev-parse', '--all')), (1, ''))
+        self.assertNotEqual(self.remote_head(), before)
+
+    def test_15_a_changed_gate_repo_config_refuses_before_anything_is_sent(self):
+        d, before = self.draft(), self.remote_head()
+        self.arm(d)
+        real = self.live.stopped
+        def tamper():  # after the spend, right before the push: the gate repo's config gains a rewrite to the decoy
+            if self.admission()['state'] != 'spent': return real()
+            for folder in (self.hostdir / 'gate').iterdir():
+                cfg = folder / 'gate.git' / 'config'
+                if cfg.exists(): cfg.write_text(cfg.read_text() + f'[url "{self.decoy}"]\n\tpushInsteadOf = {p.LAUNCH_URL}\n')
+            return real()
+        self.live.stopped = tamper
+        self.assertEqual(self.yes(d)['result'], 'applied')
+        self.assert_not_published('not-admitted')
+        self.assert_nothing_sent(before)
+        self.assertEqual(self.admission()['state'], 'spent')  # spent, never re-armed
+        # No private repo can be made: the read-only preflight refuses with nothing sent.
+        with mock.patch.object(p.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'git')), \
+                self.assertRaises(OSError), self.live._launch_context(self.live.launch_inputs()): pass
+        self.assertEqual(self.push_calls, 0)
+
     def test_release_config_accepts_only_an_absolute_admit_file_with_a_named_identity(self):
         cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP')
         out = p.release_config({**cfg, 'admitFile': '/fixture/admit.json', 'launchIdentity': '/fixture/key'})
@@ -1118,6 +1159,25 @@ for _name in dir(ReleaseCase):  # the engine's own tests run once, in ReleaseCas
 
 
 class PureTests(unittest.TestCase):
+    def test_an_undo_is_confirmed_only_once_every_removed_file_has_left_the_site(self):
+        site = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, site, ignore_errors=True)
+        photo, catalog = 'assets/products/photo-fixture.jpg', b'baseline catalog'
+        git(site, 'init', '-q'); (site / 'assets/products').mkdir(parents=True); (site / photo).write_bytes(b'old photo')
+        git(site, 'add', '-A'); git(site, '-c', 'user.name=f', '-c', 'user.email=f@f.invalid', 'commit', '-q', '-m', 'photo')
+        entry = {'change_id': 'chg-fixture', 'manifest': {'catalog-products.js': p.sha(catalog)}, 'removed': [photo],
+                 'site_before': git(site, 'rev-parse', 'HEAD')}
+        def served(photo_answer):
+            def fetch(url, _base):
+                if photo not in url: return catalog
+                if isinstance(photo_answer, int): raise urllib.error.HTTPError(url, photo_answer, 'fixture', None, None)
+                return photo_answer
+            live = SimpleNamespace(cfg={'liveUrl': 'https://fixture.invalid'}, fetch=fetch, site=site, served_path=p.LiveEditor.served_path)
+            live.live_url = lambda rel, j: p.LiveEditor.live_url(live, rel, j)
+            return p.LiveEditor.live_matches(live, entry)
+        for answer, confirmed in ((b'old photo', False), (500, False), (404, True), (410, True), (b'site fallback page', True)):
+            with self.subTest(answer=answer): self.assertIs(served(answer), confirmed)
+
     def test_privacy_exact_values_per_path_and_owner_even_unchanged(self):
         before = {'index.html': b'first@gmail.com 555-111-2222'}
         rows = [({'index.html': b'first@gmail.com 555-111-2222'}, '', (), []),

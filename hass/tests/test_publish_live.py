@@ -1388,6 +1388,28 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.assertEqual(self.open().admit(code)['result'], 'refused')
         self.assertEqual(self.admission()['generation'], generation)
 
+    def test_new_session_can_arm_without_repairing_an_unproved_close(self):
+        code = self.offer(self.draft())
+        self.assertEqual(self.live.admit(code)['result'], 'ok')
+        self.marker('CLOSED').touch(mode=0o600)
+        self.assertEqual(self.live.unadmit()['result'], 'refused')
+        old_cfg = self.cfg.copy()
+        def old_evidence():
+            return (self.admit_path.read_bytes(), sorted((f.name, f.read_bytes()) for f in self.fence.parent.iterdir()))
+        evidence = old_evidence()
+        stop, ino = self.put_stop()
+        # A different session can arm (not open), without replacing a single old marker or clearing STOP.
+        parent = self.hostdir / '2030-01-02-0800'
+        parent.mkdir(mode=0o700)
+        with mock.patch.dict(self.cfg, admitFile=str(parent / 'admit.json'), fenceFile=str(parent / p.FENCE_DIR / 'FENCE')):
+            fresh = self.open()
+            self.assertEqual(fresh.admit(code)['result'], 'ok')
+            self.assertEqual(fresh.capability()['fence'], 'armed')
+        self.assertEqual(self.cfg, old_cfg)
+        self.assertEqual(old_evidence(), evidence)
+        self.assertFalse(self.open().capability()['admission']['closureProved'])
+        self.assert_stop_untouched(stop, ino)
+
     def test_19_arming_discloses_no_challenge_so_a_reply_before_open_can_never_reserve(self):
         listing, before = self.draft(), self.remote_head()
         self.last_code = self.offer(listing)

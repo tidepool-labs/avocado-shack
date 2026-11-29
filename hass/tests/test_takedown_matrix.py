@@ -125,6 +125,12 @@ class TakedownResolveGate(fixtures.ReleaseCase):
         with patch.object(self.live, 'remote', return_value='0' * 40):
             self.assertEqual(self.live.operate('resolve', cid, resolution='live')['result'], 'unconfirmed')
         self.assertEqual(self.entry()['state'], 'unconfirmed')
+        commit = self.entry()['site_commit']
+        for final in ('0' * 40, OSError('unreadable')):
+            with self.subTest(final=final), patch.object(self.live, 'remote', side_effect=[commit, final]):
+                # Cached pages can match even though the branch changed during readback.
+                self.assertEqual(self.live.operate('resolve', cid, resolution='live')['result'], 'unconfirmed')
+                self.assertEqual(self.entry()['state'], 'unconfirmed')
         out = self.live.operate('resolve', cid, resolution='live')
         self.assertEqual(out['result'], 'ok', out)
         self.assertEqual(self.entry()['state'], 'live')

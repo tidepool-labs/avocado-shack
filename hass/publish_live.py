@@ -1448,7 +1448,8 @@ class LiveEditor(conversation.Editor):
                 if resolution == 'reverted': self.site_state(j['site_before'])
                 else:
                     try:
-                        confirmed = self.remote() == j['site_commit'] and self.live_matches(j, visitor=True)
+                        confirmed = (self.remote() == j['site_commit'] and self.live_matches(j, visitor=True)
+                                     and self.remote() == j['site_commit'])
                     except (OSError, ValueError, IndexError, subprocess.SubprocessError): confirmed = False
                     if not confirmed: return {'result': 'unconfirmed', 'change_id': cid}
                 self.books.write(j, 'live' if resolution == 'live' else 'reverted')

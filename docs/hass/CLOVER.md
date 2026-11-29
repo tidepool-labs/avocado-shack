@@ -512,8 +512,13 @@ In `live` the till is changed only by ONE attended foreground sender. The
 operator runs `python3 hass/clover/cli.py session run --minutes N --host
 host.json` (N 1-120) in a terminal and keeps it open: while the till is still
 fenced it binds a private control socket (a second `run` is refused), forks the
-one sender, pins it with a pidfd and arms the session-end timer; only then may
-the sender open the session. The chat worker never sends: it hands each owner's
+one sender, pins it with a pidfd and arms the session-end timer (counted from
+the fork). The sender stays unreleased until every blocking preparation of the
+supervisor has finished (its output thread included); a stop/close asked or a
+session end reached meanwhile is answered first and nothing is released, Ctrl-C
+is an emergency stop, and a failed preparation kills the never-released sender
+(`refused`, reason `output-start`). Only then may the sender open the session.
+The chat worker never sends: it hands each owner's
 `yes <code>` to the sender through the journal, and a yes the sender has not
 taken up within 20 seconds is never taken up ("nothing was changed"). Every stop
 source - `stop` or `close` typed at that terminal (Ctrl-C = stop), `session

@@ -226,21 +226,36 @@ class Supervisor:
             os.close(go_w)
             os.close(ev_r)
             return {"result": "refused", "reason": "no-kill-capability"}
-        end = time.monotonic() + self.seconds   # the timer is armed before the sender may open anything
-        os.write(go_w, b"g")
-        os.close(go_w)
+        # #701 RETURN (944ecf97): every blocking preparation happens BEFORE the sender is released; until then it waits
+        # unarmed on go_r and the veto below can always retire it. The session clock runs from the fork, so a slow startup
+        # shortens the session and never extends it.
+        end = time.monotonic() + self.seconds
         out = threading.Thread(target=self._output, name="clover-sender-output", daemon=True)   # after the fork
-        out.start()
         try:
+            try:
+                out.start()
+            except Exception:   # failed startup: the never-released sender is killed; nothing opened, no STOP needed
+                dead = self._kill() and self._dead()
+                return {"result": "refused" if dead else "closure-fault", "reason": "output-start",
+                        "sender": "dead" if dead else "unknown", "fence": admission.marker(self.journal, "FENCE")}
+            if select.select([ctl], [], [], 0)[0]:   # a stop/close asked while startup was slow: answered, nothing released
+                conn = self._accept(ctl)
+                if conn is not None:
+                    return self._remote(conn)
+            if time.monotonic() >= end:              # the session ended during startup: nothing released
+                return self.veto("close", "timer")
+            os.write(go_w, b"g")                     # release inside the veto handler
             return self._loop(ctl, ev_r, end)
-        except BaseException:   # Ctrl-C or anything else at the supervisor: an emergency stop
+        except BaseException:   # Ctrl-C or anything else at the supervisor (also during startup): an emergency stop
             return self.veto("stop", "interrupted")
         finally:
+            os.close(go_w)
             os.close(ev_r)
             if self.pidfd is not None:
                 os.close(self.pidfd)
             self._events.put(None)
-            out.join(1.0)   # a blocked sink keeps its (daemon) thread; the result is returned anyway
+            if out.ident is not None:
+                out.join(1.0)   # a blocked sink keeps its (daemon) thread; the result is returned anyway
 
     def _loop(self, ctl, ev_r, end):
         buf, typed = b"", b""

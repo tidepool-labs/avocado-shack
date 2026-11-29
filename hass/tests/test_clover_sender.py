@@ -340,6 +340,87 @@ class TerminalIsolation(SenderCase):
         self.assert_retired(pid, self.finished(), "remote")
 
 
+class Startup(SenderCase):
+    """#701 second RETURN (944ecf97): the sender is released only after every blocking preparation at the supervisor has
+    finished, inside the veto handler. A slow, failed or interrupted startup never releases it: nothing opens, nothing is
+    taken up, nothing is sent, and the never-released sender is dead afterwards. Real processes."""
+
+    def stalled(self, *flags):
+        self.supervise("--delay-output-start", *flags)
+        self.until(lambda: (self.state / "startup-waiting").exists())
+        time.sleep(0.5)                                             # long enough for a released sender to open
+        self.assertFalse(self.is_open())
+        self.assertFalse((self.state / "sender.pid").exists())     # the sender never started serving
+
+    def assert_never_released(self, result):
+        self.assertEqual(result["sender"], "dead")
+        self.assertFalse(self.is_open())
+        self.assertFalse((self.state / "sender.pid").exists())
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(admission.marker(self.chat.journal, "FENCE"), "present")
+        with self.chat.journal.locked() as db:
+            db.executescript(admission.SCHEMA)
+            db.executescript(sender.SCHEMA)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM handoffs WHERE state != 'abandoned'").fetchone()[0], 0)
+
+    def test_stop_asked_during_a_stalled_startup_is_answered_and_nothing_is_released(self):
+        self.stalled()
+        answers = []
+        asker = threading.Thread(target=lambda: answers.append(sender.remote(self.chat.journal, "stop")), daemon=True)
+        asker.start()
+        time.sleep(0.3)                                             # the request waits in the socket backlog
+        (self.state / "startup-released").write_text("1")
+        asker.join(15)
+        result = self.finished()
+        self.assertEqual(answers, [result])
+        self.assertEqual((result["result"], result["cause"], result["source"], result["stop"]), ("ok", "stop", "remote", "present"))
+        self.assert_never_released(result)
+
+    def test_session_end_during_a_stalled_startup_releases_nothing(self):
+        self.stalled("--seconds", "1.0")
+        time.sleep(1.0)                                             # the session clock ran out while startup was stalled
+        (self.state / "startup-released").write_text("1")
+        result = self.finished()
+        self.assertEqual((result["result"], result["cause"], result["source"], result["stop"]), ("ok", "close", "timer", "absent"))
+        self.assert_never_released(result)
+
+    def test_ctrl_c_during_a_stalled_startup_is_an_emergency_stop(self):
+        self.stalled()
+        assert self.proc is not None
+        self.proc.send_signal(signal.SIGINT)
+        result = self.finished()
+        self.assertEqual((result["result"], result["source"], result["stop"]), ("ok", "interrupted", "present"))
+        self.assert_never_released(result)
+
+    def test_failed_startup_refuses_and_kills_the_unreleased_sender(self):
+        self.supervise("--fail-output-start")
+        result = self.finished()
+        self.assertEqual(result, {"result": "refused", "reason": "output-start", "sender": "dead", "fence": "present"})
+        self.assertEqual(admission.marker(self.chat.journal, "STOP"), "absent")   # an internal failure is no emergency
+        self.assert_never_released(result)
+
+    def test_checker_701_r1_startup_stall_no_yes_and_no_send(self):
+        """The checker's scratch/checkers/hass_701_r1_startup.py, carried: while startup stalls, a coded yes cannot even be
+        drafted (the session is not open), a stop is sent and an armed till barrier is released; no synthetic till write
+        starts and the sender is not left open and alive."""
+        (self.state / "barrier-armed").write_text("1")
+        self.stalled("--seconds", "2.0")
+        with self.assertRaises(d.DraftRefused) as refused:
+            self.offer()
+        self.assertEqual(str(refused.exception), admission.ENDED)
+        answers = []
+        asker = threading.Thread(target=lambda: answers.append(sender.remote(self.chat.journal, "stop")), daemon=True)
+        asker.start()
+        (self.state / "release").write_text("1")                    # a barrier the sender could have reached is open
+        time.sleep(0.3)
+        (self.state / "startup-released").write_text("1")
+        asker.join(15)
+        result = self.finished()
+        self.assertEqual(answers, [result])
+        self.assertEqual((result["result"], result["stop"]), ("ok", "present"))
+        self.assert_never_released(result)
+
+
 class ProductionEngine(SenderCase):
     """#701 RETURN 2: the sender runs the production chat's engine class, so a linked count (website word riding on it) reads
     back `applied` and keeps its normal undo. The website word is never a till field and the sender never writes the site."""

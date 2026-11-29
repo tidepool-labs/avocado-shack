@@ -3,6 +3,7 @@
 
 python3 -B -m hass.tests.clover_sender_harness STATE [--seconds S] [--stdin] [--no-pidfd] [--no-kill] [--ro-stop]
                                                     [--child serve|exit|stall-finish] [--block-output]
+                                                    [--delay-output-start] [--fail-output-start]
 Prints the sender's events and, last, the supervisor's result - one JSON line each.
 """
 import argparse
@@ -70,6 +71,8 @@ def main():
     ap.add_argument("--ro-stop", action="store_true")
     ap.add_argument("--child", default="serve", choices=("serve", "exit", "stall-finish"))
     ap.add_argument("--block-output", action="store_true")   # the event sink never returns (a stalled terminal)
+    ap.add_argument("--delay-output-start", action="store_true")   # output-thread startup waits for `startup-released`
+    ap.add_argument("--fail-output-start", action="store_true")    # output-thread startup raises
     args = ap.parse_args()
     state = Path(args.state)
 
@@ -106,6 +109,19 @@ def main():
             p.start()
             patches.append(p)
 
+    if args.delay_output_start or args.fail_output_start:   # the supervisor's output-thread startup stalls / fails
+        real_start = threading.Thread.start
+
+        def start(thread):
+            if thread.name == "clover-sender-output":
+                if args.fail_output_start:
+                    raise RuntimeError("can't start new thread")
+                (state / "startup-waiting").write_text("1")
+                while not (state / "startup-released").exists():
+                    time.sleep(0.01)
+            return real_start(thread)
+        patches.append(patch.object(threading.Thread, "start", start))
+        patches[-1].start()
     if args.no_pidfd:
         patches.append(patch.object(os, "pidfd_open", side_effect=OSError("no pidfd")))
         patches[-1].start()

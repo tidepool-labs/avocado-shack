@@ -1196,23 +1196,22 @@ for _name in dir(ReleaseCase):  # the engine's own tests run once, in ReleaseCas
 
 class PureTests(unittest.TestCase):
     def test_an_undo_is_confirmed_only_once_every_removed_file_has_left_the_site(self):
-        site = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, site, ignore_errors=True)
         photo, catalog = 'assets/products/photo-fixture.jpg', b'baseline catalog'
-        git(site, 'init', '-q'); (site / 'assets/products').mkdir(parents=True); (site / photo).write_bytes(b'old photo')
-        git(site, 'add', '-A'); git(site, '-c', 'user.name=f', '-c', 'user.email=f@f.invalid', 'commit', '-q', '-m', 'photo')
-        entry = {'change_id': 'chg-fixture', 'manifest': {'catalog-products.js': p.sha(catalog)}, 'removed': [photo],
-                 'site_before': git(site, 'rev-parse', 'HEAD')}
-        def served(photo_answer):
-            def fetch(url, _base):
+        entry = {'change_id': 'chg-fixture', 'manifest': {'catalog-products.js': p.sha(catalog)}, 'removed': [photo]}
+        def served(ordinary, tagged):
+            def fetch(url, base):
                 if photo not in url: return catalog
+                photo_answer = {base + '/' + photo: ordinary, base + '/' + photo + '?hass=chg-fixture': tagged}[url]
                 if isinstance(photo_answer, int): raise urllib.error.HTTPError(url, photo_answer, 'fixture', None, None)
                 return photo_answer
-            live = SimpleNamespace(cfg={'liveUrl': 'https://fixture.invalid'}, fetch=fetch, site=site, served_path=p.LiveEditor.served_path)
+            live = SimpleNamespace(cfg={'liveUrl': 'https://fixture.invalid'}, fetch=fetch, served_path=p.LiveEditor.served_path)
             live.live_url = lambda rel, j: p.LiveEditor.live_url(live, rel, j)
             return p.LiveEditor.live_matches(live, entry)
-        for answer, confirmed in ((b'old photo', False), (500, False), (404, True), (410, True), (b'site fallback page', True)):
-            with self.subTest(answer=answer): self.assertIs(served(answer), confirmed)
+        # A cache-busted miss is not a takedown if a visitor still gets a 200, and vice versa.
+        for ordinary, tagged, confirmed in ((b'old photo', 404, False), (410, b'old photo', False),
+                                             (404, b'site fallback page', False), (500, 404, False),
+                                             (404, 503, False), (404, 410, True), (410, 404, True)):
+            with self.subTest(ordinary=ordinary, tagged=tagged): self.assertIs(served(ordinary, tagged), confirmed)
 
     def test_privacy_exact_values_per_path_and_owner_even_unchanged(self):
         before = {'index.html': b'first@gmail.com 555-111-2222'}

@@ -872,8 +872,7 @@ class LiveEditor(conversation.Editor):
         return self.cfg['liveUrl'] + '/' + urllib.parse.quote(self.served_path(rel), safe='/') + '?hass=' + j['change_id']
 
     def live_matches(self, j):
-        """Every published file serves its manifest bytes and every journaled removal is gone (404/410, or no longer the
-        bytes it had in the release's parent): an undo is only confirmed once the taken-down files have left the site."""
+        """Check manifest bytes; a removal needs explicit absence at both visitor and probe URLs."""
         paths, removed = sorted(j['manifest']), sorted(j.get('removed', ()))
         matched = True
         for rel in paths[:10]:
@@ -881,13 +880,15 @@ class LiveEditor(conversation.Editor):
                 if sha(self.fetch(self.live_url(rel, j), self.cfg['liveUrl'])) != j['manifest'][rel]: matched = False
             except (OSError, ValueError): matched = False
         for rel in removed[:10]:
-            try:
-                old = subprocess.run(['git', '-C', str(self.site), 'show', f"{j['site_before']}:{rel}"], capture_output=True,
-                                     timeout=60, check=True).stdout  # the local checkout's parent blob; no network
-                if sha(self.fetch(self.live_url(rel, j), self.cfg['liveUrl'])) == sha(old): matched = False
-            except urllib.error.HTTPError as exc:
-                if exc.code not in (404, 410): matched = False
-            except (OSError, ValueError, subprocess.SubprocessError): matched = False
+            probe = self.live_url(rel, j)
+            for url in (probe.partition('?')[0], probe):
+                try:
+                    self.fetch(url, self.cfg['liveUrl'])
+                    return False  # Any 200, including a fallback page, is not proof of absence.
+                except urllib.error.HTTPError as exc:
+                    with exc:
+                        if exc.code not in (404, 410): return False
+                except (OSError, ValueError): return False
         return matched and len(paths) <= 10 and len(removed) <= 10
 
     def _reconcile(self, notify=True):

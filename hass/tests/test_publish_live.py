@@ -1477,6 +1477,82 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.live.cfg.pop('admitFile')
         self.assertFalse(self.live.stopped())
 
+    def test_26_a_file_the_writer_did_not_write_is_never_adopted_lifted_or_rewritten_as_its_fence(self):
+        listing, before = self.draft(), self.remote_head()
+        code = self.last_code = self.offer(listing)
+        # Config: the reserved leaf only, so host.json (or any other control file) can never be named as the FENCE.
+        host = self.hostdir / 'host.json'
+        for bad in (str(host), str(self.hostdir / 'state.json'), str(self.hostdir / 'fence')):
+            with self.subTest(config=bad), self.assertRaises(ValueError): p.release_config({**self.cfg, 'fenceFile': bad})
+        # Runtime (config bypassed): pointed at host.json, nothing is armed and host.json keeps its inode and bytes.
+        host.write_bytes(b'{"fixture":true}\n'); host.chmod(0o600)
+        kept = (os.lstat(host).st_ino, host.read_bytes())
+        real = self.live.cfg['fenceFile']
+        self.live.cfg['fenceFile'] = str(host)
+        self.assertEqual(self.live.admit(code), {'result': 'refused', 'reason': 'fence'})
+        self.assertIsNone(self.live.fence_state())
+        self.live.cfg['fenceFile'] = real
+        self.assertEqual((os.lstat(host).st_ino, host.read_bytes()), kept)
+        # A private single-link file the writer did not write, already at the reserved place (empty, other bytes, or the
+        # marker's bytes plus more): never adopted by admit, never lifted by open, never rewritten; the window stays closed.
+        for name, data in (('empty', b''), ('other bytes', b'{"fixture":true}\n'), ('marker plus more', p.FENCE_BYTES + b'x')):
+            with self.subTest(foreign=name):
+                self.fence.write_bytes(data); self.fence.chmod(0o600)
+                ino = os.lstat(self.fence).st_ino
+                self.assertEqual(self.live.admit(code), {'result': 'refused', 'reason': 'fence'})
+                self.assertIsNone(self.live.fence_state())
+                self.assertTrue(self.live.stopped())
+                self.assertFalse(self.live._lift_fence())
+                self.assertEqual(self.live.capability()['fence'], 'unsafe')
+                self.assertEqual((os.lstat(self.fence).st_ino, self.fence.read_bytes()), (ino, data))
+                self.fence.unlink()
+        # The marker swapped for a foreign file after arming: open refuses, cannot lift it, leaves it as it is, revokes.
+        self.assertEqual(self.live.admit(code)['result'], 'ok')
+        self.assertEqual(self.fence.read_bytes(), p.FENCE_BYTES)
+        self.fence.unlink(); self.fence.write_bytes(b'{"fixture":true}\n'); self.fence.chmod(0o600)
+        ino = os.lstat(self.fence).st_ino
+        out = self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
+        self.assertEqual((out['result'], out['reason'], out['closed']), ('refused', 'fence', False))
+        self.assertEqual((self.admission()['state'], os.lstat(self.fence).st_ino, self.fence.read_bytes()), ('revoked', ino, b'{"fixture":true}\n'))
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+        self.assert_nothing_sent(before)
+        self.assertFalse([n for n in os.listdir(self.hostdir) if n.startswith('.FENCE.')])  # no temporary marker left behind
+
+    def test_27_a_stop_asserted_while_the_fence_is_being_checked_still_wins_at_open_and_at_launch(self):
+        draft, before = self.draft(), self.remote_head()
+        stop, fence_state = Path(str(self.cfg['stopFile'])), self.live.fence_state
+        # open: STOP asserted during the FENCE check of the first in-time proof (after the opening record's fsyncs).
+        self.last_code = self.offer(draft)
+        self.assertEqual(self.live.admit(self.last_code)['result'], 'ok')
+        armed, hits = self.admission()['generation'], []
+
+        def stop_during_open_check():
+            if not hits and self.admission().get('state') == 'opening':
+                hits.append(1)
+                stop.write_text('operator\n')
+            return fence_state()
+        with mock.patch.object(self.live, 'fence_state', stop_during_open_check):
+            out = self.live.open_window((self.now + timedelta(minutes=2)).isoformat())
+        self.assertEqual((hits, out['result'], out['reason']), ([1], 'refused', 'stopped'))
+        self.assertEqual((self.admission()['generation'], self.admission()['state']), (armed, 'revoked'))
+        self.assertEqual(stop.read_text(), 'operator\n')
+        self.assert_fenced(before)
+        # launch: STOP asserted during the launch guard's (blocking) FENCE walk, after the admission is spent.
+        stop.unlink()  # the attended operator's own clear, before a fresh arm
+        self.arm(draft)
+        hits = []
+
+        def stop_during_launch_check():
+            if not hits and self.admission()['state'] == 'spent':
+                hits.append(1)
+                stop.write_text('operator\n')
+            return fence_state()
+        with mock.patch.object(self.live, 'fence_state', stop_during_launch_check):
+            self.yes(draft)  # the change is recorded; its one launch is refused at the guard
+        self.assertEqual(hits, [1])
+        self.assert_nothing_sent(before)  # zero push starts, the endpoint's ref unchanged
+        self.assertEqual(stop.read_text(), 'operator\n')
+
     def test_release_config_requires_a_distinct_absolute_fence_with_the_admit_file(self):
         cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP',
                    admitFile='/fixture/admit.json', launchIdentity='/fixture/key')

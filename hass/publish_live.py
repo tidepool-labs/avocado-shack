@@ -90,6 +90,12 @@ PATTERNS.update({name: re.compile(rx) for name, rx in {
     'loopback': r'127\.0\.0\.1', 'database': r'[\w./-]*\.sqlite3', 'chat': r'iMessage;[^\s"\x27]*'}.items()})
 
 
+# R6 FENCE identity: the only leaf name `fenceFile` may have, and the exact bytes the writer puts in it. A file is the writer's
+# FENCE only when it has both; any other file at that place (or under another name) is never adopted, lifted or rewritten.
+FENCE_NAME = 'FENCE'
+FENCE_BYTES = b'hass attended writer fence v1\n'
+
+
 def release_config(raw):
     keys = {'siteCheckout', 'siteRemote', 'liveUrl', 'stopFile', 'dailyCap', 'minIntervalSeconds', 'verifyMinutes', 'admitFile',
             'launchIdentity', 'sessionEnd', 'fenceFile'}
@@ -99,7 +105,8 @@ def release_config(raw):
     if 'admitFile' in raw and 'launchIdentity' not in raw: raise ValueError('launchIdentity')  # R4: the existing site key, named
     if 'admitFile' in raw or 'fenceFile' in raw:  # R6 (DESIGN 697-R6): the writer's own arming fence, never the emergency STOP
         fence = raw.get('fenceFile')
-        if not isinstance(fence, str) or not Path(fence).is_absolute() or os.path.normpath(fence) != fence or 'admitFile' not in raw:
+        if not isinstance(fence, str) or not Path(fence).is_absolute() or os.path.normpath(fence) != fence or 'admitFile' not in raw \
+                or os.path.basename(fence) != FENCE_NAME:  # a reserved leaf: never another file such as host.json
             raise ValueError('fenceFile')
         others = [raw.get(k) for k in ('stopFile', 'admitFile', 'launchIdentity', 'siteCheckout')] + [str(raw['admitFile']) + '.lock']
         if any(isinstance(o, str) and os.path.normpath(o) == fence for o in others): raise ValueError('fenceFile')
@@ -254,8 +261,10 @@ class LiveEditor(conversation.Editor):
 
     def stopped(self):
         """The physical window is closed: STOP present, or (attended) the writer's FENCE not confirmed absent. Their joint
-        absence is necessary for apply, reserve, dispatch and the launch guard, never permission by itself."""
-        return self.stop_present() or (self.attended() and self.fence_state() != 'absent')
+        absence is necessary for apply, reserve, dispatch and the launch guard, never permission by itself. The FENCE (a
+        blocking folder walk) is validated first and STOP is read LAST, so a STOP asserted during the FENCE check still wins."""
+        if self.attended() and self.fence_state() != 'absent': return True
+        return self.stop_present()
 
     # ---- Attended admission (DESIGN 687-R4: one G reply buys one launch) --------------------------------------------------
     # One private record per generation, every change of it under the admission lock shared by admit, open, unadmit and
@@ -277,7 +286,7 @@ class LiveEditor(conversation.Editor):
         same folder. OSError (or KeyError: no fenceFile) when any of that cannot be shown."""
         path = self.cfg['fenceFile']
         parent, name = os.path.split(path)
-        if not os.path.isabs(path) or os.path.normpath(path) != path or name in ('', '.', '..'): raise OSError('fence-path')
+        if not os.path.isabs(path) or os.path.normpath(path) != path or name != FENCE_NAME: raise OSError('fence-path')
         fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
         try:
             for part in [c for c in parent.split('/') if c]:
@@ -301,39 +310,64 @@ class LiveEditor(conversation.Editor):
     def _fence_file_ok(st):
         return stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid() and not stat.S_IMODE(st.st_mode) & 0o077
 
+    def _own_fence(self, fd, name):
+        """The (dev, ino) of the leaf when it is the writer's own FENCE: a single-link private regular file, opened without
+        following a link, holding exactly FENCE_BYTES. FileNotFoundError when absent; None for any other file (never adopted)."""
+        f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+        try:
+            st = os.fstat(f)
+            if not self._fence_file_ok(st) or st.st_size != len(FENCE_BYTES): return None
+            return (st.st_dev, st.st_ino) if os.read(f, len(FENCE_BYTES) + 1) == FENCE_BYTES else None
+        finally: os.close(f)
+
     def fence_state(self):
-        """'present', 'absent' (confirmed leaf absence in a valid folder) or None (unsafe storage, a link or any other entry,
-        a lookup error, or no fenceFile at all): None and 'present' both close the window."""
+        """'present' (the writer's own marker), 'absent' (confirmed leaf absence in a valid folder) or None (unsafe storage, a
+        link, a file the writer did not write, a lookup error, or no fenceFile): None and 'present' both close the window."""
         try: fd, name = self._fence_dir()
         except (OSError, KeyError): return None
         try:
-            try: st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            try: return 'present' if self._own_fence(fd, name) else None
             except FileNotFoundError: return 'absent'
-            return 'present' if self._fence_file_ok(st) else None
         except OSError: return None
         finally: os.close(fd)
 
     def _put_fence(self):
-        """Create-or-keep the FENCE (no-follow, owner-only, single link), sync it and its folder. True only when it is down."""
+        """Create-or-keep the writer's own FENCE, synced with its folder; True only when it is down. A new marker is written
+        and synced under a private temporary name, then hard-linked into place (link never replaces an existing name). Any
+        other file already at the place is never modified, adopted or removed: False."""
         try: fd, name = self._fence_dir()
         except (OSError, KeyError): return False
         try:
-            f = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
+            try: mine = self._own_fence(fd, name)
+            except FileNotFoundError: mine = None
+            else:
+                if not mine: return False  # another file at the reserved place: left exactly as it is
+                os.fsync(fd)
+                return True
+            tmp = f'.{name}.{secrets.token_hex(8)}'
+            f = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
             try:
-                if not self._fence_file_ok(os.fstat(f)): return False
-                os.fsync(f)
-            finally: os.close(f)
+                try:
+                    os.write(f, FENCE_BYTES)
+                    os.fsync(f)
+                finally: os.close(f)
+                try: os.link(tmp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                except FileExistsError: pass  # someone else's entry won the name: judged below, never replaced
+            finally: os.unlink(tmp, dir_fd=fd)
             os.fsync(fd)
-            return True
+            return bool(self._own_fence(fd, name))
         except OSError: return False
         finally: os.close(fd)
 
     def _lift_fence(self):
-        """Unlink ONLY the FENCE and sync its folder (open's one physical opening step). True only when both finished."""
+        """Unlink ONLY the writer's own FENCE and sync its folder (open's one physical opening step): the name is removed only
+        while it still names the verified marker. True only when both finished."""
         try: fd, name = self._fence_dir()
         except (OSError, KeyError): return False
         try:
-            if not self._fence_file_ok(os.stat(name, dir_fd=fd, follow_symlinks=False)): return False
+            mine = self._own_fence(fd, name)
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if not mine or (st.st_dev, st.st_ino) != mine: return False
             os.unlink(name, dir_fd=fd)
             os.fsync(fd)
             return True
@@ -654,8 +688,8 @@ class LiveEditor(conversation.Editor):
         `after` and strictly inside D. (sample, None) or (None, reason)."""
         fact = self._read_admission()
         if not fact or fact['generation'] != generation: return None, 'not-armed'
-        if self.stop_present(): return None, 'stopped'
         if self.fence_state() != fence: return None, 'fence'
+        if self.stop_present(): return None, 'stopped'  # read after the blocking FENCE walk: a STOP asserted during it wins
         now = self.clock()
         if now < after: return None, 'clock'  # unknown or regressing time is refused
         late = self._late(now, until, expires, end)
@@ -692,8 +726,8 @@ class LiveEditor(conversation.Editor):
             if not fact or fact['state'] != 'armed' or fact.get('opened_at') is not None: return {'result': 'refused', 'reason': 'not-armed'}
             gen, expires, now = fact['generation'], journal.instant(fact['expires']), self.clock()
             if late := self._late(now, until, expires, end): return {'result': 'refused', 'reason': late}
-            if self.stop_present(): return self._close_opening(fact, 'stopped')  # STOP stays; this generation is not resumed
             if self.fence_state() != 'present': return self._close_opening(fact, 'fence')  # lifted or replaced outside `open`
+            if self.stop_present(): return self._close_opening(fact, 'stopped')  # STOP stays; this generation is not resumed
             challenge = secrets.token_hex(16)
             fact = {**fact, 'state': 'opening', 'challenge_sha': sha(challenge.encode()), 'cutoff': until.isoformat()}
 

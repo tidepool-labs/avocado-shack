@@ -24,12 +24,16 @@ Optional `admitFile` (absolute; needs `launchIdentity`, the absolute path of the
 existing site deploy key, a private 0600 file of this user, never created or
 read here, and `fenceFile`) turns on the attended session, bounded by
 `sessionEnd` (the session's hard end, an ISO instant with its offset; without
-it nothing is armed). `fenceFile` (absolute, normalized, distinct from STOP,
-the admission file, its lock and the key) is the writer's own arming FENCE: its
-folder must be reached with no link on the path and be this user's own with no
-group/other bits; the leaf is a single-link 0600 file. Unsafe or missing fence
+it nothing is armed). `fenceFile` (absolute, normalized, leaf named exactly
+`FENCE`, distinct from STOP, the admission file, its lock and the key) is the
+writer's own arming FENCE: its folder must be reached with no link on the path
+and be this user's own with no group/other bits; the leaf is a single-link 0600
+file holding the writer's fixed marker bytes. Any other file there (host.json,
+an empty or foreign file) is never adopted, lifted or rewritten: the window
+stays closed. Unsafe or missing fence
 storage means closed, never unattended. STOP is emergency-only: the writer only
-reads it. One G reply buys one launch: `admit <code|job-n> --minutes 1..15`
+reads it, and reads it after the FENCE check, so a STOP asserted during that
+check still wins. One G reply buys one launch: `admit <code|job-n> --minutes 1..15`
 puts the FENCE down (STOP may be present) and arms one generation for exactly
 that card or undo (an undo only of a change spent in this session), ending no
 later than `sessionEnd`, and discloses nothing. `open --cutoff <instant>` then,

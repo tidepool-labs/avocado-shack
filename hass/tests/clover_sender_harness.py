@@ -2,19 +2,20 @@
 `cli.py session run` is), forking the real sender with the synthetic logged till. Offline only (sandbox config, fake token).
 
 python3 -B -m hass.tests.clover_sender_harness STATE [--seconds S] [--stdin] [--no-pidfd] [--no-kill] [--ro-stop]
-                                                    [--child serve|exit|stall-finish]
+                                                    [--child serve|exit|stall-finish] [--block-output]
 Prints the sender's events and, last, the supervisor's result - one JSON line each.
 """
 import argparse
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
 
-from hass.clover import admission, sender
-from hass.clover.apply import ApplyEngine
+from hass.clover import admission, cli, sender
+from hass.clover.chat import BundleEngine
 from hass.clover.client import CloverWriteClient
 from hass.clover.config import from_settings
 from hass.tests.test_clover_one_item import NewItemTill
@@ -27,10 +28,15 @@ def config(state):
                           "writeTokenFile": str(state / "fake-write"), "writes": True, "liveApproved": True, "writeMode": "live"})
 
 
-def engine(state, transport=None):
+def factory_for(transport):
     def factory(token, check=None):
         return CloverWriteClient("FAKEMERCH0001", token, transport, min_interval=0, check=check)
-    return ApplyEngine(state, config(state), factory, mike=OWNER, clock=time.time, attended=True)
+    return factory
+
+
+def engine(state, transport=None):
+    """The chat worker's engine: the production chat class (hass/host.py builds a BundleEngine)."""
+    return BundleEngine(state, config(state), factory_for(transport), mike=OWNER, clock=time.time, attended=True)
 
 
 class LoggedTill(NewItemTill):
@@ -63,12 +69,13 @@ def main():
     ap.add_argument("--no-kill", action="store_true")
     ap.add_argument("--ro-stop", action="store_true")
     ap.add_argument("--child", default="serve", choices=("serve", "exit", "stall-finish"))
+    ap.add_argument("--block-output", action="store_true")   # the event sink never returns (a stalled terminal)
     args = ap.parse_args()
     state = Path(args.state)
 
     def serve(report):
         (state / "sender.pid").write_text(str(os.getpid()))
-        eng = engine(state, LoggedTill(state))
+        eng = cli.sender_engine(state, config(state), factory_for(LoggedTill(state)), time.time)   # as `session run` builds it
         if args.child == "exit":
             return 0
         if args.child == "stall-finish":   # killed after the change settled and the journal lock was released
@@ -84,6 +91,9 @@ def main():
     patches = []
 
     def on_event(event):
+        if args.block_output:
+            (state / "output-blocked").write_text("1")
+            threading.Event().wait()
         print(json.dumps(event, sort_keys=True), flush=True)
         if args.ro_stop and event.get("event") == "open":
             # from now on, in THIS (supervisor) process only: the gate folder reads as a read-only mount, mode still 0700

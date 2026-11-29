@@ -17,7 +17,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from hass.clover import admission, drafts as d, sender
+from dataclasses import replace
+from types import SimpleNamespace
+
+from hass.clover import admission, cli, drafts as d, sender
+from hass.clover.mapper import parse_item
 from hass.tests import clover_sender_harness as harness
 from hass.tests.test_clover_client import FAKE_TOKEN
 
@@ -271,6 +275,121 @@ class Lifetime(SenderCase):
         self.assertEqual(out, ["applied"])
         self.assertEqual(self.starts(), [("POST", "/items"), ("PUT", "/item_stocks/NEWITEM")])
         self.finished()
+
+
+class TerminalIsolation(SenderCase):
+    """#701 RETURN 1: the pidfd veto never waits on the operator's terminal - neither on an unfinished input line nor on an
+    output sink that does not return. Real processes; the timer / remote stop must retire the sender on time."""
+
+    def assert_retired(self, pid, result, source):
+        self.assertEqual((result["result"], result["source"], result["sender"]), ("ok", source, "dead"))
+        self.assertTrue(self.gone(pid))
+        self.assertEqual(self.starts(), [])
+
+    def test_timer_retires_the_sender_with_an_unfinished_input_line(self):
+        proc = self.supervise("--stdin", "--seconds", "2.0")
+        self.until(self.is_open)
+        pid = self.pid()
+        proc.stdin.write("st")            # typed, no Enter
+        proc.stdin.flush()
+        time.sleep(3.0)
+        self.assertTrue(self.gone(pid), "the sender outlived the timer while an input line was unfinished")
+        self.assert_retired(pid, self.finished(), "timer")
+
+    def test_remote_stop_with_an_unfinished_input_line(self):
+        proc = self.supervise("--stdin")
+        self.until(self.is_open)
+        pid = self.pid()
+        proc.stdin.write("clo")
+        proc.stdin.flush()
+        time.sleep(0.3)
+        t0 = time.monotonic()
+        answer = sender.remote(self.chat.journal, "stop")
+        self.assertLess(time.monotonic() - t0, sender.DEATH_SECONDS)
+        self.assertEqual((answer["result"], answer["stop"]), ("ok", "present"))
+        self.assert_retired(pid, self.finished(), "remote")
+
+    def test_operator_line_typed_in_pieces_still_stops(self):
+        proc = self.supervise("--stdin")
+        self.until(self.is_open)
+        pid = self.pid()
+        for piece in ("s", "to", "p\n"):
+            proc.stdin.write(piece)
+            proc.stdin.flush()
+            time.sleep(0.2)
+        self.assert_retired(pid, self.finished(), "operator")
+
+    def test_timer_retires_the_sender_with_a_blocked_output_sink(self):
+        self.supervise("--block-output", "--seconds", "2.0")
+        self.until(lambda: (self.state / "output-blocked").exists())   # the open event reached a sink that never returns
+        self.until(self.is_open)
+        pid = self.pid()
+        time.sleep(3.0)
+        self.assertTrue(self.gone(pid), "the sender outlived the timer while the output sink was blocked")
+        self.assert_retired(pid, self.finished(), "timer")
+
+    def test_remote_stop_with_a_blocked_output_sink(self):
+        self.supervise("--block-output")
+        self.until(lambda: (self.state / "output-blocked").exists())
+        self.until(self.is_open)
+        pid = self.pid()
+        t0 = time.monotonic()
+        answer = sender.remote(self.chat.journal, "stop")
+        self.assertLess(time.monotonic() - t0, sender.DEATH_SECONDS)
+        self.assertEqual(answer["result"], "ok")
+        self.assert_retired(pid, self.finished(), "remote")
+
+
+class ProductionEngine(SenderCase):
+    """#701 RETURN 2: the sender runs the production chat's engine class, so a linked count (website word riding on it) reads
+    back `applied` and keeps its normal undo. The website word is never a till field and the sender never writes the site."""
+
+    ITEM = "FAKEITEM00001"
+    SITE = SimpleNamespace(id="sample-listing", name="Fixture Listing", availability=None, status="active")
+
+    def linked_draft(self, till):
+        cfg = replace(self.cfg, site_stock_words="limited")
+        draft = d.build_set_stock(parse_item(till.items[self.ITEM]), "0", cfg, site_product=self.SITE)
+        self.assertIn("site", draft.after)
+        self.assertTrue(draft.site_ops)
+        return draft
+
+    def test_session_run_builds_the_production_chat_engine(self):
+        from hass.clover.chat import BundleEngine
+        eng = cli.sender_engine(self.state, self.cfg, harness.factory_for(None), time.time)
+        self.assertIsInstance(eng, BundleEngine)
+        self.assertFalse(any(hasattr(eng, name) for name in ("publish", "site_apply", "apply_site")))
+
+    def test_linked_count_through_the_real_sender_reads_back_applied(self):
+        self.supervise()
+        self.until(self.is_open)
+        draft = self.linked_draft(harness.LoggedTill(self.state))   # same synthetic data as the sender's own till
+        code, _ = self.chat.offer(draft, sender=OWNER[0], chat=OWNER[1])
+        t, out = self.yes_in_thread(code)
+        t.join(30)
+        self.assertEqual(out, ["applied"])
+        self.assertEqual(self.starts(), [("PUT", "/item_stocks/" + self.ITEM)])   # one till write; nothing for the website
+        sender.remote(self.chat.journal, "close")
+        self.finished()
+
+    def test_linked_count_applied_then_its_coded_undo_puts_the_count_back(self):
+        till = harness.LoggedTill(self.state)
+        before = till.items[self.ITEM]["itemStock"]["quantity"]
+        eng = cli.sender_engine(self.state, self.cfg, harness.factory_for(till), time.time)
+        eng.owners = {OWNER}                                          # as sender.serve sets it from the handed-over pair
+        chat = harness.engine(self.state, till)
+        with patch.object(admission, "sender_ready", return_value=True):
+            try:
+                self.assertEqual(admission.open_session(eng.journal, self.cfg, 2, time.time)["result"], "ok")
+                code, _ = chat.offer(self.linked_draft(till), sender=OWNER[0], chat=OWNER[1])
+                self.assertEqual(eng.handle("yes " + code, sender=OWNER[0], chat=OWNER[1]), "applied")
+                self.assertEqual(till.items[self.ITEM]["itemStock"]["quantity"], 0)
+                back, _ = chat.undo(code, sender=OWNER[0], chat=OWNER[1], site=lambda item_id: self.SITE)
+                self.assertEqual(eng.handle("yes " + back, sender=OWNER[0], chat=OWNER[1]), "applied")
+                self.assertEqual(till.items[self.ITEM]["itemStock"]["quantity"], before)
+            finally:
+                admission.close_session(eng.journal, time.time)
+        self.assertEqual(self.starts(), [("PUT", "/item_stocks/" + self.ITEM)] * 2)
 
 
 if __name__ == "__main__":

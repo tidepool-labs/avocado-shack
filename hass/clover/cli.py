@@ -395,17 +395,24 @@ def session_cmd(args, clock=time.time):
     return admission.status(journal, clock), 0
 
 
+def sender_engine(state, clover, factory, clock):
+    """#701 RETURN 2: the sender runs the SAME engine class as the production chat (hass/host.py -> BundleEngine), so a
+    linked count's website word is left out of the till read-back exactly as on the chat side and its normal undo stays.
+    BundleEngine has no website write: the website word still goes out only through the chat edge's site path."""
+    from hass.clover.chat import BundleEngine
+    return BundleEngine(state, clover, factory, mike=("", ""), clock=lambda: clock(), attended=True)
+
+
 def _run_sender(args, clover, state, journal, clock):
     """CL2a-2: the attended foreground supervisor + its one sender (hass/clover/sender.py). Type `stop` or `close` (or
     Ctrl-C = stop); `session stop|close` from another terminal and the session end do the same."""
     from hass.clover import admission, dryrun, sender
-    from hass.clover.apply import ApplyEngine
     if type(args.minutes) is not int or not 1 <= args.minutes <= admission.MAX_SESSION_MINUTES:
         return {"result": "refused", "reason": "minutes"}
 
     def child(report):
         factory = dryrun.make_client_factory(clover, credential.load_token, dry_run=False)
-        engine = ApplyEngine(state, clover, factory, mike=("", ""), clock=lambda: clock(), attended=True)
+        engine = sender_engine(state, clover, factory, clock)
         engine.journal.control_paths = journal.control_paths
         return sender.serve(engine.journal, engine, clover, args.minutes, clock, report)
 

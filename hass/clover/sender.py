@@ -18,10 +18,12 @@ uncertain (never resent). Any step not proved is `closure-fault` - never "stoppe
 import ctypes
 import json
 import os
+import queue
 import select
 import signal
 import socket
 import struct
+import threading
 import time
 
 from hass.clover import admission, drafts as d
@@ -146,11 +148,24 @@ def _reconcile(journal):
 class Supervisor:
     def __init__(self, journal, minutes, child, clock, *, seconds=None, on_event=None, stdin=None):
         """`child(report)` runs in the sender process (normally serve) and returns its exit code. `seconds` overrides the
-        timer for tests; the session itself still ends at `minutes`."""
+        timer for tests; the session itself still ends at `minutes`. #701 RETURN 1: the loop that holds the pidfd veto
+        never blocks on the terminal - operator input is read only as the bytes select reports ready (os.read into a line
+        buffer, never readline), and every event goes to `on_event` on a separate output thread through a queue."""
         self.journal, self.minutes, self.child, self.clock = journal, minutes, child, clock
         self.seconds = 60 * minutes if seconds is None else seconds
         self.on_event, self.stdin = on_event or (lambda e: None), stdin
         self.pidfd = self.pid = self.opened = None
+        self._events = queue.SimpleQueue()
+
+    def _emit(self, event):
+        self._events.put(event)   # never blocks: a stalled terminal or reader only delays the output thread
+
+    def _output(self):
+        while (event := self._events.get()) is not None:
+            try:
+                self.on_event(event)
+            except Exception:   # noqa: BLE001 - output is best effort; the veto never depends on it
+                pass
 
     def run(self):
         journal = self.journal
@@ -214,6 +229,8 @@ class Supervisor:
         end = time.monotonic() + self.seconds   # the timer is armed before the sender may open anything
         os.write(go_w, b"g")
         os.close(go_w)
+        out = threading.Thread(target=self._output, name="clover-sender-output", daemon=True)   # after the fork
+        out.start()
         try:
             return self._loop(ctl, ev_r, end)
         except BaseException:   # Ctrl-C or anything else at the supervisor: an emergency stop
@@ -222,10 +239,13 @@ class Supervisor:
             os.close(ev_r)
             if self.pidfd is not None:
                 os.close(self.pidfd)
+            self._events.put(None)
+            out.join(1.0)   # a blocked sink keeps its (daemon) thread; the result is returned anyway
 
     def _loop(self, ctl, ev_r, end):
-        buf = b""
-        watch = [self.pidfd, ctl, ev_r] + ([self.stdin] if self.stdin is not None else [])
+        buf, typed = b"", b""
+        tty = self.stdin.fileno() if self.stdin is not None else None
+        watch = [self.pidfd, ctl, ev_r] + ([tty] if tty is not None else [])
         while True:
             left = end - time.monotonic()
             if left <= 0:
@@ -235,12 +255,17 @@ class Supervisor:
                 conn = self._accept(ctl)
                 if conn is not None:
                     return self._remote(conn)
-            if self.stdin is not None and self.stdin in ready:
-                line = self.stdin.readline().strip()
-                if line in ("stop", "close"):
-                    return self.veto(line, "operator")
-                if line == "":
-                    watch.remove(self.stdin)   # no terminal any more: the timer and the socket still stop it
+            if tty is not None and tty in ready:
+                chunk = os.read(tty, 1024)     # only what is ready: an unfinished line never holds the loop
+                if not chunk:
+                    watch.remove(tty)          # no terminal any more: the timer and the socket still stop it
+                    tty = None
+                typed += chunk
+                while b"\n" in typed:
+                    line, typed = typed.split(b"\n", 1)
+                    if line.strip() in (b"stop", b"close"):
+                        return self.veto(line.strip().decode(), "operator")
+                typed = typed[-64:]            # an endless line without a newline cannot grow without bound
             if ev_r in ready:
                 chunk = os.read(ev_r, 4096)
                 buf += chunk
@@ -249,7 +274,7 @@ class Supervisor:
                     event = json.loads(line)
                     if event.get("event") == "open":
                         self.opened = event
-                    self.on_event(event)
+                    self._emit(event)
             if self.pidfd in ready:
                 out = self.veto("close", "sender-exited")
                 if (self.opened or {}).get("result") != "ok":   # it never opened: say so, not "ok"

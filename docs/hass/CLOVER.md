@@ -506,6 +506,28 @@ too in live mode. It does not open either token.
 `"live"` is an attended operator setting, not a default. It also requires
 `writes: true`, `liveApproved: true` and a separate `writeTokenFile`, even in
 sandbox. The service loads that token only when the live engine needs a client.
+
+**Attended session, one admission per yes (C-FIX, `hass/clover/admission.py`).**
+In `live` the host's engine changes the till only inside a session opened by
+the attended operator: `python3 hass/clover/cli.py session open --minutes N
+--host host.json` (N 1-120). The journal then binds the write settings as they
+are now (environment, merchant, the write token file's real path and file
+identity) and the end time. The worker never opens, extends or repoints it: a
+restart or host.json reload after the end, or with other write settings,
+drafts and admits nothing. Each `yes <code>` makes ONE admission bound to the
+sha256 of that exact stored draft (item, name, price, count, calls and, from
+the listing routine, the photo's sha256 via `offer(..., image_sha256=)`); only
+one may be unspent; it expires within 2 minutes and never after the session.
+The write token is loaded once for that admission. Before EVERY write, after
+the HTTPS connection is set up and before any request byte, STOP, a paused
+till, expiry, the session and the draft hash are checked again; on refusal
+nothing of that write is sent. A change whose earlier call went out is read
+back once and never resent (`applied` only if the till shows exactly the
+approved item, else `uncertain` with the item id read). A counted create
+(`new item` with a count) is one yes: create, (category,) count, read back.
+`session close` puts the `STOP` file (beside the journal) down at once, then
+closes the session; `session open` refuses while STOP is there unless
+`--clear-stop`. `session status` prints open, end, STOP and unspent count.
 Mike is the owner; G's own private chat is eligible only with `gIsOwner`.
 Complete the attended rehearsal and the write go-live checklist before enabling
 live mode. Remove `writeMode` to return to read-only on the next worker start.

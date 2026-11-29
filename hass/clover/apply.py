@@ -1,16 +1,28 @@
 """Fixture-qualified till engine. No chat wiring or site apply; ambiguous intents are never replayed."""
 import json
+import re
 import secrets
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from hass.clover import drafts as d
+from hass.clover import admission, drafts as d
+from hass.clover.client import SessionEnded
 from hass.clover.credential import load_write_token
 from hass.clover.journal import Journal
 from hass.clover.mapper import parse_item, format_quantity
 
 REFUSED = "I can read the till but I can't change it yet."
+IMAGE = re.compile(r"[0-9a-f]{64}")
+
+
+def _stored(draft, image_sha256=None):
+    """The journal's draft text. The routine's listing photo (sha256 hex) is part of it, so G's yes binds that picture too."""
+    if image_sha256 is None:
+        return json.dumps(draft.to_dict())
+    if not isinstance(image_sha256, str) or not IMAGE.fullmatch(image_sha256) or draft.kind != "create_item":
+        raise d.DraftRefused("That picture can't be tied to this till change, so nothing was prepared.")
+    return json.dumps({**draft.to_dict(), "image_sha256": image_sha256})
 
 
 def _compared_values(entry, raw):
@@ -23,10 +35,12 @@ def _compared_values(entry, raw):
 
 
 class ApplyEngine:
-    def __init__(self, state, config, client_factory, *, mike, g=None, g_is_owner=False, clock=time.time):
+    def __init__(self, state, config, client_factory, *, mike, g=None, g_is_owner=False, clock=time.time, attended=False):
         self.config, self.factory, self.clock = config, client_factory, clock
         self.owners = {mike} | ({g} if g_is_owner and g else set())  # explicit (sender, private chat) pairs
         self.journal = Journal(state, config)
+        # C-FIX: the host's live engine writes only inside an attended session, one admission per yes (hass/clover/admission.py)
+        self.session = admission.SessionGate(self.journal, config, client_factory, clock) if attended else None
 
     def _client(self):
         if not self.config.writes_allowed:
@@ -36,19 +50,21 @@ class ApplyEngine:
     def _day(self):
         return datetime.fromtimestamp(self.clock(), ZoneInfo("America/Los_Angeles")).date().isoformat()
 
-    def offer(self, draft, *, sender, chat):
+    def offer(self, draft, *, sender, chat, image_sha256=None):
         if (sender, chat) not in self.owners or draft.site_ops:
             raise d.DraftRefused("Owner-only till draft; site bundles require the existing site apply path.")
         with self.journal.locked() as db:
             self._gate(db, draft.undo_of)
             code = secrets.token_hex(4)
             db.execute("INSERT INTO changes VALUES(?,?,?,?,?,'draft',NULL,NULL)",
-                       (code, json.dumps(draft.to_dict()), sender, chat, self.clock() + 600))
+                       (code, _stored(draft, image_sha256), sender, chat, self.clock() + 600))
         return code, draft.render(code)
 
     def _gate(self, db, undo):
         if not self.config.writes_allowed:
             raise d.DraftRefused(REFUSED)
+        if self.session:
+            self.session.require_open(db)
         if db.execute("SELECT 1 FROM meta WHERE k='paused'").fetchone():
             raise d.DraftRefused("Till changes are paused.")
         used = db.execute("SELECT count(*) FROM changes WHERE day=? AND json_extract(draft,'$.undo_of') IS NULL", (self._day(),)).fetchone()[0]
@@ -67,10 +83,12 @@ class ApplyEngine:
                 raise d.DraftRefused("That is not a current till approval code.")
             entry = json.loads(row["draft"])
             self._gate(db, entry["undo_of"])
-            client = self._client()
+            admitted = self.session.admit(db, row["code"], row["draft"]) if self.session else None
+            client = admitted.client if admitted else self._client()
             db.execute("UPDATE changes SET status='intent',day=? WHERE code=?", (self._day(), row["code"]))
             draft = d.Draft(**{k: entry[k] for k in d.Draft.__dataclass_fields__})
             item_id = draft.item_id
+            sent = 0
             try:
                 if item_id:
                     fresh = parse_item(client.get_item(item_id))
@@ -82,10 +100,16 @@ class ApplyEngine:
                             (i.get(field) or "").casefold() == sku.casefold() for field in ("sku", "code"))
                            for i in client.list_items()):
                         raise d.DraftRefused("That SKU is now taken; ask for a fresh draft.")
+                if admitted:
+                    admitted.spend()
                 for request in draft.requests:
                     payload = json.loads(json.dumps(request["json"]).replace("{newItemId}", item_id or "{newItemId}"))
-                    result = client.write(request["method"], request["path"], payload)
-                    if request["path"] == "/items":
+                    path = request["path"].replace("{newItemId}", item_id or "{newItemId}")   # a counted create's count
+                    try:
+                        result = client.write(request["method"], path, payload)
+                    finally:
+                        sent += 1
+                    if path == "/items":
                         item_id = result["id"]
                 raw = client.get_item(item_id)
                 status = "applied" if self._matches(entry, raw) else "failed"
@@ -93,11 +117,36 @@ class ApplyEngine:
                 result = None if wrong_item else self._result(entry, raw, mismatch=status == "failed")
                 self.journal.settle(db, row["code"], status, result)
                 return status
+            except SessionEnded:
+                if sent <= 1:   # refused at the spend or before the first write's bytes: nothing reached the till
+                    if admitted:
+                        admitted.void()
+                    self.journal.settle(db, row["code"], "failed")
+                    raise d.DraftRefused(admission.ENDED) from None
+                return self._read_back(db, row["code"], entry, client, item_id)
             except d.DraftRefused:
+                if admitted:
+                    admitted.void()
                 self.journal.settle(db, row["code"], "failed")
                 raise
             except Exception:
+                if admitted:
+                    return self._read_back(db, row["code"], entry, client, item_id)
                 return "uncertain"  # leave intent durable; never resend even if the call succeeded
+
+    def _read_back(self, db, code, entry, client, item_id):
+        """C-FIX: an uncertain admitted change is read back once (reads are not gated) and NEVER resent: applied only when the
+        till shows exactly the approved item, else uncertain with what was read (the item id, when exactly one was found)."""
+        try:
+            found = [client.get_item(item_id)] if item_id else client.find_by_sku(entry["after"].get("sku") or "")
+        except Exception:  # noqa: BLE001 - the till can't be read now: stays uncertain, nothing resent
+            found = []
+        raw = found[0] if len(found) == 1 else None
+        if raw is not None and self._matches(entry, raw):
+            self.journal.settle(db, code, "applied", self._result(entry, raw))
+            return "applied"
+        self.journal.settle(db, code, "uncertain", None if raw is None else self._result(entry, raw, mismatch=True))
+        return "uncertain"
 
     @staticmethod
     def _still_created_item(db, entry, fresh):

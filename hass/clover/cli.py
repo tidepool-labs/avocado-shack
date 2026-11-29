@@ -21,6 +21,8 @@
           and readAt only. The attended Clover session's after-write proof (TESTITEM C0d, the real item's readbacks, cleanup proofs).
           --code CODE --draft DCODE [--count N]: BEFORE G's yes, DCODE must be a waiting count draft whose only till call is the count
           of exactly CODE's item (and, with --count, to N); then the same fresh read checks that item's id + SKU. Else refused, no read.
+  session open --minutes N [--clear-stop] | close | status   the attended live till session (hass/clover/admission.py): open binds
+          the write settings and an end <= 120 min ahead in the journal (no token opened or printed); close puts STOP down first.
 
 Exit 0 ok (sync: also "skipped" by the backoff), 1 Clover failed or an unexpected error (class name only), 2 not configured, config,
 state, cache or token refused. Output never holds a header, the token, a response body, an item name, a price, a path, or any customer
@@ -357,6 +359,30 @@ def link_suggest(args):
             "asOf": cache._iso(snapshot.fetched_at)}, 0
 
 
+def session_cmd(args, clock=time.time):
+    """C-FIX: the attended till session (hass/clover/admission.py). open: the write settings as they are now and an end at most
+    120 minutes ahead are bound in the journal; refused while STOP is present (unless --clear-stop, said out loud) or another
+    session is open. close: STOP at once, then the session closed. status: open/closed, end, STOP, unspent admissions."""
+    from hass.clover import admission
+    from hass.clover.journal import Journal
+    clover, state = _setup(args.host)
+    journal = Journal(state, clover)
+    if args.action == "close":
+        return admission.close_session(journal, clock()), 0
+    if args.action == "open":
+        if args.clear_stop and admission.stopped(journal):
+            os.unlink(admission.stop_file(journal))
+        out = admission.open_session(journal, clover, args.minutes, clock())
+        return out, 0 if out["result"] == "ok" else 2
+    with journal.locked() as db:
+        db.executescript(admission.SCHEMA)
+        sess, now = admission.session(db), clock()
+        unspent = db.execute("SELECT count(*) FROM admissions WHERE state='admitted' AND expires>?", (now,)).fetchone()[0]
+    is_open = bool(sess) and not sess["closed"] and now < sess["until"]
+    return {"result": "ok", "open": is_open, "until": sess and sess["until"], "stop": admission.stopped(journal),
+            "unspent": unspent}, 0
+
+
 def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotonic, clock=_now):
     ap = argparse.ArgumentParser(prog="hass/clover/cli.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -381,6 +407,11 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
     p.add_argument("--count")
     p.add_argument("--draft")
     p.add_argument("--host", required=True)
+    p = sub.add_parser("session")
+    p.add_argument("action", choices=("open", "close", "status"))
+    p.add_argument("--minutes", type=int, default=60)
+    p.add_argument("--clear-stop", action="store_true")
+    p.add_argument("--host", required=True)
     args = ap.parse_args(argv)
     os.umask(0o077)
     try:
@@ -394,6 +425,8 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
             out, code = link_suggest(args)
         elif args.cmd == "item":
             out, code = item(args, transport, sleep, monotonic, clock)
+        elif args.cmd == "session":
+            out, code = session_cmd(args)
         else:
             out, code = status(args)
     except Stop as stop:

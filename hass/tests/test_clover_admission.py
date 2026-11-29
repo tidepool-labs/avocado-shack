@@ -11,6 +11,7 @@ import sqlite3
 import tempfile
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from hass.clover import admission, drafts as d
@@ -1126,3 +1127,124 @@ class ReadbackAndClock(Admitted):
                 first = False
             return real(adm)
         return check
+
+
+# ---- CL2a-S (699-R2A): single foreground authority; the checker's #699 R1 deadline scripts carried verbatim -----------
+
+class Deadlines(Admitted):
+    def test_session_end_during_final_proof_commit_refuses_and_refences(self):
+        real = admission._write_session
+        seen = []
+
+        def write(db, row):
+            if row.get('proved') is True and row['state'] == 'open':
+                seen.append(row['until'])
+                self.clock.now = row['until']
+            real(db, row)
+
+        journal = self.engine.journal
+        with patch.object(admission, '_write_session', write):
+            result = admission.open_session(journal, self.cfg, 1, self.clock)
+        self.assertEqual(seen, [self.clock.now])
+        state = admission.status(journal, self.clock)
+        self.assertEqual((result['result'], state['state'], state['fence']), ('refused', 'revoked', 'present'))
+
+    def test_elapsed_approval_includes_token_load(self):
+        mono = [100.0]
+        start = self.clock.now
+        real = admission.load_write_token
+
+        def read_token(cfg):
+            token = real(cfg)
+            mono[0] += admission.ADMISSION_SECONDS + 1
+            self.clock.now = start + 1  # wall time stepped back during preparation, never below admitted_at at a guard
+            return token
+
+        with patch.object(admission, 'time', SimpleNamespace(monotonic=lambda: mono[0])):
+            self.open()
+            code = self.offer(self.counted())
+            with patch.object(admission, 'load_write_token', read_token):
+                try:
+                    self.yes(code)
+                except d.DraftRefused:
+                    pass
+        self.assertEqual(mono[0], 221.0)
+        self.assertEqual(self.writes(), [])
+
+
+class SingleAuthority(Admitted):
+    """Authority lives only in the memory of the process whose opening finished; the journal row is never adopted."""
+
+    def attempt(self, engine=None):
+        engine = engine or self.make()
+        try:
+            return self.yes(self.offer(self.counted(), engine), engine)
+        except d.DraftRefused:
+            return "refused"
+
+    def test_proved_row_without_this_process_grant_authorizes_nothing(self):
+        self.open()
+        admission._drop()   # what a fresh process sees: the same journal, a proved open row, and no grant
+        state = admission.status(self.engine.journal, self.clock)
+        self.assertEqual((state["state"], state["open"], state["authority"]), ("open", False, "none"))
+        self.attempt()
+        self.assertEqual(self.writes(), [])
+
+    def test_inherited_grant_in_another_pid_authorizes_nothing(self):
+        self.open()
+        with patch.object(admission.os, "getpid", return_value=os.getpid() + 1):   # a fork inherits memory, not authority
+            self.attempt()
+        self.assertEqual(self.writes(), [])
+
+    def test_the_granting_process_still_writes(self):
+        self.open()
+        self.assertEqual(admission.status(self.engine.journal, self.clock)["authority"], "this-process")
+        self.assertNotEqual(self.attempt(), "refused")
+        self.assertIn(("POST", "/items"), self.writes())
+
+    def test_close_ends_the_grant(self):
+        self.open()
+        self.assertEqual(admission.close_session(self.engine.journal, self.clock)["result"], "ok")
+        self.assertEqual(admission._AUTHORITY, {})
+
+    def test_session_monotonic_bound_reached_during_token_load_sends_nothing(self):
+        mono = [500.0]
+        real = admission.load_write_token
+
+        def read_token(cfg):
+            token = real(cfg)
+            mono[0] += 61   # past the 1-minute session's monotonic bound; the wall clock does not move at all
+            return token
+
+        with patch.object(admission, "time", SimpleNamespace(monotonic=lambda: mono[0])):
+            self.open(minutes=1)
+            code = self.offer(self.counted())
+            with patch.object(admission, "load_write_token", read_token):
+                try:
+                    self.yes(code)
+                except d.DraftRefused:
+                    pass
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.rows("admissions"), {})   # nothing admitted, so nothing can be spent later
+
+    def test_monotonic_bound_starts_before_the_journal_reads(self):
+        mono = [1000.0]
+        real = admission.SessionGate.require_open
+        calls = []
+
+        def slow_open(gate, db):
+            calls.append(1)
+            if len(calls) == 1:
+                mono[0] += admission.ADMISSION_SECONDS   # the first blocking read at admission entry takes the whole approval
+            return real(gate, db)
+
+        with patch.object(admission, "time", SimpleNamespace(monotonic=lambda: mono[0])):
+            self.open()
+            code = self.offer(self.counted())
+            calls.clear()
+            with patch.object(admission.SessionGate, "require_open", slow_open):
+                try:
+                    self.yes(code)
+                except d.DraftRefused:
+                    pass
+        self.assertEqual(self.writes(), [])

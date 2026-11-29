@@ -15,11 +15,14 @@ this user's, mode exactly 0700, on a writable mount, holding only STOP/FENCE, an
 
 Opening (attended operator only; all under the journal lock, so no admission runs meanwhile): FENCE present at entry (missing =
 fault: run `close` first), STOP absent; a fresh generation journalled as `opening` (authorizes nothing); fresh check; FENCE
-unlinked + folder synced; fresh check; `open` committed, still unproved (authorizes nothing); fresh check; only then `proved`
-committed - the one row any engine adopts. A fresh check = this generation, FENCE as expected, then STOP absent (read last of
-the storage reads), then a new clock sample not behind the previous one and strictly before the session end. Any failure or
-interruption puts FENCE back and revokes the row; if FENCE cannot be shown back: `fault`. A crash never completes an opening;
-nothing in the worker opens, extends, repoints or resurrects a session. LIVE OPENING IS REFUSED (`practice-only`) until the
+unlinked + folder synced; fresh check; `open` committed, still unproved; fresh check; `proved` committed (the final durable
+commit); fresh check AFTER it; only then THIS process holds live authority, in memory (CL2a-S, 699-R2A). Journal rows are
+evidence, never authority: no other process, restarted worker, fork or later CLI adopts them - a new process starts closed.
+A fresh check = this generation, FENCE as expected, then STOP absent (read last of the storage reads), then a new clock sample
+not behind the previous one and strictly before the session end, and the monotonic session bound (taken at entry, before any
+blocking step) not reached. Any failure or interruption puts FENCE back and revokes the row; if FENCE cannot be shown back:
+`fault`. A crash never completes an opening; nothing in the worker opens, extends, repoints or resurrects a session.
+LIVE OPENING IS REFUSED (`practice-only`) until the
 attended foreground sender with its independent stop veto (CL2a-2) is merged: LIVE_SENDER_READY - checked at `open` AND at
 every admission and every write.
 
@@ -29,8 +32,9 @@ code to the sha256 of that exact stored draft (with the listing image's sha256 w
 past the session end; the write token is loaded once; the admission is spent before the first write; and immediately before
 EVERY write's request bytes (after connection setup) `check` proves again: same generation, spent and unchanged draft, one
 more of the draft's calls allowed (each recorded once), FENCE then STOP absent in valid storage, not paused, and
-last accepted sample <= now < min(expiry, session end) (equality refuses; a backward step refuses) and the monotonic elapsed
-time still inside the approval. An uncertain change is read back once, never resent.
+last accepted sample <= now < min(expiry, session end) (equality refuses; a backward step refuses) and the monotonic bound
+taken at admission ENTRY - before the journal reads, the token load and the admission write - not reached (nor this process's
+session bound). An uncertain change is read back once, never resent.
 """
 import hashlib
 import json
@@ -166,10 +170,33 @@ def _clear(journal, sess):
             and gate_identity(journal) == bound and marker(journal, "STOP") == "absent")   # STOP last: 699 RETURN item 1
 
 
+# CL2a-S (699-R2A): live authority exists ONLY in the memory of the one process whose `open_session` finished every check,
+# including the one after its final durable commit. Journal rows are evidence, never authority: no other process (a restarted
+# worker, a fork, a later CLI) and no later opening adopts them. A new process always starts closed.
+_AUTHORITY = {}
+
+
+def _grant(row, mono_end):
+    _AUTHORITY.clear()
+    _AUTHORITY.update(id=row["id"], pid=os.getpid(), mono_end=mono_end)
+
+
+def _drop():
+    _AUTHORITY.clear()
+
+
 def authorized(sess):
-    """A session row grants authority only once its opening finished EVERY check (699 RETURN item 2): `open` + `proved`.
-    An `open` row committed by an opening that was interrupted before its last check is never adopted by any engine."""
-    return bool(sess) and sess.get("state") == "open" and sess.get("proved") is True
+    """True only for the `open` + `proved` row whose opening ran in THIS process and passed its post-commit recheck, and only
+    while the monotonic session bound (taken before any blocking opening step) has not passed. A row written by an opening
+    that was interrupted, or by any other process, authorizes nothing."""
+    held = _AUTHORITY.get("id")
+    return (bool(sess) and sess.get("state") == "open" and sess.get("proved") is True and held is not None
+            and sess.get("id") == held and _AUTHORITY.get("pid") == os.getpid() and time.monotonic() < _AUTHORITY["mono_end"])
+
+
+def authority_bound():
+    """The monotonic session end held by this process, or None (no authority here)."""
+    return _AUTHORITY.get("mono_end") if _AUTHORITY.get("pid") == os.getpid() else None
 
 
 def _put(journal, name):
@@ -244,7 +271,10 @@ def _write_session(db, row):
 
 
 def open_session(journal, config, minutes, clock):
-    """Attended operator only. {'result': 'ok'|'refused'|'fault', ...}; never returns or stores the token; never touches STOP."""
+    """Attended operator only. {'result': 'ok'|'refused'|'fault', ...}; never returns or stores the token; never touches STOP.
+    The monotonic origin is taken first, before any blocking step; authority is granted to this process only after the
+    recheck that follows the final durable commit."""
+    mono_end = time.monotonic() + 60 * (minutes if type(minutes) is int else 0)   # minutes validated below
     if not LIVE_SENDER_READY:
         return {"result": "refused", "reason": "practice-only"}
     if config.write_mode != "live" or not config.writes_allowed:
@@ -287,11 +317,12 @@ def open_session(journal, config, minutes, clock):
             now = clock()
             if not after <= now:
                 return None, "clock"   # unknown or regressing time closes
-            if not now < row["until"]:
+            if not now < row["until"] or not time.monotonic() < mono_end:
                 return None, "session-end"
             return now, None
 
         def fail(reason):
+            _drop()
             fenced = _put(journal, "FENCE")
             _write_session(db, {**row, "state": "revoked", "until": min(row["until"], clock())})
             fenced = fenced and marker(journal, "FENCE") == "present"
@@ -313,7 +344,11 @@ def open_session(journal, config, minutes, clock):
             if why:
                 return fail(why)
             row = {**row, "proved": True}
-            _write_session(db, row)                     # only now adoptable: every check above passed
+            _write_session(db, row)                     # the final durable commit
+            now, why = fresh("absent", now)             # 4. 699-R2 item 1: rechecked AFTER that commit
+            if why:
+                return fail(why)
+            _grant(row, mono_end)                       # nothing blocks between that check and this in-memory grant
         except BaseException:
             fail("interrupted")                         # an interruption never leaves a usable opening
             raise
@@ -325,6 +360,7 @@ def close_session(journal, clock):
     even mid-change - then, under the journal lock, FENCE again, the session closed, unspent admissions revoked, closure read
     back. When FENCE cannot be put down at once it does NOT wait on the journal lock (an in-flight change may hold it): it
     asserts STOP and reports `fault`; CL2a-2's sender veto is what ends such a change."""
+    _drop()   # this process's authority ends first, before any storage step
     if not _put(journal, "FENCE"):
         stop = assert_stop(journal)["stop"]
         return {"result": "fault", "fence": marker(journal, "FENCE") or "unknown", "stop": stop}
@@ -348,7 +384,8 @@ def status(journal, clock):
         sess, now = session(db), clock()
         unspent = db.execute("SELECT count(*) FROM admissions WHERE state='admitted' AND expires>?", (now,)).fetchone()[0]
     is_open = authorized(sess) and now < sess["until"] and _clear(journal, sess)
-    return {"result": "ok", "open": is_open, "state": sess and sess.get("state"), "until": sess and sess["until"],
+    return {"result": "ok", "open": is_open, "authority": "this-process" if authorized(sess) else "none",
+            "state": sess and sess.get("state"), "until": sess and sess["until"],
             "stop": marker(journal, "STOP") or "unknown", "fence": marker(journal, "FENCE") or "unknown",
             "unspent": unspent, "liveSender": LIVE_SENDER_READY}
 
@@ -375,7 +412,15 @@ class SessionGate:
             raise d.DraftRefused(MOVED)
         return sess
 
-    def admit(self, db, code, stored_draft):
+    def started(self):
+        """The monotonic instant an owner's yes is taken up - before its journal lock and every blocking read."""
+        return time.monotonic()
+
+    def admit(self, db, code, stored_draft, started=None):
+        # 699-R2 item 2: the approval's monotonic bound starts when the yes is taken up (`started`, before the journal lock)
+        # or at the latest HERE, before any blocking preparation (journal reads, token load, the admission write); time
+        # spent preparing is spent from the approval, never added to it.
+        mono_end = (time.monotonic() if started is None else min(started, time.monotonic())) + ADMISSION_SECONDS
         sess, now = self.require_open(db), self.clock()
         try:
             entry = json.loads(stored_draft)
@@ -391,19 +436,22 @@ class SessionGate:
             raise d.DraftRefused("That is not a current till approval code.")
         token = load_write_token(self.config)       # once per admission; never reloaded for this change
         self.require_open(db)                        # the token file is still the bound one after loading it
+        mono_end = min(mono_end, authority_bound() or 0.0)
+        if not time.monotonic() < mono_end:          # preparation outlasted the approval or the session: nothing admitted
+            raise d.DraftRefused(ENDED)
         expires = min(sess["until"], now + ADMISSION_SECONDS)
         db.execute("INSERT INTO admissions(code,session,draft_sha,admitted_at,expires,state) VALUES(?,?,?,?,?,'admitted')",
                    (code, sess["id"], sha(stored_draft), now, expires))
-        return Admission(self, db, code, sess, sha(stored_draft), now, expires, legs, token)
+        return Admission(self, db, code, sess, sha(stored_draft), now, expires, legs, token, mono_end)
 
 
 class Admission:
-    def __init__(self, gate, db, code, sess, draft_sha, admitted_at, expires, legs, token):
+    def __init__(self, gate, db, code, sess, draft_sha, admitted_at, expires, legs, token, mono_end):
         self.gate, self.db, self.code, self.session_id, self.draft_sha = gate, db, code, sess["id"], draft_sha
         self.admitted_at, self.deadline, self.legs = admitted_at, min(expires, sess["until"]), legs
-        # 699 RETURN item 3: the wall clock may only move forward from the last accepted sample, and the approval also ends
-        # by elapsed monotonic time - a backward clock step never extends it.
-        self.last, self.mono_end = admitted_at, time.monotonic() + (self.deadline - admitted_at)
+        # 699 RETURN item 3 + 699-R2 item 2: the wall clock may only move forward from the last accepted sample, and the
+        # approval also ends by the monotonic bound taken at admission entry (and never after this process's session bound).
+        self.last, self.mono_end = admitted_at, mono_end
         self.client = gate.factory(token, check=self.check)
 
     def spend(self):

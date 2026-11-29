@@ -83,6 +83,7 @@ class ApplyEngine:
     def handle(self, text, *, sender, chat, edited=False, reaction=False, group=False):
         if (sender, chat) not in self.owners or edited or reaction or group:
             raise d.DraftRefused("Only an owner's original private message can approve a till change.")
+        started = self.session.started() if self.session else None   # 699-R2: before the lock and every journal read
         with self.journal.locked() as db:
             if text == "stop changes":
                 db.execute("INSERT OR REPLACE INTO meta VALUES('paused','1')")
@@ -92,7 +93,7 @@ class ApplyEngine:
                 raise d.DraftRefused("That is not a current till approval code.")
             entry = json.loads(row["draft"])
             self._gate(db, entry["undo_of"])
-            admitted = self.session.admit(db, row["code"], row["draft"]) if self.session else None
+            admitted = self.session.admit(db, row["code"], row["draft"], started) if self.session else None
             client = admitted.client if admitted else self._client()
             db.execute("UPDATE changes SET status='intent',day=? WHERE code=?", (self._day(), row["code"]))
             draft = d.Draft(**{k: entry[k] for k in d.Draft.__dataclass_fields__})

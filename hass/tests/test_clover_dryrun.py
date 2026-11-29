@@ -183,14 +183,16 @@ class DryRunTests(NoNetwork):
         # live mode could skip one of the three existing write conditions.
         token = credential.Token(FAKE_TOKEN)
         loader = mock.Mock(return_value=token)
-        live = replace(self.config, live_approved=True, writes=True, write_token_file=str(self.state / "fake-write"))
+        live = replace(self.config, live_approved=True, writes=True, write_token_file=str(self.state / "fake-write"),
+                       live_until=4_102_444_800.0)   # C2-S: a live client always carries its session end
         with mock.patch("hass.clover.dryrun.UrllibTransport", return_value=self.transport):
             default = make_client_factory(live, loader)()
             self.assertIsInstance(default, DryRunWriteClient)
             loader.assert_called_once_with(str(self.read_path))
             self.assertRegex(default.write("POST", "/items", {})["id"], r"^DRYRUN[0-9]{6}$")
             for config in (replace(live, writes=False), replace(live, live_approved=False),
-                           replace(live, write_token_file=""), replace(live, write_token_file=live.token_file)):
+                           replace(live, write_token_file=""), replace(live, write_token_file=live.token_file),
+                           replace(live, live_until=None)):
                 with self.subTest(config=config.writes_allowed), self.assertRaises(drafts.DraftRefused) as refused:
                     make_client_factory(config, loader, dry_run=False)
                 self.assertEqual(str(refused.exception), chat.WRITE_REPLY)

@@ -253,8 +253,20 @@ class CloverClient:
         raise CloverError(f"clover answered {status}", status)
 
 
+class SessionEnded(CloverRefused):
+    """The live session deadline (config liveUntil) has passed: this write was NOT sent."""
+
+
 class CloverWriteClient(CloverClient):
-    """Separate service write client; the existing read-only client remains read-only."""
+    """Separate service write client; the existing read-only client remains read-only.
+
+    `until` (epoch seconds, from config liveUntil) is the session end. It is checked for EVERY write under the send lock, after
+    pacing, immediately before the request goes out: at or after it the write raises SessionEnded and nothing is sent. Reads stay
+    allowed (read-backs and undo checks need them). The live factory always passes it; None = no deadline (fixture clients only)."""
+
+    def __init__(self, *args, until=None, clock=time.time, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._until, self._clock = until, clock
 
     def write(self, method, path, payload):
         """One attempt only: an ambiguous write must be recovered by read-back, never retried."""
@@ -268,6 +280,8 @@ class CloverWriteClient(CloverClient):
                           json.dumps(payload, allow_nan=False).encode())
         with self._lock:
             self._pace()
+            if self._until is not None and self._clock() >= self._until:
+                raise SessionEnded("the till session has ended")   # last check before dispatch: nothing sent
             failure, response = self._send(request)
         status = failure or response.status
         if failure is None and status in (200, 201, 204):

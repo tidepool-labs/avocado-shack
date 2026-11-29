@@ -51,7 +51,9 @@ def make_client_factory(config, read_loader, *, dry_run=True):
         return factory
     if not config.writes_allowed:
         raise drafts.DraftRefused(chat.WRITE_REPLY)
-    return lambda token: CloverWriteClient(config.merchant_id, token, UrllibTransport(), config.environment)
+    if config.live_until is None:
+        raise drafts.DraftRefused(chat.WRITE_REPLY)    # no session end = no live client (config refuses it too)
+    return lambda token: CloverWriteClient(config.merchant_id, token, UrllibTransport(), config.environment, until=config.live_until)
 
 
 class DryRunEngine(chat.BundleEngine):

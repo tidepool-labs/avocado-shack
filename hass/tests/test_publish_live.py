@@ -1643,7 +1643,7 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
 
         def occupy(kind, variant):
             def xopen(path, flags, mode=0o777, *, dir_fd=None):
-                found = p.MARKER.fullmatch(str(path)) if flags & os.O_EXCL else None
+                found = p.MARKER.fullmatch(str(path)) if flags & os.O_CREAT else None  # any create of a marker name
                 if found and found[1] == kind and not placed:
                     if variant == 'link': os.link(other, path, dst_dir_fd=dir_fd)
                     else:
@@ -1752,13 +1752,14 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.last_code = self.offer(other)
         self.fresh_namespace('spent')
         self.arm(other)
-        real_window, swapped = self.live._window, []
+        real_atomic, swapped = p.journal.atomic, []
 
-        def window(expect, *a, **k):
-            if expect.get('state') == 'spent' and not swapped:
+        def atomic(path, record, *a, **k):  # right after the durable spend, before the last launch check
+            out = real_atomic(path, record, *a, **k)
+            if record.get('state') == 'spent' and not swapped:
                 swapped.append(self.swap_namespace(True))
-            return real_window(expect, *a, **k)
-        with mock.patch.object(self.live, '_window', window):
+            return out
+        with mock.patch.object(p.journal, 'atomic', atomic):
             self.yes(other)
         self.assertEqual(len(swapped), 1)
         self.assertEqual(self.admission()['state'], 'spent')

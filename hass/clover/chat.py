@@ -62,9 +62,9 @@ class BundleEngine(ApplyEngine):
             w = ("showing", "hidden")
             draft = replace(draft, lines=(draft.lines[0], f"  On the till: {w[draft.before['hidden']]} -> {w[draft.after['hidden']]}", *draft.lines[2:]))
         with self.journal.locked() as db:
-            self._gate(db, draft.undo_of)
+            sess = self._gate(db, draft.undo_of)
             code = secrets.token_hex(4)
-            db.execute("INSERT INTO changes VALUES(?,?,?,?,?,'draft',NULL,NULL)", (code, _stored(draft, image_sha256), sender, chat, self.clock() + 600))
+            db.execute("INSERT INTO changes VALUES(?,?,?,?,?,'draft',NULL,NULL)", (code, _stored(draft, image_sha256, sess), sender, chat, self.clock() + 600))
         return code, draft.render(code)
 
     _matches = staticmethod(lambda entry, raw: ApplyEngine._matches({**entry, "after": {k: v for k, v in entry["after"].items() if k != "site"}}, raw))

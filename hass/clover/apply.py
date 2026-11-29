@@ -16,13 +16,21 @@ REFUSED = "I can read the till but I can't change it yet."
 IMAGE = re.compile(r"[0-9a-f]{64}")
 
 
-def _stored(draft, image_sha256=None):
-    """The journal's draft text. The routine's listing photo (sha256 hex) is part of it, so G's yes binds that picture too."""
-    if image_sha256 is None:
-        return json.dumps(draft.to_dict())
-    if not isinstance(image_sha256, str) or not IMAGE.fullmatch(image_sha256) or draft.kind != "create_item":
-        raise d.DraftRefused("That picture can't be tied to this till change, so nothing was prepared.")
-    return json.dumps({**draft.to_dict(), "image_sha256": image_sha256})
+def _stored(draft, image_sha256=None, session=None):
+    """The journal's draft text. The routine's listing photo (sha256 hex) is part of it, so G's yes binds that picture too.
+    In an attended session the issuing session's id is part of it too: its code is good only in that session."""
+    stored = draft.to_dict()
+    if image_sha256 is not None:
+        if not isinstance(image_sha256, str) or not IMAGE.fullmatch(image_sha256) or draft.kind != "create_item":
+            raise d.DraftRefused("That picture can't be tied to this till change, so nothing was prepared.")
+        stored["image_sha256"] = image_sha256
+    if session is not None:
+        stored["session"] = session["id"]
+    return json.dumps(stored)
+
+
+class CreateUnverified(Exception):
+    """The create went out but its receipt does not name a NEW item with the drafted SKU: no dependent write is sent."""
 
 
 def _compared_values(entry, raw):
@@ -54,22 +62,23 @@ class ApplyEngine:
         if (sender, chat) not in self.owners or draft.site_ops:
             raise d.DraftRefused("Owner-only till draft; site bundles require the existing site apply path.")
         with self.journal.locked() as db:
-            self._gate(db, draft.undo_of)
+            sess = self._gate(db, draft.undo_of)
             code = secrets.token_hex(4)
             db.execute("INSERT INTO changes VALUES(?,?,?,?,?,'draft',NULL,NULL)",
-                       (code, _stored(draft, image_sha256), sender, chat, self.clock() + 600))
+                       (code, _stored(draft, image_sha256, sess), sender, chat, self.clock() + 600))
         return code, draft.render(code)
 
     def _gate(self, db, undo):
+        """Returns the open attended session (None without one); its id goes into every draft offered in it."""
         if not self.config.writes_allowed:
             raise d.DraftRefused(REFUSED)
-        if self.session:
-            self.session.require_open(db)
+        sess = self.session.require_open(db) if self.session else None
         if db.execute("SELECT 1 FROM meta WHERE k='paused'").fetchone():
             raise d.DraftRefused("Till changes are paused.")
         used = db.execute("SELECT count(*) FROM changes WHERE day=? AND json_extract(draft,'$.undo_of') IS NULL", (self._day(),)).fetchone()[0]
         if not undo:
             d._gate(self.config, used)  # includes uncertain/failed attempts, conservatively
+        return sess
 
     def handle(self, text, *, sender, chat, edited=False, reaction=False, group=False):
         if (sender, chat) not in self.owners or edited or reaction or group:
@@ -89,6 +98,7 @@ class ApplyEngine:
             draft = d.Draft(**{k: entry[k] for k in d.Draft.__dataclass_fields__})
             item_id = draft.item_id
             sent = 0
+            before = None   # the till's item ids before a create: its receipt must name none of them
             try:
                 if item_id:
                     fresh = parse_item(client.get_item(item_id))
@@ -96,9 +106,11 @@ class ApplyEngine:
                         raise d.DraftRefused("The till changed; ask for a fresh draft and approve its new code.")
                 sku = entry["after"].get("sku")
                 if sku and (draft.kind == "set_sku" or not item_id):
+                    listed = client.list_items()
+                    before = {i.get("id") for i in listed}
                     if any(i.get("id") != item_id and any(
                             (i.get(field) or "").casefold() == sku.casefold() for field in ("sku", "code"))
-                           for i in client.list_items()):
+                           for i in listed):
                         raise d.DraftRefused("That SKU is now taken; ask for a fresh draft.")
                 if admitted:
                     admitted.spend()
@@ -110,13 +122,16 @@ class ApplyEngine:
                     finally:
                         sent += 1
                     if path == "/items":
-                        item_id = result["id"]
+                        item_id = None   # until verified, a dependent write has no target
+                        item_id = self._verified_create(client, entry, result, before)
                 raw = client.get_item(item_id)
                 status = "applied" if self._matches(entry, raw) else "failed"
                 wrong_item = bool(entry["item_id"]) and raw.get("id") != entry["item_id"]
                 result = None if wrong_item else self._result(entry, raw, mismatch=status == "failed")
                 self.journal.settle(db, row["code"], status, result)
                 return status
+            except CreateUnverified:
+                return self._read_back(db, row["code"], entry, client, None)   # by the drafted SKU; nothing more is sent
             except SessionEnded:
                 if sent <= 1:   # refused at the spend or before the first write's bytes: nothing reached the till
                     if admitted:
@@ -147,6 +162,19 @@ class ApplyEngine:
             return "applied"
         self.journal.settle(db, code, "uncertain", None if raw is None else self._result(entry, raw, mismatch=True))
         return "uncertain"
+
+    @staticmethod
+    def _verified_create(client, entry, receipt, before):
+        """#691 RETURN item 1: the create receipt's id is trusted for a dependent count/category write only when it names an item
+        that was NOT on the till before (the pre-write listing) and a fresh read of exactly that id shows the drafted SKU."""
+        new_id = receipt.get("id") if isinstance(receipt, dict) else None
+        sku = entry["after"].get("sku")
+        if not isinstance(new_id, str) or not new_id or before is None or new_id in before or not sku:
+            raise CreateUnverified
+        fresh = parse_item(client.get_item(new_id))
+        if fresh.id != new_id or fresh.sku != sku:
+            raise CreateUnverified
+        return new_id
 
     @staticmethod
     def _still_created_item(db, entry, fresh):

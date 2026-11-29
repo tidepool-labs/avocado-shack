@@ -297,6 +297,103 @@ class SessionCli(CliCase):
         code, out, _ = self.run_cli("session", "open")
         self.assertEqual((code, out["reason"]), (2, "not-live"))
 
+    def test_refused_clear_stop_open_keeps_stop_and_the_old_session_fenced(self):
+        """#691 RETURN item 3: STOP put down by hand while a session is open; `open --clear-stop` is refused and STOP stays."""
+        write = self.secret_dir / "production-write.token"
+        write.write_text(FAKE_TOKEN + "-WRITE\n")
+        write.chmod(0o600)
+        self.write_host(clover=self.block(liveApproved=True, writes=True, writeTokenFile=str(write), writeMode="live"))
+        self.assertEqual(self.run_cli("session", "open")[0], 0)
+        stop = self.state / "clover" / "STOP"
+        stop.touch(0o600)
+        code, out, _ = self.run_cli("session", "open", "--clear-stop")
+        self.assertEqual((code, out["reason"]), (2, "session-open"))
+        self.assertTrue(stop.exists())
+        self.assertEqual({k: v for k, v in self.run_cli("session", "status")[1].items() if k in ("stop",)}, {"stop": True})
+        code, out, _ = self.run_cli("session", "open", "--clear-stop", "--minutes", "0")   # refused for another reason
+        self.assertEqual((code, out["reason"], stop.exists()), (2, "minutes", True))
+        self.assertEqual(self.run_cli("session", "close")[0], 0)
+        code, out, _ = self.run_cli("session", "open", "--clear-stop", "--minutes", "5")   # old one closed: new session, then STOP off
+        self.assertEqual((code, out["result"], out["stop"], stop.exists()), (0, "ok", False, False))
+
+
+class EarlierSession(Admitted):
+    """#691 RETURN item 2: a draft and its code belong to the session that showed them."""
+
+    def reopen(self):
+        admission.close_session(self.engine.journal, self.clock())
+        self.clock.now += 10
+        return admission.open_session(self.engine.journal, self.cfg, 60, self.clock(), clear_stop=True)
+
+    def test_code_from_a_closed_session_writes_nothing_in_the_next(self):
+        first = self.open()
+        code = self.offer(self.counted())
+        second = self.reopen()
+        self.assertEqual(second["result"], "ok")
+        self.assertNotEqual(first["session"], second["session"])
+        with self.assertRaisesRegex(d.DraftRefused, "earlier till session"):
+            self.yes(code)
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.rows("admissions"), {})
+        fresh = self.offer(self.counted())   # a fresh draft shown in this session is approvable
+        self.assertEqual(json.loads(self.rows()[fresh]["draft"])["session"], second["session"])
+        self.assertEqual(self.yes(fresh), "applied")
+
+    def test_draft_without_a_session_is_refused(self):
+        self.open()
+        code = self.offer(self.counted())
+        with self.engine.journal.locked() as db:   # e.g. a draft queued by a non-attended engine
+            entry = json.loads(db.execute("SELECT draft FROM changes WHERE code=?", (code,)).fetchone()[0])
+            entry.pop("session")
+            db.execute("UPDATE changes SET draft=? WHERE code=?", (json.dumps(entry), code))
+        with self.assertRaisesRegex(d.DraftRefused, "earlier till session"):
+            self.yes(code)
+        self.assertEqual(self.writes(), [])
+
+
+class CreateReceipt(Admitted):
+    """#691 RETURN item 1: a dependent count goes only to the id the create made, verified as new and with the drafted SKU."""
+
+    def receipt_says(self, item_id):
+        def transport(req):
+            reply = self.till(req)
+            if req.method == "POST" and req.url.endswith("/items"):
+                return Response(reply.status, reply.headers, json.dumps({**json.loads(reply.body), "id": item_id}).encode())
+            return reply
+        return self.make(transport=transport)
+
+    def test_receipt_naming_a_neighbour_sends_no_count(self):
+        self.till.items["FAKEITEM00001"]["itemStock"] = {"quantity": 12, "modifiedTime": 1}
+        self.open()
+        code = self.offer(self.counted())
+        self.assertEqual(self.yes(code, self.receipt_says("FAKEITEM00001")), "uncertain")
+        self.assertEqual(self.writes(), [("POST", "/items")])      # the count was NOT sent anywhere
+        self.assertEqual(self.till.items["FAKEITEM00001"]["itemStock"]["quantity"], 12)
+        result = json.loads(self.rows()[code]["result"])
+        self.assertEqual(result["result_item_id"], "NEWITEM")   # read back by the drafted SKU: the item to hide
+        with self.assertRaisesRegex(d.DraftRefused, "not a current"):
+            self.yes(code)
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_receipt_without_an_id_sends_no_count(self):
+        self.open()
+        code = self.offer(self.counted())
+        self.assertEqual(self.yes(code, self.receipt_says(None)), "uncertain")
+        self.assertEqual(self.writes(), [("POST", "/items")])
+
+    def test_receipt_of_a_new_id_with_another_sku_sends_no_count(self):
+        self.open()
+        code = self.offer(self.counted())
+        real = self.till.__call__
+
+        def other_sku(req):
+            reply = real(req)
+            if req.method == "POST" and req.url.endswith("/items"):
+                self.till.items["NEWITEM"]["sku"] = "SOMEONE-ELSE"
+            return reply
+        self.assertEqual(self.yes(code, self.make(transport=other_sku)), "uncertain")
+        self.assertEqual(self.writes(), [("POST", "/items")])
+
 
 class FakeConnection:
     """http.client.HTTPSConnection's shape: connect() (DNS/TCP/TLS), request(), getresponse(), close(); request goes to the till."""

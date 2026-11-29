@@ -31,6 +31,7 @@ ADMISSION_SECONDS = 120
 ENDED = "The till session is not open, so I can't change the till now. Nothing was changed."
 BUSY = "Another till approval is still being processed, so nothing was changed."
 MOVED = "The till settings changed since the session opened, so nothing was changed."
+EARLIER = "That code was shown in an earlier till session, so nothing was changed. Ask for a fresh draft."
 SCHEMA = ("CREATE TABLE IF NOT EXISTS admissions(code TEXT PRIMARY KEY, session TEXT NOT NULL, draft_sha TEXT NOT NULL,"
           " admitted_at REAL NOT NULL, expires REAL NOT NULL, state TEXT NOT NULL);"
           "CREATE UNIQUE INDEX IF NOT EXISTS one_unspent ON admissions(state) WHERE state='admitted';")
@@ -67,13 +68,15 @@ def session(db):
     return json.loads(row[0]) if row else None
 
 
-def open_session(journal, config, minutes, now):
-    """Attended operator only. {'result': ...}; never returns or stores the token."""
+def open_session(journal, config, minutes, now, clear_stop=False):
+    """Attended operator only. {'result': ...}; never returns or stores the token.
+    clear_stop (said out loud): STOP is removed only AFTER this new session is written, under the journal lock; any refusal or
+    error before that leaves STOP exactly where it was, so an old session is never un-fenced (#691 RETURN item 3)."""
     if config.write_mode != "live" or not config.writes_allowed:
         return {"result": "refused", "reason": "not-live"}
     if type(minutes) is not int or not 1 <= minutes <= MAX_SESSION_MINUTES:
         return {"result": "refused", "reason": "minutes"}
-    if stopped(journal):
+    if stopped(journal) and not clear_stop:
         return {"result": "refused", "reason": "stop-present"}
     try:
         bound = bound_settings(config)
@@ -85,8 +88,13 @@ def open_session(journal, config, minutes, now):
         if old and not old["closed"] and now < old["until"]:
             return {"result": "refused", "reason": "session-open"}   # never extended or repointed: close it first
         new = {"id": secrets.token_hex(8), "opened": now, "until": now + 60 * minutes, "closed": False, "settings": bound}
-        db.execute("INSERT OR REPLACE INTO meta VALUES('session',?)", (json.dumps(new),))
-    return {"result": "ok", "session": new["id"], "until": new["until"]}
+        db.execute("INSERT OR REPLACE INTO meta VALUES('session',?)", (json.dumps(new),))   # autocommit: written now
+        if clear_stop and (session(db) or {}).get("id") == new["id"]:
+            try:
+                os.unlink(stop_file(journal))
+            except FileNotFoundError:
+                pass
+    return {"result": "ok", "session": new["id"], "until": new["until"], "stop": stopped(journal)}
 
 
 def close_session(journal, now):
@@ -121,6 +129,12 @@ class SessionGate:
 
     def admit(self, db, code, stored_draft):
         sess, now = self.require_open(db), self.clock()
+        try:
+            issued_in = json.loads(stored_draft).get("session")
+        except (ValueError, AttributeError):
+            issued_in = None
+        if issued_in != sess["id"]:   # #691 RETURN item 2: a code is good only in the session that showed its draft
+            raise d.DraftRefused(EARLIER)
         db.execute("UPDATE admissions SET state='expired' WHERE state='admitted' AND expires<=?", (now,))
         if db.execute("SELECT 1 FROM admissions WHERE state='admitted'").fetchone():
             raise d.DraftRefused(BUSY)

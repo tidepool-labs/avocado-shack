@@ -370,9 +370,7 @@ def session_cmd(args, clock=time.time):
     if args.action == "close":
         return admission.close_session(journal, clock()), 0
     if args.action == "open":
-        if args.clear_stop and admission.stopped(journal):
-            os.unlink(admission.stop_file(journal))
-        out = admission.open_session(journal, clover, args.minutes, clock())
+        out = admission.open_session(journal, clover, args.minutes, clock(), clear_stop=args.clear_stop)
         return out, 0 if out["result"] == "ok" else 2
     with journal.locked() as db:
         db.executescript(admission.SCHEMA)

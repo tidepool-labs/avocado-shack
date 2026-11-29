@@ -605,6 +605,8 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.admit_path = self.hostdir / 'admit.json'
         self.cfg['admitFile'] = str(self.admit_path)
         self.cfg['sessionEnd'] = (self.now + timedelta(hours=2)).isoformat()  # R6: the attended session's hard end
+        self.fence = self.hostdir / 'FENCE'
+        self.cfg['fenceFile'] = str(self.fence)  # R6 (DESIGN 697-R6): the writer's own arming fence, never the STOP
         self.live = self.open()
         self.db = sqlite3.connect(Path(editor.open_state(self.repo.state)) / 'conversation.sqlite3')
         self.addCleanup(self.db.close)
@@ -642,17 +644,12 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         return code
 
     def admit(self, ref, minutes=3, deliver=True):
-        """The operator's arming under STOP (touch S, admit, then R6 `open`, which lifts S and only then queues the card); the
-        worker then delivers the card (its receipt). A refused admit or open leaves S removed here as before."""
-        stop = Path(self.cfg['stopFile'])
-        stop.touch()
-        try:
-            out = self.live.admit(ref, minutes)
-            if out['result'] == 'ok':
-                opened = self.live.open_window((self.now + timedelta(minutes=30)).isoformat())
-                if opened['result'] != 'ok': out = opened
-        finally:
-            if os.path.lexists(stop): stop.unlink()
+        """The operator's arming (admit puts the writer's FENCE down, then R6 `open` lifts only the FENCE and only then queues
+        the card; STOP is absent and never touched); the worker then delivers the card (its receipt)."""
+        out = self.live.admit(ref, minutes)
+        if out['result'] == 'ok':
+            opened = self.live.open_window((self.now + timedelta(minutes=30)).isoformat())
+            if opened['result'] != 'ok': out = opened
         if out['result'] == 'ok' and deliver: self.deliver()
         return out
 
@@ -972,8 +969,6 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
     def test_8_no_card_receipt_no_reservation_and_the_challenge_stays_out_of_the_records(self):
         d, before = self.draft(), self.remote_head()
         code = self.last_code = self.offer(d)
-        self.assertEqual(self.live.admit(code), {'result': 'refused', 'reason': 'stop-first'})  # STOP absent: no arming
-        self.assertFalse(self.admit_path.exists())
         out = self.admit(code, deliver=False)
         self.assertEqual(out['result'], 'ok')
         fact, card = self.admission(), self.card()
@@ -988,7 +983,8 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.reset_yes()
         # A card that cannot be queued leaves an armed record with no card: nothing can reserve it.
         with mock.patch.object(p.LiveEditor, '_send_card', return_value=None):
-            self.assertEqual(self.admit(self.offer(d), deliver=False), {'result': 'refused', 'reason': 'card'})
+            self.assertEqual(self.admit(self.offer(d), deliver=False), {'result': 'refused', 'reason': 'card', 'closed': True})
+        self.assertEqual((self.admission()['state'], self.live.fence_state()), ('revoked', 'present'))
         self.assertIsNone(self.admission()['card'])
         self.assertEqual(self.yes(d)['result'], 'refused')
         self.assert_nothing_sent(before)
@@ -1183,42 +1179,62 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
             with self.assertRaises(p.LaunchRefused): run('push', p.LAUNCH_URL, 'HEAD:refs/heads/main', guard=lambda: 'stopped')
         self.assertEqual((spawned, self.push_calls), ([], 0))
 
-    # ---- R6 (DISPOSITION MP-R3A): no challenge before the window is open; no admission past the session end ---------------
+    # ---- R6 (DESIGN 697-R6): only the writer's FENCE opens; STOP is emergency-only; in-time proof after every blocking step --
 
-    def assert_fenced(self, before):
-        """STOP down, no card ever queued, nothing sent."""
-        self.assertTrue(os.path.lexists(self.cfg['stopFile']))
-        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+    def assert_fenced(self, before, cards=0):
+        """FENCE down, no card (beyond `cards`) ever queued, nothing sent."""
+        self.assertEqual(self.live.fence_state(), 'present')
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], cards)
         self.assert_nothing_sent(before)
+
+    def put_stop(self):
+        """The operator's (or a timer's) own STOP, with bytes the writer never wrote: it must survive exactly as put down."""
+        stop = Path(self.cfg['stopFile'])
+        stop.write_text('operator\n')
+        return stop, os.lstat(stop).st_ino
+
+    def assert_stop_untouched(self, stop, ino):
+        self.assertEqual((os.lstat(stop).st_ino, stop.read_text()), (ino, 'operator\n'))
 
     def test_19_arming_discloses_no_challenge_so_a_reply_before_open_can_never_reserve(self):
         listing, before = self.draft(), self.remote_head()
         self.last_code = self.offer(listing)
-        stop = Path(self.cfg['stopFile']); stop.touch()
+        stop, ino = self.put_stop()  # STOP may be present while arming: the FENCE, not STOP, keeps the window shut
         self.assertEqual(self.live.admit(self.last_code)['result'], 'ok')
         fact, cap = self.admission(), self.live.capability()
         self.assertEqual((fact['challenge_sha'], fact['card'], fact['opened_at']), (None, None, None))
-        self.assertEqual((cap['stopped'], cap['admission']['state'], cap['admission']['cardQueued'], cap['admission']['opened']),
-                         (True, 'armed', False, None))
+        self.assertEqual((cap['stopped'], cap['fence'], cap['admission']['state'], cap['admission']['cardQueued'], cap['admission']['opened']),
+                         (True, 'present', 'armed', False, None))
         self.assert_fenced(before)
-        # The checker's case: G's exact-looking reply arrives while STOP is down and is processed after STOP is lifted by hand
-        # (no `open`). With no challenge in existence it reserves nothing, whatever token it carries.
+        # The checker's case: an exact-looking reply processed after STOP is cleared by hand (no `open`): the FENCE still
+        # closes the window and no challenge exists, so it reserves nothing whatever token it carries.
+        stop.unlink()
         for token in ('0' * 32, 'f' * 32):
             with self.subTest(token=token):
-                stop.unlink()
                 self.assertEqual(self.yes(listing, challenge=token)['result'], 'refused')
                 self.assertEqual(self.admission()['state'], 'armed')
                 self.reset_yes()
-                stop.touch()
-        # STOP lifted outside `open`: open refuses and puts STOP back.
-        stop.unlink()
-        self.assertEqual(self.live.open_window((self.now + timedelta(minutes=5)).isoformat()), {'result': 'refused', 'reason': 'stop-missing'})
+        # STOP asserted again before open: open refuses, leaves STOP exactly as it was and revokes (never resumed later).
+        stop, ino = self.put_stop()
+        self.assertEqual(self.live.open_window((self.now + timedelta(minutes=5)).isoformat()), {'result': 'refused', 'reason': 'stopped', 'closed': True})
+        self.assert_stop_untouched(stop, ino)
+        self.assertEqual(self.admission()['state'], 'revoked')
         self.assert_fenced(before)
-        # Control: open lifts STOP, then queues the one card; only its challenge, delivered after opened_at, reserves.
+        stop.unlink()  # the operator's attended clear
+        self.assertEqual(self.live.open_window((self.now + timedelta(minutes=5)).isoformat())['reason'], 'not-armed')  # clearing alone never opens
+        # The FENCE lifted outside `open`: open refuses, puts the FENCE back and revokes.
+        self.assertEqual(self.live.admit(self.last_code)['result'], 'ok')
+        self.fence.unlink()
+        self.assertEqual(self.live.open_window((self.now + timedelta(minutes=5)).isoformat()), {'result': 'refused', 'reason': 'fence', 'closed': True})
+        self.assertEqual(self.admission()['state'], 'revoked')
+        self.assert_fenced(before)
+        self.assertFalse(os.path.lexists(stop))  # the writer never creates STOP either
+        # Control: open lifts only the FENCE, then queues the one card; only its challenge, delivered after opened_at, reserves.
+        self.assertEqual(self.live.admit(self.last_code)['result'], 'ok')
         self.now += timedelta(seconds=1)
         out = self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
         self.assertEqual(out['result'], 'ok', out)
-        self.assertFalse(os.path.lexists(self.cfg['stopFile']))
+        self.assertEqual((self.live.fence_state(), os.path.lexists(stop)), ('absent', False))
         fact = self.admission()
         self.assertEqual((fact['opened_at'], fact['state']), (self.now.isoformat(), 'armed'))
         self.assertIsNotNone(fact['card'])
@@ -1248,7 +1264,6 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
     def test_21_no_admission_outlives_the_session_end_and_a_delayed_arm_or_open_launches_nothing(self):
         listing, before = self.draft(), self.remote_head()
         code = self.last_code = self.offer(listing)
-        stop = Path(self.cfg['stopFile']); stop.touch()
         end = journal_instant(self.cfg['sessionEnd'])
         self.live.cfg.pop('sessionEnd')
         self.assertEqual(self.live.admit(code), {'result': 'refused', 'reason': 'session-end'})  # no bound, no arming
@@ -1261,8 +1276,9 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.assertEqual(journal_instant(self.admission()['expires']), end)
         cutoff = self.now + timedelta(minutes=1)
         for delay, until, reason in ((timedelta(minutes=2), cutoff, 'cutoff'),                 # the open step stalled past its cutoff
+                                     (timedelta(minutes=1), cutoff, 'cutoff'),                 # ... to exactly its cutoff
                                      (timedelta(minutes=4), end + timedelta(hours=1), 'expired')):  # ... past the expiry/end
-            with self.subTest(reason=reason):
+            with self.subTest(reason=reason, delay=delay):
                 at = self.now
                 self.now = at + delay
                 self.assertEqual(self.live.open_window(until.isoformat()), {'result': 'refused', 'reason': reason})
@@ -1274,25 +1290,26 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.live.cfg['sessionEnd'] = (end - timedelta(minutes=1)).isoformat()
         self.assertEqual(self.live.open_window(cutoff.isoformat()), {'result': 'refused', 'reason': 'session-end'})
         self.assert_fenced(before)
-        # The session timer already touched STOP at the end: past it nothing opens (expiry <= end refuses first).
+        # The session timer already touched STOP at the end: past it nothing opens and STOP stays as it was.
         self.live.cfg['sessionEnd'] = end.isoformat()
+        stop, ino = self.put_stop()
         self.now = end
         self.assertEqual(self.live.open_window((end + timedelta(minutes=5)).isoformat())['result'], 'refused')
+        self.assert_stop_untouched(stop, ino)
         self.assert_fenced(before)
         self.assertEqual(self.yes(listing, challenge='0' * 32)['result'], 'refused')
         self.assert_nothing_sent(before)
 
-    def test_22_open_that_cannot_queue_its_card_or_runs_past_the_expiry_puts_stop_back(self):
+    def test_22_open_that_cannot_queue_its_card_or_runs_past_the_expiry_is_refused_and_revoked(self):
         listing, before = self.draft(), self.remote_head()
         code = self.last_code = self.offer(listing)
-        stop = Path(self.cfg['stopFile']); stop.touch()
         self.assertEqual(self.live.admit(code)['result'], 'ok')
         with mock.patch.object(p.LiveEditor, '_send_card', return_value=None):
-            self.assertEqual(self.live.open_window((self.now + timedelta(minutes=5)).isoformat()), {'result': 'refused', 'reason': 'card'})
+            self.assertEqual(self.live.open_window((self.now + timedelta(minutes=5)).isoformat()), {'result': 'refused', 'reason': 'card', 'closed': True})
         self.assertEqual(self.admission()['state'], 'revoked')
         self.assert_fenced(before)
-        # A slow card queue that crosses the expiry: the card exists but STOP goes straight back and the reply is refused.
-        self.db.execute("UPDATE drafts SET state = 'proposed'"); self.db.commit()
+        self.assertFalse(os.path.lexists(self.cfg['stopFile']))
+        # A slow card queue that crosses the expiry: refused and revoked (no longer `ok`), the FENCE back, the reply refused.
         self.assertEqual(self.live.admit(code)['result'], 'ok')
         real = p.LiveEditor._send_card
         def slow(live, *a):
@@ -1300,20 +1317,187 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
             self.now += timedelta(minutes=4)
             return out
         with mock.patch.object(p.LiveEditor, '_send_card', slow):
-            self.assertEqual(self.live.open_window((self.now + timedelta(minutes=10)).isoformat())['result'], 'ok')
-        self.assertTrue(os.path.lexists(self.cfg['stopFile']))
+            self.assertEqual(self.live.open_window((self.now + timedelta(minutes=10)).isoformat()), {'result': 'refused', 'reason': 'expired', 'closed': True})
+        self.assertEqual((self.admission()['state'], self.live.fence_state()), ('revoked', 'present'))
         self.deliver()
+        self.fence.unlink()  # even with both markers cleared by hand, the revoked generation reserves nothing
         self.assertEqual(self.yes(listing)['result'], 'refused')
         self.assert_nothing_sent(before)
 
+    # Every blocking point of `open`: each os.fsync it (or the journal) makes and the card queue's return.
+    def open_with(self, at, action, cutoff):
+        real_fsync, real_send, hits = os.fsync, p.LiveEditor._send_card, []
+        def point():
+            hits.append(1)
+            if len(hits) == at: action()
+        def fsync(fd):
+            real_fsync(fd)
+            point()
+        def send(live, *a):
+            out = real_send(live, *a)
+            point()
+            return out
+        with mock.patch.object(p.os, 'fsync', fsync), mock.patch.object(p.LiveEditor, '_send_card', send):
+            out = self.live.open_window(cutoff.isoformat())
+        return out, len(hits)
+
+    def opening_points(self):
+        """The control: an in-time open with nothing injected succeeds; the number of blocking points it passed."""
+        code = self.last_code = self.offer(self.draft(['Fixture control hours']))
+        self.assertEqual(self.live.admit(code)['result'], 'ok')
+        out, points = self.open_with(0, None, self.now + timedelta(minutes=2))
+        self.assertEqual(out['result'], 'ok', out)
+        self.assertGreaterEqual(points, 7)  # opening write (2), unlink sync (1), open write (2), card (1), card-id write (2)
+        self.live.unadmit()
+        self.db.execute("UPDATE drafts SET state = 'expired'"); self.db.execute('DELETE FROM outbox'); self.db.commit()
+        return points
+
+    def assert_no_use(self, listing, before, cards):
+        """Whatever the injected point: a refused open leaves the FENCE down, no live generation, at most the cards queued
+        after the queue point, and G's exact reply with any of them reserves nothing, even with both markers cleared."""
+        fact = self.admission()
+        self.assertEqual((fact['state'], self.live.fence_state()), ('revoked', 'present'))
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], cards)
+        if os.path.lexists(self.cfg['stopFile']): os.unlink(self.cfg['stopFile'])
+        self.fence.unlink()
+        for text, in self.db.execute('SELECT text FROM outbox').fetchall():
+            self.db.execute('UPDATE outbox SET sent_at = ?', (self.now.isoformat(),)); self.db.commit()
+            self.assertEqual(self.yes(listing, challenge=text.rsplit(' ', 1)[1])['result'], 'refused')
+            self.reset_yes()
+        self.assertEqual(self.yes(listing, challenge='0' * 32)['result'], 'refused')
+        self.reset_yes()
+        self.assert_nothing_sent(before)
+        self.db.execute('DELETE FROM outbox'); self.db.commit()
+
+    def test_23_a_stop_asserted_at_any_blocking_point_of_open_survives_and_nothing_opens(self):
+        before = self.remote_head()
+        points = self.opening_points()
+        listing = self.draft()
+        code = self.last_code = self.offer(listing)
+        queue_point = points - 2  # the card queue's return; the card-id write's two fsyncs follow it
+        for at in range(1, points + 1):
+            with self.subTest(point=at):
+                self.assertEqual(self.live.admit(code)['result'], 'ok')
+                ino = []
+                def assert_stop():
+                    stop, i = self.put_stop()
+                    ino.append((stop, i))
+                out, _ = self.open_with(at, assert_stop, self.now + timedelta(minutes=2))
+                self.assertEqual(out, {'result': 'refused', 'reason': 'stopped', 'closed': True})
+                self.assert_stop_untouched(*ino[0])
+                self.assert_no_use(listing, before, 1 if at >= queue_point else 0)
+        # A STOP first asserted after a successful open blocks the next guarded action; the control then pushes once.
+        self.arm(listing)
+        stop, ino = self.put_stop()
+        self.assertEqual(self.yes(listing)['result'], 'refused')
+        self.assert_stop_untouched(stop, ino)
+        self.assert_nothing_sent(before)
+        self.reset_yes()
+        stop.unlink()
+        self.assertEqual(self.yes(listing)['result'], 'applied')
+        self.assertEqual(self.push_calls, 1)
+
+    def test_24_time_reaching_the_cutoff_or_expiry_or_going_back_at_any_blocking_point_of_open_closes_it(self):
+        before = self.remote_head()
+        points = self.opening_points()
+        listing = self.draft()
+        code = self.last_code = self.offer(listing)
+        queue_point, unlink_point = points - 2, 3  # the FENCE is unlinked after the opening write's two fsyncs
+        for at in range(1, points + 1):
+            for how in ('exactly-cutoff', 'past-cutoff', 'exactly-expiry', 'clock-back'):
+                with self.subTest(point=at, how=how):
+                    self.assertEqual(self.live.admit(code, 2)['result'], 'ok')
+                    start, expires = self.now, journal_instant(self.admission()['expires'])
+                    cutoff = start + timedelta(minutes=1) if 'cutoff' in how else expires + timedelta(minutes=5)
+                    fence_ino = os.lstat(self.fence).st_ino
+                    lifts = []
+                    real_lift = p.LiveEditor._lift_fence
+                    def lift(live):
+                        lifts.append(1)
+                        return real_lift(live)
+                    shift = {'exactly-cutoff': lambda: cutoff, 'past-cutoff': lambda: cutoff + timedelta(seconds=1),
+                             'exactly-expiry': lambda: expires, 'clock-back': lambda: start - timedelta(seconds=1)}[how]
+                    with mock.patch.object(p.LiveEditor, '_lift_fence', lift):
+                        out, _ = self.open_with(at, lambda: setattr(self, 'now', shift()), cutoff)
+                    reason = {'exactly-cutoff': 'cutoff', 'past-cutoff': 'cutoff', 'exactly-expiry': 'expired', 'clock-back': 'clock'}[how]
+                    self.assertEqual(out, {'result': 'refused', 'reason': reason, 'closed': True})
+                    if at < unlink_point:  # late before the unlink: the FENCE was never lifted, no card row
+                        self.assertEqual((lifts, os.lstat(self.fence).st_ino), ([], fence_ino))
+                    self.now = start
+                    self.assert_no_use(listing, before, 1 if at >= queue_point else 0)
+        self.assertFalse(os.path.lexists(self.cfg['stopFile']))  # the writer never put STOP down to close a late window
+        self.arm(listing)  # control: in time
+        self.assertEqual(self.yes(listing)['result'], 'applied')
+        self.assertEqual(self.push_calls, 1)
+
+    def test_25_an_unsafe_missing_or_aliased_fence_closes_the_window_and_selects_nothing_permissive(self):
+        listing, before = self.draft(), self.remote_head()
+        code = self.last_code = self.offer(listing)
+        real = self.cfg['fenceFile']
+        link = self.root / 'link-to-host'
+        link.symlink_to(self.hostdir)
+        loose = self.root / 'loose'
+        loose.mkdir(mode=0o755); os.chmod(loose, 0o755)
+        for name, path in (('missing folder', str(self.hostdir / 'nowhere' / 'FENCE')),
+                           ('linked folder', str(link / 'FENCE')),
+                           ('alias of STOP (config bypassed)', self.cfg['stopFile']),
+                           ('group/other folder', str(loose / 'FENCE')),
+                           ('no fenceFile', None)):
+            with self.subTest(case=name):
+                if path is None: self.live.cfg.pop('fenceFile')
+                else: self.live.cfg['fenceFile'] = path
+                self.assertEqual(self.live.admit(code), {'result': 'refused', 'reason': 'fence'})
+                self.assertIsNone(self.live.fence_state())
+                self.assertTrue(self.live.stopped())  # unsafe storage means closed, never unattended
+                self.assertEqual(self.live.capability()['fence'], 'unsafe')
+                self.assertFalse(os.path.lexists(self.cfg['stopFile']))
+                self.live.cfg['fenceFile'] = real
+        # The FENCE leaf replaced by a link or given a second name after arming: closed; open cannot lift it and says so.
+        for how in ('symlink', 'hardlink', 'mode'):
+            with self.subTest(leaf=how):
+                self.assertEqual(self.live.admit(code)['result'], 'ok')
+                if how == 'symlink':
+                    self.fence.unlink(); self.fence.symlink_to(self.root / 'elsewhere')
+                elif how == 'hardlink': os.link(self.fence, self.root / 'second-name')
+                else: os.chmod(self.fence, 0o644)
+                self.assertIsNone(self.live.fence_state())
+                out = self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
+                self.assertEqual((out['result'], out['reason']), ('refused', 'fence'))
+                self.assertEqual(self.admission()['state'], 'revoked')
+                self.assertEqual(self.yes(listing, challenge='0' * 32)['result'], 'refused')
+                self.reset_yes()
+                self.assert_nothing_sent(before)
+                self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+                os.unlink(self.fence)
+                if how == 'hardlink': os.unlink(self.root / 'second-name')
+        self.assertFalse(os.path.lexists(self.cfg['stopFile']))
+        self.assertEqual(self.live.unadmit(), {'result': 'ok'})  # unadmit puts the FENCE down
+        self.assertEqual(self.live.fence_state(), 'present')
+        # Outside an attended session the FENCE is not consulted: non-attended behaviour is unchanged.
+        self.live.cfg.pop('admitFile')
+        self.assertFalse(self.live.stopped())
+
+    def test_release_config_requires_a_distinct_absolute_fence_with_the_admit_file(self):
+        cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP',
+                   admitFile='/fixture/admit.json', launchIdentity='/fixture/key')
+        self.assertEqual(p.release_config({**cfg, 'fenceFile': '/fixture/FENCE'})['fenceFile'], '/fixture/FENCE')
+        for bad in ({}, {'fenceFile': 'FENCE'}, {'fenceFile': '/fixture/../fixture/FENCE'}, {'fenceFile': '/fixture/STOP'},
+                    {'fenceFile': '/fixture/admit.json'}, {'fenceFile': '/fixture/admit.json.lock'}, {'fenceFile': '/fixture/key'},
+                    {'fenceFile': '/fixture/site'}, {'fenceFile': 3}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError): p.release_config({**cfg, **bad})
+        plain = {k: v for k, v in cfg.items() if k not in ('admitFile', 'launchIdentity')}
+        with self.assertRaises(ValueError): p.release_config({**plain, 'fenceFile': '/fixture/FENCE'})  # a fence needs the session
+        self.assertNotIn('fenceFile', p.release_config(plain))
+
     def test_release_config_accepts_only_an_absolute_admit_file_with_a_named_identity(self):
         cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP')
-        out = p.release_config({**cfg, 'admitFile': '/fixture/admit.json', 'launchIdentity': '/fixture/key'})
+        out = p.release_config({**cfg, 'admitFile': '/fixture/admit.json', 'launchIdentity': '/fixture/key', 'fenceFile': '/fixture/FENCE'})
         self.assertEqual((out['admitFile'], out['launchIdentity']), ('/fixture/admit.json', '/fixture/key'))
         self.assertNotIn('admitFile', p.release_config(cfg))
         self.assertEqual(p.release_config({**cfg, 'sessionEnd': '2026-11-30T09:30:00-08:00'})['sessionEnd'], '2026-11-30T09:30:00-08:00')
-        for bad in ({'admitFile': 'admit.json', 'launchIdentity': '/k'}, {'admitFile': 3, 'launchIdentity': '/k'},
-                    {'admitFile': '/fixture/admit.json'}, {'admitFile': '/fixture/admit.json', 'launchIdentity': 'key'},
+        fence = {'fenceFile': '/fixture/FENCE'}
+        for bad in ({'admitFile': 'admit.json', 'launchIdentity': '/k', **fence}, {'admitFile': 3, 'launchIdentity': '/k', **fence},
+                    {'admitFile': '/fixture/admit.json', **fence}, {'admitFile': '/fixture/admit.json', 'launchIdentity': 'key', **fence},
                     {'sessionEnd': '2026-11-30T09:30:00'}, {'sessionEnd': 'later'}, {'sessionEnd': 3}):
             with self.subTest(bad=bad), self.assertRaises(ValueError): p.release_config({**cfg, **bad})
 

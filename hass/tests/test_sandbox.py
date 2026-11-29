@@ -368,6 +368,8 @@ class LiveRoutingTests(pl.ReleaseCase):
         ids = {('site', 'sandbox'): str(self.repo.wt), ('site', 'live'): 'fixture-remote-main'}
         self.cfg['admitFile'] = str(self.hostdir / 'admit.json')
         self.cfg['sessionEnd'] = (self.now + timedelta(hours=2)).isoformat()
+        self.cfg['fenceFile'] = str(self.hostdir / 'FENCE')
+        fence = Path(self.cfg['fenceFile'])
         stop = Path(self.cfg['stopFile'])
         ed = self.adapter(mode)
         interp = conversation.FixtureInterpreter({'hours': _ops((HOURS, {'hours': NEW_HOURS})),
@@ -382,18 +384,18 @@ class LiveRoutingTests(pl.ReleaseCase):
         other = code_of()
         conv.flush(FixtureAdapter())
         self.now += timedelta(seconds=5)
-        self.assertEqual(self.cli_run(mode, ids, 'admit', listing, '--minutes', '2')[1], {'result': 'refused', 'reason': 'stop-first'})
-        stop.touch()
         self.assertEqual(self.cli_run(mode, ids, 'admit', ed.prepare([{'op': HOURS, 'args': {'hours': NEW_HOURS}}])['draft']['change_id'])[1],
                          {'result': 'refused', 'reason': 'bare-id'})
         code, result = self.cli_run(mode, ids, 'admit', listing, '--minutes', '2')
         self.assertEqual((code, result['result'], result['code']), (0, 'ok', listing))
-        armed = self.cli_run(mode, ids, 'capability')[1]['admission']
+        cap = self.cli_run(mode, ids, 'capability')[1]
+        armed = cap['admission']
+        self.assertEqual((cap['fence'], cap['stopped'], fence.exists()), ('present', False, True))  # admit put the FENCE down
         self.assertEqual((armed['state'], armed['cardQueued'], armed['opened']), ('armed', False, None))  # R6: nothing disclosed yet
         self.assertEqual(conv.flush(FixtureAdapter()), 0)  # no card to deliver before the window opens
         cutoff = (self.now + timedelta(minutes=1)).isoformat()
-        self.assertEqual(self.cli_run(mode, ids, 'open', '--cutoff', cutoff)[0], 0)  # lifts STOP, then queues the one card
-        self.assertFalse(stop.exists())
+        self.assertEqual(self.cli_run(mode, ids, 'open', '--cutoff', cutoff)[0], 0)  # lifts only the FENCE, then queues the one card
+        self.assertEqual((fence.exists(), stop.exists()), (False, False))
         armed = self.cli_run(mode, ids, 'capability')[1]['admission']
         self.assertEqual((armed['state'], armed['cardQueued'], armed['opened'] is not None), ('armed', True, True))
         self.assertEqual(conv.flush(FixtureAdapter()), 1)  # the worker delivers the card (its receipt: outbox.sent_at)
@@ -414,6 +416,8 @@ class LiveRoutingTests(pl.ReleaseCase):
         self.assertEqual(self.cli_run(mode, ids, 'capability')[1]['admission']['state'], 'spent')
         self.assertEqual(self.cli_run(mode, ids, 'admit', listing, '--minutes', '60')[1], {'result': 'refused', 'reason': 'minutes'})
         self.assertEqual(self.cli_run(mode, ids, 'unadmit'), (0, {'result': 'ok'}))
+        self.assertTrue(fence.exists())  # unadmit put the FENCE back; STOP was never written by the writer
+        self.assertFalse(stop.exists())
 
     def cli_retry(self, mode, ids, cid):
         from hass import publish_live

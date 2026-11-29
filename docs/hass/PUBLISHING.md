@@ -22,16 +22,24 @@ The closed `release` object requires absolute `siteCheckout` and `stopFile`,
 
 Optional `admitFile` (absolute; needs `launchIdentity`, the absolute path of the
 existing site deploy key, a private 0600 file of this user, never created or
-read here) turns on the attended session, bounded by `sessionEnd` (the
-session's hard end, an ISO instant with its offset; without it nothing is
-armed). One G reply buys one launch: with STOP present, `admit <code|job-n>
---minutes 1..15` arms one generation for exactly that card or undo (an undo
-only of a change spent in this session), ending no later than `sessionEnd`,
-and discloses nothing. `open --cutoff <instant>` then, under the admission
-lock and only before the cutoff, the expiry and the session end, removes STOP
-and only after that queues one new card to its owner chat ending `yes <card>
-<challenge>` (128 random bits; only its hash is stored, never printed); a
-card that cannot be queued puts STOP back. No challenge exists before the
+read here, and `fenceFile`) turns on the attended session, bounded by
+`sessionEnd` (the session's hard end, an ISO instant with its offset; without
+it nothing is armed). `fenceFile` (absolute, normalized, distinct from STOP,
+the admission file, its lock and the key) is the writer's own arming FENCE: its
+folder must be reached with no link on the path and be this user's own with no
+group/other bits; the leaf is a single-link 0600 file. Unsafe or missing fence
+storage means closed, never unattended. STOP is emergency-only: the writer only
+reads it. One G reply buys one launch: `admit <code|job-n> --minutes 1..15`
+puts the FENCE down (STOP may be present) and arms one generation for exactly
+that card or undo (an undo only of a change spent in this session), ending no
+later than `sessionEnd`, and discloses nothing. `open --cutoff <instant>` then,
+under the admission lock, with STOP absent and strictly before the cutoff, the
+expiry and the session end, records the opening, re-checks STOP, FENCE and the
+time after every fsync, unlinks only the FENCE and only after that queues one
+new card to its owner chat ending `yes <card> <challenge>` (128 random bits;
+only its hash is stored, never printed). Any late or failed step puts the
+FENCE back and revokes the generation (`closed: false` = could not be shown;
+hold for attended reconciliation). No challenge exists before the
 window is open, so no reply written earlier can carry one. Only the reply
 carrying that challenge, from that chat's owner, after the card's delivery
 receipt, from a message id no other approval carries, can reserve it; provider
@@ -39,9 +47,10 @@ send time is not used. The launch uses no `origin`, SSH alias or ambient Git/SSH
 config: a gate-private repo built from the verified commit, the fixed endpoint
 `ssh://git@github.com:22/Grahammmm/theavocadoman-site.git`, the pinned
 github.com host key, one non-forced push of `<sha>:refs/heads/main`, read back
-by `ls-remote` in the same context. `unadmit` revokes; `capability` is
-read-only. Baseline, retry and revert-last are refused; one network attempt;
-STOP and the deadline are checked at launch.
+by `ls-remote` in the same context. `unadmit` puts the FENCE down and revokes;
+`capability` is read-only and reports STOP and FENCE separately. Baseline,
+retry and revert-last are refused; one network attempt; STOP, FENCE and the
+deadline are checked at launch.
 
 ## Durable books and recovery
 

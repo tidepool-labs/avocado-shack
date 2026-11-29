@@ -1,12 +1,14 @@
 """Fixture-tested live release engine. Installing this module does not enable live use.
 Attended operations: python3 -m hass.publish_live COMMAND --host host.json.
-Attended session with `release.admitFile` (DESIGN 687-R4): with STOP present, `admit <chat code|job-n card> --minutes N` arms
-one generation for N (1-15) minutes, ending no later than `release.sessionEnd`, and discloses nothing; `open --cutoff <instant>`
-(R6) then, under the admission lock and only before the cutoff, the expiry and the session end, removes STOP and only after that
-sends G one new card naming the change and `yes <card> <challenge>` (a fresh 128-bit challenge, stored only as its hash), so no
-challenge exists before the window is open; only G's reply carrying that challenge can reserve it, once; `unadmit` revokes it;
-`capability` reads the policy, STOP, the launch inputs and the admission without touching any publish path. At dispatch the
-reserved generation and the exact verified commit are matched and spent under the admission lock, STOP and the deadline are
+Attended session with `release.admitFile` (DESIGN 687-R4, R6 = DESIGN 697-R6): `admit <chat code|job-n card> --minutes N` puts
+the writer's own FENCE (`release.fenceFile`) down and arms one generation for N (1-15) minutes, ending no later than
+`release.sessionEnd`, disclosing nothing; `open --cutoff <instant>` then, under the admission lock, with STOP absent and only
+strictly before the cutoff, the expiry and the session end (re-checked after every blocking step), unlinks ONLY the FENCE and
+after that sends G one new card naming the change and `yes <card> <challenge>` (a fresh 128-bit challenge, stored only as its
+hash), so no challenge exists before the window is open; only G's reply carrying that challenge can reserve it, once; `unadmit`
+puts the FENCE back and revokes it. The emergency STOP is only read here, never created or cleared. `capability` reads the
+policy, STOP, FENCE, the launch inputs and the admission without touching any publish path. At dispatch the
+reserved generation and the exact verified commit are matched and spent under the admission lock, STOP, FENCE and the deadline are
 checked, and one push of `<sha>:refs/heads/main`, leased on the journaled parent, goes from a gate-private repo to the fixed SSH
 endpoint (pinned host key, the configured existing identity hard-linked into the launch folder, no ambient Git/SSH config), read
 back with `ls-remote` in the same isolated context; the attended preflight reads the remote the same way, never through origin.
@@ -90,11 +92,17 @@ PATTERNS.update({name: re.compile(rx) for name, rx in {
 
 def release_config(raw):
     keys = {'siteCheckout', 'siteRemote', 'liveUrl', 'stopFile', 'dailyCap', 'minIntervalSeconds', 'verifyMinutes', 'admitFile',
-            'launchIdentity', 'sessionEnd'}
+            'launchIdentity', 'sessionEnd', 'fenceFile'}
     if not isinstance(raw, dict) or set(raw) - keys or not keys - {'dailyCap', 'minIntervalSeconds', 'verifyMinutes', 'admitFile',
-                                                                    'launchIdentity', 'sessionEnd'} <= raw.keys():
+                                                                    'launchIdentity', 'sessionEnd', 'fenceFile'} <= raw.keys():
         raise ValueError('release')
     if 'admitFile' in raw and 'launchIdentity' not in raw: raise ValueError('launchIdentity')  # R4: the existing site key, named
+    if 'admitFile' in raw or 'fenceFile' in raw:  # R6 (DESIGN 697-R6): the writer's own arming fence, never the emergency STOP
+        fence = raw.get('fenceFile')
+        if not isinstance(fence, str) or not Path(fence).is_absolute() or os.path.normpath(fence) != fence or 'admitFile' not in raw:
+            raise ValueError('fenceFile')
+        others = [raw.get(k) for k in ('stopFile', 'admitFile', 'launchIdentity', 'siteCheckout')] + [str(raw['admitFile']) + '.lock']
+        if any(isinstance(o, str) and os.path.normpath(o) == fence for o in others): raise ValueError('fenceFile')
     if 'sessionEnd' in raw:  # R6: the attended session's hard end (an instant with its offset); no admission outlives it
         try: journal.instant(raw['sessionEnd'])
         except (TypeError, ValueError): raise ValueError('sessionEnd') from None
@@ -236,21 +244,101 @@ class LiveEditor(conversation.Editor):
         self.alerts.discard('release-books')
         return out
 
-    def stopped(self):
-        try: os.lstat(self.cfg['stopFile']); return True
+    def stop_present(self):
+        """The emergency STOP (operator, window guard, session timer). Present, or not provably absent, means stopped. The
+        writer only reads it: no code path here creates, clears, replaces or truncates it (DESIGN 697-R6)."""
+        try: os.lstat(self.cfg['stopFile'])
         except FileNotFoundError: return False
+        except OSError: return True
+        return True
+
+    def stopped(self):
+        """The physical window is closed: STOP present, or (attended) the writer's FENCE not confirmed absent. Their joint
+        absence is necessary for apply, reserve, dispatch and the launch guard, never permission by itself."""
+        return self.stop_present() or (self.attended() and self.fence_state() != 'absent')
 
     # ---- Attended admission (DESIGN 687-R4: one G reply buys one launch) --------------------------------------------------
-    # One private record per generation, every change of it under the admission lock shared by admit, unadmit and dispatch:
-    # armed (operator, under STOP: a fresh generation bounded by the session end, no challenge yet) -> opened (R6 `open`, still
-    # armed: under the lock and before the cutoff, expiry and session end, `opened_at` is persisted, STOP removed, THEN the hash
-    # of a 128-bit challenge is persisted and one new card naming the change and `yes <card> <challenge>` is queued to the bound
-    # chat) -> reserved (in apply, by the one authenticated reply that carried that challenge, after the card's delivery receipt)
-    # -> spent (at dispatch, before STOP, the deadline and the one launch) | revoked (`unadmit`). No challenge exists while STOP
-    # is down for arming, so any reply that carries one was written inside the open window; a guess is the only other way.
+    # One private record per generation, every change of it under the admission lock shared by admit, open, unadmit and
+    # dispatch: armed (operator: the writer's FENCE put down first, a fresh generation bounded by the session end, no challenge
+    # yet) -> opening (R6 `open`, FENCE still down, STOP absent: the challenge hash and cutoff are persisted; this state
+    # authorizes nothing) -> armed + opened_at (only after a fresh in-time check following both journal fsyncs, the FENCE
+    # unlink and its parent sync, and a second check; then one card is queued) -> reserved (in apply, by the one authenticated
+    # reply that carried that challenge, after the card's delivery receipt) -> spent (at dispatch) | revoked (`unadmit`, or any
+    # late/failed opening: FENCE goes back first). Writer code never touches the emergency STOP.
     # `session` lists this session's spent changes: an undo is admitted only for one of them.
 
     def attended(self): return 'admitFile' in self.cfg
+
+    # ---- R6 FENCE: the writer's own marker; validated private storage, every operation anchored to a verified directory ----
+
+    def _fence_dir(self):
+        """(fd, leaf) of the FENCE's folder: every path component opened from '/' with O_NOFOLLOW (no link anywhere on the
+        way), the folder this user's own with no group/other bits, and no other control file named by the same leaf in the
+        same folder. OSError (or KeyError: no fenceFile) when any of that cannot be shown."""
+        path = self.cfg['fenceFile']
+        parent, name = os.path.split(path)
+        if not os.path.isabs(path) or os.path.normpath(path) != path or name in ('', '.', '..'): raise OSError('fence-path')
+        fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for part in [c for c in parent.split('/') if c]:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = nxt
+            st = os.fstat(fd)
+            if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o077: raise OSError('fence-dir')
+            for other in (self.cfg['stopFile'], self.cfg.get('admitFile'), str(self.cfg.get('admitFile')) + '.lock',
+                          self.cfg.get('launchIdentity')):
+                if not isinstance(other, str) or os.path.basename(other) != name: continue
+                try: ost = os.stat(os.path.dirname(other))
+                except FileNotFoundError: continue
+                if (ost.st_dev, ost.st_ino) == (st.st_dev, st.st_ino): raise OSError('fence-alias')
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd, name
+
+    @staticmethod
+    def _fence_file_ok(st):
+        return stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid() and not stat.S_IMODE(st.st_mode) & 0o077
+
+    def fence_state(self):
+        """'present', 'absent' (confirmed leaf absence in a valid folder) or None (unsafe storage, a link or any other entry,
+        a lookup error, or no fenceFile at all): None and 'present' both close the window."""
+        try: fd, name = self._fence_dir()
+        except (OSError, KeyError): return None
+        try:
+            try: st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError: return 'absent'
+            return 'present' if self._fence_file_ok(st) else None
+        except OSError: return None
+        finally: os.close(fd)
+
+    def _put_fence(self):
+        """Create-or-keep the FENCE (no-follow, owner-only, single link), sync it and its folder. True only when it is down."""
+        try: fd, name = self._fence_dir()
+        except (OSError, KeyError): return False
+        try:
+            f = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
+            try:
+                if not self._fence_file_ok(os.fstat(f)): return False
+                os.fsync(f)
+            finally: os.close(f)
+            os.fsync(fd)
+            return True
+        except OSError: return False
+        finally: os.close(fd)
+
+    def _lift_fence(self):
+        """Unlink ONLY the FENCE and sync its folder (open's one physical opening step). True only when both finished."""
+        try: fd, name = self._fence_dir()
+        except (OSError, KeyError): return False
+        try:
+            if not self._fence_file_ok(os.stat(name, dir_fd=fd, follow_symlinks=False)): return False
+            os.unlink(name, dir_fd=fd)
+            os.fsync(fd)
+            return True
+        except OSError: return False
+        finally: os.close(fd)
 
     @contextlib.contextmanager
     def _admit_lock(self):
@@ -267,18 +355,21 @@ class LiveEditor(conversation.Editor):
             if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != os.getuid(): return None
             fact = json.loads(Path(self.cfg['admitFile']).read_text())
             armed, expires = journal.instant(fact['armed_at']), journal.instant(fact['expires'])
-            if (not isinstance(fact.get('generation'), str) or fact.get('state') not in ('armed', 'reserved', 'spent', 'revoked')
+            if (not isinstance(fact.get('generation'), str) or fact.get('state') not in ('armed', 'opening', 'reserved', 'spent', 'revoked')
                     or not journal.CID.fullmatch(str(fact.get('change_id'))) or not isinstance(fact.get('draft_hash'), str)
                     or not isinstance(fact.get('code'), str) or not fact['code'] or not isinstance(fact.get('chat'), str)
                     or not isinstance(fact.get('launch'), dict) or not (fact.get('card') is None or type(fact['card']) is int)
                     or not isinstance(fact.get('session'), list) or not all(journal.CID.fullmatch(str(c)) for c in fact['session'])
                     or not armed < expires <= armed + timedelta(minutes=ADMIT_MAX_MINUTES)): return None
-            # R6: a challenge (and so a card) exists only after `open`; opened_at lies inside the generation's own lifetime.
-            opened = fact.get('opened_at')
+            # R6: a challenge (and so a card) exists only after `open`; opened_at lies inside the generation's own lifetime and
+            # before its bound cutoff. `opening` (and a revoked opening) carries the hash but no opened_at and no card.
+            opened, hexed = fact.get('opened_at'), re.fullmatch(r'[0-9a-f]{64}', str(fact.get('challenge_sha')))
+            cutoff = None if fact.get('cutoff') is None else journal.instant(fact['cutoff'])
             if opened is None:
-                if fact.get('challenge_sha') is not None or fact.get('card') is not None: return None
-            elif not (armed <= journal.instant(opened) < expires and re.fullmatch(r'[0-9a-f]{64}', str(fact.get('challenge_sha')))):
-                return None
+                if fact.get('card') is not None: return None
+                if fact.get('challenge_sha') is not None and not (hexed and cutoff and fact['state'] in ('opening', 'revoked')): return None
+            elif not (hexed and cutoff and armed <= journal.instant(opened) < min(expires, cutoff)): return None
+            if fact['state'] == 'opening' and (opened is not None or not hexed or not cutoff): return None
         except (OSError, ValueError, KeyError, TypeError, AttributeError, journal.BooksError): return None
         return fact
 
@@ -350,7 +441,7 @@ class LiveEditor(conversation.Editor):
             fact = self._read_admission()
             if not self._live_admission(fact, change_id, draft_hash, 'armed'): return False
             approval = self.approval(fact, chat)
-            if approval is None: return False
+            if approval is None or self.stopped(): return False  # R6: both markers re-read after the blocking chat-record read
             nonce = secrets.token_hex(16)
             journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'reserved', 'nonce': nonce, 'approval_id': approval,
                                                    'reserved_at': self.clock().isoformat()})
@@ -505,14 +596,14 @@ class LiveEditor(conversation.Editor):
     ATTENDED_REFUSED = ('baseline', 'retry', 'revert-last')  # entries into the publishing pipeline with no admission of their own
 
     def admit(self, ref, minutes=3):
-        """Operator, with STOP present: arm one generation for `minutes` (1..15), ending no later than `release.sessionEnd`, for
-        the change behind `ref`, a waiting chat draft code (also an undo of a change spent in this session) or a delivered
-        listing card `<job>-<n>`. A bare change id is refused. Arming discloses nothing (R6): no challenge and no card exist until
-        `open`. Arming never applies and never counts as a yes. A new admission replaces (revokes) any earlier one."""
+        """Operator: put the writer's FENCE down (create-or-keep, durable; STOP may be present), then arm one generation for
+        `minutes` (1..15), ending no later than `release.sessionEnd`, for the change behind `ref`, a waiting chat draft code
+        (also an undo of a change spent in this session) or a delivered listing card `<job>-<n>`. A bare change id is refused.
+        Arming discloses nothing (R6): no challenge and no card exist until `open`. Arming never applies and never counts as a
+        yes. A new admission replaces (revokes) any earlier one; a FENCE that cannot be put down revokes it and arms nothing."""
         if not self.attended(): return {'result': 'refused', 'reason': 'no-admit-file'}
         if type(minutes) is not int or not 1 <= minutes <= ADMIT_MAX_MINUTES: return {'result': 'refused', 'reason': 'minutes'}
         if journal.CID.fullmatch(str(ref or '')): return {'result': 'refused', 'reason': 'bare-id'}
-        if not self.stopped(): return {'result': 'refused', 'reason': 'stop-first'}
         end = self._session_end()
         if end is None: return {'result': 'refused', 'reason': 'session-end'}
         found = self._waiting_ref(ref)
@@ -529,15 +620,19 @@ class LiveEditor(conversation.Editor):
             launch = self.launch_inputs()
             if launch is None: return {'result': 'refused', 'reason': 'launch'}
             with self._admit_lock():
-                session = (self._read_admission() or {}).get('session', [])
+                previous = self._read_admission()
+                session = (previous or {}).get('session', [])
                 if live_policy.is_undo(draft) and not all(cid in session for cid in live_policy.undone(draft)):
                     return {'result': 'refused', 'reason': 'undo-not-this-session'}
                 now = self.clock()
                 expires = now + timedelta(minutes=minutes)
                 if expires > end: return {'result': 'refused', 'reason': 'session-end'}  # nothing armed; any earlier one stands
+                if not self._put_fence():  # re-arm invalidates the earlier generation; it is never exposed by a failed attempt
+                    if previous: journal.atomic(self.cfg['admitFile'], {**previous, 'state': 'revoked', 'nonce': None})
+                    return {'result': 'refused', 'reason': 'fence'}
                 fact = dict(generation=secrets.token_hex(8), change_id=change_id, draft_hash=draft_hash, code=str(ref), chat=chat,
                             summary=summary, challenge_sha=None, launch=launch, card=None, session=session, state='armed',
-                            armed_at=now.isoformat(), expires=expires.isoformat(), opened_at=None, nonce=None)
+                            armed_at=now.isoformat(), expires=expires.isoformat(), opened_at=None, cutoff=None, nonce=None)
                 journal.atomic(self.cfg['admitFile'], fact)
             return {'result': 'ok', 'change_id': change_id, 'code': str(ref), 'expires': fact['expires'], 'generation': fact['generation']}
 
@@ -545,17 +640,48 @@ class LiveEditor(conversation.Editor):
         try: return journal.instant(self.cfg['sessionEnd'])
         except (KeyError, TypeError, ValueError): return None
 
-    def _put_stop(self):
-        """Put STOP back (best effort; the window guard timer and the dispatch guard stay the backstops)."""
-        try: os.close(os.open(self.cfg['stopFile'], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
-        except OSError: pass
+    @staticmethod
+    def _late(now, until, expires, end):
+        """Why `now` is not strictly inside D = min(step cutoff, expiry, session end) (with expiry <= session end), or None."""
+        if not now < expires: return 'expired'
+        if not now < until: return 'cutoff'
+        if expires > end or not now < end: return 'session-end'
+        return None
+
+    def _in_time(self, generation, fence, after, until, expires, end):
+        """Fresh proof after a blocking step, under the admission lock: the record is still this generation, STOP is absent,
+        the FENCE is exactly `fence` ('present' before the unlink, 'absent' after), and a new host clock sample is not behind
+        `after` and strictly inside D. (sample, None) or (None, reason)."""
+        fact = self._read_admission()
+        if not fact or fact['generation'] != generation: return None, 'not-armed'
+        if self.stop_present(): return None, 'stopped'
+        if self.fence_state() != fence: return None, 'fence'
+        now = self.clock()
+        if now < after: return None, 'clock'  # unknown or regressing time is refused
+        late = self._late(now, until, expires, end)
+        return (None, late) if late else (now, None)
+
+    def _close_opening(self, fact, reason):
+        """Fail closed, still under the admission lock: the FENCE back durably first, then this generation revoked durably
+        (attempted even when re-fencing fails); STOP is never touched. `closed` is False when either cannot be shown: the
+        session then holds for attended reconciliation and nothing claims the window was restored."""
+        fenced = self._put_fence()
+        try:
+            journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'revoked', 'nonce': None})
+            revoked = True
+        except (OSError, ValueError, journal.BooksError): revoked = False
+        if not (fenced and revoked): self.alert('open-not-closed')
+        return {'result': 'refused', 'reason': reason, 'closed': fenced and revoked}
 
     def open_window(self, cutoff):
-        """Operator (R6): open the window for the armed generation and only then disclose its challenge. Under the admission lock,
-        refused (nothing changed, STOP kept) unless the generation is armed and never opened, STOP is present, and now is before
-        the step's `cutoff`, the generation's expiry and the session end (and that expiry is not past the session end). Then
-        `opened_at` and the hash of a fresh 128-bit challenge are persisted, STOP is removed, and one new card carrying the
-        challenge is queued to the bound chat. A card that cannot be queued puts STOP back and revokes the generation."""
+        """Operator (R6, DESIGN 697-R6): open the window for the armed generation and only then disclose its challenge. All
+        under the admission lock. Refused with nothing changed unless the generation is armed and never opened and now is
+        strictly before D = min(the step's `cutoff`, its expiry, the session end). Refused and revoked (FENCE kept or put back,
+        no card) when STOP is present or the writer's FENCE is not down. Then: the challenge hash and cutoff are persisted as
+        `opening` (authorizes nothing); after both journal fsyncs a fresh check (generation, FENCE present, STOP absent,
+        now < D), else revoked with the FENCE never lifted; only the FENCE is unlinked and its folder synced; a second fresh
+        check whose host sample becomes `opened_at`; armed + opened_at persisted and checked again; one card queued; the card id
+        persisted and checked once more. Any late or failed step after preparation puts the FENCE back and revokes."""
         if not self.attended(): return {'result': 'refused', 'reason': 'no-admit-file'}
         try: until = journal.instant(cutoff)
         except (TypeError, ValueError): return {'result': 'refused', 'reason': 'cutoff'}
@@ -564,27 +690,30 @@ class LiveEditor(conversation.Editor):
         with self._admit_lock():
             fact = self._read_admission()
             if not fact or fact['state'] != 'armed' or fact.get('opened_at') is not None: return {'result': 'refused', 'reason': 'not-armed'}
-            expires, now = journal.instant(fact['expires']), self.clock()
-            if not now < expires: return {'result': 'refused', 'reason': 'expired'}
-            if not now < until: return {'result': 'refused', 'reason': 'cutoff'}
-            if expires > end or not now < end: return {'result': 'refused', 'reason': 'session-end'}
-            if not self.stopped():  # someone else lifted STOP outside `open`: fail closed and put it back
-                self._put_stop()
-                return {'result': 'refused', 'reason': 'stop-missing'}
+            gen, expires, now = fact['generation'], journal.instant(fact['expires']), self.clock()
+            if late := self._late(now, until, expires, end): return {'result': 'refused', 'reason': late}
+            if self.stop_present(): return self._close_opening(fact, 'stopped')  # STOP stays; this generation is not resumed
+            if self.fence_state() != 'present': return self._close_opening(fact, 'fence')  # lifted or replaced outside `open`
             challenge = secrets.token_hex(16)
-            fact = {**fact, 'opened_at': now.isoformat(), 'challenge_sha': sha(challenge.encode())}
-            journal.atomic(self.cfg['admitFile'], fact)  # persisted before STOP is lifted and before the challenge is revealed
-            try: os.unlink(self.cfg['stopFile'])
-            except OSError:
-                journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'revoked'})
-                return {'result': 'refused', 'reason': 'stop'}
+            fact = {**fact, 'state': 'opening', 'challenge_sha': sha(challenge.encode()), 'cutoff': until.isoformat()}
+
+            def step(record, fence, after):
+                try: journal.atomic(self.cfg['admitFile'], record)
+                except (OSError, ValueError, journal.BooksError): return None, 'admission'
+                return self._in_time(gen, fence, after, until, expires, end)
+            sample, why = step(fact, 'present', now)  # 1. prepared, still fenced: proof after both journal fsyncs
+            if why: return self._close_opening(fact, why)
+            if not self._lift_fence(): return self._close_opening(fact, 'fence')
+            opened, why = self._in_time(gen, 'absent', sample, until, expires, end)  # 2. after the unlink + folder sync
+            if why: return self._close_opening(fact, why)
+            fact = {**fact, 'state': 'armed', 'opened_at': opened.isoformat()}
+            sample, why = step(fact, 'absent', opened)  # 3. the open record is durable
+            if why: return self._close_opening(fact, why)
             card = self._send_card(fact['chat'], fact['code'], fact.get('summary') or 'the waiting change', challenge)
-            if card is None:
-                self._put_stop()
-                journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'revoked'})
-                return {'result': 'refused', 'reason': 'card'}
-            journal.atomic(self.cfg['admitFile'], {**fact, 'card': card})
-            if not self.clock() < expires: self._put_stop()  # the lock was slow: no window is left, so STOP goes straight back
+            if card is None: return self._close_opening(fact, 'card')
+            fact = {**fact, 'card': card}
+            sample, why = step(fact, 'absent', sample)  # 4. the card id is durable, still in time
+            if why: return self._close_opening(fact, why)  # revoked: that card's challenge reserves nothing
         return {'result': 'ok', 'code': fact['code'], 'expires': fact['expires'], 'generation': fact['generation'],
                 'opened': fact['opened_at']}
 
@@ -606,25 +735,27 @@ class LiveEditor(conversation.Editor):
             if db is not None: db.close()
 
     def unadmit(self):
-        """Revoke: an armed or reserved admission is gone at once (the record keeps only this session's spent changes); a push
-        already launched cannot be recalled."""
+        """Revoke: the writer's FENCE is put down first, then an armed, opening or reserved admission is gone at once (the
+        record keeps only this session's spent changes); a push already launched cannot be recalled. STOP is not touched."""
         if not self.attended(): return {'result': 'refused', 'reason': 'no-admit-file'}
         with self._admit_lock():
+            fenced = self._put_fence()
             fact = self._read_admission()
             if fact: journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'revoked', 'nonce': None})
             else:
                 try: os.unlink(self.cfg['admitFile'])
                 except FileNotFoundError: pass
-        return {'result': 'ok'}
+        return {'result': 'ok'} if fenced else {'result': 'refused', 'reason': 'fence', 'revoked': True}
 
     def capability(self):
-        """Read-only attended check for the runbook (no build, no publish path, no network): policy, STOP, whether every launch
-        input can be proved now, and the admission's state."""
+        """Read-only attended check for the runbook (no build, no publish path, no network): policy, the emergency STOP and the
+        writer's FENCE separately, whether every launch input can be proved now, and the admission's state. Opens nothing."""
         fact = self._read_admission() if self.attended() else None
         shown = {k: fact.get(k) for k in ('state', 'code', 'expires', 'generation')} if fact else None
         if shown and fact: shown['cardQueued'], shown['opened'] = fact.get('card') is not None, fact.get('opened_at')
         launch = self.launch_inputs() if self.attended() else None
-        return {'result': 'ok', 'attended': self.attended(), 'stopped': self.stopped(), 'pushAttempts': 1 if self.attended() else 4,
+        return {'result': 'ok', 'attended': self.attended(), 'stopped': self.stop_present(),
+                'fence': (self.fence_state() or 'unsafe') if self.attended() else None, 'pushAttempts': 1 if self.attended() else 4,
                 'launch': None if not self.attended() else {'url': launch['url'], 'ref': launch['ref']} if launch else 'refused',
                 'admission': shown, 'sessionEnd': self.cfg.get('sessionEnd')}
 

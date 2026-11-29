@@ -391,6 +391,8 @@ class LiveRoutingTests(pl.ReleaseCase):
         self.assertEqual(self.push_calls, 0)
         self.assertEqual(say('yes ' + listing), 'approved')
         self.assertEqual(self.push_calls, 1)
+        row = conv.db.execute('SELECT named, sent_at FROM approvals ORDER BY id DESC LIMIT 1').fetchone()
+        self.assertEqual((row[0], row[1]), (listing, conversation._iso(self.now)))  # the code G typed and the message's own send time
         self.assertEqual(self.cli_run(mode, ids, 'capability')[1]['admission']['state'], 'spent')
         self.assertEqual(self.cli_run(mode, ids, 'admit', listing, '--minutes', '60')[1], {'result': 'refused', 'reason': 'minutes'})
         self.assertEqual(self.cli_run(mode, ids, 'unadmit'), (0, {'result': 'ok'}))

@@ -229,6 +229,21 @@ class JobTests(unittest.TestCase):
         self.flush()
         self.assertIn("already saved", self.transport.texts[-1])
 
+    def test_the_approval_row_records_the_card_version_named_and_the_send_time(self):
+        # MP-C: the live writer only takes a yes that names the exact card version; a bare yes for a sole card names none.
+        for n in (None, 1):
+            with self.subTest(n=n):
+                if n is not None: self.setUp()
+                self.say("sell $2", photos=1)
+                self.work()
+                self.confirm(1)
+                self.start()
+                self.flush()
+                self.assertEqual(self.yes(n), "approved")
+                row = self.conv.db.execute("SELECT named, sent_at FROM approvals").fetchone()
+                self.assertEqual(row["named"], None if n is None else f"{self.job()['job_id']}-1")
+                self.assertTrue(row["sent_at"])
+
     def test_fold_and_supersede_keep_one_card_per_segment(self):
         # 25 / 35: early edits fold; after freeze a new version wins. Replaced or ambiguous yes writes nothing.
         self.say("sell $2", photos=2)

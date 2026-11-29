@@ -234,6 +234,7 @@ class LiveEditor(conversation.Editor):
             armed, expires = journal.instant(fact['armed_at']), journal.instant(fact['expires'])
             if (not isinstance(fact.get('generation'), str) or fact.get('state') not in ('armed', 'reserved', 'spent')
                     or not journal.CID.fullmatch(str(fact.get('change_id'))) or not isinstance(fact.get('draft_hash'), str)
+                    or not isinstance(fact.get('code'), str) or not fact['code'] or not isinstance(fact.get('chat'), str)
                     or not armed < expires <= armed + timedelta(minutes=ADMIT_MAX_MINUTES)): return None
         except (OSError, ValueError, KeyError, TypeError, AttributeError, journal.BooksError): return None
         return fact
@@ -253,23 +254,39 @@ class LiveEditor(conversation.Editor):
         db.row_factory = sqlite3.Row
         return db
 
+    def _owner_sender(self, sender, chat):
+        """G's own chat takes only G's addresses; every other owner chat only the owner addresses (as the conversation checks)."""
+        st, key = self.settings, conversation.sender_key(sender)
+        if st.get('gOwner') and chat == st.get('gChat'): return key in st.get('gKeys', ())
+        return key in st['ownerKeys']
+
     def approval(self, fact, chat):
-        """The id of G's one coded yes for exactly the admitted change: an approvals row (written by the conversation's
-        authenticated yes handler) in this owner chat, for this change id and draft hash, made after the admission was armed
-        and before it expires, whose draft is in state approved now. None when absent, ambiguous or already used."""
-        if not fact or not chat or chat not in self._owner_chats(): return None
+        """The id of G's one coded yes for exactly the admitted card or undo: an approvals row the conversation's authenticated
+        yes handler wrote in the admission's own owner chat, from that chat's owner, naming the admitted code (`yes <code>` /
+        `yes <job>-<n>`; a bare yes names nothing), for this change id and draft hash, whose message was SENT after the
+        admission was armed (its own send time, not when the worker read it) and approved before the admission expires, from
+        a message id no other approval row carries; its draft is in state approved now. None when absent, ambiguous or reused."""
+        if not fact or not chat or chat != fact.get('chat') or chat not in self._owner_chats(): return None
         try:
             db = self._conversation_db()
             if db is None: return None
             try:
-                rows = db.execute('SELECT id, approved_at FROM approvals WHERE change_id = ? AND draft_hash = ? AND chat = ?',
+                rows = db.execute('SELECT id, sender, provider_id, approved_at, sent_at, named FROM approvals'
+                                  ' WHERE change_id = ? AND draft_hash = ? AND chat = ?',
                                   (fact['change_id'], fact['draft_hash'], chat)).fetchall()
                 waiting = db.execute("SELECT 1 FROM drafts WHERE change_id = ? AND draft_hash = ? AND chat = ? AND state = 'approved'",
                                      (fact['change_id'], fact['draft_hash'], chat)).fetchall()
+                reused = {r['provider_id'] for r in db.execute('SELECT provider_id FROM approvals GROUP BY provider_id HAVING COUNT(*) > 1')}
             finally: db.close()
             armed, expires, now = journal.instant(fact['armed_at']), journal.instant(fact['expires']), self.clock()
-            fresh = [r['id'] for r in rows if armed < journal.instant(r['approved_at']) <= now and journal.instant(r['approved_at']) < expires]
-        except (OSError, ValueError, TypeError, sqlite3.Error, journal.BooksError, editor.UnsafeState): return None
+            fresh = []
+            for r in rows:
+                if not r['sent_at'] or not isinstance(r['named'], str) or r['named'].casefold() != fact['code'].casefold(): continue
+                sent, approved = journal.instant(r['sent_at']), journal.instant(r['approved_at'])
+                if armed < sent <= approved <= now and approved < expires and r['provider_id'] not in reused \
+                        and self._owner_sender(r['sender'], chat):
+                    fresh.append(r['id'])
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, journal.BooksError, editor.UnsafeState): return None
         return fresh[0] if len(fresh) == 1 and waiting else None
 
     def admitted(self, change_id, draft_hash, chat=None):
@@ -306,20 +323,32 @@ class LiveEditor(conversation.Editor):
         try: return self.git('rev-parse', 'HEAD') == j['site_commit'] and self.git('rev-parse', j['site_commit'] + '^') == j['site_before']
         except (OSError, subprocess.SubprocessError, KeyError): return False
 
+    def push_destination(self):
+        """MP-C: the one effective push destination of `origin`, proved: `git remote get-url --push --all origin` (git expands
+        pushurl, insteadOf and pushInsteadOf there exactly as `git push origin` will) must print exactly one URL, the configured
+        site remote. Anything else (a different pushurl, a rewrite, several URLs, an unreadable config) is None: no push."""
+        try: urls = self.git('remote', 'get-url', '--push', '--all', 'origin').splitlines()
+        except (OSError, subprocess.SubprocessError): return None
+        return urls[0] if urls == [self.cfg['siteRemote']] else None
+
     def dispatch(self, j):
-        """The sole caller of `git push`. Attended: under the admission lock the reserved generation, change, draft hash and
-        exact built commit must match; the admission is marked spent; then STOP and the deadline are checked with nothing
-        in between and the push starts (one network attempt). Returns a not-published step, or None once the push ran."""
+        """The sole caller of `git push`. Attended: under the admission lock the reserved generation, change, draft hash,
+        exact built commit and the admitted push destination must match; the admission is marked spent; then STOP and the
+        deadline are checked with nothing in between and the push to that proved destination starts (one network attempt).
+        Returns a not-published step, or None once the push ran."""
         if not self.attended():
             self.git('push', 'origin', j['site_commit'] + ':refs/heads/main')
             return None
         with self._admit_lock():
             if not self.push_allowed(j) or not self._exact_commit(j): return 'not-admitted'
             fact = self._read_admission()
+            if not fact or fact.get('destination') != self.cfg['siteRemote'] or self.push_destination() != fact['destination']: return 'not-admitted'
             journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'spent', 'site_commit': j['site_commit'], 'spent_at': self.clock().isoformat()})
             self.grant = None  # spent: never re-armed or reused, even when the check below refuses
             if self.stopped(): return 'stopped'
             if not self.clock() < journal.instant(fact['expires']): return 'not-admitted'
+            # `origin`, not the URL string: git would apply insteadOf/pushInsteadOf to a URL given here too; origin's expansion
+            # is the one just proved, so this push goes to exactly the admitted destination.
             self.git('push', 'origin', j['site_commit'] + ':refs/heads/main')
         return None
 
@@ -334,7 +363,7 @@ class LiveEditor(conversation.Editor):
         if journal.CID.fullmatch(str(ref or '')): return {'result': 'refused', 'reason': 'bare-id'}
         found = self._waiting_ref(ref)
         if not found: return {'result': 'not-found'}
-        change_id, draft_hash = found
+        change_id, draft_hash, chat = found
         with self.books.lock() as held:
             if not held: return {'result': 'busy'}
             try: _books, entries = self.load()
@@ -343,8 +372,11 @@ class LiveEditor(conversation.Editor):
             if any(j['change_id'] == change_id for j in entries): return {'result': 'refused', 'reason': 'already-released'}
             draft = self.show(change_id).get('draft')
             if not draft or draft.get('draft_hash') != draft_hash: return {'result': 'not-found'}
+            destination = self.push_destination()
+            if destination is None: return {'result': 'refused', 'reason': 'destination'}
             now = self.clock()
-            fact = dict(generation=secrets.token_hex(8), change_id=change_id, draft_hash=draft_hash, code=str(ref), state='armed',
+            fact = dict(generation=secrets.token_hex(8), change_id=change_id, draft_hash=draft_hash, code=str(ref), chat=chat,
+                        destination=destination, state='armed',
                         armed_at=now.isoformat(), expires=(now + timedelta(minutes=minutes)).isoformat(), nonce=None)
             with self._admit_lock(): journal.atomic(self.cfg['admitFile'], fact)
             return {'result': 'ok', 'change_id': change_id, 'code': str(ref), 'expires': fact['expires'], 'generation': fact['generation']}
@@ -360,7 +392,7 @@ class LiveEditor(conversation.Editor):
     def capability(self):
         """Read-only attended check for the runbook (no build, no publish path): policy, STOP and the admission's state."""
         fact = self._read_admission() if self.attended() else None
-        shown = {k: fact[k] for k in ('state', 'code', 'expires', 'generation')} if fact else None
+        shown = {k: fact.get(k) for k in ('state', 'code', 'expires', 'generation', 'destination')} if fact else None
         return {'result': 'ok', 'attended': self.attended(), 'stopped': self.stopped(), 'pushAttempts': 1 if self.attended() else 4,
                 'admission': shown}
 
@@ -382,7 +414,7 @@ class LiveEditor(conversation.Editor):
             finally: db.close()
         except (OSError, ValueError, sqlite3.Error, editor.UnsafeState): return None  # an unreadable chat record admits nothing
         if len(rows) != 1 or not rows[0]['change_id'] or not rows[0]['draft_hash'] or rows[0]['chat'] not in self._owner_chats(): return None
-        return rows[0]['change_id'], rows[0]['draft_hash']
+        return rows[0]['change_id'], rows[0]['draft_hash'], rows[0]['chat']
 
     def refuse(self, reason): return {'result': 'refused', 'reason': reason + '. The website is unchanged.'}
 

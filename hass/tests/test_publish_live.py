@@ -67,6 +67,7 @@ class ReleaseCase(unittest.TestCase):
 
     def wrapper(self, cwd, *args):
         if args == ('remote', 'get-url', 'origin'): return p.REMOTE
+        if args == ('remote', 'get-url', '--push', '--all', 'origin'): return getattr(self, 'push_urls', p.REMOTE)
         if args[0] == 'push':
             self.push_calls += 1
             # The pushing record must already exist before exec starts.
@@ -569,15 +570,20 @@ class AdmittedSession(ReleaseCase):
         return code
 
     def arm(self, draft, minutes=3, chat=CHAT):
-        out = self.live.admit(self.offer(draft, chat), minutes)
+        self.last_code = self.offer(draft, chat)
+        out = self.live.admit(self.last_code, minutes)
         self.assertEqual(out['result'], 'ok', out)
         return out
 
-    def yes(self, draft, chat=CHAT, at=None, draft_hash=None):
+    def yes(self, draft, chat=CHAT, at=None, draft_hash=None, sent=None, named=None, sender=OWNER, provider=None):
+        """G's coded yes as the conversation records it: who sent it, from which chat, its message id, the code it named and
+        the message's own send time (`sent`, default: when it was processed)."""
         if at is None: self.now += timedelta(seconds=1)  # G answers after the card and the arming, never at the same instant
-        self.db.execute("INSERT INTO approvals(sender, chat, provider_id, change_id, draft_hash, base, expires_at, approved_at)"
-                        " VALUES (?, ?, ?, ?, ?, '', ?, ?)", (OWNER, chat, f'p{self.n}-{self.now.isoformat()}', draft['change_id'],
-                        draft_hash or draft['draft_hash'], (self.now + timedelta(minutes=10)).isoformat(), (at or self.now).isoformat()))
+        when = at or self.now
+        self.db.execute("INSERT INTO approvals(sender, chat, provider_id, change_id, draft_hash, base, expires_at, approved_at, sent_at, named)"
+                        " VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?)", (sender, chat, provider or f'p{self.n}-{self.now.isoformat()}', draft['change_id'],
+                        draft_hash or draft['draft_hash'], (self.now + timedelta(minutes=10)).isoformat(), when.isoformat(),
+                        (sent or when).isoformat(), getattr(self, 'last_code', None) if named is None else named or None))
         self.db.execute("UPDATE drafts SET state = 'approved' WHERE change_id = ? AND chat = ?", (draft['change_id'], chat))
         self.db.commit()
         return self.live.apply(draft['change_id'], draft['draft_hash'], chat=chat)
@@ -795,12 +801,84 @@ class AdmittedSession(ReleaseCase):
             with self.subTest(ref=ref): self.assertEqual(self.live.admit(ref), {'result': 'not-found'})
         card('job-ok', 1, 1)
         self.assertEqual(self.live.admit('job-ok-1')['change_id'], listing['change_id'])
+        self.last_code = 'job-ok-1'
         self.assert_refused_unchanged(listing)  # armed is not a yes
         # G's yes on the card: the conversation writes the draft row (approved) and the approvals row, then applies.
         self.offer(listing)
         self.assertEqual(self.yes(listing)['result'], 'applied')
         self.assertEqual((self.push_calls, self.admission()['state']), (1, 'spent'))
         self.assertNotEqual(self.remote_head(), before)
+
+    def reset_yes(self):
+        self.db.execute("DELETE FROM approvals"); self.db.execute("UPDATE drafts SET state = 'proposed'"); self.db.commit()
+
+    def test_7_the_yes_itself_must_be_sent_after_arming_name_the_card_and_come_from_its_owner(self):
+        listing, before = self.draft(), self.remote_head()
+        armed_at = journal_instant(self.arm(listing)['expires']) - timedelta(minutes=3)
+        self.now += timedelta(seconds=20)
+        cases = {  # each one a yes the conversation could have recorded after arming; none may publish
+            'sent-before-arming': dict(sent=armed_at - timedelta(seconds=1)),  # already sent, only read after arming (#687 r3 item 1)
+            'sent-at-arming': dict(sent=armed_at),
+            'no-send-time': dict(sent=None, named=None, at=None),
+            'bare-yes': dict(named=''),
+            'other-code': dict(named='zzzz'),
+            'other-version': dict(named='job-x-2'),
+            'not-the-owner': dict(sender='+15550000000'),
+        }
+        for name, kw in cases.items():
+            with self.subTest(case=name):
+                if name == 'no-send-time':  # the conversation stores no send time it cannot prove
+                    self.now += timedelta(seconds=1)
+                    self.db.execute("INSERT INTO approvals(sender, chat, provider_id, change_id, draft_hash, base, expires_at, approved_at)"
+                                    " VALUES (?, ?, 'p-none', ?, ?, '', ?, ?)", (OWNER, CHAT, listing['change_id'], listing['draft_hash'],
+                                    (self.now + timedelta(minutes=10)).isoformat(), self.now.isoformat()))
+                    self.db.execute("UPDATE drafts SET state = 'approved'"); self.db.commit()
+                    self.assertEqual(self.live.apply(listing['change_id'], listing['draft_hash'], chat=CHAT)['result'], 'refused')
+                else:
+                    self.assertEqual(self.yes(listing, **kw)['result'], 'refused')
+                self.assert_nothing_sent(before)
+                self.assertEqual(self.admission()['state'], 'armed')
+                self.reset_yes()
+        # A message id that already carries another approval (a redelivered or replayed yes) is not a fresh yes.
+        other = self.draft(['Fixture replay hours'])
+        self.yes(other, provider='p-replayed', named=self.offer(other))  # that yes was for another change (not armed: refused)
+        self.assertEqual(self.yes(listing, provider='p-replayed')['result'], 'refused')
+        self.assert_nothing_sent(before)
+        self.reset_yes()
+        self.assertEqual(self.yes(listing)['result'], 'applied')  # control: G's fresh coded yes from the card's chat
+        self.assertEqual((self.push_calls, self.admission()['state']), (1, 'spent'))
+
+    def test_8_the_push_goes_only_to_the_one_proved_destination(self):
+        d, before = self.draft(), self.remote_head()
+        for urls in ('git@example.invalid:other/site.git', p.REMOTE + '\n' + p.REMOTE, ''):
+            with self.subTest(urls=urls):
+                self.push_urls = urls  # a different pushurl or a rewrite (as git expands it), several push URLs, none
+                self.assertEqual(self.live.admit(self.offer(d)), {'result': 'refused', 'reason': 'destination'})
+        self.push_urls = p.REMOTE
+        self.assertEqual(self.arm(d)['result'], 'ok')
+        self.assertEqual(self.admission()['destination'], p.REMOTE)
+        self.on_pushing = lambda: setattr(self, 'push_urls', 'git@example.invalid:other/site.git')  # changed after arming
+        self.assertEqual(self.yes(d)['result'], 'applied')
+        self.on_pushing = None
+        self.assert_not_published('not-admitted')
+        self.assert_nothing_sent(before)
+
+    def test_push_destination_reads_gits_own_expansion(self):
+        # Real git, no wrapper: pushurl, pushInsteadOf and insteadOf all change where `git push origin` goes.
+        repo = self.root / 'dest'
+        git(self.root, 'init', '-q', str(repo))
+        git(repo, 'remote', 'add', 'origin', p.REMOTE)
+        live = SimpleNamespace(cfg=self.cfg, git=lambda *args: git(repo, *args))
+        self.assertEqual(p.LiveEditor.push_destination(live), p.REMOTE)
+        for key, value in (('remote.origin.pushurl', '/tmp/elsewhere.git'), ('url./tmp/elsewhere.git.pushInsteadOf', p.REMOTE),
+                           ('url./tmp/elsewhere.git.insteadOf', 'git@github-avocadoman:')):
+            with self.subTest(key=key):
+                git(repo, 'config', key, value)
+                self.assertIsNone(p.LiveEditor.push_destination(live))
+                git(repo, 'config', '--unset', key)
+        git(repo, 'config', '--add', 'remote.origin.pushurl', p.REMOTE)
+        git(repo, 'config', '--add', 'remote.origin.pushurl', '/tmp/elsewhere.git')
+        self.assertIsNone(p.LiveEditor.push_destination(live))  # two push URLs: one push would go to both
 
     def test_release_config_accepts_only_an_absolute_admit_file(self):
         cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP')

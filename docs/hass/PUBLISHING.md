@@ -20,6 +20,16 @@ The closed `release` object requires absolute `siteCheckout` and `stopFile`,
 (1–50, default 10), minIntervalSeconds (60–3600, default 120), verifyMinutes
 (5–60, default 15). Nothing here creates credentials or starts a service.
 
+Optional `admitFile` (absolute) turns on the attended session: while it is set,
+one site push needs the operator's `admit <code|job-n> --minutes 1..15` for
+exactly that card or undo AND G's coded yes for it (`yes <code>`, a bare yes
+names nothing), sent after the arming from that card's owner chat, from a
+message id no other approval carries. Admit and push both require `origin`'s one
+effective push URL (`git remote get-url --push --all origin`) to be
+`siteRemote`. `unadmit` revokes; `capability` is read-only. Baseline, retry and
+revert-last are refused; one network attempt; STOP and the deadline are checked
+at launch.
+
 ## Durable books and recovery
 
 The host directory holds 0600 `publish.json` (adoption anchor only), a 0700

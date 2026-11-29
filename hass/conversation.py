@@ -164,7 +164,7 @@ CREATE TABLE IF NOT EXISTS drafts(row_id INTEGER PRIMARY KEY, change_id TEXT, co
   screenshot TEXT, checked_at TEXT, proposed_at TEXT, missing_json TEXT);
 CREATE TABLE IF NOT EXISTS approvals(id INTEGER PRIMARY KEY, sender TEXT NOT NULL, chat TEXT NOT NULL,
   provider_id TEXT NOT NULL, change_id TEXT NOT NULL, draft_hash TEXT NOT NULL, base TEXT NOT NULL,
-  expires_at TEXT NOT NULL, approved_at TEXT NOT NULL);
+  expires_at TEXT NOT NULL, approved_at TEXT NOT NULL, sent_at TEXT, named TEXT);
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, chat TEXT NOT NULL, text TEXT NOT NULL,
   attachments TEXT NOT NULL, created_at TEXT NOT NULL, sent_at TEXT, reply_to TEXT);
 """
@@ -349,6 +349,14 @@ def _missing_ids(missing_json) -> list:  # AV0007-03: stored argument ids of a q
         if not isinstance(i, str): return []
         if i and i not in out: out.append(i)
     return out
+
+
+def _sent_at(msg, now: datetime) -> str | None:
+    """MP-C: when the owner sent this message, as recorded on an approval row; None when empty, naive, bad or after now (never
+    replaced by the processing time: the live writer refuses a yes whose own send time it cannot prove came after arming)."""
+    try: sent = datetime.fromisoformat(msg.received_at or "")
+    except (TypeError, ValueError): return None
+    return _iso(sent) if sent.tzinfo is not None and sent <= now else None
 
 
 def _answered_at(msg, now: datetime) -> datetime:
@@ -537,6 +545,9 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             if column not in columns: self.db.execute(f"ALTER TABLE drafts ADD COLUMN {column} TEXT")
         if "reply_to" not in {r["name"] for r in self.db.execute("PRAGMA table_info(outbox)")}:  # AV0022-10 (H16)
             self.db.execute("ALTER TABLE outbox ADD COLUMN reply_to TEXT")
+        columns = {r["name"] for r in self.db.execute("PRAGMA table_info(approvals)")}
+        for column in ("sent_at", "named"):  # MP-C: the yes's own send time and the code it named (the live writer's binding)
+            if column not in columns: self.db.execute(f"ALTER TABLE approvals ADD COLUMN {column} TEXT")
         # AVB-03 (H05): an open draft from before proposed_at has no recoverable proposal instant (a filled question
         # keeps its question's created_at), so it counts as proposed when this store is opened: a yes sent earlier is
         # refused and the owner re-sends it; it is never judged from created_at or from the current ttl.
@@ -1475,9 +1486,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             self._record(msg, "no-target")
             return "no-target", None
         self.db.execute(
-            "INSERT INTO approvals(sender, chat, provider_id, change_id, draft_hash, base, expires_at, approved_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (msg.sender, msg.chat, msg.provider_id, target["change_id"],
-                                                 target["draft_hash"], target["base"], target["expires_at"], _iso(now)))
+            "INSERT INTO approvals(sender, chat, provider_id, change_id, draft_hash, base, expires_at, approved_at, sent_at, named)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (msg.sender, msg.chat, msg.provider_id, target["change_id"],
+                                                 target["draft_hash"], target["base"], target["expires_at"], _iso(now),
+                                                 _sent_at(msg, now), code))
         self._move(target, "approved")
         self._audit("approved", target, approval="A1", approved_by=self._audit_role(msg.chat))  # AVB-10: msg is the yes
         self.requests.close_drafted(self._chat(), now)  # SKILLS-FW-3: the request that made this draft is finished
@@ -1633,9 +1645,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 row = self._propose(draft, msg.sender, now)
                 self._npp_bind_private(job, row, draft, now)
                 cur = self.db.execute(
-                    "INSERT INTO approvals(sender,chat,provider_id,change_id,draft_hash,base,expires_at,approved_at) VALUES (?,?,?,?,?,?,?,?)",
+                    "INSERT INTO approvals(sender,chat,provider_id,change_id,draft_hash,base,expires_at,approved_at,sent_at,named)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (msg.sender, msg.chat, msg.provider_id, version["change_id"], version["draft_hash"], version["base"],
-                     _iso(expires), _iso(now)))
+                     _iso(expires), _iso(now), _sent_at(msg, now), f"{job['job_id']}-{n}" if n == version["n"] else None))
                 jobs.approve(job, version, cur.lastrowid, row["row_id"], now)
                 self._move(row, "approved")
                 self._audit("approved", row, approval="A1", approved_by=self._audit_role(msg.chat))

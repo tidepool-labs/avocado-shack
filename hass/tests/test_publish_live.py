@@ -1235,9 +1235,32 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.assertEqual(self.live.pickup_held(binding.generation, sink)['result'], 'handed-off')
         sink.assert_called_once_with(binding.chat, f"To put this one change on the website ({fact['summary']}), reply exactly: yes {binding.code} {token}")
         self.assertIsNone(held.delivered(self.db, row, binding))
-        self.assertNotEqual(self.open().pickup_held(binding.generation, sink)['result'], 'handed-off')
+        self.assertEqual(self.open().pickup_held(binding.generation, sink)['result'], 'refused')
+        # A repeated poll must neither resend nor destroy the first handoff's pending ack.
+        self.assertIsNone(held.delivered(self.db, row, binding))
+        with self.live._admit_lock():
+            self.assertTrue(held.record_delivery(self.db, row, binding, self.now))
+        self.assertEqual(self.admission()['state'], 'armed')
+        self.assertEqual(self.open().pickup_held(binding.generation, sink)['reason'], 'already-delivered')
         self.assertEqual(sink.call_count, 1)
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+
+    def check_consumed_pickup_veto(self, veto):
+        from hass import held_challenge as held
+        fact, row, binding, _ = self.prepare_pickup()
+        sink = mock.Mock()
+        self.assertEqual(self.live.pickup_held(binding.generation, sink)['result'], 'handed-off')
+        if veto == 'stopped': self.put_stop()
+        elif veto == 'cutoff': self.now = journal_instant(fact['cutoff'])
+        else: self.assertEqual(self.live.unadmit()['result'], 'ok')
+        self.assertEqual(self.open().pickup_held(binding.generation, sink)['reason'], veto)
+        self.assertEqual(self.admission()['state'], 'revoked')
+        self.assertFalse(held.record_delivery(self.db, row, binding, self.now))
+        self.assertEqual(sink.call_count, 1)
+
+    def test_duplicate_pickup_after_stop(self): self.check_consumed_pickup_veto('stopped')
+    def test_duplicate_pickup_at_cutoff(self): self.check_consumed_pickup_veto('cutoff')
+    def test_duplicate_pickup_after_revocation(self): self.check_consumed_pickup_veto('not-open')
 
     def test_pickup_stop_during_claim_prevents_any_handoff_even_after_restart(self):
         from hass import held_challenge as held

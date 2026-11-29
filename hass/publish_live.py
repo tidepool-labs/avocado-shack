@@ -865,15 +865,16 @@ class LiveEditor(conversation.Editor):
                 if db is None: return self._close_opening(f, 'card')
                 with contextlib.closing(db):
                     row = held.pickup_row(db, f['card'], binding)
-                    if row and row[0] == 'delivered': return {'result': 'refused', 'reason': 'already-delivered'}
-                    if not row or row[0] != 'held': return self._close_opening(f, 'no-fresh-card')
-                    _, created, token = row
+                    if not row or row[0] not in ('held', 'claimed', 'delivered'): return self._close_opening(f, 'no-fresh-card')
+                    state, created, token = row
                     if (binding.chat not in self._owner_chats() or not CHALLENGE.fullmatch(token)
                             or not hmac.compare_digest(sha(token.encode()), f['challenge_sha'])
                             or not journal.instant(f['opened_at']) <= journal.instant(created) <= done < until):
                         return self._close_opening(f, 'card-proof')
                     sample, _, why = self._window(f, ('armed',), 'open', after=done, until=until)
                     if why: return self._close_opening(f, why)
+                    # Only a still-eligible consumed row is a harmless duplicate. Leave its receipt alone.
+                    if state != 'held': return {'result': 'refused', 'reason': 'already-' + state}
                     if not held.claim(db, f['card'], binding): return self._close_opening(f, 'claim')
                     claimed = held.pickup_row(db, f['card'], binding)
                     if not claimed or tuple(claimed) != ('claimed', created, token): return self._close_opening(f, 'claim')

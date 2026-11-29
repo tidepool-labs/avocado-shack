@@ -125,6 +125,8 @@ class ApplyEngine:
                         item_id = None   # until verified, a dependent write has no target
                         item_id = self._verified_create(client, entry, result, before)
                 raw = client.get_item(item_id)
+                if not entry["item_id"] and not self._new_item(raw, item_id, before):
+                    return self._unproved_create(db, row["code"], entry, raw, before)   # C-FIX-S item 1: never trust the reply id
                 status = "applied" if self._matches(entry, raw) else "failed"
                 wrong_item = bool(entry["item_id"]) and raw.get("id") != entry["item_id"]
                 result = None if wrong_item else self._result(entry, raw, mismatch=status == "failed")
@@ -160,16 +162,31 @@ class ApplyEngine:
         except Exception:  # noqa: BLE001 - the till can't be read now: stays uncertain, nothing resent
             found = []
         raw = found[0] if len(found) == 1 else None
-        if raw is not None and not entry["item_id"] and not item_id and (before is None or raw.get("id") in before):
-            observed = {"item_id": raw.get("id"), "preexisting": before is not None,
-                        "read_back": {k: v for k, v in _compared_values(entry, raw).items() if k in entry["after"]}}
-            db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("observed:" + code, json.dumps(observed)))
-            self.journal.settle(db, code, "uncertain", None)
-            return "uncertain"
+        if raw is not None and not entry["item_id"] and not self._new_item(raw, item_id, before):
+            return self._unproved_create(db, code, entry, raw, before)
         if raw is not None and self._matches(entry, raw):
             self.journal.settle(db, code, "applied", self._result(entry, raw))
             return "applied"
         self.journal.settle(db, code, "uncertain", None if raw is None else self._result(entry, raw, mismatch=True))
+        return "uncertain"
+
+    @staticmethod
+    def _new_item(raw, verified, before):
+        """C-FIX-S item 1 (#691 RETURN 3): a create's read is proof only for an id that was NOT on the till before the create
+        (`before`, the pre-write listing) and, once a receipt was verified, only for exactly that verified id. Every create
+        settlement - the final read, the uncertain read-back with or without an id - goes through this one check."""
+        rid = raw.get("id") if isinstance(raw, dict) else None
+        return (isinstance(rid, str) and bool(rid) and before is not None and rid not in before
+                and (verified is None or rid == verified))
+
+    def _unproved_create(self, db, code, entry, raw, before):
+        """An unproved create settles uncertain with NO result: never applied, never an undo/reverse target. What was read
+        goes to a separate diagnostic meta row only."""
+        observed = {"item_id": raw.get("id") if isinstance(raw, dict) else None,
+                    "preexisting": before is not None and isinstance(raw, dict) and raw.get("id") in before,
+                    "read_back": {k: v for k, v in _compared_values(entry, raw).items() if k in entry["after"]}}
+        db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("observed:" + code, json.dumps(observed)))
+        self.journal.settle(db, code, "uncertain", None)
         return "uncertain"
 
     @staticmethod

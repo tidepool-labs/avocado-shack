@@ -14,8 +14,10 @@ At an owner's `yes CODE` the live engine (ApplyEngine with attended=True):
   4. before EVERY write, after the connection is set up and before any request byte is handed over, `check` refuses
      (SessionEnded, nothing sent) on STOP, a paused till, expiry, a closed/ended/replaced session, or a draft that no longer
      hashes to the admitted one. A change whose earlier call went out is uncertain: read back once, never resent.
-STOP is the file `STOP` beside the journal; `session close` creates it before it takes the journal lock, so it holds at once.
+STOP is the file `STOP` beside the journal; `session close` creates it before it takes the journal lock, so it holds at once,
+and puts it down again under that lock (C-FIX-S), so a concurrent `clear-stop` can never leave it removed.
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -95,14 +97,46 @@ def open_session(journal, config, minutes, now):
     return {"result": "ok", "session": new["id"], "until": new["until"], "stop": stopped(journal)}
 
 
+def _stop_identity(journal):
+    """What STOP is right now: None when absent, else (dev, inode, mtime_ns). Unreadable -> 'unknown' (never equal)."""
+    try:
+        st = os.lstat(stop_file(journal))
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return object()
+    return (st.st_dev, st.st_ino, st.st_mtime_ns)
+
+
+def _put_stop(journal):
+    """Puts STOP down as a NEW file (fresh inode, atomic replace): STOP is never absent while this runs, and a STOP put down
+    now never has the identity a clear saw earlier (the new inode exists while the old file still does)."""
+    target = stop_file(journal)
+    tmp = target.with_name(f".STOP.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    os.close(fd)
+    try:
+        os.replace(tmp, target)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 def clear_stop(journal, now):
     """Attended operator only, said out loud: removes STOP, under the journal lock, ONLY while no session is open (closed or
-    ended). Nothing can be written until a separate `open` after this, and that open refuses if STOP is back."""
+    ended). Nothing can be written until a separate `open` after this, and that open refuses if STOP is back.
+    C-FIX-S item 2 (#691 RETURN 3): fail closed against a concurrent STOP - it removes only the STOP the operator saw when the
+    command began; if STOP was put down (or touched) since, it is refused with STOP kept. `close` re-asserts STOP under this
+    same lock, so a close overlapping a clear always ends with STOP present."""
+    seen = _stop_identity(journal)
     with journal.locked() as db:
         db.executescript(SCHEMA)
         old = session(db)
         if old and not old["closed"] and now < old["until"]:
             return {"result": "refused", "reason": "session-open"}
+        if _stop_identity(journal) != seen:
+            return {"result": "refused", "reason": "stop-changed", "stop": stopped(journal)}
         try:
             os.unlink(stop_file(journal))
         except FileNotFoundError:
@@ -111,16 +145,19 @@ def clear_stop(journal, now):
 
 
 def close_session(journal, now):
-    """Attended operator (or anyone at the shop): STOP first - it holds at once, even mid-change - then the session is closed."""
+    """Attended operator (or anyone at the shop): STOP first - it holds at once, even mid-change - then, under the journal
+    lock, STOP is put down AGAIN (so a clear that held the lock meanwhile cannot have erased it), the session is closed, and
+    the marker is checked under that lock before `stop` is reported."""
     _private_dir(journal.path.parent, True)
-    fd = os.open(stop_file(journal), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    os.close(fd)
+    _put_stop(journal)
     with journal.locked() as db:
+        _put_stop(journal)
         old = session(db)
         if old:
             db.execute("INSERT OR REPLACE INTO meta VALUES('session',?)",
                        (json.dumps({**old, "closed": True, "until": min(old["until"], now)}),))
-    return {"result": "ok", "stop": True}
+        stop = stopped(journal)
+    return {"result": "ok" if stop else "failed", "stop": stop}
 
 
 class SessionGate:

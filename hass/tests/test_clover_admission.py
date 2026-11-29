@@ -517,6 +517,128 @@ class CreateReceipt(Admitted):
         self.assertEqual((row["status"], json.loads(row["result"] or "null")), ("uncertain", None))
         self.assertEqual(self.writes(), [])
 
+    def _neighbour_as_new(self, draft, req, reads):
+        """A GET of the new id answered with a pre-existing item that drifted to the drafted values (synthetic till only)."""
+        reads.append(req)
+        other = self.till.items["FAKEITEM00001"]
+        other.update(name=draft.after["name"], sku=draft.after["sku"], price=draft.after["price"], hidden=False,
+                     itemStock={"quantity": 5, "modifiedTime": 1})
+        return Response(200, {}, json.dumps(other).encode())
+
+    def test_final_read_naming_another_id_after_a_verified_receipt_is_never_applied(self):
+        """C-FIX-S item 1 (#691 RETURN 3, the checker's fixture): receipt verified, count sent to NEWITEM, then the final read
+        answers with a pre-existing id carrying matching values. Uncertain, no result, no undo; the existing item stays visible."""
+        self.open()
+        draft = self.counted()
+        reads = []
+
+        def transport(req):
+            out = self.till(req)
+            if req.method == "GET" and "/items/NEWITEM" in req.url and not reads and self.writes()[1:]:
+                return self._neighbour_as_new(draft, req, reads)
+            return out
+        engine = self.make(transport=transport)
+        code = self.offer(draft, engine)
+        self.assertEqual(self.yes(code, engine), "uncertain")
+        self.assertEqual(len(reads), 1, "the final read was the one answered with the other id")
+        self.assertEqual(self.writes(), [("POST", "/items"), ("PUT", "/item_stocks/NEWITEM")])
+        row = self.rows()[code]
+        self.assertEqual((row["status"], json.loads(row["result"] or "null")), ("uncertain", None))
+        observed = json.loads(self.rows("meta")["observed:" + code]["v"])
+        self.assertEqual((observed["item_id"], observed["preexisting"]), ("FAKEITEM00001", True))
+        with self.assertRaisesRegex(d.DraftRefused, "No applied till change"):
+            engine.undo(code, sender="mike", chat="private")
+        self.assertFalse(self.till.items["FAKEITEM00001"]["hidden"])
+        self.assertEqual(len(self.writes()), 2)
+
+    def test_uncertain_read_back_of_the_verified_id_answered_by_another_item_is_not_adopted(self):
+        """The same check on the item_id-present uncertain path: the count's reply is lost, the one read-back of NEWITEM
+        answers with a pre-existing id. Uncertain, no result, nothing resent, no undo target."""
+        self.open()
+        draft = self.counted()
+        reads = []
+        real = self.till.__call__
+
+        def transport(req):
+            if req.method == "PUT":
+                real(req)
+                raise OSError("reply lost")
+            if req.method == "GET" and "/items/NEWITEM" in req.url and self.writes()[1:]:
+                return self._neighbour_as_new(draft, req, reads)
+            return real(req)
+        engine = self.make(transport=transport)
+        code = self.offer(draft, engine)
+        self.assertEqual(self.yes(code, engine), "uncertain")
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(self.writes(), [("POST", "/items"), ("PUT", "/item_stocks/NEWITEM")])
+        self.assertIsNone(json.loads(self.rows()[code]["result"] or "null"))
+        with self.assertRaisesRegex(d.DraftRefused, "No applied till change"):
+            engine.undo(code, sender="mike", chat="private")
+        self.assertFalse(self.till.items["FAKEITEM00001"]["hidden"])
+
+
+class StopVersusClear(Admitted):
+    """C-FIX-S item 2 (#691 RETURN 3): a STOP put down by `close` survives a `clear-stop` running at the same time."""
+
+    def test_close_overlapping_a_clear_leaves_stop_down_and_the_next_open_refused(self):
+        """The checker's interleaving on a real temporary journal: clear holds the journal lock (inside its session read)
+        while close puts STOP down and waits for that lock."""
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        self.open()
+        journal = self.engine.journal
+        self.assertTrue(admission.close_session(journal, self.clock())["stop"])
+        self.assertEqual(admission.clear_stop(journal, self.clock())["result"], "ok")
+        lock, real_session = journal.locked, admission.session
+        waiting, closed = threading.Event(), []
+        closer = threading.Thread(target=lambda: closed.append(admission.close_session(journal, self.clock())))
+
+        @contextmanager
+        def observed_lock():
+            if threading.current_thread() is closer:
+                waiting.set()   # close has put STOP down and now waits for the lock clear is holding
+            with lock() as db:
+                yield db
+
+        def overlapping(db):
+            value = real_session(db)
+            if threading.current_thread() is not closer and not closer.is_alive() and not closed:
+                closer.start()
+                self.assertTrue(waiting.wait(5))
+            return value
+        with patch.object(journal, "locked", observed_lock), patch.object(admission, "session", overlapping):
+            try:
+                cleared = admission.clear_stop(journal, self.clock())
+            finally:
+                closer.join(5)
+        self.assertFalse(closer.is_alive())
+        self.assertEqual(cleared, {"result": "refused", "reason": "stop-changed", "stop": True})
+        self.assertEqual(closed, [{"result": "ok", "stop": True}])
+        self.assertTrue(admission.stopped(journal))
+        self.assertEqual(admission.open_session(journal, self.cfg, 10, self.clock()), {"result": "refused", "reason": "stop-present"})
+
+    def test_clear_removes_only_the_stop_it_saw(self):
+        """A STOP put down again between the operator's clear starting and its lock (close re-asserts it): refused, kept."""
+        from unittest.mock import patch
+        self.open()
+        journal = self.engine.journal
+        admission.close_session(journal, self.clock())
+        real_session = admission.session
+
+        def close_again(db):
+            admission._put_stop(journal)   # a fresh STOP identity while clear is under the lock, before its unlink
+            return real_session(db)
+        with patch.object(admission, "session", close_again):
+            self.assertEqual(admission.clear_stop(journal, self.clock())["reason"], "stop-changed")
+        self.assertTrue(admission.stopped(journal))
+        self.assertEqual(admission.clear_stop(journal, self.clock()), {"result": "ok", "stop": False})   # unchanged: cleared
+
+    def test_close_reports_stop_only_after_checking_the_marker(self):
+        from unittest.mock import patch
+        self.open()
+        with patch.object(admission, "stopped", return_value=False):
+            self.assertEqual(admission.close_session(self.engine.journal, self.clock()), {"result": "failed", "stop": False})
+
 
 class FakeConnection:
     """http.client.HTTPSConnection's shape: connect() (DNS/TCP/TLS), request(), getresponse(), close(); request goes to the till."""

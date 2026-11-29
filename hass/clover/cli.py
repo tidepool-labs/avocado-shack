@@ -370,7 +370,8 @@ def session_cmd(args, clock=time.time):
     clover, state = _setup(args.host)
     journal = Journal(state, clover)
     if args.action == "close":
-        return admission.close_session(journal, clock()), 0
+        out = admission.close_session(journal, clock())
+        return out, 0 if out["stop"] else 1   # STOP verified under the journal lock, not assumed
     if args.action == "open":
         out = admission.open_session(journal, clover, args.minutes, clock())
         return out, 0 if out["result"] == "ok" else 2

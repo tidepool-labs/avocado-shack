@@ -15,6 +15,12 @@
   report stock|mismatch|pos [--out DIR] (or report --all) writes private local Markdown files from the cache only. `pos` (HASS-POS-1,
           docs/hass/POS.md) also writes pos-totals.json: totals only, no name, price or SKU.
           No token or network. Stdout remains one redacted JSON status line; details stay in local files.
+  item --code CODE | --id ID --sku SKU  [--hidden yes|no] [--count N]  ONE fresh read-only GET of exactly that item (with its count) -
+          no cache, no sync, no hook, nothing written. --code takes the id + SKU from the journal receipt of an APPLIED create (this
+          session's own item). result "pass" only when the id answers with that SKU and every asked fact holds; prints booleans
+          and readAt only. The attended Clover session's after-write proof (TESTITEM C0d, the real item's readbacks, cleanup proofs).
+          --code CODE --draft DCODE [--count N]: BEFORE G's yes, DCODE must be a waiting count draft whose only till call is the count
+          of exactly CODE's item (and, with --count, to N); then the same fresh read checks that item's id + SKU. Else refused, no read.
 
 Exit 0 ok (sync: also "skipped" by the backoff), 1 Clover failed or an unexpected error (class name only), 2 not configured, config,
 state, cache or token refused. Output never holds a header, the token, a response body, an item name, a price, a path, or any customer
@@ -23,6 +29,8 @@ or sales data. The live `check` and `sync` are run by the operator after review 
 import argparse
 import json
 import os
+import re
+import sqlite3
 import stat
 import sys
 import time
@@ -32,7 +40,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path[0] = str(Path(__file__).resolve().parents[2])   # run as a file: the repo root, never this folder (its module names are short)
 
-from hass.clover import cache, client as cl, credential, sync as syncmod  # noqa: E402
+from hass.clover import cache, client as cl, credential, mapper, sync as syncmod  # noqa: E402
 from hass.clover.config import ConfigProblem, from_settings  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -218,6 +226,123 @@ def report(args, clock=_now):
     return {"result": "ok", "reports": len(prepared) + bool(pos_built), "asOf": cache._iso(snapshot.fetched_at)}, 0
 
 
+ITEM_ID = re.compile(r"[A-Za-z0-9]{1,32}")
+SKU = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def _receipt_item(clover, state, code, draft_code=None, want_count=None):
+    """(id, SKU) of the item made by `code`: an APPLIED create_item in this till's journal (its result_item_id + the SKU it was made
+    with). Anything else is a Stop with one word. The journal is only READ (Journal.reading): never created, initialised or bound -
+    a journal without this till's identity already in it is refused, never adopted.
+    With `draft_code`: that code must be a count draft STILL WAITING for G's yes whose only till call is the count of exactly this
+    item id (no site op, not an undo), and, with `want_count`, whose new count is that number - checked BEFORE G is asked to approve."""
+    from hass.clover.journal import Journal
+    journal = Journal(state, clover)
+    if not journal.path.is_file():
+        raise Stop({"result": "item", "problem": "no-journal"})
+    try:
+        with journal.reading() as db:
+            row = db.execute("SELECT status, result FROM changes WHERE code=?", (code,)).fetchone()
+            pending = db.execute("SELECT status, draft FROM changes WHERE code=?", (draft_code,)).fetchone() if draft_code else None
+    except (cache.CacheUnsafe, ValueError, sqlite3.Error, OSError):
+        raise Stop({"result": "item", "problem": "journal"}) from None
+    if row is None:
+        raise Stop({"result": "item", "problem": "no-receipt"})
+    if row["status"] != "applied":
+        raise Stop({"result": "item", "problem": "not-applied"})
+    made = _json_dict(row["result"])
+    if made is None:
+        raise Stop({"result": "item", "problem": "no-receipt"})
+    if made.get("kind") != "create_item":
+        raise Stop({"result": "item", "problem": "not-create"})
+    item_id, sku = made.get("result_item_id"), (made.get("after") or {}).get("sku")
+    if not isinstance(item_id, str) or not isinstance(sku, str):
+        raise Stop({"result": "item", "problem": "no-receipt"})
+    if draft_code:
+        _bound_count_draft(pending, item_id, want_count)
+    return item_id, sku
+
+
+def _json_dict(text):
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _bound_count_draft(pending, item_id, want_count):
+    if pending is None:
+        raise Stop({"result": "item", "problem": "no-draft"})
+    if pending["status"] != "draft":
+        raise Stop({"result": "item", "problem": "draft-not-waiting"})
+    draft = _json_dict(pending["draft"])
+    if draft is None or draft.get("kind") != "set_stock" or draft.get("undo_of") is not None or draft.get("site_ops"):
+        raise Stop({"result": "item", "problem": "draft-not-a-count"})
+    calls = draft.get("requests")
+    if (draft.get("item_id") != item_id or not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict)
+            or calls[0].get("method") != "PUT" or calls[0].get("path") != f"/item_stocks/{item_id}"):
+        raise Stop({"result": "item", "problem": "draft-not-this-item"})
+    if want_count is not None and syncmod._stock_text((draft.get("after") or {}).get("stock")) != want_count:
+        raise Stop({"result": "item", "problem": "draft-count"})
+
+
+def item(args, transport=None, sleep=time.sleep, monotonic=time.monotonic, clock=_now):
+    """ONE fresh read-only GET of exactly one item (and its count, via itemStock) by its Clover id - never the cache, never a sync, no
+    hook, nothing written. The item is `--code CODE` (the id + SKU of the item an applied create in the journal made: the session's
+    own receipt) or `--id ID --sku SKU`. PASS only when the id answered, its SKU equals the expected one, and every asked fact holds
+    (--hidden yes|no, --count N). Prints booleans only (never the name, price, SKU or count), plus readAt: the time this read finished."""
+    by_code = args.code is not None
+    if by_code == (args.id is not None or args.sku is not None) or not by_code and (args.id is None or args.sku is None):
+        raise Stop({"result": "item", "problem": "code-or-id-and-sku"})
+    if by_code and not re.fullmatch(r"[A-Za-z0-9-]{1,32}", args.code):
+        raise Stop({"result": "item", "problem": "bad-code"})
+    if not by_code and (not ITEM_ID.fullmatch(args.id or "") or not SKU.fullmatch(args.sku or "")):
+        raise Stop({"result": "item", "problem": "bad-id-or-sku"})
+    want_count = None
+    if args.count is not None:
+        want_count = syncmod._stock_text(args.count)
+        if want_count is None:
+            raise Stop({"result": "item", "problem": "bad-count"})
+    clover, state = _setup(args.host)
+    draft_code = getattr(args, "draft", None)
+    if draft_code is not None and (not by_code or not re.fullmatch(r"[A-Za-z0-9-]{1,32}", draft_code)):
+        raise Stop({"result": "item", "problem": "draft-needs-code"})
+    item_id, sku = (_receipt_item(clover, state, args.code, draft_code, want_count) if by_code
+                    else (args.id or "", args.sku or ""))
+    if draft_code is not None:
+        want_count = None          # --count was the waiting draft's new count (checked above); the till still has the old one
+    if not ITEM_ID.fullmatch(item_id) or not SKU.fullmatch(sku):
+        raise Stop({"result": "item", "problem": "bad-id-or-sku"})
+    token = _token(clover)
+    client = _client(clover, token, transport, sleep, monotonic)
+    out = {"result": "failed", "readOnly": True, "environment": clover.environment, "merchantId": clover.merchant_id}
+    if args.code is not None:
+        out["receipt"] = "create"
+    if draft_code is not None:
+        out["draft"] = "bound"
+    try:
+        raw = client.get_item(item_id)
+    except cl.CloverError as exc:
+        out["read"] = "not-found" if isinstance(exc, cl.CloverNotFound) else next(w for kind, w in FAILURES if isinstance(exc, kind))
+        return out, 1
+    try:
+        got = mapper.parse_item(raw)
+    except mapper.MapError:
+        out["read"] = "unreadable"
+        return out, 1
+    out["read"], out["readAt"] = "2xx", cache._iso(clock())
+    checks = {"idMatches": got.id == item_id, "skuMatches": got.sku == sku, "hidden": got.hidden}
+    if args.hidden is not None:
+        checks["hiddenMatches"] = got.hidden is (args.hidden == "yes")
+    if want_count is not None:
+        checks["countMatches"] = got.stock is not None and syncmod._stock_text(got.stock) == want_count
+    out.update(checks)
+    asked = [v for k, v in checks.items() if k != "hidden"]
+    out["result"] = "pass" if all(asked) else "differs"
+    return out, 0 if out["result"] == "pass" else 1
+
+
 def link_suggest(args):
     """HASS-LINK: exact-name matches from the cache and the local products only (no token, no network, no website word). Saves one draft
     for Mike's `link all <code>` and a private list in <state>/clover/reports/link-suggest.md; prints counts and the code, never a name."""
@@ -248,6 +373,14 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
     p = sub.add_parser("link")
     p.add_argument("action", choices=("suggest",))
     p.add_argument("--host", required=True)
+    p = sub.add_parser("item")
+    p.add_argument("--code")
+    p.add_argument("--id")
+    p.add_argument("--sku")
+    p.add_argument("--hidden", choices=("yes", "no"))
+    p.add_argument("--count")
+    p.add_argument("--draft")
+    p.add_argument("--host", required=True)
     args = ap.parse_args(argv)
     os.umask(0o077)
     try:
@@ -259,6 +392,8 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
             out, code = report(args, clock)
         elif args.cmd == "link":
             out, code = link_suggest(args)
+        elif args.cmd == "item":
+            out, code = item(args, transport, sleep, monotonic, clock)
         else:
             out, code = status(args)
     except Stop as stop:

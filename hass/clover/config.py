@@ -4,14 +4,17 @@ Closed keys, no defaults for the three identity keys, every number range-checked
 (the block holds a path to the token, not the token). An absent block means "Clover not configured" and nothing else changes.
 
 Omit `writeMode` to stay read-only. `dry-run` rehearses with the read token;
-`live` requires all existing write gates, even in sandbox.
+`live` requires all existing write gates, even in sandbox, AND `liveUntil` (ISO 8601 time with a UTC offset): the session's end.
+At or after it every live draft and approval is refused in the engine itself, whatever a timer, a restart or a cleanup did (#686).
 """
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from hass.clover.mapper import CATEGORIES, MAX_PRICE_CENTS
 
 KEYS = {"environment", "merchantId", "tokenFile", "liveApproved", "dailyWriteCap", "priceConfirmPct", "maxPriceCents",
-        "lowStockThreshold", "maxStock", "categoryMap", "writeTokenFile", "writes", "siteStock", "siteStockWords", "writeMode"}
+        "lowStockThreshold", "maxStock", "categoryMap", "writeTokenFile", "writes", "siteStock", "siteStockWords", "writeMode",
+        "liveUntil"}
 REQUIRED = ("environment", "merchantId", "tokenFile")
 
 
@@ -41,6 +44,7 @@ class CloverConfig:
     site_stock: str = "off"
     site_stock_words: str = "words"
     write_mode: str | None = None
+    live_until: float | None = None    # epoch seconds; writes refused at or after it (required for writeMode live)
 
     @property
     def writes_allowed(self):
@@ -50,6 +54,17 @@ class CloverConfig:
 
 def _int(v, low, high):
     return type(v) is int and low <= v <= high
+
+
+def until_epoch(value):
+    """`liveUntil` -> epoch seconds, or None when it is not an ISO 8601 time WITH a UTC offset (a bare local time is ambiguous)."""
+    if not isinstance(value, str) or len(value) > 40:
+        return None
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return when.timestamp() if when.tzinfo is not None else None
 
 
 def from_settings(raw):
@@ -65,6 +80,7 @@ def from_settings(raw):
         "writeTokenFile": isinstance(raw.get("writeTokenFile", ""), str) and ("writeTokenFile" not in raw or (raw["writeTokenFile"].startswith("/") and raw["writeTokenFile"] != raw.get("tokenFile"))),
         "writes": type(raw.get("writes", False)) is bool,
         "writeMode": raw.get("writeMode") in ("dry-run", "live"),
+        "liveUntil": until_epoch(raw.get("liveUntil")) is not None,
         "siteStock": raw.get("siteStock", "off") in ("off", "auto", "draft"),
         "siteStockWords": raw.get("siteStockWords", "words") in ("words", "limited"),
         "liveApproved": type(raw.get("liveApproved", False)) is bool,
@@ -81,7 +97,10 @@ def from_settings(raw):
     cfg = CloverConfig(raw["environment"], raw["merchantId"], raw["tokenFile"], raw.get("dailyWriteCap", 20), raw.get("priceConfirmPct", 25),
                         raw.get("maxPriceCents", MAX_PRICE_CENTS), raw.get("lowStockThreshold", 5), raw.get("maxStock", 100_000), dict(cmap),
                         raw.get("liveApproved", False), raw.get("writeTokenFile", ""), raw.get("writes", False),
-                        raw.get("siteStock", "off"), raw.get("siteStockWords", "words"), raw.get("writeMode"))
+                        raw.get("siteStock", "off"), raw.get("siteStockWords", "words"), raw.get("writeMode"),
+                        until_epoch(raw.get("liveUntil")))
     if cfg.write_mode == "live" and not cfg.writes_allowed:
         raise ConfigProblem(["writeMode"])
+    if cfg.write_mode == "live" and cfg.live_until is None:
+        raise ConfigProblem(["liveUntil"])     # no session end = no live block (fail closed on a hand edit)
     return cfg

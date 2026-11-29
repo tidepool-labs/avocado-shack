@@ -11,6 +11,7 @@ from hass.clover.journal import Journal
 from hass.clover.mapper import parse_item, format_quantity
 
 REFUSED = "I can read the till but I can't change it yet."
+ENDED = "The till session has ended, so I can't change the till now. Nothing was changed."
 
 
 def _compared_values(entry, raw):
@@ -31,7 +32,15 @@ class ApplyEngine:
     def _client(self):
         if not self.config.writes_allowed:
             raise d.DraftRefused(REFUSED)
+        self._session_open()
         return self.factory(load_write_token(self.config))
+
+    def _session_open(self):
+        """The live session deadline (config liveUntil), checked in the engine on every draft, approval and write client: it holds
+        whatever happened to the fence timer, a restart or a cleanup. At or after it nothing is drafted or sent."""
+        until = self.config.live_until
+        if until is not None and self.clock() >= until:
+            raise d.DraftRefused(ENDED)
 
     def _day(self):
         return datetime.fromtimestamp(self.clock(), ZoneInfo("America/Los_Angeles")).date().isoformat()
@@ -49,6 +58,7 @@ class ApplyEngine:
     def _gate(self, db, undo):
         if not self.config.writes_allowed:
             raise d.DraftRefused(REFUSED)
+        self._session_open()
         if db.execute("SELECT 1 FROM meta WHERE k='paused'").fetchone():
             raise d.DraftRefused("Till changes are paused.")
         used = db.execute("SELECT count(*) FROM changes WHERE day=? AND json_extract(draft,'$.undo_of') IS NULL", (self._day(),)).fetchone()[0]

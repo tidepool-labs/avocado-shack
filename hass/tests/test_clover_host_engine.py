@@ -23,7 +23,7 @@ class CloverHostEngineTests(test_clover_client.NoNetwork, test_host.HostCase):
         self.read_file = self.hostdir / "fixture-read"
         self.write_file = self.hostdir / "fixture-write"
         self.base = {"environment": "sandbox", "merchantId": test_clover_client.MID, "tokenFile": str(self.read_file)}
-        self.gates = {"liveApproved": True, "writes": True, "writeTokenFile": str(self.write_file)}
+        self.gates = {"liveApproved": True, "writes": True, "writeTokenFile": str(self.write_file), "liveUntil": "2099-01-01T00:00:00+00:00"}
         self.read_token = credential.Token(test_clover_client.FAKE_TOKEN)
         self.write_token = credential.Token(test_clover_client.FAKE_TOKEN + "-WRITE")
         read_patch = mock.patch.object(credential, "load_token", return_value=self.read_token)
@@ -61,8 +61,9 @@ class CloverHostEngineTests(test_clover_client.NoNetwork, test_host.HostCase):
         for field in self.gates:
             with self.subTest(missing=field), self.assertRaises(config.ConfigProblem) as error:
                 config.from_settings({k: v for k, v in live.items() if k != field})
-            self.assertEqual(error.exception.fields, ("writeMode",))
-            self.assertEqual(str(error.exception), "writeMode")
+            want = "liveUntil" if field == "liveUntil" else "writeMode"     # #686: no session end = no live block
+            self.assertEqual(error.exception.fields, (want,))
+            self.assertEqual(str(error.exception), want)
         for mode in ("off", "typo-sentinel", None):
             with self.subTest(mode=mode), self.assertRaises(config.ConfigProblem) as error:
                 config.from_settings({**live, "writeMode": mode})

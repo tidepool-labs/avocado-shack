@@ -504,8 +504,12 @@ as `dry-run` or `live` alongside `clover`; when unset, the output has no
 too in live mode. It does not open either token.
 
 `"live"` is an attended operator setting, not a default. It also requires
-`writes: true`, `liveApproved: true` and a separate `writeTokenFile`, even in
-sandbox. The service loads that token only when the live engine needs a client.
+`writes: true`, `liveApproved: true`, a separate `writeTokenFile` and
+`liveUntil` (the session end, ISO 8601 with a UTC offset), even in sandbox.
+From `liveUntil` on, the engine refuses every till draft and approval, whatever
+happened to the fence timer or a restart; `scripts/hass/clover_switch.py live
+--until` writes it (future, at most 6 hours ahead, checked under the host lock).
+The service loads that token only when the live engine needs a client.
 Mike is the owner; G's own private chat is eligible only with `gIsOwner`.
 Complete the attended rehearsal and the write go-live checklist before enabling
 live mode. Remove `writeMode` to return to read-only on the next worker start.

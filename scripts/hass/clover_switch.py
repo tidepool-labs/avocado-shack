@@ -4,17 +4,23 @@
   practice  writeMode dry-run + dailyWriteCap N (default 4). Practice "yes" replies are recorded in rehearsal.sqlite3; nothing reaches the till.
   arm       arms the fail-closed fence: a transient user timer `hass-clover-fence` that runs `fence` at --at "YYYY-MM-DD HH:MM" (local
             time = the session's end), then checks the timer is active. An already armed fence is never replaced.
-  live      writeMode live + writes + liveApproved + writeTokenFile P + dailyWriteCap N. REFUSED unless hass-clover-fence.timer is active
-            (no fence = no live). The write token file is checked by stat only (hass/clover/credential.inspect); it is never opened.
+  live      writeMode live + writes + liveApproved + writeTokenFile P + dailyWriteCap N + liveUntil = --until "YYYY-MM-DD HH:MM"
+            (local time = the session's end, stored with its UTC offset). The ENGINE refuses every draft and approval at or after
+            liveUntil (hass/clover/apply.py), so a worker that loads this block late - after a fence that could not finish, a restart,
+            a resumed enable - still cannot write. REFUSED unless hass-clover-fence.timer is active (no fence = no live), and unless
+            --until is in the future and at most 6 hours away, checked under the host writer lock right before the write.
+            The write token file is checked by stat only (hass/clover/credential.inspect); it is never opened.
             It must differ from the read token file.
   off       puts the pre-session `clover` block back (attended; restart the worker afterwards). When nothing else in host.json changed,
             the file is byte-identical to before. When another key changed during the session (for example the site owner's own edit),
             only the clover block is restored, the other keys stay as they are, and `byteIdentical` is false.
-  fence     the fail-closed end (the timer, or the operator on any failure): FIRST stops hass-worker and checks it is inactive - so a
+  fence     the fail-closed end (the timer, or the operator on any failure): FIRST stops hass-worker and checks it is stopped - so a
             worker that loaded a live block can no longer write, whatever happens to the host lock - THEN restores the pre-session
             block (waiting up to --wait seconds for the host writer lock), verifies it, and only then restarts the worker.
+            "Stopped" needs POSITIVE evidence: `is-active` answers exactly inactive/failed (exit 3) AND MainPID is 0. A manager that
+            cannot be read, an interrupted query or any other answer is NOT a stop.
             writeGate = `closed` (restarted after a verified restore) or `closed-worker-stopped` (worker proven stopped and left
-            stopped); anything else is `unknown`. Every outcome other than `closed` exits 1 - never a silent give-up.
+            stopped); anything else is `unknown` (no cleanup may start on it). Every outcome other than `closed` exits 1.
   status    which mode is set, and whether the pre-session copy is kept.
 
 The first practice/live keeps the exact pre-session bytes beside host.json (<host>.clover-before, 0600, created once, never overwritten).
@@ -32,6 +38,7 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -39,8 +46,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # direct invocati
 
 from hass import editor, host  # noqa: E402
 from hass.clover import credential  # noqa: E402
+from hass.clover.config import until_epoch  # noqa: E402
 
 DEFAULT_CAP = 4
+MAX_SESSION = 6 * 3600     # a live block may stay open at most this long
 SUFFIX = ".clover-before"
 WORKER = "hass-worker"
 FENCE = "hass-clover-fence"
@@ -108,10 +117,40 @@ def _mode_word(block):
     return {"dry-run": "practice", "live": "live", None: "read-only"}.get(mode, "unknown")
 
 
+def _ask(run, argv):
+    """(exit code, stripped stdout) of a systemctl query; (None, "") when the query itself fails (no manager, interrupted)."""
+    try:
+        done = run(argv, check=False, capture_output=True, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+    return done.returncode, (done.stdout or "").strip()
+
+
 def _active(run, unit):
     """True only when systemd answers exactly `active` for the unit."""
-    done = run(["systemctl", "--user", "is-active", unit], check=False, capture_output=True, text=True)
-    return done.returncode == 0 and (done.stdout or "").strip() == "active"
+    return _ask(run, ["systemctl", "--user", "is-active", unit]) == (0, "active")
+
+
+def _stopped(run, unit):
+    """True only on POSITIVE evidence the unit runs nothing: is-active says inactive/failed (exit 3) AND its MainPID is 0.
+    An unreadable manager, an interrupted query or any other state (activating, deactivating, reloading, unknown) is not a stop."""
+    if _ask(run, ["systemctl", "--user", "is-active", unit]) not in ((3, "inactive"), (3, "failed")):
+        return False
+    return _ask(run, ["systemctl", "--user", "show", "-p", "MainPID", "--value", unit]) == (0, "0")
+
+
+def _until(at, now):
+    """--until "YYYY-MM-DD HH:MM" (local) -> (ISO with offset, epoch); refused unless it is in the future and <= MAX_SESSION away."""
+    if not isinstance(at, str) or not re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d", at):
+        raise Refused("until")
+    try:
+        iso = datetime.strptime(at, "%Y-%m-%d %H:%M").astimezone().isoformat(timespec="seconds")
+    except ValueError:
+        raise Refused("until") from None
+    epoch = until_epoch(iso)
+    if epoch is None or not now() < epoch <= now() + MAX_SESSION:
+        raise Refused("until-not-ahead")    # past (the session already ended) or too far away
+    return iso, epoch
 
 
 def _restore(path):
@@ -136,7 +175,7 @@ def _restore(path):
             "beforeSha": _sha(before_bytes), "afterSha": _sha(after)}
 
 
-def switch(path, mode, cap=DEFAULT_CAP, write_token_file=None, run=subprocess.run):
+def switch(path, mode, cap=DEFAULT_CAP, write_token_file=None, run=subprocess.run, until=None, now=time.time):
     path = Path(path)
     with editor._writer_lock(path.resolve().parent) as held:
         if not held:
@@ -145,7 +184,11 @@ def switch(path, mode, cap=DEFAULT_CAP, write_token_file=None, run=subprocess.ru
         current = _load(path)
         before_bytes, before = _read_before(path)
         if mode == "status":
-            return {"result": "ok", "mode": _mode_word(current.get("clover")), "beforeKept": before is not None}, 0
+            out = {"result": "ok", "mode": _mode_word(current.get("clover")), "beforeKept": before is not None}
+            until = until_epoch((current.get("clover") or {}).get("liveUntil"))
+            if until is not None:
+                out["sessionEnded"] = now() >= until     # the engine refuses every live write from then on
+            return out, 0
         if mode == "off":
             if before is None:
                 raise Refused("no-before-copy")
@@ -166,7 +209,7 @@ def switch(path, mode, cap=DEFAULT_CAP, write_token_file=None, run=subprocess.ru
         else:
             kept_now = False
         try:
-            return _switch_on(path, mode, cap, write_token_file, current, before, before_bytes)
+            return _switch_on(path, mode, cap, write_token_file, current, before, before_bytes, until, now)
         except BaseException:
             # A refused first switch leaves nothing behind - but only when host.json is PROVEN unchanged. An uncertain outcome
             # (for example a failed readback after the rename) keeps the copy, so `off` / `fence` can still restore.
@@ -180,12 +223,13 @@ def switch(path, mode, cap=DEFAULT_CAP, write_token_file=None, run=subprocess.ru
             raise
 
 
-def _switch_on(path, mode, cap, write_token_file, current, before, before_bytes):
+def _switch_on(path, mode, cap, write_token_file, current, before, before_bytes, until=None, now=time.time):
     """practice/live, always computed from the pre-session clover block (never from the current one)."""
     base = dict(before["clover"])
     if mode == "practice":
         block = {**base, "writeMode": "dry-run", "dailyWriteCap": cap}
     else:
+        _until(until, now)                      # a bad --until is refused before anything else is looked at
         if not isinstance(write_token_file, str) or not write_token_file.startswith("/"):
             raise Refused("write-token-file")
         if os.path.realpath(write_token_file) == os.path.realpath(base.get("tokenFile", "")):
@@ -194,6 +238,10 @@ def _switch_on(path, mode, cap, write_token_file, current, before, before_bytes)
         if problem:
             raise Refused(f"write-token-{problem}")
         block = {**base, "writeMode": "live", "writes": True, "liveApproved": True, "writeTokenFile": write_token_file, "dailyWriteCap": cap}
+        # The deadline is read LAST, under the host writer lock, right before the write: an enable that resumes after the
+        # session end (for example while a fence waited for this lock) is refused here, and a block written a moment before the
+        # end is refused by the engine from the end on (config liveUntil).
+        block["liveUntil"] = _until(until, now)[0]
     try:
         host._replace_host(path, {**current, "clover": block})
     except host.HostConfigError:
@@ -206,8 +254,8 @@ def fence(path, wait=120, run=subprocess.run, sleep=time.sleep, monotonic=time.m
     """Stop the worker first (independent of the host lock), then restore + verify, then restart. Never returns quietly."""
     path = Path(path)
     out: dict = {"result": "fence"}
-    run(["systemctl", "--user", "stop", WORKER], check=False, capture_output=True)
-    stopped = not _active(run, WORKER)
+    _ask(run, ["systemctl", "--user", "stop", WORKER])     # its answer proves nothing; only _stopped below counts
+    stopped = _stopped(run, WORKER)                       # positive evidence only; an unreadable manager is not a stop
     out["workerStopped"] = stopped
     restored, deadline = None, monotonic() + max(0, wait)
     while True:
@@ -230,13 +278,12 @@ def fence(path, wait=120, run=subprocess.run, sleep=time.sleep, monotonic=time.m
         out["writeGate"] = "closed-worker-stopped" if stopped else "unknown"
         return out, 1
     out.update(restore="ok", settings=restored)
-    done = run(["systemctl", "--user", "restart", WORKER], check=False, capture_output=True)
-    running = done.returncode == 0 and _active(run, WORKER)
+    running = _ask(run, ["systemctl", "--user", "restart", WORKER])[0] == 0 and _active(run, WORKER)
     out["workerRestarted"] = running
     if running:
         out["writeGate"] = "closed"                      # restarted after a verified read-only restore
         return out, 0
-    out["writeGate"] = "closed-worker-stopped" if not _active(run, WORKER) else "unknown"
+    out["writeGate"] = "closed-worker-stopped" if _stopped(run, WORKER) else "unknown"
     return out, 1
 
 
@@ -255,13 +302,14 @@ def arm(path, at, run=subprocess.run):
     return {"result": "ok", "armed": True, "at": at, "next": f"systemctl --user list-timers {FENCE}.timer"}, 0
 
 
-def main(argv=None, run=subprocess.run, sleep=time.sleep, monotonic=time.monotonic):
+def main(argv=None, run=subprocess.run, sleep=time.sleep, monotonic=time.monotonic, now=time.time):
     ap = argparse.ArgumentParser(prog="scripts/hass/clover_switch.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mode", choices=("practice", "arm", "live", "off", "fence", "status"))
     ap.add_argument("--host", required=True)
     ap.add_argument("--cap", type=int, default=DEFAULT_CAP)
     ap.add_argument("--write-token-file")
     ap.add_argument("--at")
+    ap.add_argument("--until")
     ap.add_argument("--wait", type=int, default=120)
     args = ap.parse_args(argv)
     os.umask(0o077)
@@ -271,7 +319,7 @@ def main(argv=None, run=subprocess.run, sleep=time.sleep, monotonic=time.monoton
         elif args.mode == "arm":
             out, code = arm(args.host, args.at, run)
         else:
-            out, code = switch(args.host, args.mode, args.cap, args.write_token_file, run)
+            out, code = switch(args.host, args.mode, args.cap, args.write_token_file, run, args.until, now)
     except Refused as exc:
         out, code = {"result": "refused", "reason": exc.word}, 2
     except host.HostConfigError:

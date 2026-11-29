@@ -1,5 +1,6 @@
 """Fixture-only release integration: local bare Git, real editor, injected clock/fetch/faults."""
 import contextlib
+import errno
 import io
 import json
 import os
@@ -1780,6 +1781,64 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
             self.assertFalse(self.live.push_allowed({'kind': 'change', 'change_id': listing['change_id'], 'draft_hash': listing['draft_hash']}))
         self.assert_nothing_sent(before)
         self.assertIn('\nHELD_CARD_READY = False\n', Path(p.__file__).read_text())  # the shipped value (setUp patches it)
+
+    def test_31_first_arm_never_changes_or_adopts_a_folder_swapped_in_after_its_mkdir(self):
+        code, before = self.offer(self.draft()), self.remote_head()
+        namespace = self.fence.parent
+        unrelated = namespace.with_name('unrelated')
+        unrelated.mkdir(mode=0o750)
+        unrelated.chmod(0o750)
+        foreign = unrelated.stat().st_ino
+        real_mkdir, swapped = os.mkdir, []
+
+        def mkdir(name, mode=0o777, *, dir_fd=None):
+            real_mkdir(name, mode, dir_fd=dir_fd)
+            if name == p.FENCE_DIR and dir_fd is not None:
+                namespace.rename(namespace.with_name('created-by-writer'))
+                unrelated.rename(namespace)
+                swapped.append(True)
+
+        with mock.patch.object(p, 'HELD_CARD_READY', False), mock.patch.object(p.os, 'mkdir', mkdir):
+            result = self.live.admit(code)
+        self.assertEqual(swapped, [True])
+        self.assertEqual((result['result'], namespace.stat().st_ino, stat.S_IMODE(namespace.stat().st_mode),
+                          list(namespace.iterdir()), self.admit_path.exists()), ('refused', foreign, 0o750, [], False))
+        self.assert_nothing_sent(before)
+
+    def test_32_an_unproved_closure_stays_faulted_across_restart_for_unadmit_and_re_arm(self):
+        code, before = self.offer(self.draft()), self.remote_head()
+        real_sync, failed = os.fsync, []
+        with mock.patch.object(p, 'HELD_CARD_READY', False):
+            self.assertEqual(self.live.admit(code)['result'], 'ok')
+            first, marker = self.admission()['generation'], self.marker('CLOSED')
+
+            def fsync(fd):
+                if not failed and os.readlink(f'/proc/self/fd/{fd}') == str(marker):
+                    failed.append(True)
+                    raise OSError(errno.EIO, 'fixture closed-marker sync failure')
+                real_sync(fd)
+
+            with mock.patch.object(p.os, 'fsync', fsync): closed = self.live.unadmit()
+            self.assertEqual((failed, closed['result'], marker.is_file()), ([True], 'refused', True))
+            self.assertEqual((self.admission()['state'], self.admission()['close_fault'], self.admission()['nonce']), ('revoked', True, None))
+            fresh = self.open()
+            self.assertEqual((fresh.capability()['admission']['closeFault'], fresh.capability()['fence']), (True, 'closed'))
+            self.assertEqual(fresh.unadmit()['result'], 'refused')  # a visible CLOSED + revoked is not a terminal receipt
+            self.assertEqual(self.open().unadmit()['result'], 'refused')
+            self.assertEqual(self.open().admit(code)['result'], 'refused')  # no new generation until attended reconciliation
+        self.assertEqual((self.admission()['generation'], self.admission()['close_fault']), (first, True))
+        self.assert_nothing_sent(before)
+
+    def test_33_a_proved_closure_is_a_receipt_and_re_arm_still_works(self):
+        code = self.offer(self.draft())
+        with mock.patch.object(p, 'HELD_CARD_READY', False):
+            self.assertEqual(self.live.admit(code)['result'], 'ok')
+            first = self.admission()['generation']
+            self.assertEqual(self.live.unadmit(), {'result': 'ok'})
+            self.assertIs(self.admission()['close_fault'], False)
+            self.assertEqual(self.open().unadmit(), {'result': 'ok'})  # idempotent, read-only
+            self.assertEqual(self.open().admit(code)['result'], 'ok')
+        self.assertNotEqual(self.admission()['generation'], first)
 
     def test_release_config_requires_a_distinct_absolute_fence_with_the_admit_file(self):
         cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP',

@@ -1123,15 +1123,16 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
     def test_15_a_changed_gate_repo_config_refuses_before_anything_is_sent(self):
         d, before = self.draft(), self.remote_head()
         self.arm(d)
-        real = self.live.stopped
-        def tamper():  # after the spend, right before the push: the gate repo's config gains a rewrite to the decoy
-            if self.admission()['state'] != 'spent': return real()
-            for folder in (self.hostdir / 'gate').iterdir():
-                cfg = folder / 'gate.git' / 'config'
-                if cfg.exists(): cfg.write_text(cfg.read_text() + f'[url "{self.decoy}"]\n\tpushInsteadOf = {p.LAUNCH_URL}\n')
-            return real()
-        self.live.stopped = tamper
-        self.assertEqual(self.yes(d)['result'], 'applied')
+        real = p.journal.atomic
+        def tamper(path, value):  # right after the spend is written: the gate repo's config gains a rewrite to the decoy
+            out = real(path, value)
+            if isinstance(value, dict) and value.get('state') == 'spent':
+                for folder in (self.hostdir / 'gate').iterdir():
+                    cfg = folder / 'gate.git' / 'config'
+                    if cfg.exists(): cfg.write_text(cfg.read_text() + f'[url "{self.decoy}"]\n\tpushInsteadOf = {p.LAUNCH_URL}\n')
+            return out
+        with mock.patch.object(p.journal, 'atomic', tamper):
+            self.assertEqual(self.yes(d)['result'], 'applied')
         self.assert_not_published('not-admitted')
         self.assert_nothing_sent(before)
         self.assertEqual(self.admission()['state'], 'spent')  # spent, never re-armed
@@ -1139,6 +1140,41 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         with mock.patch.object(p.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'git')), \
                 self.assertRaises(OSError), self.live._launch_context(self.live.launch_inputs()): pass
         self.assertEqual(self.push_calls, 0)
+
+    def cross_during_config_read(self, how, step):
+        # The checker's launch-order case (#690 third return): the per-command gate-config read can take time after the spend.
+        # STOP or the deadline landing during that read must still stop the push: the guard runs after it, right before git.
+        config_read = Path.read_bytes
+        d, before = self.draft(), self.remote_head()
+        expiry = journal_instant(self.arm(d, minutes=1)['expires'])
+        hit = []
+        def slow_config(path):
+            if path.name == 'config' and path.parent.name == 'gate.git' and not hit and self.admission()['state'] == 'spent':
+                hit.append(path)
+                if how == 'expiry': self.now = expiry
+                else: Path(self.cfg['stopFile']).touch()
+            return config_read(path)
+        with mock.patch.object(Path, 'read_bytes', slow_config):
+            self.assertEqual(self.yes(d)['result'], 'applied')
+        self.assertTrue(hit, 'the gate config read after the spend was not exercised')
+        self.assertEqual(self.entry()['state'], 'not-published')  # never pushed (a published entry has no step)
+        self.assert_not_published(step)
+        self.assert_nothing_sent(before)
+        self.assertEqual(self.admission()['state'], 'spent')  # spent, never re-armed
+
+    def test_16_the_deadline_passing_during_the_gate_config_read_stops_the_push(self):
+        self.cross_during_config_read('expiry', 'not-admitted')
+
+    def test_17_stop_during_the_gate_config_read_stops_the_push(self):
+        self.cross_during_config_read('stop', 'stopped')
+
+    def test_18_a_remote_changing_command_cannot_run_unguarded_or_past_its_guard(self):
+        spawned = []
+        with self.live._launch_context(self.live.launch_inputs()) as (run, _repo), \
+                mock.patch.object(p.subprocess, 'run', side_effect=lambda *a, **k: spawned.append(a)):
+            with self.assertRaises(p.LaunchRefused): run('push', p.LAUNCH_URL, 'HEAD:refs/heads/main')
+            with self.assertRaises(p.LaunchRefused): run('push', p.LAUNCH_URL, 'HEAD:refs/heads/main', guard=lambda: 'stopped')
+        self.assertEqual((spawned, self.push_calls), ([], 0))
 
     def test_release_config_accepts_only_an_absolute_admit_file_with_a_named_identity(self):
         cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP')

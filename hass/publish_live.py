@@ -66,6 +66,12 @@ TRUSTED_GIT, TRUSTED_SSH = '/usr/bin/git', '/usr/bin/ssh'
 LAUNCH_ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'LC_ALL': 'C', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
               'GIT_TERMINAL_PROMPT': '0', 'GIT_ATTR_NOSYSTEM': '1', 'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_PROTOCOL_FROM_USER': '0'}
 SEALED_GIT_CONFIG = b'[core]\n\trepositoryformatversion = 0\n\tbare = true\n'  # the gate repo's whole config, re-checked per command
+REMOTE_CHANGING = frozenset({'push'})  # git commands of the launch that can change the endpoint: each needs a guard
+
+
+class LaunchRefused(Exception):
+    """A guarded launch command was refused by its guard as the last step before spawning git: nothing was started. The
+    argument is the release step to report ('stopped' or 'not-admitted')."""
 CHALLENGE = re.compile(r'[0-9a-f]{32}')
 UNDO_NOT_LIVE = 'that undo takes back a change that never went on the website from chat'  # HASS-SEC-2 (M1)
 # The publish screen's email shape (stricter than live_policy.EMAIL, which checks typed owner text): a local part of 2 or more
@@ -407,12 +413,16 @@ class LiveEditor(conversation.Editor):
             except subprocess.SubprocessError as exc: raise OSError('gate-init') from exc  # nothing sent: no private repo
             (repo / 'config').write_bytes(SEALED_GIT_CONFIG)
 
-            def run(*args, local=False, raw=False):
+            def run(*args, local=False, raw=False, guard=None):
+                # A command that can change the endpoint cannot be run unguarded. Its guard is the LAST step before git is
+                # spawned, after every other check and read of this function, so no I/O can sit between authorization and launch.
+                if args[0] in REMOTE_CHANGING and guard is None: raise LaunchRefused('not-admitted')
                 if repo.is_symlink() or (repo / 'config').read_bytes() != SEALED_GIT_CONFIG: raise OSError('gate-config')
                 allow = ('-c', 'protocol.file.allow=always') if local else ('-c', 'protocol.ssh.allow=always')
-                out = subprocess.run([inputs['git'], '-c', 'protocol.allow=never', *allow, '-c', 'core.hooksPath=/dev/null',
-                                      '-c', 'credential.helper=', '--git-dir', str(repo), *args], env=env, cwd=folder,
-                                     capture_output=True, timeout=60, check=True).stdout
+                argv = [inputs['git'], '-c', 'protocol.allow=never', *allow, '-c', 'core.hooksPath=/dev/null',
+                        '-c', 'credential.helper=', '--git-dir', str(repo), *args]
+                if guard is not None and (refused := guard()): raise LaunchRefused(refused)
+                out = subprocess.run(argv, env=env, cwd=folder, capture_output=True, timeout=60, check=True).stdout
                 return out if raw else out.decode().strip()
             yield run, repo
         finally: shutil.rmtree(folder, ignore_errors=True)
@@ -435,9 +445,10 @@ class LiveEditor(conversation.Editor):
     def dispatch(self, j):
         """The sole caller of the site push. Attended: under the admission lock the built commit is copied into a fresh
         gate-private repo and verified (full SHA, single parent, changed paths and bytes), the reserved generation and the
-        launch inputs bound at arming must match, the admission is marked spent (and this change added to the session), then STOP and the
-        deadline are checked with nothing in between and one push of exactly `<sha>:refs/heads/main`, leased on the journaled
-        parent (refused unless the remote still holds it), goes to the
+        launch inputs bound at arming must match, the admission is marked spent (and this change added to the session), then STOP and
+        the deadline are checked by the push's guard inside run(), after its config check, as the last step before git starts,
+        and one push of exactly `<sha>:refs/heads/main`, leased on the journaled parent (refused unless the remote still holds
+        it), goes to the
         fixed endpoint; `ls-remote` in the same context reads it back. Returns a not-published step (positive proof nothing
         was sent), True/False (pushed; read back exactly or not), or None (unattended: the push ran)."""
         if not self.attended():
@@ -456,13 +467,17 @@ class LiveEditor(conversation.Editor):
                 if not verified or not fact or not self.push_allowed(j) or self.launch_inputs() != fact['launch']: return 'not-admitted'
                 journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'spent', 'site_commit': j['site_commit'],
                                                        'session': [*fact['session'], j['change_id']], 'spent_at': self.clock().isoformat()})
-                self.grant = None  # spent: never re-armed or reused, even when the check below refuses
-                if self.stopped(): return 'stopped'
-                if not self.clock() < journal.instant(fact['expires']): return 'not-admitted'
+                self.grant = None  # spent: never re-armed or reused, even when the guard below refuses
+                expires = journal.instant(fact['expires'])
+
+                def guard():  # run() calls this as its last step before spawning git; the deadline is read last of all
+                    if self.stopped(): return 'stopped'
+                    return None if self.clock() < expires else 'not-admitted'
                 # Fixed policy, in-process. The lease makes the endpoint update the ref only if it still holds the journaled
                 # parent (an atomic old-value check); with the verified single parent that is a fast-forward, never a force.
                 try: run('push', '--porcelain', '--no-verify', f"--force-with-lease={inputs['ref']}:{j['site_before']}",
-                         inputs['url'], f"{j['site_commit']}:{inputs['ref']}")
+                         inputs['url'], f"{j['site_commit']}:{inputs['ref']}", guard=guard)
+                except LaunchRefused as refused: return refused.args[0]  # STOP or the deadline at the spawn: nothing was sent
                 except OSError: return 'not-admitted'  # gate repo config changed or git not started: nothing was sent
             try: return self._read_back(run, inputs) == j['site_commit']
             except (OSError, subprocess.SubprocessError, ValueError): return False

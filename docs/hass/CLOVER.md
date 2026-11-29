@@ -506,6 +506,49 @@ too in live mode. It does not open either token.
 `"live"` is an attended operator setting, not a default. It also requires
 `writes: true`, `liveApproved: true` and a separate `writeTokenFile`, even in
 sandbox. The service loads that token only when the live engine needs a client.
+
+**Attended session, one admission per yes (CL2a-1, `hass/clover/admission.py`).**
+In `live` the host's engine changes the till only inside a session opened by
+the attended operator. Until the attended foreground sender with its own stop
+veto (CL2a-2) is merged, `session open` answers `practice-only`: no live
+session can be opened. Two markers live in the private folder
+`<state>/clover/gate/` (nothing else may be there): the emergency `STOP` and
+the writer's own `FENCE`. Either one stops every admission and every write.
+`python3 hass/clover/cli.py session stop --host host.json` puts STOP down at
+once (no lock, create-only); no command or code path removes it - clearing an
+old STOP is a by-hand attended step outside a session (section C of the plan).
+`session close` puts FENCE down at once (the next write's last check sees it,
+even mid-change), then under the journal lock closes the session, revokes any
+unspent approval and reads FENCE back (exit 1 = fault; if FENCE cannot be put
+down it puts STOP down and reports fault without waiting). Run `close` once
+before the first open. `session open --minutes N` (N 1-120) needs FENCE
+present (missing = fault) and STOP absent; it records `opening`, checks again,
+removes only FENCE, checks again, records `open`, checks again; any failed
+check puts FENCE back (`fault` if it cannot). A marker counts as absent only
+when the folder is reached with no symlink, is this user's, mode exactly 0700,
+on a writable mount, has no stray entries, is the same folder the session
+bound, and is not the folder of a site control file; anything else is
+unknown and stops. The journal binds the write settings as they are now
+(environment, merchant, the write token file's real path and file identity)
+and the end time. The worker never opens, extends or repoints it: a restart
+or host.json reload after the end, or with other write settings, drafts and
+admits nothing. Each `yes <code>` makes ONE admission bound to the sha256 of
+that exact stored draft (item, name, price, count, calls and, from the
+listing routine, the photo's sha256 via `offer(..., image_sha256=)`); only one
+may be unspent; it expires within 2 minutes and never after the session. The
+write token is loaded once for that admission. Before EVERY write, after the
+HTTPS connection is set up and before any request byte, the session, the
+draft hash, one more of the draft's own calls, both markers, a paused till
+and finally the clock (`now` strictly before the approval's and the
+session's end) are checked again; on refusal nothing of that write is sent.
+A change whose earlier call went out is read back once and never resent
+(`applied` only if the till shows exactly the approved item, else
+`uncertain`). A counted create (`new item` with a count) is one yes: create,
+(category,) count, read back. Every create read-back counts only for a NEW
+item (an id not on the till before the create, and exactly the verified
+receipt id once there is one); anything else stays `uncertain` with no undo
+target - check the till by hand. `session status` prints the session state,
+end, STOP and FENCE (present/absent/unknown) and the unspent count.
 Mike is the owner; G's own private chat is eligible only with `gIsOwner`.
 Complete the attended rehearsal and the write go-live checklist before enabling
 live mode. Remove `writeMode` to return to read-only on the next worker start.

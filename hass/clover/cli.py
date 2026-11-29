@@ -21,6 +21,10 @@
           and readAt only. The attended Clover session's after-write proof (TESTITEM C0d, the real item's readbacks, cleanup proofs).
           --code CODE --draft DCODE [--count N]: BEFORE G's yes, DCODE must be a waiting count draft whose only till call is the count
           of exactly CODE's item (and, with --count, to N); then the same fresh read checks that item's id + SKU. Else refused, no read.
+  session open --minutes N | close | stop | status   the attended live till session (hass/clover/admission.py): open (only
+          behind the writer's FENCE, STOP absent) binds the write settings and an end <= 120 min ahead (no token opened or
+          printed) and lifts only the FENCE - refused `practice-only` until CL2a-2; close puts the FENCE back first; stop puts the
+          emergency STOP down (no command clears it); status shows STOP and FENCE as present/absent/unknown.
 
 Exit 0 ok (sync: also "skipped" by the backoff), 1 Clover failed or an unexpected error (class name only), 2 not configured, config,
 state, cache or token refused. Output never holds a header, the token, a response body, an item name, a price, a path, or any customer
@@ -357,6 +361,29 @@ def link_suggest(args):
             "asOf": cache._iso(snapshot.fetched_at)}, 0
 
 
+def session_cmd(args, clock=time.time):
+    """CL2a-1: the attended till session (hass/clover/admission.py). open: only behind the writer's FENCE, with STOP absent,
+    binds the write settings and an end at most 120 minutes ahead, then lifts ONLY the FENCE (refused `practice-only` until
+    CL2a-2 is merged). close: FENCE at once, then the session closed and closure read back (exit 1 = fault). stop: the
+    emergency STOP, create-only - no command clears it. status: session state, STOP and FENCE (present/absent/unknown)."""
+    from hass import host
+    from hass.clover import admission
+    from hass.clover.journal import Journal
+    clover, state = _setup(args.host)
+    journal = Journal(state, clover)
+    journal.control_paths = admission.control_paths(host.load_host(args.host).get("release"))
+    if args.action == "stop":
+        out = admission.assert_stop(journal)
+        return out, 0 if out["result"] == "ok" else 1
+    if args.action == "close":
+        out = admission.close_session(journal, clock)
+        return out, 0 if out["result"] == "ok" else 1   # FENCE and the closed row read back, not assumed
+    if args.action == "open":
+        out = admission.open_session(journal, clover, args.minutes, clock)
+        return out, 0 if out["result"] == "ok" else 1 if out["result"] == "fault" else 2
+    return admission.status(journal, clock), 0
+
+
 def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotonic, clock=_now):
     ap = argparse.ArgumentParser(prog="hass/clover/cli.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -381,6 +408,10 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
     p.add_argument("--count")
     p.add_argument("--draft")
     p.add_argument("--host", required=True)
+    p = sub.add_parser("session")
+    p.add_argument("action", choices=("open", "close", "stop", "status"))
+    p.add_argument("--minutes", type=int, default=60)
+    p.add_argument("--host", required=True)
     args = ap.parse_args(argv)
     os.umask(0o077)
     try:
@@ -394,6 +425,8 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
             out, code = link_suggest(args)
         elif args.cmd == "item":
             out, code = item(args, transport, sleep, monotonic, clock)
+        elif args.cmd == "session":
+            out, code = session_cmd(args)
         else:
             out, code = status(args)
     except Stop as stop:

@@ -130,7 +130,8 @@ class InventoryReceiptTests(NoNetwork):
                 draft = d.build_create_item("Test mug", 123, "pantry", [], cfg, categories=[("FIXTURE-CAT", "Pantry")])
                 code, preview = engine.offer(draft, sender="fixture@example.test", chat="fixture-chat")
                 self.assertEqual(engine.handle("yes " + code, sender="fixture@example.test", chat="fixture-chat"), "failed")
-                self.assertEqual([request.method for request in till.seen], ["GET", "POST", "POST", "GET"])
+                # GET list, POST create, GET verify the receipt's new id + SKU (#691), POST category, GET read back
+                self.assertEqual([request.method for request in till.seen], ["GET", "POST", "GET", "POST", "GET"])
                 with engine.journal.locked() as db:
                     row = db.execute("SELECT * FROM changes WHERE code=?", (code,)).fetchone()
                     result = json.loads(row["result"])

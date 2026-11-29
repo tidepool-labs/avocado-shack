@@ -16,7 +16,7 @@ from decimal import Decimal
 
 from hass import voice
 from hass.clover import cache, drafts as d, links as linkmod, reads, reports
-from hass.clover.apply import ApplyEngine
+from hass.clover.apply import ApplyEngine, _stored
 from hass.clover.config import from_settings
 from hass.clover.mapper import (CATEGORIES, MapError, cents_from_text, format_money, norm_name, parse_item, parse_items,
                                 parse_site_product, resolve_exact)
@@ -55,16 +55,16 @@ STOCK_NO = "That stock code is not waiting for you, so nothing was changed."
 class BundleEngine(ApplyEngine):
     """HASS-CLOVER-4: CLOVER-3's engine plus a website word riding on a count (to 0, or up from 0): never a till field, never read back."""
 
-    def offer(self, draft, *, sender, chat):
+    def offer(self, draft, *, sender, chat, image_sha256=None):
         if (sender, chat) not in self.owners or ";+;" in chat or any(o.get("op") not in SITE_OPS for o in draft.site_ops):
             raise d.DraftRefused(NOT_OWNER)
         if draft.kind == "set_hidden":   # wording only (not hashed): drafts.build_set_hidden states the 'before' backwards
             w = ("showing", "hidden")
             draft = replace(draft, lines=(draft.lines[0], f"  On the till: {w[draft.before['hidden']]} -> {w[draft.after['hidden']]}", *draft.lines[2:]))
         with self.journal.locked() as db:
-            self._gate(db, draft.undo_of)
+            sess = self._gate(db, draft.undo_of)
             code = secrets.token_hex(4)
-            db.execute("INSERT INTO changes VALUES(?,?,?,?,?,'draft',NULL,NULL)", (code, json.dumps(draft.to_dict()), sender, chat, self.clock() + 600))
+            db.execute("INSERT INTO changes VALUES(?,?,?,?,?,'draft',NULL,NULL)", (code, _stored(draft, image_sha256, sess), sender, chat, self.clock() + 600))
         return code, draft.render(code)
 
     _matches = staticmethod(lambda entry, raw: ApplyEngine._matches({**entry, "after": {k: v for k, v in entry["after"].items() if k != "site"}}, raw))

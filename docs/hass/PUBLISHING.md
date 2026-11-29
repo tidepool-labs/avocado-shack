@@ -24,13 +24,16 @@ Optional `admitFile` (absolute; needs `launchIdentity`, the absolute path of the
 existing site deploy key, a private 0600 file of this user, never created or
 read here, and `fenceFile`) turns on the attended session, bounded by
 `sessionEnd` (the session's hard end, an ISO instant with its offset; without
-it nothing is armed). `fenceFile` (absolute, normalized, leaf named exactly
-`FENCE`, distinct from STOP, the admission file, its lock and the key) is the
-writer's own arming FENCE: its folder must be reached with no link on the path
-and be this user's own with no group/other bits; the leaf is a single-link 0600
-file holding the writer's fixed marker bytes. Any other file there (host.json,
-an empty or foreign file) is never adopted, lifted or rewritten: the window
-stays closed. Unsafe or missing fence
+it nothing is armed). `fenceFile` (absolute, normalized, exactly
+`<private folder>/hass-fence/FENCE`; STOP, the admission file, its lock and the
+key may not be in `hass-fence`) is the writer's own arming FENCE in its own
+namespace: `hass-fence` is created by the writer (mode 0700), must be reached
+with no link on the path, be this user's own with mode 0700 and hold only the
+writer's entries (`FENCE`, `.FENCE.<hex>` temporaries, `lifted.<hex>` asides);
+any other entry closes the window. Each generation is bound to that folder's
+identity at `admit`. The leaf is a single-link 0600 file holding the writer's
+fixed marker bytes. Any other file there (host.json, an empty or foreign file)
+is never adopted, lifted or rewritten: the window stays closed. Unsafe or missing fence
 storage means closed, never unattended. STOP is emergency-only: the writer only
 reads it, and reads it after the FENCE check, so a STOP asserted during that
 check still wins. One G reply buys one launch: `admit <code|job-n> --minutes 1..15`
@@ -39,7 +42,10 @@ that card or undo (an undo only of a change spent in this session), ending no
 later than `sessionEnd`, and discloses nothing. `open --cutoff <instant>` then,
 under the admission lock, with STOP absent and strictly before the cutoff, the
 expiry and the session end, records the opening, re-checks STOP, FENCE and the
-time after every fsync, unlinks only the FENCE and only after that queues one
+time after every fsync, moves only the verified FENCE aside to a fresh
+`lifted.<hex>` name by one atomic rename (nothing is unlinked; if the moved
+entry is not the verified marker it stays intact under that name, the FENCE
+goes back and the generation is revoked) and only after that queues one
 new card to its owner chat ending `yes <card> <challenge>` (128 random bits;
 only its hash is stored, never printed). Any late or failed step puts the
 FENCE back and revokes the generation (`closed: false` = could not be shown;

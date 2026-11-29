@@ -368,7 +368,7 @@ class LiveRoutingTests(pl.ReleaseCase):
         ids = {('site', 'sandbox'): str(self.repo.wt), ('site', 'live'): 'fixture-remote-main'}
         self.cfg['admitFile'] = str(self.hostdir / 'admit.json')
         self.cfg['sessionEnd'] = (self.now + timedelta(hours=2)).isoformat()
-        self.cfg['fenceFile'] = str(self.hostdir / 'FENCE')
+        self.cfg['fenceFile'] = str(self.hostdir / 'hass-fence' / 'FENCE')
         fence = Path(self.cfg['fenceFile'])
         stop = Path(self.cfg['stopFile'])
         ed = self.adapter(mode)

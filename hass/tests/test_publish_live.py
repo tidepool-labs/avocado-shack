@@ -605,7 +605,8 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.admit_path = self.hostdir / 'admit.json'
         self.cfg['admitFile'] = str(self.admit_path)
         self.cfg['sessionEnd'] = (self.now + timedelta(hours=2)).isoformat()  # R6: the attended session's hard end
-        self.fence = self.hostdir / 'FENCE'
+        self.fence = self.hostdir / p.FENCE_DIR / 'FENCE'
+        self.fence.parent.mkdir(mode=0o700)  # the writer's namespace (admit also creates it when absent: test_sandbox)
         self.cfg['fenceFile'] = str(self.fence)  # R6 (DESIGN 697-R6): the writer's own arming fence, never the STOP
         self.live = self.open()
         self.db = sqlite3.connect(Path(editor.open_state(self.repo.state)) / 'conversation.sqlite3')
@@ -686,6 +687,10 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         return self.live.apply(draft['change_id'], draft['draft_hash'], chat=chat)
 
     def admission(self): return json.loads(self.admit_path.read_text())
+
+    def ns_identity(self):
+        st = os.stat(self.fence.parent)
+        return [st.st_dev, st.st_ino]
 
     def assert_nothing_sent(self, before, pushes=0):
         self.assertEqual((self.push_calls, self.remote_head(), git(self.decoy, 'rev-parse', '--all')), (pushes, before, ''))
@@ -1412,9 +1417,9 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
                     fence_ino = os.lstat(self.fence).st_ino
                     lifts = []
                     real_lift = p.LiveEditor._lift_fence
-                    def lift(live):
+                    def lift(live, identity):
                         lifts.append(1)
-                        return real_lift(live)
+                        return real_lift(live, identity)
                     shift = {'exactly-cutoff': lambda: cutoff, 'past-cutoff': lambda: cutoff + timedelta(seconds=1),
                              'exactly-expiry': lambda: expires, 'clock-back': lambda: start - timedelta(seconds=1)}[how]
                     with mock.patch.object(p.LiveEditor, '_lift_fence', lift):
@@ -1436,10 +1441,10 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         real = self.cfg['fenceFile']
         link = self.root / 'link-to-host'
         link.symlink_to(self.hostdir)
-        loose = self.root / 'loose'
-        loose.mkdir(mode=0o755); os.chmod(loose, 0o755)
-        for name, path in (('missing folder', str(self.hostdir / 'nowhere' / 'FENCE')),
-                           ('linked folder', str(link / 'FENCE')),
+        loose = self.root / 'loose' / p.FENCE_DIR
+        loose.mkdir(mode=0o755, parents=True); os.chmod(loose, 0o755)
+        for name, path in (('missing folder', str(self.hostdir / 'nowhere' / p.FENCE_DIR / 'FENCE')),
+                           ('linked folder', str(link / p.FENCE_DIR / 'FENCE')),
                            ('alias of STOP (config bypassed)', self.cfg['stopFile']),
                            ('group/other folder', str(loose / 'FENCE')),
                            ('no fenceFile', None)):
@@ -1502,7 +1507,7 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
                 self.assertEqual(self.live.admit(code), {'result': 'refused', 'reason': 'fence'})
                 self.assertIsNone(self.live.fence_state())
                 self.assertTrue(self.live.stopped())
-                self.assertFalse(self.live._lift_fence())
+                self.assertFalse(self.live._lift_fence(self.ns_identity()))
                 self.assertEqual(self.live.capability()['fence'], 'unsafe')
                 self.assertEqual((os.lstat(self.fence).st_ino, self.fence.read_bytes()), (ino, data))
                 self.fence.unlink()
@@ -1516,7 +1521,7 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.assertEqual((self.admission()['state'], os.lstat(self.fence).st_ino, self.fence.read_bytes()), ('revoked', ino, b'{"fixture":true}\n'))
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
         self.assert_nothing_sent(before)
-        self.assertFalse([n for n in os.listdir(self.hostdir) if n.startswith('.FENCE.')])  # no temporary marker left behind
+        self.assertFalse([n for n in os.listdir(self.fence.parent) if n.startswith('.FENCE.')])  # no temporary marker left behind
 
     def test_27_a_stop_asserted_while_the_fence_is_being_checked_still_wins_at_open_and_at_launch(self):
         draft, before = self.draft(), self.remote_head()
@@ -1526,11 +1531,11 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.assertEqual(self.live.admit(self.last_code)['result'], 'ok')
         armed, hits = self.admission()['generation'], []
 
-        def stop_during_open_check():
+        def stop_during_open_check(*identity):
             if not hits and self.admission().get('state') == 'opening':
                 hits.append(1)
                 stop.write_text('operator\n')
-            return fence_state()
+            return fence_state(*identity)
         with mock.patch.object(self.live, 'fence_state', stop_during_open_check):
             out = self.live.open_window((self.now + timedelta(minutes=2)).isoformat())
         self.assertEqual((hits, out['result'], out['reason']), ([1], 'refused', 'stopped'))
@@ -1542,36 +1547,124 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.arm(draft)
         hits = []
 
-        def stop_during_launch_check():
+        def stop_during_launch_check(*identity):
             if not hits and self.admission()['state'] == 'spent':
                 hits.append(1)
                 stop.write_text('operator\n')
-            return fence_state()
+            return fence_state(*identity)
         with mock.patch.object(self.live, 'fence_state', stop_during_launch_check):
             self.yes(draft)  # the change is recorded; its one launch is refused at the guard
         self.assertEqual(hits, [1])
         self.assert_nothing_sent(before)  # zero push starts, the endpoint's ref unchanged
         self.assertEqual(stop.read_text(), 'operator\n')
 
+    def test_28_a_file_renamed_over_the_fence_at_the_lift_is_moved_aside_intact_never_deleted_and_nothing_opens(self):
+        # DISPOSITION 698-R2A: the comparison-to-removal boundary. Right after open has verified its marker, another file is
+        # renamed over FENCE. The lift moves whatever is there aside by one rename and proves the moved inode: the foreign file
+        # survives byte-for-byte, the writer's FENCE goes back, the generation is revoked, no card and no push.
+        listing, before = self.draft(), self.remote_head()
+        code = self.last_code = self.offer(listing)
+        self.assertEqual(self.live.admit(code)['result'], 'ok')
+        ns, foreign, data = self.fence.parent, self.hostdir / 'foreign', b'{"fixture":true}\n'
+        lifting, swapped = [False], []
+        real_lift, real_rename, real_unlink = self.live._lift_fence, os.rename, os.unlink
+
+        def lift(identity):
+            lifting[0] = True
+            try: return real_lift(identity)
+            finally: lifting[0] = False
+
+        def swap_first(name):  # after every check of the lift, immediately before its removal call on FENCE
+            if lifting[0] and not swapped and name == p.FENCE_NAME:
+                foreign.write_bytes(data); foreign.chmod(0o600)
+                real_rename(foreign, self.fence)
+                swapped.append(os.lstat(self.fence).st_ino)
+
+        def rename(src, dst, *a, **k):
+            swap_first(src)
+            return real_rename(src, dst, *a, **k)
+
+        def unlink(path, *a, **k):
+            swap_first(path)
+            return real_unlink(path, *a, **k)
+        with mock.patch.object(self.live, '_lift_fence', lift), mock.patch.object(p.os, 'rename', rename), \
+                mock.patch.object(p.os, 'unlink', unlink):
+            out = self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
+        self.assertEqual(len(swapped), 1, 'the boundary was exercised')
+        self.assertEqual((out['result'], out['reason'], out['closed']), ('refused', 'fence', True))
+        aside = [n for n in os.listdir(ns) if n.startswith('lifted.')]
+        self.assertEqual(len(aside), 1)
+        self.assertEqual((os.lstat(ns / aside[0]).st_ino, (ns / aside[0]).read_bytes()), (swapped[0], data))  # never deleted
+        self.assertEqual(self.fence.read_bytes(), p.FENCE_BYTES)  # the writer's own marker is back: closed
+        self.assertEqual(self.live.fence_state(), 'present')
+        self.assertIn('fence-foreign', self.live.alerts)
+        self.assertEqual(self.admission()['state'], 'revoked')
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+        self.assertEqual(self.yes(listing, challenge='0' * 32)['result'], 'refused')
+        self.reset_yes()
+        self.assert_nothing_sent(before)
+        self.assertFalse(os.path.lexists(self.cfg['stopFile']))
+
+    def test_29_the_fence_namespace_is_the_writers_alone_and_bound_to_the_generation(self):
+        listing, before = self.draft(), self.remote_head()
+        code = self.last_code = self.offer(listing)
+        ns = self.fence.parent
+        # A stray entry in the namespace: closed, nothing armed, the entry untouched.
+        stray = ns / 'notes.txt'
+        stray.write_bytes(b'keep\n'); stray.chmod(0o600)
+        self.assertEqual(self.live.admit(code), {'result': 'refused', 'reason': 'fence'})
+        self.assertIsNone(self.live.fence_state())
+        self.assertTrue(self.live.stopped())
+        self.assertEqual(stray.read_bytes(), b'keep\n')
+        stray.unlink()
+        # A namespace that is not exactly 0700: closed.
+        os.chmod(ns, 0o750)
+        self.assertIsNone(self.live.fence_state())
+        os.chmod(ns, 0o700)
+        # The namespace folder swapped after arming (a look-alike with a copy of the marker): open refuses, revokes, no card.
+        self.assertEqual(self.live.admit(code)['result'], 'ok')
+        old = self.hostdir / 'old-fence-ns'
+        os.rename(ns, old)
+        ns.mkdir(mode=0o700)
+        (ns / 'FENCE').write_bytes(p.FENCE_BYTES); (ns / 'FENCE').chmod(0o600)
+        self.assertEqual(self.live.fence_state(), 'present')  # looks right on its own ...
+        self.assertIsNone(self.live.fence_state(self.admission()['fence_dir']))  # ... but is not this generation's folder
+        out = self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
+        self.assertEqual((out['result'], out['reason']), ('refused', 'fence'))
+        self.assertEqual(self.admission()['state'], 'revoked')
+        self.assertEqual(((old / 'FENCE').read_bytes(), (ns / 'FENCE').read_bytes()), (p.FENCE_BYTES, p.FENCE_BYTES))
+        self.assertFalse([n for n in os.listdir(ns) if n.startswith('lifted.')])
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+        self.assert_nothing_sent(before)
+        # Control: a fresh generation in this folder opens, and its marker is moved aside (kept), never unlinked.
+        self.assertEqual(self.live.admit(code)['result'], 'ok')
+        marker = os.lstat(self.fence).st_ino
+        out = self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
+        self.assertEqual(out['result'], 'ok')
+        aside = [n for n in os.listdir(ns) if n.startswith('lifted.')]
+        self.assertEqual((len(aside), os.lstat(ns / aside[0]).st_ino, (ns / aside[0]).read_bytes()), (1, marker, p.FENCE_BYTES))
+        self.assertEqual(self.live.fence_state(self.admission()['fence_dir']), 'absent')
+
     def test_release_config_requires_a_distinct_absolute_fence_with_the_admit_file(self):
         cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP',
                    admitFile='/fixture/admit.json', launchIdentity='/fixture/key')
-        self.assertEqual(p.release_config({**cfg, 'fenceFile': '/fixture/FENCE'})['fenceFile'], '/fixture/FENCE')
+        self.assertEqual(p.release_config({**cfg, 'fenceFile': '/fixture/hass-fence/FENCE'})['fenceFile'], '/fixture/hass-fence/FENCE')
         for bad in ({}, {'fenceFile': 'FENCE'}, {'fenceFile': '/fixture/../fixture/FENCE'}, {'fenceFile': '/fixture/STOP'},
+                    {'fenceFile': '/fixture/FENCE'}, {'fenceFile': '/fixture/hass-fence/FENCE', 'stopFile': '/fixture/hass-fence/STOP'},
                     {'fenceFile': '/fixture/admit.json'}, {'fenceFile': '/fixture/admit.json.lock'}, {'fenceFile': '/fixture/key'},
                     {'fenceFile': '/fixture/site'}, {'fenceFile': 3}):
             with self.subTest(bad=bad), self.assertRaises(ValueError): p.release_config({**cfg, **bad})
         plain = {k: v for k, v in cfg.items() if k not in ('admitFile', 'launchIdentity')}
-        with self.assertRaises(ValueError): p.release_config({**plain, 'fenceFile': '/fixture/FENCE'})  # a fence needs the session
+        with self.assertRaises(ValueError): p.release_config({**plain, 'fenceFile': '/fixture/hass-fence/FENCE'})  # a fence needs the session
         self.assertNotIn('fenceFile', p.release_config(plain))
 
     def test_release_config_accepts_only_an_absolute_admit_file_with_a_named_identity(self):
         cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP')
-        out = p.release_config({**cfg, 'admitFile': '/fixture/admit.json', 'launchIdentity': '/fixture/key', 'fenceFile': '/fixture/FENCE'})
+        out = p.release_config({**cfg, 'admitFile': '/fixture/admit.json', 'launchIdentity': '/fixture/key', 'fenceFile': '/fixture/hass-fence/FENCE'})
         self.assertEqual((out['admitFile'], out['launchIdentity']), ('/fixture/admit.json', '/fixture/key'))
         self.assertNotIn('admitFile', p.release_config(cfg))
         self.assertEqual(p.release_config({**cfg, 'sessionEnd': '2026-11-30T09:30:00-08:00'})['sessionEnd'], '2026-11-30T09:30:00-08:00')
-        fence = {'fenceFile': '/fixture/FENCE'}
+        fence = {'fenceFile': '/fixture/hass-fence/FENCE'}
         for bad in ({'admitFile': 'admit.json', 'launchIdentity': '/k', **fence}, {'admitFile': 3, 'launchIdentity': '/k', **fence},
                     {'admitFile': '/fixture/admit.json', **fence}, {'admitFile': '/fixture/admit.json', 'launchIdentity': 'key', **fence},
                     {'sessionEnd': '2026-11-30T09:30:00'}, {'sessionEnd': 'later'}, {'sessionEnd': 3}):

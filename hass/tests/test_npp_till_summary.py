@@ -59,8 +59,14 @@ class CountAnswerTests(unittest.TestCase):
                 self.assertEqual((got.qty, got.has_qty, got.public_words, got.selling_price), (want, True, "", None))
                 self.assertIn(want, got.private)
 
+    def test_explicit_zero(self):
+        for text in ("0", "zero", "0 in stock", "0 jars", "Zero."):
+            with self.subTest(text=text):
+                got = private_numbers.count_answer(text)
+                self.assertEqual((got.qty, got.has_qty, got.public_words, got.private), (0, True, "", frozenset()))
+
     def test_not_a_count(self):
-        for text in ("$12", "12.50", "12 dollars", "maybe 12", "about 12", "honey", "0", "12 or 24", "call it jam"):
+        for text in ("$12", "12.50", "12 dollars", "maybe 12", "about 12", "honey", "0.5", "0 or 12", "12 or 24", "call it jam"):
             with self.subTest(text=text):
                 self.assertIsNone(private_numbers.count_answer(text))
 
@@ -69,13 +75,13 @@ class _CountStages(npp_job.Stages):
     """The fixture stage with the production rule shape: price first, then the count alone while the summary is on."""
     def __init__(self, editor, root, settings):
         super().__init__(editor, root)
-        self.settings, self.name = settings, "Wildflower honey"
+        self.settings, self.name, self.basis = settings, "Wildflower honey", " each"  # production: "8.00 each"/"8.00 per lb"
 
     def render(self, work, listing):
         sha = work.request["attachments"][0]
         out = self.editor.prepare([{"op": "product.add", "args": {
             "name": self.name, "brand": "Producer not identified", "category": "pantry", "description": "Wildflower honey.",
-            "photo": sha, "imageAlt": "A honey jar", "sellingPrice": f"{float(listing['price']):.2f}"}}])
+            "photo": sha, "imageAlt": "A honey jar", "sellingPrice": f"{float(listing['price']):.2f}{self.basis}"}}])
         draft = out["draft"]
         path, digest = next(iter(draft["assets"].items()))
         return npp_job.Card(draft, npp_job.PNG, "raw", path, digest.removeprefix("sha256:"), "picture: your own photo")
@@ -131,7 +137,7 @@ class TillSummaryJourneyTests(npp_job.JobTests):
         text = self.card_text()
         self.assertIn("Post this? Reply yes", text)
         self.assertTrue(text.endswith(
-            f"\nTill: Wildflower honey, $8.00, {self.COUNT} in stock (this yes does not change the till yet)."), text)
+            f"\nTill: Wildflower honey, $8.00 each, {self.COUNT} in stock (this yes does not change the till yet)."), text)
         self.confirm(1)
         self.assertEqual(self.yes(1), "approved")
         self.assertNotIn(str(self.COUNT), self.public())
@@ -141,7 +147,7 @@ class TillSummaryJourneyTests(npp_job.JobTests):
         self.say("sell $8 each, have 50", photos=1)
         self.work()
         self.assertEqual(self.transport.texts, [])
-        self.assertIn("\nTill: Wildflower honey, $8.00, 50 in stock", self.card_text())
+        self.assertIn("\nTill: Wildflower honey, $8.00 each, 50 in stock", self.card_text())
 
     def test_two_unanswered_asks_send_the_card_without_a_count(self):
         self.turn_on()
@@ -152,7 +158,30 @@ class TillSummaryJourneyTests(npp_job.JobTests):
         self.say("later")
         self.work()
         self.assertEqual(self.transport.texts, [missing.COUNT, missing.COUNT])
-        self.assertIn("\nTill: Wildflower honey, $8.00, count not given", self.card_text())
+        self.assertIn("\nTill: Wildflower honey, $8.00 each, count not given", self.card_text())
+
+    def test_explicit_zero_reply_is_a_settled_count(self):
+        self.turn_on()
+        self.say("sell $8 each", photos=1)
+        self.work()
+        self.assertEqual(self.say("0"), "npp-working")
+        self.work()
+        self.assertEqual(self.transport.texts, [missing.COUNT])  # asked once: zero settles it
+        self.assertIn("\nTill: Wildflower honey, $8.00 each, 0 in stock (", self.card_text())
+
+    def test_per_lb_basis_is_shown(self):
+        self.turn_on()
+        self.stages.basis = " per lb"
+        self.say("sell $8 each, have 50", photos=1)
+        self.work()
+        self.assertIn("\nTill: Wildflower honey, $8.00 per lb, 50 in stock (", self.card_text())
+
+    def test_a_bare_price_reads_as_each_like_the_till(self):
+        self.turn_on()
+        self.stages.basis = ""
+        self.say("sell $8 each, have 50", photos=1)
+        self.work()
+        self.assertIn("\nTill: Wildflower honey, $8.00 each, 50 in stock (", self.card_text())
 
     def test_off_by_default_no_question_no_till_line(self):
         self.say("sell $8 each", photos=1)

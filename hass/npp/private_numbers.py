@@ -171,7 +171,10 @@ def count_answer(text):
     that private count and no public words; None when the turn is anything else (it then goes the ordinary way)."""
     if _MONEY.search(text) or _UNCLEAR.search(text):
         return None
-    got = intake._parse_qty(_COUNT_TAIL.sub('', text.strip().rstrip('.!').strip()))
+    core = _COUNT_TAIL.sub('', text.strip().rstrip('.!').strip())
+    if '.' not in core and intake._parse_count(core) == 0:  # an explicit "0" / "zero (jars)": none in stock
+        return Finance('', has_qty=True, qty=0)  # 0 is not a distinctive number to screen out of public text
+    got = intake._parse_qty(core)
     if not got or type(got[0]) is not int or not 0 < got[0] <= 100000:
         return None
     return Finance('', private=frozenset({got[0]}), has_qty=True, qty=got[0])

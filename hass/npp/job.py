@@ -16,6 +16,7 @@ import re
 import sqlite3
 
 from hass import photo_polish, transcript, voice
+from hass.clover import mapper
 from hass.npp.receipt import Artifacts, confirmation, instant, read_artifact
 from hass.skills import openreq
 
@@ -57,7 +58,7 @@ YES = re.compile(r"yes ([0-9a-f]{4,12})(?:-([1-9][0-9]{0,8}))?", re.I)
 NO = re.compile(r"(?:no|cancel)(?: ([0-9a-f]{4,12})(?:-[1-9][0-9]{0,8})?)?", re.I)
 EXPIRED = "That question expired. Please send the photo again to start over."
 # Owner-only line under the ready prompt (host setting tillSummary). The till is written only by its own coded yes.
-TILL_LINE = "Till: {name}, ${price}, {count} (this yes does not change the till yet)."
+TILL_LINE = "Till: {name}, {price}, {count} (this yes does not change the till yet)."
 ITEM_IDENTITY = re.compile(r"\s*(?:it(?: is|[’']s)|(?:the )?(?:item|product)(?: is|:))\s+([^;\n]+)", re.I)
 
 
@@ -385,8 +386,13 @@ class Jobs:
             qty = json.loads(row[0]).get("answers", {}).get("qty") if row else None
         except (sqlite3.Error, ValueError, TypeError, AttributeError):
             qty = None
+        try:  # the price and basis exactly as the till mapping reads the card's price (bare = each)
+            cents, unit = mapper.parse_selling_price(added[0]["sellingPrice"])
+        except mapper.MapError:
+            return None
         count = f"{qty} in stock" if type(qty) is int else "count not given"
-        return TILL_LINE.format(name=added[0]["name"], price=added[0]["sellingPrice"], count=count)
+        price = f"{mapper.format_money(cents)} {'per lb' if unit == 'lb' else 'each'}"
+        return TILL_LINE.format(name=added[0]["name"], price=price, count=count)
 
     def answer_questions(self, jid, pid, now, still_open):
         for row in self.db.execute("SELECT DISTINCT qid FROM npp_questions WHERE job_id=? AND state='open'", (jid,)).fetchall():

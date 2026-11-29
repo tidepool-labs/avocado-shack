@@ -5,8 +5,9 @@ one generation for N (1-15) minutes and sends G one new card naming the change a
 challenge, stored only as its hash); only G's reply carrying that challenge can reserve it, once; `unadmit` revokes it;
 `capability` reads the policy, STOP, the launch inputs and the admission without touching any publish path. At dispatch the
 reserved generation and the exact verified commit are matched and spent under the admission lock, STOP and the deadline are
-checked, and one non-forced push of `<sha>:refs/heads/main` goes from a gate-private repo to the fixed SSH endpoint (pinned host
-key, the configured existing identity, no ambient Git/SSH config), read back with `ls-remote` in the same isolated context.
+checked, and one push of `<sha>:refs/heads/main`, leased on the journaled parent, goes from a gate-private repo to the fixed SSH
+endpoint (pinned host key, the configured existing identity hard-linked into the launch folder, no ambient Git/SSH config), read
+back with `ls-remote` in the same isolated context; the attended preflight reads the remote the same way, never through origin.
 `baseline`, `retry` and `revert-last` are refused while admitFile is set.
 """
 import argparse
@@ -359,26 +360,39 @@ class LiveEditor(conversation.Editor):
             if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != os.getuid(): return None
         except (OSError, KeyError): return None
         return dict(url=LAUNCH_URL, ref=LAUNCH_REF, host_key=LAUNCH_HOST_KEY, git=TRUSTED_GIT, ssh=TRUSTED_SSH, identity=path,
-                    identity_id=[st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns])
+                    identity_id=self._identity_id(st))
+
+    @staticmethod
+    def _identity_id(st):
+        """Device, inode, size and modification time: the change time is left out because the launch context's own hard
+        link to the file changes it."""
+        return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
 
     @contextlib.contextmanager
     def _launch_context(self, inputs):
         """A fresh private folder under the host's gate/ with an empty HOME, a known_hosts holding only the pinned key and an
         allowlisted environment; yields run(*git args, repo=None). Git reads no system, global or HOME config, no hooks and no
-        URL rewrites; ssh reads no config file, agent, proxy or shared connection, and accepts only the pinned host key."""
+        URL rewrites; ssh reads no config file, agent, proxy or shared connection, and accepts only the pinned host key. The
+        identity ssh opens is a hard link, inside that private folder, to the very file proved at arming (same device and
+        inode, private to this user): replacing the configured path later cannot change what ssh reads. A link that
+        cannot be made there (another file system) or does not match refuses the launch."""
         if inputs is None: raise OSError('launch-inputs')
         gate = self.root / 'gate'
         gate.mkdir(mode=0o700, exist_ok=True)
         if gate.is_symlink() or os.lstat(gate).st_mode & 0o077: raise OSError('gate')
         folder = Path(tempfile.mkdtemp(dir=gate))
         try:
-            home, template, known = folder / 'home', folder / 'template', folder / 'known_hosts'
+            home, template, known, key = folder / 'home', folder / 'template', folder / 'known_hosts', folder / 'identity'
             home.mkdir(mode=0o700); template.mkdir(mode=0o700)
+            os.link(inputs['identity'], key, follow_symlinks=False)
+            st = os.lstat(key)
+            if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != os.getuid() \
+                    or self._identity_id(st) != inputs['identity_id']: raise OSError('identity')
             host = inputs['url'].split('@', 1)[1].split('/', 1)[0].rsplit(':', 1)[0]
             known.write_text(f"{host} {inputs['host_key']}\n")
             ssh = shlex.join([inputs['ssh'], '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
                               '-o', f'UserKnownHostsFile={known}', '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'IdentitiesOnly=yes',
-                              '-o', 'IdentityAgent=none', '-o', f"IdentityFile={inputs['identity']}", '-o', 'ControlMaster=no',
+                              '-o', 'IdentityAgent=none', '-o', f"IdentityFile={key}", '-o', 'ControlMaster=no',
                               '-o', 'ControlPath=none', '-o', 'ProxyCommand=none', '-o', 'ProxyJump=none', '-o', 'ForwardAgent=no',
                               '-o', 'CanonicalizeHostname=no', '-o', 'UpdateHostKeys=no', '-o', 'PasswordAuthentication=no'])
             env = {**LAUNCH_ENV, 'HOME': str(home), 'GIT_SSH_COMMAND': ssh, 'GIT_SSH_VARIANT': 'ssh', 'GIT_TEMPLATE_DIR': str(template)}
@@ -397,22 +411,26 @@ class LiveEditor(conversation.Editor):
     def _gate_commit(self, run, repo, j):
         """Copy the built site commit into the gate-private repo (fixed minimal config, never the checkout's) and verify it:
         exactly j's full SHA with the one parent j's site_before, and its changed paths exactly the release manifest with the
-        same bytes. False when anything differs: no launch."""
+        same bytes plus the journaled removals, each present in that parent and absent from the commit. False when anything
+        differs: no launch."""
         run('init', '-q', '--bare', str(repo))
         (repo / 'config').write_text('[core]\n\trepositoryformatversion = 0\n\tbare = true\n')
         run('fetch', '-q', '--no-tags', '--no-recurse-submodules', str(self.site), '+HEAD:refs/gate/launch', local=True)
-        commit = j['site_commit']
+        commit, parent, removed = j['site_commit'], j['site_before'], set(j.get('removed', ()))
         if run('rev-parse', '--verify', 'refs/gate/launch^{commit}') != commit: return False
-        if run('rev-list', '--parents', '-n', '1', commit).split() != [commit, j['site_before']]: return False
-        changed = set(run('diff-tree', '--no-commit-id', '--name-only', '-r', '-z', j['site_before'], commit).split('\0')) - {''}
-        return changed == set(j['manifest']) and all(sha(run('cat-file', 'blob', f'{commit}:{rel}', raw=True)) == digest
-                                                      for rel, digest in j['manifest'].items())
+        if run('rev-list', '--parents', '-n', '1', commit).split() != [commit, parent]: return False
+        changed = set(run('diff-tree', '--no-commit-id', '--name-only', '-r', '-z', parent, commit).split('\0')) - {''}
+        if changed != set(j['manifest']) | removed: return False
+        listed = lambda rev: set(run('ls-tree', '-r', '-z', '--name-only', rev).split('\0')) - {''}  # noqa: E731
+        if removed - listed(parent) or removed & listed(commit): return False
+        return all(sha(run('cat-file', 'blob', f'{commit}:{rel}', raw=True)) == digest for rel, digest in j['manifest'].items())
 
     def dispatch(self, j):
         """The sole caller of the site push. Attended: under the admission lock the built commit is copied into a fresh
         gate-private repo and verified (full SHA, single parent, changed paths and bytes), the reserved generation and the
         launch inputs bound at arming must match, the admission is marked spent (and this change added to the session), then STOP and the
-        deadline are checked with nothing in between and one non-forced push of exactly `<sha>:refs/heads/main` goes to the
+        deadline are checked with nothing in between and one push of exactly `<sha>:refs/heads/main`, leased on the journaled
+        parent (refused unless the remote still holds it), goes to the
         fixed endpoint; `ls-remote` in the same context reads it back. Returns a not-published step (positive proof nothing
         was sent), True/False (pushed; read back exactly or not), or None (unattended: the push ran)."""
         if not self.attended():
@@ -434,7 +452,10 @@ class LiveEditor(conversation.Editor):
                 self.grant = None  # spent: never re-armed or reused, even when the check below refuses
                 if self.stopped(): return 'stopped'
                 if not self.clock() < journal.instant(fact['expires']): return 'not-admitted'
-                run('push', '--porcelain', '--no-verify', inputs['url'], f"{j['site_commit']}:{inputs['ref']}")  # fixed policy, in-process
+                # Fixed policy, in-process. The lease makes the endpoint update the ref only if it still holds the journaled
+                # parent (an atomic old-value check); with the verified single parent that is a fast-forward, never a force.
+                run('push', '--porcelain', '--no-verify', f"--force-with-lease={inputs['ref']}:{j['site_before']}", inputs['url'],
+                    f"{j['site_commit']}:{inputs['ref']}")
             try: return self._read_back(run, inputs) == j['site_commit']
             except (OSError, subprocess.SubprocessError, ValueError): return False
 
@@ -559,6 +580,12 @@ class LiveEditor(conversation.Editor):
             if wait > 0: self.sleep(wait)
 
     def site_state(self, head):
+        """The checkout is clean at `head` and the site's main is `head`. Attended, the remote is read only through the fixed
+        endpoint in the sealed launch context (remote()); nothing is fetched through the checkout's mutable origin."""
+        if self.attended():
+            if self.git('status', '--porcelain') or self.git('rev-parse', 'HEAD') != head or self.remote() != head:
+                raise ValueError('site-state')
+            return
         self.git('fetch', 'origin')
         if self.git('remote', 'get-url', 'origin') != self.cfg['siteRemote'] or self.git('status', '--porcelain'):
             raise ValueError('site-state')
@@ -732,14 +759,15 @@ class LiveEditor(conversation.Editor):
                     raise ValueError('unexplained-diff')
             if privacy(files, {} if j['kind'] == 'baseline' else old, self.message(j), self.private_values()): raise ValueError('privacy')
             manifest = {p: sha(b) for p, b in files.items() if old.get(p) != b}
-            if not manifest: raise ValueError('empty-build')
+            removed = sorted(old.keys() - files.keys())  # e.g. an undo's photo no page refers to any more
+            if not manifest and not removed: raise ValueError('empty-build')
             sitegen.write_files(files, self.root / 'build' / j['change_id'] / 'out')
         except (ValueError, OSError, subprocess.SubprocessError):
             self.fail(j, 'checks')
             return
-        self.books.write(j, 'built', manifest=manifest)
+        self.books.write(j, 'built', manifest=manifest, removed=removed)
         try:
-            for rel in old.keys() - files.keys(): (self.site / rel).unlink()
+            for rel in removed: (self.site / rel).unlink()
             sitegen.write_files(files, self.site)
             self.git('add', '-A')
             self.git('commit', '-s', '-m', self.message(j), '-m', 'Reviewed typed content change')

@@ -539,16 +539,18 @@ user, _, host = dest.rpartition('@')
 service, _, path = command.partition(' ')
 path = path.strip("'")
 known = next((o.split('=', 1)[1] for o in opts if o.startswith('-o UserKnownHostsFile=')), None)
+ident = next((o.split('=', 1)[1] for o in opts if o.startswith('-o IdentityFile=')), None)
 mode = open(MODE).read().strip() if os.path.exists(MODE) else 'ok'
 target = MAP.get(f'{{user}}@{{host}}:{{port}}{{path}}')
-with open(LOG, 'a') as f:
+with open(LOG, 'a') as f:  # ident_ino: the inode of the key file ssh would open now, at connect time
     f.write(json.dumps(dict(user=user, host=host, port=port, path=path, service=service, opts=opts, target=target,
-                            known=open(known).read() if known and os.path.exists(known) else None)) + '\n')
+                            known=open(known).read() if known and os.path.exists(known) else None,
+                            ident_ino=os.stat(ident).st_ino if ident and os.path.exists(ident) else None)) + '\n')
 if target is None:
     sys.stderr.write(f'ssh: Could not resolve hostname {{host}}: Name or service not known\n'); sys.exit(255)
 if service == 'git-receive-pack' and mode == 'refuse-push':
     sys.stderr.write(f'ssh: connect to host {{host}} port {{port}}: Connection refused\n'); sys.exit(255)
-if service == 'git-upload-pack' and mode == 'lose-readback':
+if service == 'git-upload-pack' and mode == 'lose-readback' and '"git-receive-pack"' in open(LOG).read():  # after the push only
     sys.stderr.write('Connection closed by remote host\n'); sys.exit(255)
 os.execv('/usr/bin/git', ['git', service.removeprefix('git-'), target])
 '''
@@ -1010,8 +1012,11 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.assertEqual(git(self.bare, 'for-each-ref', '--format=%(refname)'), 'refs/heads/main')  # one ref, no extra
         push = self.ssh_calls()[0]
         for option in ('-F /dev/null', '-o StrictHostKeyChecking=yes', '-o IdentitiesOnly=yes', '-o IdentityAgent=none',
-                       f'-o IdentityFile={self.identity}', '-o ControlPath=none', '-o ProxyCommand=none', '-o BatchMode=yes'):
+                       '-o ControlPath=none', '-o ProxyCommand=none', '-o BatchMode=yes'):
             self.assertIn(option, push['opts'])
+        key = next(o.split('=', 1)[1] for o in push['opts'] if o.startswith('-o IdentityFile='))
+        self.assertTrue(key.startswith(str(self.hostdir / 'gate') + '/'))  # the launch folder's own link ...
+        self.assertEqual(push['ident_ino'], self.identity.stat().st_ino)  # ... to the configured identity's inode
         self.assertEqual(push['known'], f'{p.LAUNCH_HOST} {p.LAUNCH_HOST_KEY}\n')  # only the pinned host key
         # The fixture tells the receivers apart: a direct push to the other repo on the same host does reach the decoy.
         env = {**p.LAUNCH_ENV, 'HOME': str(home), 'GIT_SSH_COMMAND': p.TRUSTED_SSH, 'GIT_SSH_VARIANT': 'ssh'}
@@ -1042,6 +1047,57 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
                     self.live.books.write(self.entry(), 'closed')  # G checked the not-published release
                     self.assertEqual(self.admit(self.offer(self.draft(['Fixture next hours']))), {'result': 'refused', 'reason': 'launch'})
                 if how == 'ssh-writable': self.assertEqual(self.live.capability()['launch'], 'refused')
+
+    def test_11_ssh_opens_the_identity_proved_at_arming_even_if_the_path_is_replaced_after_the_last_check(self):
+        d, proved = self.draft(), self.identity.stat().st_ino
+        self.arm(d)
+        real = self.live.stopped
+        def swap():  # runs after the spend, right before the push: the last moment the configured path could change
+            if self.admission()['state'] == 'spent' and self.identity.stat().st_ino == proved:
+                self.identity.unlink(); self.identity.write_text('another key\n'); self.identity.chmod(0o600)
+            return real()
+        self.live.stopped = swap
+        self.assertEqual(self.yes(d)['result'], 'applied')
+        self.assertNotEqual(self.identity.stat().st_ino, proved)  # the configured path now names another file ...
+        self.assertEqual([c['ident_ino'] for c in self.ssh_calls()], [proved])  # ... and ssh still opened the proved one
+        self.assertEqual(self.remote_head(), self.entry()['site_commit'])
+        # A link that cannot be proved (the configured file is not the one bound at arming) refuses before anything is sent.
+        inputs = self.live.launch_inputs()
+        with self.assertRaises(OSError), self.live._launch_context({**inputs, 'identity_id': [0, 0, 0, 0]}): pass
+
+    def test_12_the_attended_preflight_never_reaches_the_network_through_the_checkouts_git(self):
+        d, before = self.draft(), self.remote_head()
+        self.arm(d)
+        git(self.site, 'remote', 'set-url', 'origin', str(self.decoy))  # a mutable origin pointed at the decoy
+        seen, real = [], self.live.git_runner
+        self.live.git_runner = lambda cwd, *args: (seen.append(args[0]), real(cwd, *args))[1]
+        self.assertEqual(self.yes(d)['result'], 'applied')
+        self.settle()
+        self.assertEqual(self.entry()['state'], 'live')
+        self.assertFalse({'fetch', 'ls-remote', 'push', 'pull', 'remote'} & set(seen), seen)  # local checkout commands only
+        self.assertEqual({c['path'] for c in map(json.loads, self.ssh_log.read_text().splitlines())}, {p.LAUNCH_PATH})
+        self.assertIn('git-upload-pack', {c['service'] for c in map(json.loads, self.ssh_log.read_text().splitlines())})
+        self.assertEqual(git(self.decoy, 'rev-parse', '--all'), '')
+        self.assertNotEqual(self.remote_head(), before)
+
+    def test_13_a_rollback_after_the_preflight_is_never_fast_forwarded_away(self):
+        first = self.draft()
+        self.arm(first)
+        self.assertEqual(self.yes(first)['result'], 'applied'); self.settle()
+        rolled_back, s1 = self.site_before, self.remote_head()  # the seed, an ancestor of the live head
+        self.now += timedelta(seconds=61)
+        d = self.draft(['Fixture second hours'])
+        self.arm(d)
+        self.assertEqual(self.entry()['site_commit'], s1)
+        self.on_pushing = lambda: git(self.bare, 'update-ref', 'refs/heads/main', rolled_back, s1)  # someone rolls the site back
+        self.assertEqual(self.yes(d)['result'], 'applied')
+        self.on_pushing = None
+        self.assertEqual(self.push_calls, 2)  # the endpoint was contacted once for this change ...
+        self.assertEqual(self.remote_head(), rolled_back)  # ... and refused the update: the rollback stands
+        self.assertEqual(self.entry()['state'], 'unknown')  # held for G, never retried
+        self.settle()
+        self.assertEqual((self.entry()['state'], self.remote_head(), self.push_calls), ('unknown', rolled_back, 2))
+        self.assertEqual(git(self.decoy, 'rev-parse', '--all'), '')
 
     def test_release_config_accepts_only_an_absolute_admit_file_with_a_named_identity(self):
         cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP')

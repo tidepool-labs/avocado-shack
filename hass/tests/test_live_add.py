@@ -475,5 +475,36 @@ for _name in dir(pl.ReleaseCase):  # the release engine's own tests run in test_
         setattr(LiveAddEndToEnd, _name, None)
 
 
+class AttendedPhotoListingUndo(pl.AdmittedSession, LiveAddEndToEnd):
+    """The real photo listing build through the attended gate (challenge card, sealed launch, recording SSH fixture): the
+    listing goes live, then its separately approved undo removes it, the photo file included, and the site is exactly as before."""
+
+    fixture_build = LiveAddEndToEnd.fixture_build
+
+    def test_a_photo_listing_and_its_approved_undo_restore_the_site_exactly(self):
+        before = {rel: self.site_file(rel) for rel in self.site_files()}
+        listing = self.prepare(maker_op(), product_op(self.sha, displayBrand="Test Orchard"))
+        self.arm(listing)
+        self.assertEqual(self.yes(listing)["result"], "applied")
+        self.settle()
+        self.assertEqual(self.entry()["state"], "live")
+        photo = f"assets/products/photo-{self.sha[:16]}.jpg"
+        self.assertNotIn(photo, before)
+        self.assertIn(photo, self.site_files())
+        self.now += timedelta(seconds=61)
+        undo = self.prepare(op("history.revert", changeId=listing["change_id"]))
+        self.arm(undo)
+        self.assertEqual(self.yes(undo)["result"], "applied")
+        self.settle()
+        self.assertEqual((self.entry()["state"], self.entry()["removed"], self.push_calls), ("live", [photo], 2))
+        self.assertEqual({rel: self.site_file(rel) for rel in self.site_files()}, before)  # every file, the photo gone
+        self.assertEqual(git(self.bare, "rev-parse", "main"), git(self.site, "rev-parse", "HEAD"))
+
+
+for _name in dir(AttendedPhotoListingUndo):  # only its own test runs here; the inherited ones run in their own modules
+    if _name.startswith("test") and _name not in AttendedPhotoListingUndo.__dict__:
+        setattr(AttendedPhotoListingUndo, _name, None)
+
+
 if __name__ == "__main__":
     unittest.main()

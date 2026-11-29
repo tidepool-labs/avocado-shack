@@ -5,7 +5,7 @@ Two markers in a private folder `<state>/clover/gate/` (nothing else may live th
   STOP   the emergency stop. The attended operator asserts it (`cli.py session stop`, lock-free, create-only). No code here or
          anywhere in the till path clears, replaces, renames or truncates it; clearing an old STOP is a by-hand attended step
          outside a session (MONDAY-PLAN section C), never a command.
-  FENCE  the writer's own marker: present between sessions, removed only by a proved `session open`, put back by `close`
+  FENCE  the writer's own marker: present between sessions, removed only by the sender's proved opening (`session run`), put back by `close`
          (first lock-free, then again under the journal lock) and by any failed opening.
 Either marker vetoes every admission and every write; both absent is necessary, never authority by itself. A marker is
 "absent" only when its leaf is confirmed missing in valid storage: the folder reached from '/' with no symlink on the way,
@@ -22,9 +22,9 @@ A fresh check = this generation, FENCE as expected, then STOP absent (read last 
 not behind the previous one and strictly before the session end, and the monotonic session bound (taken at entry, before any
 blocking step) not reached. Any failure or interruption puts FENCE back and revokes the row; if FENCE cannot be shown back:
 `fault`. A crash never completes an opening; nothing in the worker opens, extends, repoints or resurrects a session.
-LIVE OPENING IS REFUSED (`practice-only`) until the
-attended foreground sender with its independent stop veto (CL2a-2) is merged: LIVE_SENDER_READY - checked at `open` AND at
-every admission and every write.
+LIVE OPENING IS REFUSED (`practice-only`) in every process except
+the ONE attended foreground sender (CL2a-2, hass/clover/sender.py): sender_ready() - this process is the armed sender child of
+a live supervisor that holds its pidfd veto - checked at `open` AND at every admission and every write.
 
 At an owner's `yes CODE` the live engine (ApplyEngine with attended=True) admits it under the journal lock (session open, both
 markers absent, settings equal the bound ones, no other unspent admission, the draft shown in THIS session); one row binds the
@@ -48,7 +48,7 @@ from hass.clover.cache import _private_dir
 from hass.clover.client import SessionEnded
 from hass.clover.credential import load_write_token
 
-LIVE_SENDER_READY = False   # CL2a-2 (foreground sender + independent veto) not merged: no live session can be opened
+_SENDER = {}   # set only in the sender child forked by sender.Supervisor (CL2a-2)
 MAX_SESSION_MINUTES = 120
 ADMISSION_SECONDS = 120
 MARKERS = ("STOP", "FENCE")
@@ -199,6 +199,17 @@ def authority_bound():
     return _AUTHORITY.get("mono_end") if _AUTHORITY.get("pid") == os.getpid() else None
 
 
+def arm_sender(supervisor):
+    """Called only in the sender child, after PR_SET_PDEATHSIG and once its supervisor holds the pidfd and armed the timer."""
+    _SENDER.clear()
+    _SENDER.update(pid=os.getpid(), supervisor=supervisor)
+
+
+def sender_ready():
+    """True only in the armed sender child while its supervisor (the holder of its kill capability) is still its parent."""
+    return bool(_SENDER) and _SENDER["pid"] == os.getpid() and os.getppid() == _SENDER["supervisor"]
+
+
 def _put(journal, name):
     """Create-or-keep the marker (no-follow, private, single link); fsync it and its folder. True only when it is down.
     An existing marker is kept as it is: never replaced, renamed or truncated."""
@@ -275,7 +286,7 @@ def open_session(journal, config, minutes, clock):
     The monotonic origin is taken first, before any blocking step; authority is granted to this process only after the
     recheck that follows the final durable commit."""
     mono_end = time.monotonic() + 60 * (minutes if type(minutes) is int else 0)   # minutes validated below
-    if not LIVE_SENDER_READY:
+    if not sender_ready():
         return {"result": "refused", "reason": "practice-only"}
     if config.write_mode != "live" or not config.writes_allowed:
         return {"result": "refused", "reason": "not-live"}
@@ -387,20 +398,36 @@ def status(journal, clock):
     return {"result": "ok", "open": is_open, "authority": "this-process" if authorized(sess) else "none",
             "state": sess and sess.get("state"), "until": sess and sess["until"],
             "stop": marker(journal, "STOP") or "unknown", "fence": marker(journal, "FENCE") or "unknown",
-            "unspent": unspent, "liveSender": LIVE_SENDER_READY}
+            "unspent": unspent, "liveSender": sender_ready()}
 
 
 class SessionGate:
     def __init__(self, journal, config, factory, clock):
         self.journal, self.config, self.factory, self.clock = journal, config, factory, clock
 
+    def holds(self):
+        """True only in the sender that opened the session: any other process (the chat worker) hands a yes over."""
+        return sender_ready() and authority_bound() is not None
+
+    def visible(self, db):
+        """The session as the journal shows it (open + proved, markers clear in its folder, in time, same settings). Enough to
+        DRAFT a change and to hand a yes to the sender; never authority to send (require_open)."""
+        db.executescript(SCHEMA)
+        sess = session(db)
+        if not sess or sess.get("state") != "open" or sess.get("proved") is not True or not _clear(self.journal, sess):
+            raise d.DraftRefused(ENDED)
+        return self._in_time(sess)
+
     def require_open(self, db):
         db.executescript(SCHEMA)
         sess = session(db)
         # 699 RETURN item 2: practice-only is enforced at dispatch too (not only by `session open`); storage reads first, the
         # clock sample after them.
-        if not LIVE_SENDER_READY or not authorized(sess) or not _clear(self.journal, sess):
+        if not sender_ready() or not authorized(sess) or not _clear(self.journal, sess):
             raise d.DraftRefused(ENDED)
+        return self._in_time(sess)
+
+    def _in_time(self, sess):
         now = self.clock()
         if not sess["opened"] <= now < sess["until"]:
             raise d.DraftRefused(ENDED)
@@ -469,7 +496,7 @@ class Admission:
     def _guard(self):
         journal, db = self.gate.journal, self.db
         sess = session(db)
-        if not LIVE_SENDER_READY or not authorized(sess) or sess.get("id") != self.session_id:
+        if not sender_ready() or not authorized(sess) or sess.get("id") != self.session_id:
             raise SessionEnded("the till session has ended")
         if db.execute("SELECT 1 FROM meta WHERE k='paused'").fetchone():
             raise SessionEnded("till changes are paused")

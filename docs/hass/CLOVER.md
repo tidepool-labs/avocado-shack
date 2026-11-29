@@ -507,11 +507,23 @@ too in live mode. It does not open either token.
 `writes: true`, `liveApproved: true` and a separate `writeTokenFile`, even in
 sandbox. The service loads that token only when the live engine needs a client.
 
-**Attended session, one admission per yes (CL2a-1, `hass/clover/admission.py`).**
-In `live` the host's engine changes the till only inside a session opened by
-the attended operator. Until the attended foreground sender with its own stop
-veto (CL2a-2) is merged, `session open` answers `practice-only`: no live
-session can be opened. Two markers live in the private folder
+**Attended session, one admission per yes (CL2a-1/CL2a-2, `hass/clover/admission.py`, `hass/clover/sender.py`).**
+In `live` the till is changed only by ONE attended foreground sender. The
+operator runs `python3 hass/clover/cli.py session run --minutes N --host
+host.json` (N 1-120) in a terminal and keeps it open: while the till is still
+fenced it binds a private control socket (a second `run` is refused), forks the
+one sender, pins it with a pidfd and arms the session-end timer; only then may
+the sender open the session. The chat worker never sends: it hands each owner's
+`yes <code>` to the sender through the journal, and a yes the sender has not
+taken up within 20 seconds is never taken up ("nothing was changed"). Every stop
+source - `stop` or `close` typed at that terminal (Ctrl-C = stop), `session
+stop|close` from another terminal, and the session end - first kills the sender
+(SIGKILL through the pidfd: no file, no lock, no cooperation), then: STOP (stop
+only), death verified, FENCE back, approvals revoked, the closed row read back,
+and a change it was in the middle of marked uncertain (read back by hand, never
+resent). Anything not proved is `closure-fault`. The sender dies with its
+terminal (parent-death signal); nothing restarts or adopts it - after a crash
+run `session close` before the next `run`. Two markers live in the private folder
 `<state>/clover/gate/` (nothing else may be there): the emergency `STOP` and
 the writer's own `FENCE`. Either one stops every admission and every write.
 `python3 hass/clover/cli.py session stop --host host.json` puts STOP down at
@@ -521,7 +533,7 @@ old STOP is a by-hand attended step outside a session (section C of the plan).
 even mid-change), then under the journal lock closes the session, revokes any
 unspent approval and reads FENCE back (exit 1 = fault; if FENCE cannot be put
 down it puts STOP down and reports fault without waiting). Run `close` once
-before the first open. `session open --minutes N` (N 1-120) needs FENCE
+before the first `run`. The sender's opening needs FENCE
 present (missing = fault) and STOP absent; it records `opening`, checks again,
 removes only FENCE, checks again, records `open`, checks again; any failed
 check puts FENCE back (`fault` if it cannot). A marker counts as absent only

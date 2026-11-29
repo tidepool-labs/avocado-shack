@@ -2,7 +2,7 @@
 an attended session that the writer's FENCE opened; the emergency STOP is never cleared by code.
 
 Synthetic till only (hass.tests.test_clover_apply.Till), fake token files in temp folders, sockets patched. The live opening
-is refused until CL2a-2 (admission.LIVE_SENDER_READY); these tests switch it on for the offline engine only.
+is refused outside the CL2a-2 sender (admission.sender_ready); these tests switch it on for the offline engine only.
 Run: python3 -B -m unittest hass.tests.test_clover_admission -v
 """
 import json
@@ -46,7 +46,7 @@ class Admitted(NoNetwork):
                          "writeTokenFile": str(self.token), "writes": True, "liveApproved": True, "writeMode": "live"}
         self.cfg = from_settings(self.settings)
         self.till, self.clock = NewItemTill(), Clock()
-        ready = patch.object(admission, "LIVE_SENDER_READY", True)
+        ready = patch.object(admission, "sender_ready", lambda: True)
         ready.start()
         self.addCleanup(ready.stop)
         self.engine = self.make()
@@ -260,7 +260,7 @@ class Reload(Admitted):
         self.assertNotIn(FAKE_TOKEN, json.dumps(self.rows("meta")) + json.dumps(out))
 
     def test_live_opening_is_refused_until_the_foreground_sender_exists(self):
-        with patch.object(admission, "LIVE_SENDER_READY", False):
+        with patch.object(admission, "sender_ready", lambda: False):
             self.assertEqual(admission.open_session(self.engine.journal, self.cfg, 5, self.clock),
                              {"result": "refused", "reason": "practice-only"})
         self.assertEqual(admission.marker(self.engine.journal, "FENCE"), "present")
@@ -970,7 +970,15 @@ class PreByteGuard(Admitted):
 
 
 class SessionCli(CliCase):
-    """The attended commands: one JSON line each, never the token."""
+    """The attended commands: one JSON line each, never the token. No supervisor runs here (sender.remote -> None); the
+    supervisor itself is exercised with real processes in test_clover_sender."""
+
+    def setUp(self):
+        super().setUp()
+        from hass.clover import sender
+        no_supervisor = patch.object(sender, "remote", return_value=None)
+        no_supervisor.start()
+        self.addCleanup(no_supervisor.stop)
 
     def live_host(self):
         write = self.secret_dir / "production-write.token"
@@ -978,33 +986,46 @@ class SessionCli(CliCase):
         write.chmod(0o600)
         self.write_host(clover=self.block(liveApproved=True, writes=True, writeTokenFile=str(write), writeMode="live"))
 
-    def test_open_is_practice_only_until_cl2a_2(self):
+    def test_no_command_opens_a_session_outside_the_sender(self):
         self.live_host()
         self.assertEqual(self.run_cli("session", "close")[0], 0)
-        code, out, _ = self.run_cli("session", "open")
-        self.assertEqual((code, out), (2, {"result": "refused", "reason": "practice-only"}))
+        with self.assertRaises(SystemExit):   # `open` is gone: only `run` (the foreground supervisor) opens
+            self.run_cli("session", "open")
         self.assertEqual(self.run_cli("session", "status")[1]["liveSender"], False)
+        self.assertEqual(self.run_cli("session", "status")[1]["fence"], "present")
 
-    def test_close_open_status_stop(self):
+    def test_close_status_stop(self):
         self.live_host()
-        steps = [(("session", "open"), 2, {"reason": "gate-storage"}),
-                 (("session", "close"), 0, {"result": "ok", "fence": "present", "stop": "absent"}),
-                 (("session", "open", "--minutes", "30"), 0, {"result": "ok"}),
-                 (("session", "status"), 0, {"open": True, "stop": "absent", "fence": "absent", "unspent": 0}),
-                 (("session", "open"), 2, {"reason": "session-open"}),
-                 (("session", "stop"), 0, {"result": "ok", "stop": "present"}),
+        steps = [(("session", "status"), 0, {"open": False, "stop": "unknown", "fence": "unknown"}),
+                 (("session", "close"), 0, {"result": "ok", "fence": "present", "stop": "absent", "sender": "none"}),
+                 (("session", "status"), 0, {"open": False, "stop": "absent", "fence": "present", "unspent": 0}),
+                 (("session", "stop"), 0, {"result": "ok", "stop": "present", "sender": "none"}),
                  (("session", "status"), 0, {"open": False, "stop": "present"}),
-                 (("session", "close"), 0, {"fence": "present", "stop": "present"}),
-                 (("session", "open"), 2, {"reason": "stop-present"})]
-        with patch.object(admission, "LIVE_SENDER_READY", True):
-            for argv, want_code, want in steps:
-                with self.subTest(argv=argv):
-                    code, out, text = self.run_cli(*argv)
-                    self.assertEqual(code, want_code, out)
-                    self.assertEqual({k: out.get(k) for k in want}, want)
-                    self.assertNotIn(FAKE_TOKEN, text)
+                 (("session", "close"), 0, {"fence": "present", "stop": "present"})]
+        for argv, want_code, want in steps:
+            with self.subTest(argv=argv):
+                code, out, text = self.run_cli(*argv)
+                self.assertEqual(code, want_code, out)
+                self.assertEqual({k: out.get(k) for k in want}, want)
+                self.assertNotIn(FAKE_TOKEN, text)
         with self.assertRaises(SystemExit):   # there is no command that clears STOP
             self.run_cli("session", "clear-stop")
+
+    def test_run_refuses_under_stop_without_forking(self):
+        self.live_host()
+        self.run_cli("session", "close")
+        self.run_cli("session", "stop")
+        with patch.object(os, "fork", side_effect=AssertionError("forked")):
+            code, out, _ = self.run_cli("session", "run", "--minutes", "5")
+        self.assertEqual((code, out), (2, {"result": "refused", "reason": "stop-present"}))
+
+    def test_a_supervisor_that_cannot_prove_its_stop_is_a_closure_fault(self):
+        self.live_host()
+        self.run_cli("session", "close")
+        from hass.clover import sender
+        with patch.object(sender, "remote", return_value={"result": "closure-fault", "sender": "unknown"}):
+            code, out, _ = self.run_cli("session", "stop")
+        self.assertEqual((code, out["result"], out["sender"], out["stop"]), (1, "closure-fault", "unknown", "present"))
 
     def test_site_control_file_in_the_gate_folder_closes_it(self):
         self.live_host()
@@ -1052,7 +1073,7 @@ class OpeningDeadline(Admitted):
 
         with patch.object(admission, '_write_session', write), self.assertRaises(KeyboardInterrupt):
             admission.open_session(self.engine.journal, self.cfg, 1, self.clock)
-        with patch.object(admission, 'LIVE_SENDER_READY', False):
+        with patch.object(admission, "sender_ready", lambda: False):
             restarted = self.make()
             try:
                 self.yes(self.offer(self.counted(), restarted), restarted)

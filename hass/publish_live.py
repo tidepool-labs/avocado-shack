@@ -1220,13 +1220,15 @@ class LiveEditor(conversation.Editor):
     def live_url(self, rel, j):
         return self.cfg['liveUrl'] + '/' + urllib.parse.quote(self.served_path(rel), safe='/') + '?hass=' + j['change_id']
 
-    def live_matches(self, j):
+    def live_matches(self, j, *, visitor=False):
         """Check manifest bytes; a removal needs explicit absence at both visitor and probe URLs."""
         paths, removed = sorted(j['manifest']), sorted(j.get('removed', ()))
         matched = True
         for rel in paths[:10]:
             try:
-                if sha(self.fetch(self.live_url(rel, j), self.cfg['liveUrl'])) != j['manifest'][rel]: matched = False
+                probe = self.live_url(rel, j)
+                for url in ((probe.partition('?')[0], probe) if visitor else (probe,)):
+                    if sha(self.fetch(url, self.cfg['liveUrl'])) != j['manifest'][rel]: matched = False
             except (OSError, ValueError): matched = False
         for rel in removed[:10]:
             probe = self.live_url(rel, j)
@@ -1393,7 +1395,10 @@ class LiveEditor(conversation.Editor):
                 journal.atomic(self.root / 'publish.json', dict(anchor_site_commit=head, anchor_build_today=found,
                     anchor_seq=max([j['seq'] for j in entries] + [0]), anchor_at=self.clock().isoformat()))
                 return {'result': 'adopted'}
-            self._reconcile()
+            # A manual live settlement must judge the named release itself. An
+            # overdue background observation is not the operator's fresh receipt.
+            if not (command == 'resolve' and resolution == 'live'):
+                self._reconcile()
             books, entries = self.load()
             if command == 'status': return {'result': 'ok', **books, 'caps_used': self.cap_used(books), 'open': [{'change_id': j['change_id'], 'state': j['state']} for j in entries if j['state'] not in journal.CLOSED]}
             if command == 'baseline':
@@ -1441,6 +1446,12 @@ class LiveEditor(conversation.Editor):
             elif command == 'resolve':
                 if j['state'] not in ('unknown', 'unconfirmed') or resolution not in ('live', 'reverted'): return {'result': 'wrong-state'}
                 if resolution == 'reverted': self.site_state(j['site_before'])
+                else:
+                    try:
+                        confirmed = (self.remote() == j['site_commit'] and self.live_matches(j, visitor=True)
+                                     and self.remote() == j['site_commit'])
+                    except (OSError, ValueError, IndexError, subprocess.SubprocessError): confirmed = False
+                    if not confirmed: return {'result': 'unconfirmed', 'change_id': cid}
                 self.books.write(j, 'live' if resolution == 'live' else 'reverted')
             elif command == 'unblock':
                 if j['state'] != 'not-published': return {'result': 'wrong-state'}

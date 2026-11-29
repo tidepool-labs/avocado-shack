@@ -354,6 +354,22 @@ class LiveRoutingTests(pl.ReleaseCase):
         self.assertEqual(result['undid'], draft['change_id'])
         self.assertEqual(self.push_calls, pushes + 1)
 
+    def test_cli_admit_lets_exactly_one_chat_change_through(self):
+        mode = {'approvals': 'live', 'live': ['site']}
+        ids = {('site', 'sandbox'): str(self.repo.wt), ('site', 'live'): 'fixture-remote-main'}
+        self.cfg['admitFile'] = str(self.hostdir / 'admit.json')
+        ed = self.adapter(mode)
+        draft = ed.prepare([{'op': HOURS, 'args': {'hours': NEW_HOURS}}])['draft']
+        other = ed.prepare([{'op': HOURS, 'args': {'hours': ['Fixture other hours']}}])['draft']
+        code, result = self.cli_run(mode, ids, 'admit', draft['change_id'], '--minutes', '2')
+        self.assertEqual((code, result['result'], result['change_id']), (0, 'ok', draft['change_id']))
+        self.assertEqual(ed.apply(other['change_id'], other['draft_hash'])['result'], 'refused')
+        self.assertEqual(self.push_calls, 0)
+        self.assertEqual(ed.apply(draft['change_id'], draft['draft_hash'])['result'], 'applied')
+        self.assertEqual(self.push_calls, 1)
+        self.assertEqual(self.cli_run(mode, ids, 'admit', draft['change_id'], '--minutes', '60')[1], {'result': 'refused', 'reason': 'minutes'})
+        self.assertEqual(self.cli_run(mode, ids, 'unadmit'), (0, {'result': 'ok'}))
+
     def cli_retry(self, mode, ids, cid):
         from hass import publish_live
         cfg = {**mode, 'state': str(self.repo.state), 'release': self.cfg}

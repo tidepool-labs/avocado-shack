@@ -1,5 +1,7 @@
 """Fixture-tested live release engine. Installing this module does not enable live use.
 Attended operations: python3 -m hass.publish_live COMMAND --host host.json.
+Attended session with `release.admitFile`: `admit <code|change id> --minutes N` lets exactly that one change through, once, for N
+(1-15) minutes; `unadmit` closes it. While admitFile is set nothing else is applied (other approvals, stock queue, revert-last).
 """
 import argparse
 import hashlib
@@ -9,6 +11,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -35,6 +38,10 @@ DESIGN_SITE = frozenset(p.removeprefix(sitegen.SITE_PREFIX) for p in design_chec
 PACIFIC = ZoneInfo('America/Los_Angeles')
 LOG = logging.getLogger('hass.release')
 BOOK_REASON = 'the website record needs G to check it'
+# Attended sessions: with `admitFile` in the release block, only the one change the operator let through (exact change id and
+# draft hash, short expiry, used once) can be applied; any other approved change, an expired or reused admission is refused.
+NOT_ADMITTED = 'that change was not let through for this attended session'
+ADMIT_MAX_MINUTES = 15
 UNDO_NOT_LIVE = 'that undo takes back a change that never went on the website from chat'  # HASS-SEC-2 (M1)
 # The publish screen's email shape (stricter than live_policy.EMAIL, which checks typed owner text): a local part of 2 or more
 # characters that begins and ends with a letter or digit, a domain whose labels begin and end with one, a final label of 2 or
@@ -49,15 +56,15 @@ PATTERNS.update({name: re.compile(rx) for name, rx in {
 
 
 def release_config(raw):
-    keys = {'siteCheckout', 'siteRemote', 'liveUrl', 'stopFile', 'dailyCap', 'minIntervalSeconds', 'verifyMinutes'}
-    if not isinstance(raw, dict) or set(raw) - keys or not keys - {'dailyCap', 'minIntervalSeconds', 'verifyMinutes'} <= raw.keys():
+    keys = {'siteCheckout', 'siteRemote', 'liveUrl', 'stopFile', 'dailyCap', 'minIntervalSeconds', 'verifyMinutes', 'admitFile'}
+    if not isinstance(raw, dict) or set(raw) - keys or not keys - {'dailyCap', 'minIntervalSeconds', 'verifyMinutes', 'admitFile'} <= raw.keys():
         raise ValueError('release')
     cfg = {'dailyCap': 10, 'minIntervalSeconds': 120, 'verifyMinutes': 15, **raw}
     for key, low, high in [('dailyCap', 1, 50), ('minIntervalSeconds', 60, 3600), ('verifyMinutes', 5, 60)]:
         if type(cfg[key]) is not int or not low <= cfg[key] <= high: raise ValueError(key)
     if cfg['siteRemote'] != REMOTE: raise ValueError('siteRemote')
     if cfg['liveUrl'] != URL: raise ValueError('liveUrl')
-    for key in ('siteCheckout', 'stopFile'):
+    for key in ('siteCheckout', 'stopFile', *(('admitFile',) if 'admitFile' in cfg else ())):
         if not isinstance(cfg[key], str) or not Path(cfg[key]).is_absolute(): raise ValueError(key)
     return cfg
 
@@ -193,6 +200,63 @@ class LiveEditor(conversation.Editor):
         try: os.lstat(self.cfg['stopFile']); return True
         except FileNotFoundError: return False
 
+    def admitted(self, change_id, draft_hash):
+        """True when no `admitFile` is configured, or when it is the operator's unexpired admission of exactly this change id
+        and draft hash. A missing, linked, group/other-readable, unreadable, mismatched, expired or too-long admission is False."""
+        if 'admitFile' not in self.cfg: return True
+        try:
+            st = os.lstat(self.cfg['admitFile'])
+            if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != os.getuid(): return False
+            data = json.loads(Path(self.cfg['admitFile']).read_text())
+            expires = journal.instant(data['expires'])
+        except (OSError, ValueError, KeyError, TypeError, journal.BooksError): return False
+        now = self.clock()
+        return (data.get('change_id') == change_id and data.get('draft_hash') == draft_hash
+                and now < expires <= now + timedelta(minutes=ADMIT_MAX_MINUTES))
+
+    def spend_admission(self):
+        """Used once: removed before the release record is written, so a second apply (or a retry of the same yes) is refused."""
+        if 'admitFile' not in self.cfg: return True
+        try: os.unlink(self.cfg['admitFile'])
+        except OSError: return False
+        return True
+
+    def admit(self, ref, minutes=3):
+        """Operator: let exactly one waiting change through for `minutes` (1..15). `ref` is the change id or the chat code."""
+        if 'admitFile' not in self.cfg: return {'result': 'refused', 'reason': 'no-admit-file'}
+        if type(minutes) is not int or not 1 <= minutes <= ADMIT_MAX_MINUTES: return {'result': 'refused', 'reason': 'minutes'}
+        change_id = ref if journal.CID.fullmatch(str(ref or '')) else self._waiting_code(ref)
+        if not change_id: return {'result': 'not-found'}
+        with self.books.lock() as held:
+            if not held: return {'result': 'busy'}
+            try: _books, entries = self.load()
+            except journal.BooksError: return {'result': 'refused'}
+            if any(j['state'] not in journal.CLOSED for j in entries): return {'result': 'open-release'}
+            if any(j['change_id'] == change_id for j in entries): return {'result': 'refused', 'reason': 'already-released'}
+            draft = self.show(change_id).get('draft')
+            if not draft or not draft.get('draft_hash'): return {'result': 'not-found'}
+            expires = (self.clock() + timedelta(minutes=minutes)).isoformat()
+            fact = dict(change_id=change_id, draft_hash=draft['draft_hash'], expires=expires)
+            journal.atomic(self.cfg['admitFile'], fact)
+            os.chmod(self.cfg['admitFile'], 0o600)
+            return {'result': 'ok', 'change_id': change_id, 'code': self._code(change_id), 'expires': expires}
+
+    def unadmit(self):
+        if 'admitFile' not in self.cfg: return {'result': 'refused', 'reason': 'no-admit-file'}
+        try: os.unlink(self.cfg['admitFile'])
+        except FileNotFoundError: pass
+        return {'result': 'ok'}
+
+    def _waiting_code(self, code):
+        """The change id behind a chat code that is still waiting for its yes (state proposed), or None."""
+        path = Path(editor.open_state(self.state_dir)) / 'conversation.sqlite3'
+        if not code or not path.is_file(): return None
+        import sqlite3
+        db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=10)
+        try: rows = db.execute("SELECT change_id FROM drafts WHERE code = ? AND state = 'proposed' AND change_id IS NOT NULL", (code,)).fetchall()
+        finally: db.close()
+        return rows[0][0] if len(rows) == 1 else None
+
     def refuse(self, reason): return {'result': 'refused', 'reason': reason + '. The website is unchanged.'}
 
     def day(self): return self.clock().astimezone(PACIFIC).date().isoformat()
@@ -310,6 +374,7 @@ class LiveEditor(conversation.Editor):
             shown = self.show(change_id)
             draft = shown.get('draft')
             if not draft or draft.get('draft_hash') != draft_hash: return self.refuse('the draft no longer matches')
+            if not self.admitted(change_id, draft_hash): return self.refuse(NOT_ADMITTED)
             undo = bool(draft['ops']) and all(c['op'] == 'history.revert' for c in draft['ops'])
             # HASS-SEC-2 (M1): an undo may only take back a change that went live through this engine; a change saved in private
             # mode before live never passed the live gate, and its undo would publish the content it replaced, unchecked.
@@ -328,6 +393,8 @@ class LiveEditor(conversation.Editor):
             except (ValueError, subprocess.SubprocessError, OSError):
                 self.alert('baseline')
                 return self.refuse("the website and Hass's copy differ; G must check")
+            # Re-read at the last moment (expiry included) and spend it before the release record exists: used once.
+            if not self.admitted(change_id, draft_hash) or not self.spend_admission(): return self.refuse(NOT_ADMITTED)
             j = dict(change_id=change_id, code=self._code(change_id), kind='undo' if undo else 'change',
                      orig=draft['ops'][0]['args']['changeId'] if undo else None, draft_hash=draft_hash,
                      writer_before=self.git('rev-parse', 'HEAD', cwd=self.wt), site_before=books['last_site_commit'],
@@ -664,12 +731,13 @@ class LiveEditor(conversation.Editor):
 def main(argv=None):
     from hass import host
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('command', choices=['status', 'adopt', 'baseline', 'retry', 'resolve', 'unblock', 'revert-last'])
+    ap.add_argument('command', choices=['status', 'adopt', 'baseline', 'retry', 'resolve', 'unblock', 'revert-last', 'admit', 'unadmit'])
     ap.add_argument('change_id', nargs='?')
     ap.add_argument('--host', required=True)
     ap.add_argument('--confirm')
     ap.add_argument('--as', dest='resolution', choices=['live', 'reverted'])
     ap.add_argument('--from-remote', action='store_true')
+    ap.add_argument('--minutes', type=int, default=3)
     args = ap.parse_args(argv)
     try:
         cfg = host.load_host(args.host)
@@ -683,7 +751,9 @@ def main(argv=None):
         site = SiteEditor(cfg['state'], host.site_gate(cfg), lambda: live)
         live.environment_guard = site.check_environment
         live.undo_preparer = site.prepare  # the operator's undo carries the recorded target binding
-        out = live.operate(args.command, args.change_id, args.confirm, args.resolution, args.from_remote)
+        if args.command == 'admit': out = live.admit(args.change_id, args.minutes)
+        elif args.command == 'unadmit': out = live.unadmit()
+        else: out = live.operate(args.command, args.change_id, args.confirm, args.resolution, args.from_remote)
         # CLI never emits paths, sender, owner text or push history.
         out = {k: v for k, v in out.items() if k not in ('pushes', 'latest_attempt')}
         code = 0 if out['result'] in ('ok', 'adopted', 'preview') else 1

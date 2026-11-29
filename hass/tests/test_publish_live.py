@@ -15,7 +15,7 @@ from unittest import mock
 from hass import conversation, editor, host, publish_live as p, release_journal as r, voice
 from hass.npp import reply as npp_reply
 from hass.tests.test_conversation import SETTINGS, T0
-from hass.tests.test_editor import WriterRepo, _req, git, HOURS, NEW_HOURS
+from hass.tests.test_editor import WriterRepo, _req, git, HOURS, NEW_HOURS, DESC
 from hass.tests import fixture_ops
 from hass.ops import load_registry
 
@@ -521,6 +521,134 @@ class ReleaseCase(unittest.TestCase):
         self.assertIn('index.html', files)
         self.assertIn('style.css', files)
         self.assertNotIn('community-server.py', files)
+
+
+class AdmittedSession(ReleaseCase):
+    """With `admitFile` set, only the one change the operator let through reaches the site remote, once, before it expires."""
+
+    def setUp(self):
+        super().setUp()
+        self.admit_path = self.hostdir / 'admit.json'
+        self.cfg['admitFile'] = str(self.admit_path)
+        self.live = self.open()
+
+    def fixture_build(self, commit, today, cid, label, checks=False):
+        # The products file is published too, so a product change and a store change are two independent live changes.
+        files = super().fixture_build(commit, today, cid, label, checks)
+        files['catalog-products.js'] = git(self.repo.wt, 'show', commit + ':hass/content/products.json').encode()
+        return files
+
+    def remote_head(self): return git(self.bare, 'rev-parse', 'main')
+
+    def test_a_competing_approval_cannot_use_the_window_and_the_admission_is_used_once(self):
+        listing, other = self.draft(), self.draft(['Fixture other hours'])
+        self.assertNotEqual(listing['change_id'], other['change_id'])
+        self.assert_refused_unchanged(listing)  # nothing admitted yet: even the intended change is refused
+        self.assertEqual(self.live.admit(listing['change_id'])['result'], 'ok')
+        before = self.remote_head()
+        self.assert_refused_unchanged(other)  # a different approved change arrives inside the open window
+        self.assertIn(p.NOT_ADMITTED, self.apply(other)['reason'])
+        self.assertTrue(self.admit_path.is_file())  # the wrong change did not spend the intended admission
+        self.assertEqual((self.push_calls, self.remote_head()), (0, before))
+        self.assertEqual(self.apply(listing)['result'], 'applied')
+        self.assertFalse(self.admit_path.exists())
+        self.assertEqual(self.push_calls, 1)
+        self.assertIn('hass live: ' + listing['change_id'], git(self.bare, 'log', '-1', '--format=%s'))
+        self.settle()
+        self.assertEqual(self.entry()['state'], 'live')
+        self.now += timedelta(seconds=61)
+        self.assert_refused_unchanged(other)  # the window closed with the one push: nothing else follows it
+        self.assertEqual(self.push_calls, 1)
+
+    def test_a_wrong_target_undo_is_refused_in_the_undo_window(self):
+        self.live.cfg.pop('admitFile')  # an earlier product change went live before the attended session started
+        earlier = self.repo.prepare(_req((DESC, {'id': 'photo-product-001', 'description': 'Ripe and creamy.'})))['draft']
+        self.assertEqual(self.apply(earlier)['result'], 'applied'); self.settle()
+        self.live.cfg['admitFile'] = str(self.admit_path)
+        self.now += timedelta(seconds=61)
+        listing = self.draft()
+        self.live.admit(listing['change_id'])
+        self.assertEqual(self.apply(listing)['result'], 'applied'); self.settle()
+        undo_listing = editor.prepare(_req(('history.revert', {'changeId': listing['change_id']})), state=self.repo.state, registry=self.live.registry)['draft']
+        undo_earlier = editor.prepare(_req(('history.revert', {'changeId': earlier['change_id']})), state=self.repo.state, registry=self.live.registry)['draft']
+        self.now += timedelta(seconds=61)
+        self.assertEqual(self.live.admit(undo_listing['change_id'])['result'], 'ok')
+        pushes = self.push_calls
+        self.assert_refused_unchanged(undo_earlier)
+        self.assertIn(p.NOT_ADMITTED, self.apply(undo_earlier)['reason'])
+        self.assertEqual(self.push_calls, pushes)
+        self.assertEqual(self.apply(undo_listing)['result'], 'applied')
+        self.assertEqual((self.entry()['kind'], self.entry()['orig']), ('undo', listing['change_id']))
+        self.assertEqual(self.push_calls, pushes + 1)
+        self.settle()
+        # Control: the refused undo's target is a valid live change; a fresh undo of it goes through once that one is admitted.
+        self.now += timedelta(seconds=61)
+        again = editor.prepare(_req(('history.revert', {'changeId': earlier['change_id']})), state=self.repo.state, registry=self.live.registry)['draft']
+        self.assertEqual(self.live.admit(again['change_id'])['result'], 'ok')
+        self.assertEqual(self.apply(again)['result'], 'applied')
+        self.assertEqual((self.entry()['kind'], self.entry()['orig']), ('undo', earlier['change_id']))
+
+    def test_expired_long_loose_linked_or_mismatched_admissions_refuse(self):
+        d = self.draft()
+        self.assertEqual(self.live.admit(d['change_id'], 3)['result'], 'ok')
+        self.now += timedelta(minutes=3)
+        self.assert_refused_unchanged(d)  # expired exactly at its end
+        good = dict(change_id=d['change_id'], draft_hash=d['draft_hash'], expires=(self.now + timedelta(minutes=2)).isoformat())
+        rows = [dict(good, expires=(self.now + timedelta(minutes=p.ADMIT_MAX_MINUTES + 1)).isoformat()),  # longer than allowed
+                dict(good, draft_hash='0' * 64), dict(good, change_id='chg-000000000000'), dict(good, expires='2026-01-01T00:00:00'),
+                {k: v for k, v in good.items() if k != 'expires'}]
+        for row in rows:
+            with self.subTest(row=row):
+                r.atomic(self.admit_path, row)
+                self.assert_refused_unchanged(d)
+        r.atomic(self.admit_path, good)
+        os.chmod(self.admit_path, 0o644)
+        self.assert_refused_unchanged(d)  # readable by others: not the operator's admission
+        self.admit_path.unlink()
+        (self.hostdir / 'elsewhere.json').write_text(json.dumps(good)); os.chmod(self.hostdir / 'elsewhere.json', 0o600)
+        self.admit_path.symlink_to(self.hostdir / 'elsewhere.json')
+        self.assert_refused_unchanged(d)
+        self.admit_path.unlink()
+        self.admit_path.write_text('not json'); os.chmod(self.admit_path, 0o600)
+        self.assert_refused_unchanged(d)
+        self.admit_path.unlink()
+        for minutes in (0, p.ADMIT_MAX_MINUTES + 1, '3'):
+            self.assertEqual(self.live.admit(d['change_id'], minutes), {'result': 'refused', 'reason': 'minutes'})
+        self.assertFalse(self.admit_path.exists())
+        self.assertEqual(self.push_calls, 0)
+
+    def test_stop_still_wins_and_unadmit_closes_the_window(self):
+        d = self.draft()
+        self.live.admit(d['change_id'])
+        Path(self.cfg['stopFile']).touch()
+        self.assert_refused_unchanged(d)
+        Path(self.cfg['stopFile']).unlink()
+        self.assertEqual(self.live.unadmit(), {'result': 'ok'})
+        self.assert_refused_unchanged(d)
+        self.assertEqual(self.push_calls, 0)
+
+    def test_admit_refuses_an_open_release_a_released_change_and_an_unknown_ref(self):
+        d = self.draft()
+        self.live.admit(d['change_id'])
+        self.assertEqual(self.apply(d)['result'], 'applied')
+        self.settle()
+        self.assertEqual(self.live.admit(d['change_id'])['result'], 'refused')
+        self.assertEqual(self.live.admit('ZZZZ')['result'], 'not-found')
+        self.assertEqual(self.live.admit('chg-0123456789ab')['result'], 'not-found')
+        open_cfg = dict(self.cfg); open_cfg.pop('admitFile')
+        self.assertEqual(p.LiveEditor(self.repo.state, open_cfg, self.hostdir).admit(d['change_id']), {'result': 'refused', 'reason': 'no-admit-file'})
+
+    def test_release_config_accepts_only_an_absolute_admit_file(self):
+        cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP')
+        self.assertEqual(p.release_config({**cfg, 'admitFile': '/fixture/admit.json'})['admitFile'], '/fixture/admit.json')
+        self.assertNotIn('admitFile', p.release_config(cfg))
+        for bad in ('admit.json', 3, None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError): p.release_config({**cfg, 'admitFile': bad})
+
+
+for _name in dir(ReleaseCase):  # the engine's own tests run once, in ReleaseCase; only this class's tests run here
+    if _name.startswith('test') and _name not in AdmittedSession.__dict__:
+        setattr(AdmittedSession, _name, None)
 
 
 class PureTests(unittest.TestCase):

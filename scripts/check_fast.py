@@ -30,14 +30,32 @@ def git(*args):
     return subprocess.check_output(['git', *args])
 
 
+def nul_paths(raw):
+    return set(os.fsdecode(raw).split('\0')) - {''}
+
+
+def staged_mismatches():
+    # The checks read working files, not the index. Comparing only with the
+    # branch point can hide a staged edit if the working file was restored.
+    diff = ('diff', '--no-renames', '--name-only', '-z')
+    scope = ('--', 'hass/', 'scripts/check_fast.py', 'scripts/check-fast.sh')
+    staged = nul_paths(git(*diff, '--cached', *scope))
+    if not staged:
+        return set()
+    working = nul_paths(git(*diff, *scope))
+    # A staged deletion recreated on disk is untracked, even if ignored.
+    removed = nul_paths(git(*diff, '--cached', '--diff-filter=D', *scope))
+    return (staged & working) | {path for path in removed if os.path.lexists(path)}
+
+
 def changed_paths(base):
-    # Compare from the branch point to the working tree (committed, staged
-    # and unstaged changes). Include new files and both sides of renames.
+    # Compare the files being tested to the branch point. Include new files
+    # and both sides of renames.
     ref = git('rev-parse', '--verify', '--end-of-options', f'{base}^{{commit}}').decode().strip()
     fork = git('merge-base', ref, 'HEAD').decode().strip()
     tracked = git('diff', '--no-renames', '--name-only', '-z', fork, '--')
     untracked = git('ls-files', '--others', '--exclude-standard', '-z')
-    return set(os.fsdecode(tracked + untracked).split('\0')) - {''}
+    return nul_paths(tracked + untracked)
 
 
 def probes_for(paths):
@@ -67,9 +85,14 @@ def main():
     parser.add_argument('base', nargs='?', default='origin/main', help='base ref (default: origin/main)')
     args = parser.parse_args()
     try:
+        mismatches = staged_mismatches()
+        if mismatches:
+            paths = ', '.join(repr(path) for path in sorted(mismatches))
+            parser.exit(1, f'Staged and working-tree bytes differ: {paths}. '
+                           'Make those files match the index or unstage them, then rerun.\n')
         probes = probes_for(changed_paths(args.base))
     except subprocess.CalledProcessError:
-        parser.exit(1, 'Cannot determine changed paths; fetch origin/main or pass a valid base ref.\n')
+        parser.exit(1, 'Cannot determine changed paths; check the index and base ref.\n')
 
     print('\n== focused hass/tests ==', flush=True)
     if not run_named(SMOKE):

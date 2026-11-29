@@ -68,15 +68,16 @@ def session(db):
     return json.loads(row[0]) if row else None
 
 
-def open_session(journal, config, minutes, now, clear_stop=False):
+def open_session(journal, config, minutes, now):
     """Attended operator only. {'result': ...}; never returns or stores the token.
-    clear_stop (said out loud): STOP is removed only AFTER this new session is written, under the journal lock; any refusal or
-    error before that leaves STOP exactly where it was, so an old session is never un-fenced (#691 RETURN item 3)."""
+    #691 RETURN 2 item 2: open NEVER removes STOP. It refuses while STOP is present, checked again under the journal lock just
+    before the new session row is written; a STOP put down at any moment after that row is never erased by an open, and every
+    admission and write checks it. Clearing STOP is its own attended step (`clear_stop`), only while no session is open."""
     if config.write_mode != "live" or not config.writes_allowed:
         return {"result": "refused", "reason": "not-live"}
     if type(minutes) is not int or not 1 <= minutes <= MAX_SESSION_MINUTES:
         return {"result": "refused", "reason": "minutes"}
-    if stopped(journal) and not clear_stop:
+    if stopped(journal):
         return {"result": "refused", "reason": "stop-present"}
     try:
         bound = bound_settings(config)
@@ -87,14 +88,26 @@ def open_session(journal, config, minutes, now, clear_stop=False):
         old = session(db)
         if old and not old["closed"] and now < old["until"]:
             return {"result": "refused", "reason": "session-open"}   # never extended or repointed: close it first
+        if stopped(journal):
+            return {"result": "refused", "reason": "stop-present"}
         new = {"id": secrets.token_hex(8), "opened": now, "until": now + 60 * minutes, "closed": False, "settings": bound}
         db.execute("INSERT OR REPLACE INTO meta VALUES('session',?)", (json.dumps(new),))   # autocommit: written now
-        if clear_stop and (session(db) or {}).get("id") == new["id"]:
-            try:
-                os.unlink(stop_file(journal))
-            except FileNotFoundError:
-                pass
     return {"result": "ok", "session": new["id"], "until": new["until"], "stop": stopped(journal)}
+
+
+def clear_stop(journal, now):
+    """Attended operator only, said out loud: removes STOP, under the journal lock, ONLY while no session is open (closed or
+    ended). Nothing can be written until a separate `open` after this, and that open refuses if STOP is back."""
+    with journal.locked() as db:
+        db.executescript(SCHEMA)
+        old = session(db)
+        if old and not old["closed"] and now < old["until"]:
+            return {"result": "refused", "reason": "session-open"}
+        try:
+            os.unlink(stop_file(journal))
+        except FileNotFoundError:
+            pass
+    return {"result": "ok", "stop": stopped(journal)}
 
 
 def close_session(journal, now):

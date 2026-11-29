@@ -131,14 +131,14 @@ class ApplyEngine:
                 self.journal.settle(db, row["code"], status, result)
                 return status
             except CreateUnverified:
-                return self._read_back(db, row["code"], entry, client, None)   # by the drafted SKU; nothing more is sent
+                return self._read_back(db, row["code"], entry, client, None, before)   # by the drafted SKU; nothing more is sent
             except SessionEnded:
                 if sent <= 1:   # refused at the spend or before the first write's bytes: nothing reached the till
                     if admitted:
                         admitted.void()
                     self.journal.settle(db, row["code"], "failed")
                     raise d.DraftRefused(admission.ENDED) from None
-                return self._read_back(db, row["code"], entry, client, item_id)
+                return self._read_back(db, row["code"], entry, client, item_id, before)
             except d.DraftRefused:
                 if admitted:
                     admitted.void()
@@ -146,17 +146,26 @@ class ApplyEngine:
                 raise
             except Exception:
                 if admitted:
-                    return self._read_back(db, row["code"], entry, client, item_id)
+                    return self._read_back(db, row["code"], entry, client, item_id, before)
                 return "uncertain"  # leave intent durable; never resend even if the call succeeded
 
-    def _read_back(self, db, code, entry, client, item_id):
+    def _read_back(self, db, code, entry, client, item_id, before=None):
         """C-FIX: an uncertain admitted change is read back once (reads are not gated) and NEVER resent: applied only when the
-        till shows exactly the approved item, else uncertain with what was read (the item id, when exactly one was found)."""
+        till shows exactly the approved item, else uncertain with what was read (the item id, when exactly one was found).
+        #691 RETURN 2 item 1: for a create, an item found by the drafted SKU counts only if its id was NOT in the pre-write
+        listing (`before`). Any other find - a pre-existing id, or no listing at all - settles uncertain with NO result, so it is
+        never applied and never an undo/reverse target; what was read goes to a separate diagnostic meta row only."""
         try:
             found = [client.get_item(item_id)] if item_id else client.find_by_sku(entry["after"].get("sku") or "")
         except Exception:  # noqa: BLE001 - the till can't be read now: stays uncertain, nothing resent
             found = []
         raw = found[0] if len(found) == 1 else None
+        if raw is not None and not entry["item_id"] and not item_id and (before is None or raw.get("id") in before):
+            observed = {"item_id": raw.get("id"), "preexisting": before is not None,
+                        "read_back": {k: v for k, v in _compared_values(entry, raw).items() if k in entry["after"]}}
+            db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("observed:" + code, json.dumps(observed)))
+            self.journal.settle(db, code, "uncertain", None)
+            return "uncertain"
         if raw is not None and self._matches(entry, raw):
             self.journal.settle(db, code, "applied", self._result(entry, raw))
             return "applied"
@@ -182,11 +191,13 @@ class ApplyEngine:
         result_item_id AND the same SKU, read live at the yes. Timestamps alone are not trusted to show a SKU change."""
         if not entry.get("undo_of"):
             return True
-        made = db.execute("SELECT result FROM changes WHERE result IS NOT NULL AND json_extract(result,'$.kind')='create_item'"
+        made = db.execute("SELECT status, result FROM changes WHERE result IS NOT NULL AND json_extract(result,'$.kind')='create_item'"
                           " AND json_extract(result,'$.change_id')=?", (entry["undo_of"],)).fetchone()
         if made is None:
             return True   # not the reverse of a create: the ordinary stale check above is the guard
-        made = json.loads(made[0])
+        if made[0] != "applied":
+            return False  # #691 RETURN 2 item 1: an unproved (uncertain) create is never a reverse target
+        made = json.loads(made[1])
         sku = made["after"].get("sku")
         return fresh.id == made.get("result_item_id") == entry["item_id"] and bool(sku) and fresh.sku == sku
 
@@ -234,7 +245,9 @@ class ApplyEngine:
             client = self._client()
             for row in db.execute("SELECT * FROM changes WHERE status='intent'").fetchall():
                 entry = json.loads(row["draft"])
-                candidates = [client.get_item(entry["item_id"])] if entry["item_id"] else client.find_by_sku(entry["after"]["sku"])
+                # #691 RETURN 2 item 1: an interrupted create has no pre-write listing here, so a SKU find can't prove the item is
+                # new; it stays uncertain with no result (never an undo target) for the attended check by hand.
+                candidates = [client.get_item(entry["item_id"])] if entry["item_id"] else []
                 raw = candidates[0] if len(candidates) == 1 else None
                 applied = raw is not None and self._matches(entry, raw)
                 self.journal.settle(db, row["code"], "applied" if applied else "uncertain", self._result(entry, raw) if applied else None)

@@ -526,8 +526,13 @@ back once and never resent (`applied` only if the till shows exactly the
 approved item, else `uncertain` with the item id read). A counted create
 (`new item` with a count) is one yes: create, (category,) count, read back.
 `session close` puts the `STOP` file (beside the journal) down at once, then
-closes the session; `session open` refuses while STOP is there unless
-`--clear-stop`. `session status` prints open, end, STOP and unspent count.
+closes the session; `session open` refuses while STOP is there and never
+removes it. `session clear-stop` (said out loud) removes STOP only while no
+session is open; a new `session open` is still needed after it. A create
+whose reply is lost is read back by SKU and counts only as a NEW item (an id
+not on the till before the create); anything else stays `uncertain` with no
+undo target - check the till by hand. `session status` prints open, end,
+STOP and unspent count.
 Mike is the owner; G's own private chat is eligible only with `gIsOwner`.
 Complete the attended rehearsal and the write go-live checklist before enabling
 live mode. Remove `writeMode` to return to read-only on the next worker start.

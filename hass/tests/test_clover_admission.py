@@ -285,7 +285,8 @@ class SessionCli(CliCase):
                  (("session", "close"), 0, {"stop": True}),
                  (("session", "status"), 0, {"open": False, "stop": True}),
                  (("session", "open"), 2, {"reason": "stop-present"}),
-                 (("session", "open", "--clear-stop", "--minutes", "5"), 0, {"result": "ok"})]
+                 (("session", "clear-stop"), 0, {"result": "ok", "stop": False}),
+                 (("session", "open", "--minutes", "5"), 0, {"result": "ok"})]
         for argv, want_code, want in steps:
             with self.subTest(argv=argv):
                 code, out, text = self.run_cli(*argv)
@@ -297,8 +298,9 @@ class SessionCli(CliCase):
         code, out, _ = self.run_cli("session", "open")
         self.assertEqual((code, out["reason"]), (2, "not-live"))
 
-    def test_refused_clear_stop_open_keeps_stop_and_the_old_session_fenced(self):
-        """#691 RETURN item 3: STOP put down by hand while a session is open; `open --clear-stop` is refused and STOP stays."""
+    def test_clear_stop_is_refused_while_a_session_is_open_and_open_never_clears_it(self):
+        """#691 RETURN items 3 + RETURN 2 item 2: STOP put down by hand while a session is open; clear-stop is refused and STOP
+        stays; open never removes STOP; only clear-stop with no session open does, and a new open is still needed."""
         write = self.secret_dir / "production-write.token"
         write.write_text(FAKE_TOKEN + "-WRITE\n")
         write.chmod(0o600)
@@ -306,15 +308,75 @@ class SessionCli(CliCase):
         self.assertEqual(self.run_cli("session", "open")[0], 0)
         stop = self.state / "clover" / "STOP"
         stop.touch(0o600)
-        code, out, _ = self.run_cli("session", "open", "--clear-stop")
-        self.assertEqual((code, out["reason"]), (2, "session-open"))
-        self.assertTrue(stop.exists())
+        code, out, _ = self.run_cli("session", "clear-stop")
+        self.assertEqual((code, out["reason"], stop.exists()), (2, "session-open", True))
         self.assertEqual({k: v for k, v in self.run_cli("session", "status")[1].items() if k in ("stop",)}, {"stop": True})
-        code, out, _ = self.run_cli("session", "open", "--clear-stop", "--minutes", "0")   # refused for another reason
-        self.assertEqual((code, out["reason"], stop.exists()), (2, "minutes", True))
         self.assertEqual(self.run_cli("session", "close")[0], 0)
-        code, out, _ = self.run_cli("session", "open", "--clear-stop", "--minutes", "5")   # old one closed: new session, then STOP off
-        self.assertEqual((code, out["result"], out["stop"], stop.exists()), (0, "ok", False, False))
+        code, out, _ = self.run_cli("session", "open", "--minutes", "5")
+        self.assertEqual((code, out["reason"], stop.exists()), (2, "stop-present", True))
+        with self.assertRaises(SystemExit):   # the old `open --clear-stop` flag is gone (argparse refusal)
+            self.run_cli("session", "open", "--clear-stop")
+        self.assertTrue(stop.exists())
+        code, out, _ = self.run_cli("session", "clear-stop")
+        self.assertEqual((code, out["stop"], stop.exists()), (0, False, False))
+        code, out, _ = self.run_cli("session", "open", "--minutes", "5")
+        self.assertEqual((code, out["result"], out["stop"]), (0, "ok", False))
+
+
+class StopDuringOpen(Admitted):
+    """#691 RETURN 2 item 2: a STOP put down while `open` runs - before or after its new session row is written - is kept."""
+
+    def test_stop_after_the_new_session_row_is_kept_and_nothing_is_sent(self):
+        """The checker's interleaving: STOP goes down after the new row is written, while open still holds the journal lock."""
+        journal = self.engine.journal
+        locked = journal.locked
+        from contextlib import contextmanager
+
+        @contextmanager
+        def stop_after_body():
+            with locked() as db:
+                yield db
+                if admission.session(db):   # the new session row is written
+                    self.stop()
+        journal.locked = stop_after_body
+        try:
+            out = admission.open_session(journal, self.cfg, 10, self.clock())
+        finally:
+            journal.locked = locked
+        self.assertEqual(out["result"], "ok")   # the row was written before STOP went down ...
+        self.assertTrue(admission.stopped(journal))   # ... and open did not erase it
+        with self.assertRaises(d.DraftRefused):
+            self.offer(self.counted())
+        self.assertEqual(self.writes(), [])
+        self.assertTrue(admission.stopped(journal))
+
+    def test_stop_between_the_first_check_and_the_row_is_refused_under_the_lock(self):
+        journal, real = self.engine.journal, admission.bound_settings
+        with journal.locked() as db:   # the journal folder exists (STOP lives beside the journal)
+            db.executescript(admission.SCHEMA)
+
+        def stop_then_bind(config):
+            self.stop()
+            return real(config)
+        from unittest.mock import patch
+        with patch.object(admission, "bound_settings", side_effect=stop_then_bind):
+            out = admission.open_session(journal, self.cfg, 10, self.clock())
+        self.assertEqual(out, {"result": "refused", "reason": "stop-present"})
+        self.assertTrue(admission.stopped(journal))
+        with journal.locked() as db:
+            db.executescript(admission.SCHEMA)
+            self.assertIsNone(admission.session(db))
+
+    def test_clear_stop_needs_no_open_session(self):
+        self.open()
+        self.stop()
+        self.assertEqual(admission.clear_stop(self.engine.journal, self.clock()), {"result": "refused", "reason": "session-open"})
+        self.assertTrue(admission.stopped(self.engine.journal))
+        self.clock.now += 3601   # ended by time: nothing can be written in it; clearing is allowed, a new open is needed
+        self.assertEqual(admission.clear_stop(self.engine.journal, self.clock()), {"result": "ok", "stop": False})
+        with self.assertRaises(d.DraftRefused):
+            self.offer(self.counted())
+        self.assertEqual(self.writes(), [])
 
 
 class EarlierSession(Admitted):
@@ -323,7 +385,8 @@ class EarlierSession(Admitted):
     def reopen(self):
         admission.close_session(self.engine.journal, self.clock())
         self.clock.now += 10
-        return admission.open_session(self.engine.journal, self.cfg, 60, self.clock(), clear_stop=True)
+        assert admission.clear_stop(self.engine.journal, self.clock())["result"] == "ok"
+        return admission.open_session(self.engine.journal, self.cfg, 60, self.clock())
 
     def test_code_from_a_closed_session_writes_nothing_in_the_next(self):
         first = self.open()
@@ -393,6 +456,66 @@ class CreateReceipt(Admitted):
             return reply
         self.assertEqual(self.yes(code, self.make(transport=other_sku)), "uncertain")
         self.assertEqual(self.writes(), [("POST", "/items")])
+
+    def test_receipt_naming_a_preexisting_item_that_now_matches_is_never_applied_or_undone(self):
+        """#691 RETURN 2 item 1 (the checker's fixture): no new item was made; the receipt names an existing id and that existing
+        item drifted to the drafted values. The SKU read-back must not adopt it: uncertain, no result, no undo target."""
+        self.open()
+        draft = self.counted()
+        neighbour = "FAKEITEM00001"
+
+        def transport(req):
+            if req.method == "POST" and req.url.endswith("/items"):
+                self.till.seen.append(req)
+                self.till.items[neighbour].update(name=draft.after["name"], sku=draft.after["sku"], price=draft.after["price"],
+                                                  hidden=False, itemStock={"quantity": 5, "modifiedTime": 1})
+                return Response(200, {}, json.dumps({"id": neighbour}).encode())
+            return self.till(req)
+        engine = self.make(transport=transport)
+        code = self.offer(draft, engine)
+        self.assertEqual(self.yes(code, engine), "uncertain")
+        self.assertEqual(self.writes(), [("POST", "/items")])
+        row = self.rows()[code]
+        self.assertEqual((row["status"], json.loads(row["result"] or "null")), ("uncertain", None))   # no undo target
+        observed = json.loads(self.rows("meta")["observed:" + code]["v"])
+        self.assertEqual((observed["item_id"], observed["preexisting"]), (neighbour, True))
+        with self.assertRaisesRegex(d.DraftRefused, "No applied till change"):
+            engine.undo(code, sender="mike", chat="private")
+        self.assertFalse(self.till.items[neighbour]["hidden"])
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_lost_create_reply_finding_a_preexisting_item_is_not_adopted(self):
+        """The same guard on the lost-reply path: the create's reply is lost and the SKU find returns an id seen before it."""
+        self.open()
+        draft = self.counted()
+        neighbour = "FAKEITEM00001"
+        real = self.till.__call__
+
+        def lost(req):
+            if req.method == "POST" and req.url.endswith("/items"):
+                self.till.seen.append(req)
+                self.till.items[neighbour].update(name=draft.after["name"], sku=draft.after["sku"], price=draft.after["price"],
+                                                  hidden=False, itemStock={"quantity": 5, "modifiedTime": 1})
+                raise OSError("reply lost")
+            return real(req)
+        engine = self.make(transport=lost)
+        code = self.offer(draft, engine)
+        self.assertEqual(self.yes(code, engine), "uncertain")
+        self.assertIsNone(json.loads(self.rows()[code]["result"] or "null"))
+        self.assertEqual(self.writes(), [("POST", "/items")])
+
+    def test_recover_never_applies_an_interrupted_create(self):
+        self.open()
+        code = self.offer(self.counted())
+        with self.engine.journal.locked() as db:   # an intent left by a crash right after the create went out
+            db.execute("UPDATE changes SET status='intent' WHERE code=?", (code,))
+        self.till.items["NEWITEM"] = {**self.till.items["FAKEITEM00001"], "id": "NEWITEM", "itemStock": {"quantity": 5},
+                                      **{k: v for k, v in json.loads(self.rows()[code]["draft"])["after"].items()
+                                         if k in ("name", "sku", "price")}}
+        self.engine.recover()
+        row = self.rows()[code]
+        self.assertEqual((row["status"], json.loads(row["result"] or "null")), ("uncertain", None))
+        self.assertEqual(self.writes(), [])
 
 
 class FakeConnection:

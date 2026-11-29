@@ -518,7 +518,7 @@ class ReleaseCase(unittest.TestCase):
         full = self.root / 'full'
         full.mkdir()
         source = Path(__file__).resolve().parents[2]
-        for name in ('hass', 'storefront-mockup', 'reports/hermes-handoff'):
+        for name in ('hass', 'storefront-mockup'):
             shutil.copytree(source / name, full / name, ignore=shutil.ignore_patterns('__pycache__', 'node_modules'))
         git(full, 'init', '-q'); git(full, 'config', 'user.name', 'fixture'); git(full, 'config', 'user.email', 'fixture@example.invalid')
         git(full, 'add', '-A'); git(full, 'commit', '-q', '-m', 'fixture')

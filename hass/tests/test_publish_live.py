@@ -722,6 +722,21 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
     def reset_yes(self):
         self.db.execute("DELETE FROM approvals"); self.db.execute("UPDATE drafts SET state = 'proposed'"); self.db.commit()
 
+    def test_arming_and_revoking_leave_an_independent_stop_in_place(self):
+        # The helper for successful sessions models the operator lifting a hold.
+        # A writer must never perform that step itself, even on cancellation.
+        code = self.offer(self.draft())
+        stop = Path(str(self.cfg['stopFile']))
+        with stop.open('xb') as original:
+            original.write(b'independent emergency stop\n')
+            original.flush()
+            before = self.remote_head()
+            for action in (lambda: self.live.admit(code, 3), self.live.unadmit):
+                self.assertEqual(action()['result'], 'ok')
+                self.assertTrue(os.path.samestat(os.fstat(original.fileno()), stop.stat()))
+                self.assertEqual(stop.read_bytes(), b'independent emergency stop\n')
+                self.assert_nothing_sent(before)
+
     def test_1_only_gs_reply_with_this_generations_challenge_publishes_and_only_once(self):
         listing, before = self.draft(), self.remote_head()
         self.assertEqual(self.admit(listing['change_id']), {'result': 'refused', 'reason': 'bare-id'})
@@ -1937,9 +1952,12 @@ for _name in dir(ReleaseCase):  # the engine's own tests run once, in ReleaseCas
 class PureTests(unittest.TestCase):
     def test_an_undo_is_confirmed_only_once_every_removed_file_has_left_the_site(self):
         photo, catalog = 'assets/products/photo-fixture.jpg', b'baseline catalog'
-        entry = {'change_id': 'chg-fixture', 'manifest': {'catalog-products.js': p.sha(catalog)}, 'removed': [photo]}
+        other = 'assets/products/second-fixture.jpg'
+        entry = {'change_id': 'chg-fixture', 'manifest': {'catalog-products.js': p.sha(catalog)}, 'removed': [other, photo]}
         def served(ordinary, tagged):
             def fetch(url, base):
+                # One confirmed removal is not proof for the entire batch.
+                if other in url: raise urllib.error.HTTPError(url, 404, 'fixture', None, None)
                 if photo not in url: return catalog
                 photo_answer = {base + '/' + photo: ordinary, base + '/' + photo + '?hass=chg-fixture': tagged}[url]
                 if isinstance(photo_answer, int): raise urllib.error.HTTPError(url, photo_answer, 'fixture', None, None)

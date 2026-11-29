@@ -2,6 +2,7 @@
 # Offline fast check; does not replace required CI.
 # Install Ruff and the CI-pinned Pillow version locally. Use the Node version,
 # Playwright module and Chromium from the check workflow's test environment.
+# The fixture runner needs Linux with Bubblewrap and libseccomp.so.2.
 # Commerce TypeScript checks are not part of this local gate.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -17,12 +18,11 @@ tests=(
   hass.tests.test_unknown_approval_code.UnknownCodeTestCase.test_unknown_code_never_approves_or_cancels
   hass.tests.test_publish_csp.BrowserPolicy.test_pages_work_under_the_policy_and_it_blocks_injected_execution_and_foreign_resources
 )
-if ! output=$(python3 -B -m unittest -v "${tests[@]}" 2>&1); then
-  printf '%s\n' "$output" >&2
+# Page interception doesn't cover Chromium's own sockets. Give the tests a
+# fresh network namespace with loopback only; never fall back to host networking.
+if ! command -v bwrap >/dev/null; then
+  printf '%s\n' 'Fast check requires Bubblewrap (bwrap) for offline tests.' >&2
   exit 1
 fi
-printf '%s\n' "$output"
-if ! grep -Eq '^Ran 4 tests in ' <<< "$output" || ! grep -Fxq 'OK' <<< "$output"; then
-  printf '%s\n' 'Fast check requires exactly four passing tests (no skips).' >&2
-  exit 1
-fi
+exec bwrap --unshare-net --bind / / --dev /dev --die-with-parent -- \
+  python3 -B scripts/check_fast.py "${tests[@]}"

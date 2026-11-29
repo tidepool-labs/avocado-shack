@@ -541,6 +541,38 @@ class ItemReadTests(CliCase):
         self.assertEqual(self.run_cli("item", "--code", "CODE0", transport=transport)[:2], (2, {"result": "item", "problem": "journal"}))
         self.assertEqual((path.read_bytes(), transport.seen), (b"not a database at all", []))
 
+    def test_a_count_draft_is_bound_to_the_receipt_item_before_the_yes(self):
+        # Section C rev 5 RETURN 1: TESTITEM's SKU moved to a neighbour, so `set <SKU> to 7` drafted the NEIGHBOUR's count.
+        from dataclasses import replace
+
+        from hass.clover import drafts, mapper
+        from hass.clover.config import from_settings
+        cfg = replace(from_settings(self.block()), writes=True, live_approved=True)
+        mine = drafts.build_set_stock(mapper.parse_item(probe(quantity=None)), 7, cfg).to_dict()
+        neighbour = drafts.build_set_stock(mapper.parse_item(probe(item_id="FAKEITEM00001", sku=PROBE_SKU, quantity=None)), 7, cfg).to_dict()
+        create = {"kind": "create_item", "item_id": None, "after": {"name": "TESTITEM", "sku": PROBE_SKU}, "result_item_id": PROBE_ID}
+        self.journal(("CODE0", "applied", create))
+        from hass.clover.journal import Journal
+        with Journal(self.state, from_settings(self.block())).locked() as db:
+            for code, status, draft in (("MINE07", "draft", mine), ("NEIGH7", "draft", neighbour), ("USED07", "applied", mine),
+                                        ("HIDE01", "draft", {**mine, "kind": "set_hidden"}), ("UNDO07", "draft", {**mine, "undo_of": "clv-x"})):
+                db.execute("INSERT INTO changes(code, draft, status, day) VALUES (?,?,?,?)", (code, json.dumps(draft), status, "2026-11-29"))
+        transport = ReplayTransport({PROBE_PATH: (200, {}, probe(quantity=None))})        # before the count: the till has none yet
+        code, doc, _ = self.run_cli("item", "--code", "CODE0", "--draft", "MINE07", "--count", "7", transport=transport)
+        self.assertEqual((code, doc["result"], doc["draft"], doc["idMatches"], doc["skuMatches"]), (0, "pass", "bound", True, True))
+        self.assertNotIn("countMatches", doc)
+        for draft_code, count, word in (("NEIGH7", "7", "draft-not-this-item"), ("MINE07", "8", "draft-count"),
+                                        ("USED07", "7", "draft-not-waiting"), ("HIDE01", "7", "draft-not-a-count"),
+                                        ("UNDO07", "7", "draft-not-a-count"), ("NOPE07", "7", "no-draft")):
+            with self.subTest(draft=draft_code):
+                transport = ReplayTransport({})
+                got = self.run_cli("item", "--code", "CODE0", "--draft", draft_code, "--count", count, transport=transport)[:2]
+                self.assertEqual(got, (2, {"result": "item", "problem": word}))
+                self.assertEqual(transport.seen, [])                         # refused before any read: G is not asked to approve
+        transport = ReplayTransport({})
+        got = self.run_cli("item", "--id", PROBE_ID, "--sku", PROBE_SKU, "--draft", "MINE07", transport=transport)[:2]
+        self.assertEqual((got, transport.seen), ((2, {"result": "item", "problem": "draft-needs-code"}), []))
+
 
 if __name__ == "__main__":
     unittest.main()

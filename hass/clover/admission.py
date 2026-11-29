@@ -15,25 +15,29 @@ this user's, mode exactly 0700, on a writable mount, holding only STOP/FENCE, an
 
 Opening (attended operator only; all under the journal lock, so no admission runs meanwhile): FENCE present at entry (missing =
 fault: run `close` first), STOP absent; a fresh generation journalled as `opening` (authorizes nothing); fresh check; FENCE
-unlinked + folder synced; fresh check; `open` committed; fresh check. A fresh check = this generation, STOP absent, FENCE as
-expected, a new clock sample not behind the previous one and strictly before the session end. Any failure puts FENCE back and
-revokes the row; if FENCE cannot be shown back: `fault`. A crash never completes an opening; nothing in the worker opens,
-extends, repoints or resurrects a session. LIVE OPENING IS REFUSED (`practice-only`) until the attended foreground sender with
-its independent stop veto (CL2a-2) is merged: LIVE_SENDER_READY.
+unlinked + folder synced; fresh check; `open` committed, still unproved (authorizes nothing); fresh check; only then `proved`
+committed - the one row any engine adopts. A fresh check = this generation, FENCE as expected, then STOP absent (read last of
+the storage reads), then a new clock sample not behind the previous one and strictly before the session end. Any failure or
+interruption puts FENCE back and revokes the row; if FENCE cannot be shown back: `fault`. A crash never completes an opening;
+nothing in the worker opens, extends, repoints or resurrects a session. LIVE OPENING IS REFUSED (`practice-only`) until the
+attended foreground sender with its independent stop veto (CL2a-2) is merged: LIVE_SENDER_READY - checked at `open` AND at
+every admission and every write.
 
 At an owner's `yes CODE` the live engine (ApplyEngine with attended=True) admits it under the journal lock (session open, both
 markers absent, settings equal the bound ones, no other unspent admission, the draft shown in THIS session); one row binds the
 code to the sha256 of that exact stored draft (with the listing image's sha256 when given) for at most ADMISSION_SECONDS, never
 past the session end; the write token is loaded once; the admission is spent before the first write; and immediately before
 EVERY write's request bytes (after connection setup) `check` proves again: same generation, spent and unchanged draft, one
-more of the draft's calls allowed (each recorded once), both markers absent in valid storage, not paused, and
-admitted_at <= now < min(expiry, session end) (equality refuses). An uncertain change is read back once, never resent.
+more of the draft's calls allowed (each recorded once), FENCE then STOP absent in valid storage, not paused, and
+last accepted sample <= now < min(expiry, session end) (equality refuses; a backward step refuses) and the monotonic elapsed
+time still inside the approval. An uncertain change is read back once, never resent.
 """
 import hashlib
 import json
 import os
 import secrets
 import stat
+import time
 
 from hass.clover import drafts as d
 from hass.clover.cache import _private_dir
@@ -136,8 +140,9 @@ def marker(journal, name):
 
 
 def closed(journal):
-    """True unless BOTH markers are confirmed absent."""
-    return marker(journal, "STOP") != "absent" or marker(journal, "FENCE") != "absent"
+    """True unless BOTH markers are confirmed absent. STOP is read LAST (699 RETURN item 1): a STOP asserted while the FENCE
+    read blocks is still seen."""
+    return marker(journal, "FENCE") != "absent" or marker(journal, "STOP") != "absent"
 
 
 def gate_identity(journal):
@@ -157,7 +162,14 @@ def gate_identity(journal):
 def _clear(journal, sess):
     """Both markers confirmed absent in the very folder the session bound (its identity read before and after them)."""
     bound = sess.get("gate")
-    return bound is not None and gate_identity(journal) == bound and not closed(journal) and gate_identity(journal) == bound
+    return (bound is not None and gate_identity(journal) == bound and marker(journal, "FENCE") == "absent"
+            and gate_identity(journal) == bound and marker(journal, "STOP") == "absent")   # STOP last: 699 RETURN item 1
+
+
+def authorized(sess):
+    """A session row grants authority only once its opening finished EVERY check (699 RETURN item 2): `open` + `proved`.
+    An `open` row committed by an opening that was interrupted before its last check is never adopted by any engine."""
+    return bool(sess) and sess.get("state") == "open" and sess.get("proved") is True
 
 
 def _put(journal, name):
@@ -262,15 +274,17 @@ def open_session(journal, config, minutes, clock):
                "settings": bound, "gate": gate}
 
         def fresh(fence, after):
-            sess, now = session(db), clock()
-            if not sess or sess.get("id") != row["id"] or sess.get("state") != row["state"]:
+            # 699 RETURN items 1+2: every blocking storage read first, then STOP, then the clock sample last.
+            sess = session(db)
+            if not sess or sess != row:
                 return None, "not-this-session"
             if gate_identity(journal) != gate:
                 return None, "gate-storage"
-            if marker(journal, "STOP") != "absent":
-                return None, "stopped"
             if marker(journal, "FENCE") != fence or gate_identity(journal) != gate:
                 return None, "fence"
+            if marker(journal, "STOP") != "absent":
+                return None, "stopped"
+            now = clock()
             if not after <= now:
                 return None, "clock"   # unknown or regressing time closes
             if not now < row["until"]:
@@ -283,20 +297,26 @@ def open_session(journal, config, minutes, clock):
             fenced = fenced and marker(journal, "FENCE") == "present"
             return {"result": "refused" if fenced else "fault", "reason": reason, "fence": "present" if fenced else "unknown"}
 
-        _write_session(db, row)
-        now, why = fresh("present", start)          # 1. prepared behind FENCE
-        if why:
-            return fail(why)
-        if not _lift_fence(journal):
-            return fail("fence")
-        now, why = fresh("absent", now)             # 2. FENCE unlinked and its folder synced
-        if why:
-            return fail(why)
-        row = {**row, "state": "open"}
-        _write_session(db, row)
-        now, why = fresh("absent", now)             # 3. the open row is durable
-        if why:
-            return fail(why)
+        try:
+            _write_session(db, row)
+            now, why = fresh("present", start)          # 1. prepared behind FENCE
+            if why:
+                return fail(why)
+            if not _lift_fence(journal):
+                return fail("fence")
+            now, why = fresh("absent", now)             # 2. FENCE unlinked and its folder synced
+            if why:
+                return fail(why)
+            row = {**row, "state": "open", "proved": False}
+            _write_session(db, row)                     # durable, but authorizes nothing yet (not `proved`)
+            now, why = fresh("absent", now)             # 3. the open row is durable
+            if why:
+                return fail(why)
+            row = {**row, "proved": True}
+            _write_session(db, row)                     # only now adoptable: every check above passed
+        except BaseException:
+            fail("interrupted")                         # an interruption never leaves a usable opening
+            raise
     return {"result": "ok", "session": row["id"], "until": row["until"]}
 
 
@@ -327,7 +347,7 @@ def status(journal, clock):
         db.executescript(SCHEMA)
         sess, now = session(db), clock()
         unspent = db.execute("SELECT count(*) FROM admissions WHERE state='admitted' AND expires>?", (now,)).fetchone()[0]
-    is_open = bool(sess) and sess.get("state") == "open" and now < sess["until"] and _clear(journal, sess)
+    is_open = authorized(sess) and now < sess["until"] and _clear(journal, sess)
     return {"result": "ok", "open": is_open, "state": sess and sess.get("state"), "until": sess and sess["until"],
             "stop": marker(journal, "STOP") or "unknown", "fence": marker(journal, "FENCE") or "unknown",
             "unspent": unspent, "liveSender": LIVE_SENDER_READY}
@@ -339,8 +359,13 @@ class SessionGate:
 
     def require_open(self, db):
         db.executescript(SCHEMA)
-        now, sess = self.clock(), session(db)
-        if sess is None or sess.get("state") != "open" or not sess["opened"] <= now < sess["until"] or not _clear(self.journal, sess):
+        sess = session(db)
+        # 699 RETURN item 2: practice-only is enforced at dispatch too (not only by `session open`); storage reads first, the
+        # clock sample after them.
+        if not LIVE_SENDER_READY or not authorized(sess) or not _clear(self.journal, sess):
+            raise d.DraftRefused(ENDED)
+        now = self.clock()
+        if not sess["opened"] <= now < sess["until"]:
             raise d.DraftRefused(ENDED)
         try:
             same = bound_settings(self.config) == sess["settings"]
@@ -376,6 +401,9 @@ class Admission:
     def __init__(self, gate, db, code, sess, draft_sha, admitted_at, expires, legs, token):
         self.gate, self.db, self.code, self.session_id, self.draft_sha = gate, db, code, sess["id"], draft_sha
         self.admitted_at, self.deadline, self.legs = admitted_at, min(expires, sess["until"]), legs
+        # 699 RETURN item 3: the wall clock may only move forward from the last accepted sample, and the approval also ends
+        # by elapsed monotonic time - a backward clock step never extends it.
+        self.last, self.mono_end = admitted_at, time.monotonic() + (self.deadline - admitted_at)
         self.client = gate.factory(token, check=self.check)
 
     def spend(self):
@@ -393,7 +421,7 @@ class Admission:
     def _guard(self):
         journal, db = self.gate.journal, self.db
         sess = session(db)
-        if not sess or sess.get("id") != self.session_id or sess.get("state") != "open":
+        if not LIVE_SENDER_READY or not authorized(sess) or sess.get("id") != self.session_id:
             raise SessionEnded("the till session has ended")
         if db.execute("SELECT 1 FROM meta WHERE k='paused'").fetchone():
             raise SessionEnded("till changes are paused")
@@ -404,8 +432,11 @@ class Admission:
         if not _clear(journal, sess):   # both markers absent in the session's own valid gate folder
             raise SessionEnded("till changes are stopped")
         now = self.gate.clock()   # the last sample, after every other check
-        if not self.admitted_at <= now < min(self.deadline, sess["until"]):   # equality refuses; regressing time too
+        if not self.last <= now < min(self.deadline, sess["until"]):   # equality refuses; regressing time too
             raise SessionEnded("the approval has expired")
+        if not time.monotonic() < self.mono_end:
+            raise SessionEnded("the approval has expired")
+        self.last = now
         return row
 
     def check(self):

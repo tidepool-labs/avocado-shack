@@ -343,8 +343,11 @@ class CreateReceipt(Admitted):
         self.assertEqual(self.yes(code, self.receipt_says("FAKEITEM00001")), "uncertain")
         self.assertEqual(self.writes(), [("POST", "/items")])      # the count was NOT sent anywhere
         self.assertEqual(self.till.items["FAKEITEM00001"]["itemStock"]["quantity"], 12)
-        result = json.loads(self.rows()[code]["result"])
-        self.assertEqual(result["result_item_id"], "NEWITEM")   # read back by the drafted SKU: the item to hide
+        # 699 RETURN item 4: no verified receipt id -> the SKU read-back is diagnostic only: no result, no undo target.
+        self.assertIsNone(json.loads(self.rows()[code]["result"] or "null"))
+        with self.engine.journal.locked() as db:
+            observed = json.loads(db.execute("SELECT v FROM meta WHERE k=?", ("observed:" + code,)).fetchone()[0])
+        self.assertEqual(observed["item_id"], "NEWITEM")
         with self.assertRaisesRegex(d.DraftRefused, "not a current"):
             self.yes(code)
         self.assertEqual(len(self.writes()), 1)
@@ -582,6 +585,33 @@ class TransportBoundary(Admitted):
             self.yes(code, self.make(transport=split))
         self.assertEqual(conn.sent, [])
 
+    def test_stop_while_final_guard_checks_fence_sends_no_request(self):
+        checks, connected, stop_seen = 0, False, []
+        real = admission.marker
+
+        def on_connect():
+            nonlocal connected
+            connected = True
+
+        def read(journal, name):
+            nonlocal checks
+            if connected and name == 'FENCE':
+                checks += 1
+                if checks == 2:  # final check, after the durable leg count
+                    self.stop()
+                    stop_seen.append(True)
+            return real(journal, name)
+
+        split, connection = self.transport(on_connect)
+        with patch.object(admission, 'marker', read):
+            try:
+                self.yes(self.code, self.make(transport=split))
+            except d.DraftRefused:
+                pass
+        self.assertEqual(stop_seen, [True])
+        self.assertEqual(real(self.engine.journal, 'STOP'), 'present')
+        self.assertEqual((len(connection.sent), self.till.items['FAKEITEM00001']['itemStock']['quantity']), (0, 12))
+
 
 # ---- CL2a-1: emergency STOP + writer FENCE + validated storage + pre-byte guard (design ASTRA-CLOVER-GATE-1) -------------
 
@@ -621,9 +651,29 @@ class StopAndFence(Admitted):
         self.assertEqual(admission.close_session(self.engine.journal, self.clock)["result"], "ok")
         self.open(minutes=5)
 
+    def test_an_interrupted_opening_refences_and_revokes(self):
+        """699 RETURN item 2: an interruption inside the opening puts FENCE back and revokes the row before it propagates."""
+        journal = self.engine.journal
+        with patch.object(admission, "_lift_fence", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                admission.open_session(journal, self.cfg, 5, self.clock)
+        state = admission.status(journal, self.clock)
+        self.assertEqual((state["state"], state["fence"], state["open"]), ("revoked", "present", False))
+        with self.assertRaisesRegex(d.DraftRefused, "session is not open"):
+            self.offer(self.counted())
+        self.open()
+
     def test_a_crash_never_completes_an_opening(self):
         journal = self.engine.journal
-        with patch.object(admission, "_lift_fence", side_effect=SystemExit):   # the process dies right at the unlink
+        real = admission._write_session
+
+        def dies_after(db, row):   # the process is gone: nothing after the unlink runs, not even the revoke
+            if row["state"] == "revoked":
+                raise SystemExit
+            real(db, row)
+
+        with patch.object(admission, "_lift_fence", side_effect=SystemExit), \
+                patch.object(admission, "_write_session", dies_after), patch.object(admission, "_put", return_value=False):
             with self.assertRaises(SystemExit):
                 admission.open_session(journal, self.cfg, 5, self.clock)
         self.assertEqual(admission.status(journal, self.clock)["state"], "opening")
@@ -965,3 +1015,114 @@ class SessionCli(CliCase):
             code, out, _ = self.run_cli("session", "status")
         self.assertEqual((out["stop"], out["fence"]), ("unknown", "unknown"))
         self.assertIs(cli._setup, real)
+
+
+# ---- #699 RETURN regressions (the Hass Sol checker's offline scripts, carried verbatim as tests) ----------------------
+
+class OpeningDeadline(Admitted):
+    def test_time_equal_to_end_during_final_storage_read_refences(self):
+        real_read, real_write = admission.marker, admission._write_session
+        final = False
+        end = self.clock.now + 60
+
+        def write(db, row):
+            nonlocal final
+            real_write(db, row)
+            final = row['state'] == 'open'
+
+        def read(journal, name):
+            if final and name == 'FENCE':
+                self.clock.now = end
+            return real_read(journal, name)
+
+        with patch.object(admission, 'marker', read), patch.object(admission, '_write_session', write):
+            result = admission.open_session(self.engine.journal, self.cfg, 1, self.clock)
+        self.assertEqual(self.clock.now, end)
+        state = admission.status(self.engine.journal, self.clock)
+        self.assertEqual((result['result'], state['state'], state['fence']), ('refused', 'revoked', 'present'))
+
+    def test_interrupted_final_open_is_not_adopted_by_a_new_engine(self):
+        real = admission._write_session
+
+        def write(db, row):
+            real(db, row)
+            if row['state'] == 'open':
+                raise KeyboardInterrupt
+
+        with patch.object(admission, '_write_session', write), self.assertRaises(KeyboardInterrupt):
+            admission.open_session(self.engine.journal, self.cfg, 1, self.clock)
+        with patch.object(admission, 'LIVE_SENDER_READY', False):
+            restarted = self.make()
+            try:
+                self.yes(self.offer(self.counted(), restarted), restarted)
+            except d.DraftRefused:
+                pass
+        self.assertEqual(self.writes(), [])
+
+
+class ReadbackAndClock(Admitted):
+    def test_matching_other_creation_without_receipt_stays_diagnostic_only(self):
+        self.open()
+        draft = self.counted()
+        unrelated = 'OTHERITEM01'
+
+        def transport(req):
+            if req.method == 'POST' and req.url.endswith('/items'):
+                self.till.seen.append(req)
+                # The approved POST did not create an item. An independent actor made this item after the preflight list.
+                self.till.items[unrelated] = {**self.till.items['FAKEITEM00001'], 'id': unrelated,
+                    'name': draft.after['name'], 'sku': draft.after['sku'], 'price': draft.after['price'],
+                    'hidden': False, 'itemStock': {'quantity': 5, 'modifiedTime': 1}}
+                return Response(200, {}, b'{}')
+            return self.till(req)
+
+        engine = self.make(transport=transport)
+        code = self.offer(draft, engine)
+        outcome = self.yes(code, engine)
+        row = self.rows()[code]
+        try:
+            engine.undo(code, sender='mike', chat='private')
+        except d.DraftRefused:
+            undo = False
+        else:
+            undo = True
+        result = json.loads(row['result'] or 'null')
+        self.assertEqual(self.writes(), [('POST', '/items')])
+        self.assertEqual((outcome, result and result['result_item_id'], undo), ('uncertain', None, False))
+
+    def test_clock_rollback_between_legs_stops_dependent_count(self):
+        self.open()
+        code = self.offer(self.counted())
+        start = self.clock.now
+        get_item = False
+
+        def transport(req):
+            nonlocal get_item
+            if req.method == 'GET' and req.url.endswith('/items?limit=100'):
+                response = self.till(req)
+                self.clock.now = start + 80
+                return response
+            if req.method == 'POST':
+                self.clock.now = start + 80
+            if req.method == 'GET' and '/items/NEWITEM' in req.url and not get_item:
+                self.clock.now = start + 10
+                get_item = True
+            return self.till(req)
+
+        # Advance before create's send guard and rewind only at the subsequent verification GET.
+        with patch.object(admission.Admission, 'check', autospec=True, side_effect=self.advance_first_check(start)):
+            self.yes(code, self.make(transport=transport))
+        self.assertTrue(get_item)
+        self.assertEqual(self.writes(), [('POST', '/items')])
+
+    def advance_first_check(self, start):
+        real = admission.Admission.check
+        first = True
+
+        def check(adm):
+            nonlocal first
+            if first:
+                self.clock.now = start + 80
+                first = False
+            return real(adm)
+        return check

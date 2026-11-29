@@ -173,11 +173,12 @@ class ApplyEngine:
     @staticmethod
     def _new_item(raw, verified, before):
         """C-FIX-S item 1 (#691 RETURN 3): a create's read is proof only for an id that was NOT on the till before the create
-        (`before`, the pre-write listing) and, once a receipt was verified, only for exactly that verified id. Every create
-        settlement - the final read, the uncertain read-back with or without an id - goes through this one check."""
+        (`before`, the pre-write listing) and only for exactly the verified receipt id; with no verified id nothing proves a
+        create (699 RETURN item 4). Every create settlement - the final read, the uncertain read-back with or without an id -
+        goes through this one check."""
         rid = raw.get("id") if isinstance(raw, dict) else None
         return (isinstance(rid, str) and bool(rid) and before is not None and rid not in before
-                and (verified is None or rid == verified))
+                and verified is not None and rid == verified)   # 699 RETURN item 4: no verified receipt id = no proof
 
     def _unproved_create(self, db, code, entry, raw, before):
         """An unproved create settles uncertain with NO result: never applied, never an undo/reverse target. What was read

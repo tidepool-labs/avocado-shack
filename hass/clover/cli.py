@@ -230,15 +230,16 @@ SKU = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 def _receipt_item(clover, state, code):
     """(id, SKU) of the item made by `code`: an APPLIED create_item in this till's journal (its result_item_id + the SKU it was made
-    with). Anything else is a Stop with one word; nothing is written (a missing journal is never created)."""
+    with). Anything else is a Stop with one word. The journal is only READ (Journal.reading): never created, initialised or bound -
+    a journal without this till's identity already in it is refused, never adopted."""
     from hass.clover.journal import Journal
     journal = Journal(state, clover)
     if not journal.path.is_file():
         raise Stop({"result": "item", "problem": "no-journal"})
     try:
-        with journal.locked() as db:
+        with journal.reading() as db:
             row = db.execute("SELECT status, result FROM changes WHERE code=?", (code,)).fetchone()
-    except (cache.CacheUnsafe, ValueError, sqlite3.Error):
+    except (cache.CacheUnsafe, ValueError, sqlite3.Error, OSError):
         raise Stop({"result": "item", "problem": "journal"}) from None
     if row is None:
         raise Stop({"result": "item", "problem": "no-receipt"})

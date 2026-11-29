@@ -480,6 +480,67 @@ class ItemReadTests(CliCase):
                 self.assertEqual(self.run_cli("item", "--code", code_word, transport=transport)[:2], (2, {"result": "item", "problem": word}))
                 self.assertEqual(transport.seen, [])                 # unknown identity -> no read, nothing to act on
 
+    def raw_journal(self, identity, create):
+        """A journal file made by hand (not through Journal.locked): `identity` None = no identity row (an unbound journal)."""
+        folder = self.state / "clover"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        path = folder / "journal.sqlite3"
+        db = sqlite3.connect(path)
+        db.executescript("CREATE TABLE meta(k TEXT PRIMARY KEY,v TEXT); CREATE TABLE changes(code TEXT PRIMARY KEY, draft TEXT,"
+                         " sender TEXT, chat TEXT, expires REAL, status TEXT, day TEXT, result TEXT);")
+        if identity is not None:
+            db.execute("INSERT INTO meta VALUES('identity',?)", (identity,))
+        db.execute("INSERT INTO changes(code, draft, status, day, result) VALUES ('CODE0','{}','applied','2026-11-29',?)",
+                   (json.dumps(create),))
+        db.commit()
+        db.close()
+        os.chmod(path, 0o600)
+        lock = path.with_suffix(".lock")
+        lock.touch(mode=0o600)
+        return path
+
+    def test_the_receipt_read_never_binds_or_changes_the_journal(self):
+        # The checker's #685 RETURN 1: an unbound journal must not be adopted as this till's by the read.
+        create = {"kind": "create_item", "item_id": None, "after": {"name": "TESTITEM", "sku": PROBE_SKU}, "result_item_id": PROBE_ID}
+        mine = json.dumps(["production", MID])
+        for label, identity, word in (("unbound", None, "journal"), ("foreign", json.dumps(["production", "OTHERMERCHANT1"]), "journal"),
+                                      ("sandbox", json.dumps(["sandbox", MID]), "journal"), ("bound", mine, None)):
+            with self.subTest(journal=label):
+                path = self.raw_journal(identity, create)
+                before = path.read_bytes()
+                transport = ReplayTransport({PROBE_PATH: (200, {}, probe())})
+                code, doc, _ = self.run_cli("item", "--code", "CODE0", "--hidden", "yes", transport=transport)
+                self.assertEqual(path.read_bytes(), before)                          # never initialised, bound or changed
+                db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+                self.assertEqual(db.execute("SELECT v FROM meta WHERE k='identity'").fetchone(), None if identity is None else (identity,))
+                db.close()
+                if word is None:
+                    self.assertEqual((code, doc["result"]), (0, "pass"))
+                else:
+                    self.assertEqual((code, doc), (2, {"result": "item", "problem": word}))
+                    self.assertEqual(transport.seen, [])                             # unbound/foreign receipt -> no read at all
+                path.unlink()
+                path.with_suffix(".lock").unlink()
+
+    def test_a_damaged_or_unsafe_journal_is_refused_without_change(self):
+        create = {"kind": "create_item", "item_id": None, "after": {"name": "TESTITEM", "sku": PROBE_SKU}, "result_item_id": PROBE_ID}
+        path = self.raw_journal(json.dumps(["production", MID]), create)
+        lock = path.with_suffix(".lock")
+        cases = (("no-lock", lambda: lock.unlink(), lambda: lock.touch(mode=0o600)),
+                 ("open-journal", lambda: os.chmod(path, 0o644), lambda: os.chmod(path, 0o600)))
+        for label, spoil, mend in cases:
+            with self.subTest(case=label):
+                spoil()
+                before = path.read_bytes()
+                transport = ReplayTransport({PROBE_PATH: (200, {}, probe())})
+                self.assertEqual(self.run_cli("item", "--code", "CODE0", transport=transport)[:2], (2, {"result": "item", "problem": "journal"}))
+                self.assertEqual((path.read_bytes(), transport.seen), (before, []))
+                mend()
+        path.write_bytes(b"not a database at all")
+        transport = ReplayTransport({PROBE_PATH: (200, {}, probe())})
+        self.assertEqual(self.run_cli("item", "--code", "CODE0", transport=transport)[:2], (2, {"result": "item", "problem": "journal"}))
+        self.assertEqual((path.read_bytes(), transport.seen), (b"not a database at all", []))
+
 
 if __name__ == "__main__":
     unittest.main()

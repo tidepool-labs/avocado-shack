@@ -163,6 +163,20 @@ def _names_qty(part):
     return bool(_QTY_CUE.search(rest) or re.search(r'\bin\s+stock\b', rest, re.I)) and bool(values(rest))
 
 
+_COUNT_TAIL = re.compile(r'\s+(?:in stock|of them|of these|on hand)$', re.I)
+
+
+def count_answer(text):
+    """A whole-turn reply to the count question ("12", "twelve", "12 jars", "12 in stock") as a Finance holding only
+    that private count and no public words; None when the turn is anything else (it then goes the ordinary way)."""
+    if _MONEY.search(text) or _UNCLEAR.search(text):
+        return None
+    got = intake._parse_qty(_COUNT_TAIL.sub('', text.strip().rstrip('.!').strip()))
+    if not got or type(got[0]) is not int or not 0 < got[0] <= 100000:
+        return None
+    return Finance('', private=frozenset({got[0]}), has_qty=True, qty=got[0])
+
+
 def finance(caption, *, answer_unit=None, local_answers=None):
     """Keep private numbers local. A verified local fallback may add safety tokens, not establish a price span.
 

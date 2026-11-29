@@ -638,6 +638,57 @@ class AdmittedSession(ReleaseCase):
         open_cfg = dict(self.cfg); open_cfg.pop('admitFile')
         self.assertEqual(p.LiveEditor(self.repo.state, open_cfg, self.hostdir).admit(d['change_id']), {'result': 'refused', 'reason': 'no-admit-file'})
 
+    def assert_not_admitted_nothing_pushed(self, before):
+        self.assertEqual((self.entry()['state'], self.entry()['step'], self.entry()['reason']), ('not-published', 'not-admitted', p.NOT_ADMITTED))
+        self.assertEqual((self.push_calls, self.remote_head(), git(self.site, 'rev-parse', 'HEAD')), (0, before, self.site_before))
+
+    def test_an_admission_that_expires_during_the_build_pushes_nothing_and_no_other_path_can_push_it(self):
+        d, before = self.draft(), self.remote_head()
+        self.assertEqual(self.live.admit(d['change_id'], 1)['result'], 'ok')
+        real = self.live.build
+        def slow(*args, **kwargs):
+            if kwargs.get('checks') or (len(args) > 4 and args[4]): self.now += timedelta(seconds=61)  # the checked build outlives it
+            return real(*args, **kwargs)
+        self.live.build = slow
+        self.assertEqual(self.apply(d)['result'], 'applied')  # the writer took the yes; the site remote did not
+        self.assertFalse(self.admit_path.exists())  # spent: it cannot be used again
+        self.assert_not_admitted_nothing_pushed(before)
+        # A non-admitted writer path: the same release driven into the pipeline again (what `retry` does) holds no admission.
+        j = self.entry()
+        self.live.books.write(j, 'applied')
+        self.live.build = real
+        self.live.pipeline(j)
+        self.assert_not_admitted_nothing_pushed(before)
+        self.assertEqual(self.live.operate('retry', d['change_id']), {'result': 'refused', 'reason': 'attended-session'})
+
+    def test_an_admission_that_expires_between_push_attempts_stops_the_retries(self):
+        d, before = self.draft(), self.remote_head()
+        self.live.admit(d['change_id'], 1)
+        def refuse_connect(cwd, args):
+            if args[0] == 'push':
+                self.now += timedelta(seconds=61)
+                raise subprocess.CalledProcessError(128, 'git', stderr=b'connect to host fixture port 22: Connection refused')
+        self.fault = refuse_connect
+        self.apply(d)
+        self.assertEqual((self.entry()['step'], self.push_calls, self.remote_head()), ('not-admitted', 1, before))
+
+    def test_baseline_retry_and_revert_last_are_refused_while_attended(self):
+        self.live.cfg.pop('admitFile')
+        earlier = self.draft(['Earlier fixture hours'])
+        self.assertEqual(self.apply(earlier)['result'], 'applied'); self.settle()  # a live change revert-last could take back
+        self.live.cfg['admitFile'] = str(self.admit_path)
+        self.now += timedelta(seconds=61)
+        unrelated, before, pushes = self.draft(), self.remote_head(), self.push_calls
+        self.assertEqual(self.live.admit(unrelated['change_id'], 3)['result'], 'ok')
+        refused = {'result': 'refused', 'reason': 'attended-session'}
+        for args in (('baseline',), ('baseline', None, 'anything'), ('retry', earlier['change_id']), ('revert-last',)):
+            with self.subTest(args=args): self.assertEqual(self.live.operate(*args), refused)
+        self.assertEqual((self.push_calls, self.remote_head()), (pushes, before))
+        self.assertTrue(self.admit_path.is_file())  # the unrelated admission is untouched
+        self.assertEqual(self.live.operate('status')['result'], 'ok')  # reading is still allowed
+        self.live.cfg.pop('admitFile')  # control: outside an attended session the operator commands still run
+        self.assertEqual(self.live.operate('baseline')['result'], 'preview')
+
     def test_release_config_accepts_only_an_absolute_admit_file(self):
         cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP')
         self.assertEqual(p.release_config({**cfg, 'admitFile': '/fixture/admit.json'})['admitFile'], '/fixture/admit.json')

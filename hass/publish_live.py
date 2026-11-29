@@ -1,7 +1,8 @@
 """Fixture-tested live release engine. Installing this module does not enable live use.
 Attended operations: python3 -m hass.publish_live COMMAND --host host.json.
 Attended session with `release.admitFile`: `admit <code|change id> --minutes N` lets exactly that one change through, once, for N
-(1-15) minutes; `unadmit` closes it. While admitFile is set nothing else is applied (other approvals, stock queue, revert-last).
+(1-15) minutes; `unadmit` closes it. While admitFile is set nothing else is applied (other approvals, stock queue), `baseline`,
+`retry` and `revert-last` are refused, and every push attempt re-checks the spent admission's expiry (a slow build pushes nothing).
 """
 import argparse
 import hashlib
@@ -173,6 +174,7 @@ class LiveEditor(conversation.Editor):
         self.conv = None
         self.settings = conversation.load_settings(Path(state))
         self.alerts = set()
+        self.grant = None  # (change id, draft hash, expiry) of the admission spent by the transaction now in apply
 
     def git(self, *args, cwd=None):
         if self.git_runner: return self.git_runner(Path(cwd or self.site), *args)
@@ -200,26 +202,46 @@ class LiveEditor(conversation.Editor):
         try: os.lstat(self.cfg['stopFile']); return True
         except FileNotFoundError: return False
 
-    def admitted(self, change_id, draft_hash):
-        """True when no `admitFile` is configured, or when it is the operator's unexpired admission of exactly this change id
-        and draft hash. A missing, linked, group/other-readable, unreadable, mismatched, expired or too-long admission is False."""
-        if 'admitFile' not in self.cfg: return True
+    def admission(self, change_id, draft_hash):
+        """The expiry of the operator's unexpired admission of exactly this change id and draft hash, or None. A missing,
+        linked, group/other-readable, unreadable, mismatched, expired or too-long admission is None."""
         try:
             st = os.lstat(self.cfg['admitFile'])
-            if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != os.getuid(): return False
+            if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != os.getuid(): return None
             data = json.loads(Path(self.cfg['admitFile']).read_text())
             expires = journal.instant(data['expires'])
-        except (OSError, ValueError, KeyError, TypeError, journal.BooksError): return False
+        except (OSError, ValueError, KeyError, TypeError, journal.BooksError): return None
         now = self.clock()
-        return (data.get('change_id') == change_id and data.get('draft_hash') == draft_hash
-                and now < expires <= now + timedelta(minutes=ADMIT_MAX_MINUTES))
+        ok = (data.get('change_id') == change_id and data.get('draft_hash') == draft_hash
+              and now < expires <= now + timedelta(minutes=ADMIT_MAX_MINUTES))
+        return expires if ok else None
 
-    def spend_admission(self):
-        """Used once: removed before the release record is written, so a second apply (or a retry of the same yes) is refused."""
+    def admitted(self, change_id, draft_hash):
+        """True when no `admitFile` is configured, or when the operator admitted exactly this change (see admission)."""
+        return 'admitFile' not in self.cfg or self.admission(change_id, draft_hash) is not None
+
+    def spend_admission(self, change_id, draft_hash):
+        """Used once: removed before the release record is written, so a second apply (or a retry of the same yes) is refused.
+        The spent admission stays bound, in memory only, to this one transaction until its expiry: every push attempt
+        re-checks it (push_allowed), so a build that outlives the admission never reaches the site remote."""
+        self.grant = None
         if 'admitFile' not in self.cfg: return True
+        expires = self.admission(change_id, draft_hash)
+        if expires is None: return False
         try: os.unlink(self.cfg['admitFile'])
         except OSError: return False
+        self.grant = (change_id, draft_hash, expires)
         return True
+
+    def push_allowed(self, j):
+        """In an attended session (admitFile set) only the transaction holding the unexpired spent admission may push; a
+        baseline, a retry or any other entry into the pipeline holds none. Without admitFile nothing changes."""
+        if 'admitFile' not in self.cfg: return True
+        grant = getattr(self, 'grant', None)
+        return bool(grant) and j['kind'] != 'baseline' and grant[:2] == (j['change_id'], j['draft_hash']) \
+            and self.clock() < grant[2]
+
+    ATTENDED_REFUSED = ('baseline', 'retry', 'revert-last')  # entries into the publishing pipeline with no admission of their own
 
     def admit(self, ref, minutes=3):
         """Operator: let exactly one waiting change through for `minutes` (1..15). `ref` is the change id or the chat code."""
@@ -394,7 +416,7 @@ class LiveEditor(conversation.Editor):
                 self.alert('baseline')
                 return self.refuse("the website and Hass's copy differ; G must check")
             # Re-read at the last moment (expiry included) and spend it before the release record exists: used once.
-            if not self.admitted(change_id, draft_hash) or not self.spend_admission(): return self.refuse(NOT_ADMITTED)
+            if not self.spend_admission(change_id, draft_hash): return self.refuse(NOT_ADMITTED)
             j = dict(change_id=change_id, code=self._code(change_id), kind='undo' if undo else 'change',
                      orig=draft['ops'][0]['args']['changeId'] if undo else None, draft_hash=draft_hash,
                      writer_before=self.git('rev-parse', 'HEAD', cwd=self.wt), site_before=books['last_site_commit'],
@@ -406,7 +428,8 @@ class LiveEditor(conversation.Editor):
                 self.books.write(j, 'not-applied')
                 return result
             self.books.write(j, 'applied', writer_after=result['commit'])
-            self.pipeline(j)
+            try: self.pipeline(j)
+            finally: self.grant = None  # the spent admission ends with this transaction
             return result
 
     def message(self, j):
@@ -463,7 +486,8 @@ class LiveEditor(conversation.Editor):
     def fail(self, j, step):
         # Only called before any push or after positive proof of no delivery.
         self.git('reset', '--hard', j['site_before'])
-        self.books.write(j, 'not-published', step=step, reason='live changes are stopped right now' if step == 'stopped' else 'the release checks did not finish')
+        reason = {'stopped': 'live changes are stopped right now', 'not-admitted': NOT_ADMITTED}.get(step, 'the release checks did not finish')
+        self.books.write(j, 'not-published', step=step, reason=reason)
         self.alert('not-published')
 
     def remote(self): return self.git('ls-remote', 'origin', 'refs/heads/main').split()[0]
@@ -480,6 +504,9 @@ class LiveEditor(conversation.Editor):
             if delay: self.sleep(delay)
             if self.stopped():
                 self.fail(j, 'stopped')
+                return
+            if not self.push_allowed(j):  # re-checked before every attempt: an admission that expired during the build is spent
+                self.fail(j, 'not-admitted')
                 return
             self.books.write(j, 'pushing', push_attempts=[*j['push_attempts'], self.clock().isoformat()])
             try:
@@ -649,6 +676,7 @@ class LiveEditor(conversation.Editor):
         finally: db.close()
 
     def operate(self, command, cid=None, confirm=None, resolution=None, from_remote=False):
+        if 'admitFile' in self.cfg and command in self.ATTENDED_REFUSED: return {'result': 'refused', 'reason': 'attended-session'}
         if command == 'revert-last': return self.revert_last()
         with self.books.lock() as held:
             if not held: return {'result': 'busy'}

@@ -14,6 +14,7 @@ class Journal:
     def __init__(self, state, config):
         self.path = Path(state) / "clover" / "journal.sqlite3"
         self.identity = json.dumps([config.environment, config.merchant_id])
+        self.control_paths: tuple = ()   # CL2a-1: other components' control files; the till's gate folder is never theirs
 
     @contextmanager
     def locked(self):

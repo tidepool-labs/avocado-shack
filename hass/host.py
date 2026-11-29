@@ -499,7 +499,10 @@ def make_worker(cfg, store, *, editor=None, build=None, clock=_now, stage=stagel
                 # A waiting rehearsal code must never become a live approval after a mode switch.
                 engine.journal.path = engine.journal.path.with_name("rehearsal.sqlite3")
             else:
-                engine = BundleEngine(cfg["state"], clover, factory, mike=mike, clock=engine_clock)
+                # C-FIX: live writes only inside the attended session (`hass/clover/cli.py session open`), one admission per yes
+                engine = BundleEngine(cfg["state"], clover, factory, mike=mike, clock=engine_clock, attended=True)
+                from hass.clover import admission   # CL2a-1: the site's STOP/FENCE/admission never share the till's gate folder
+                engine.journal.control_paths = admission.control_paths(cfg.get("release"))
             engine.owners.update((key, chat_id) for key in mike_keys)
             if owner.get("gOwner") is True:  # validated gIsOwner in conversation settings
                 engine.owners.update((key, owner["gChat"]) for key in owner["gKeys"])

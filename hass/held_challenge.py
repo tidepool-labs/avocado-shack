@@ -66,6 +66,12 @@ def enqueue(db, binding, challenge, created_at):
     return row
 
 
+def pickup_row(db, row, binding):
+    """Private sender read on its dedicated connection under the admission lock."""
+    return db.execute(f'SELECT state, created_at, challenge FROM held_challenges WHERE {_MATCH}',
+                      (row, *binding)).fetchone()
+
+
 def claim(db, row, binding):
     """Burn the one send attempt. A committed but unacknowledged claim is NOT available again."""
     with _write(db):

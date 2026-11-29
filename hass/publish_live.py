@@ -44,6 +44,7 @@ from zoneinfo import ZoneInfo
 if __package__ in (None, ''): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # `python3 hass/publish_live.py` (runbook form)
 
 from hass import conversation, design_check, editor, live_policy, migration_check, owner_answers, release_journal as journal, sitegen
+from hass import held_challenge as held
 from hass.content_model import load_and_validate
 
 REMOTE = 'git@github-avocadoman:Grahammmm/theavocadoman-site.git'
@@ -105,7 +106,7 @@ GENERATION = re.compile(r'[0-9a-f]{32}')  # a fresh random 128-bit id per genera
 HELD_CARD_READY = False
 # Admission fields fixed for a generation's whole lifetime: every window check compares them with the generation it expects.
 BOUND = ('generation', 'fence_dir', 'change_id', 'draft_hash', 'code', 'chat', 'launch', 'armed_at', 'expires', 'challenge_sha',
-         'cutoff', 'opened_at', 'card', 'nonce', 'site_commit')
+         'cutoff', 'opened_at', 'card', 'queue_done_at', 'summary', 'nonce', 'site_commit')
 
 
 def release_config(raw):
@@ -424,10 +425,19 @@ class LiveEditor(conversation.Editor):
         if fact['state'] == 'revoked':
             return before == 'closed' and fact.get('proved_close') == fact['generation']
         marked = before != 'closed' and self._create_marker(fact['fence_dir'], 'CLOSED', fact['generation'])
+        retired = True
+        if 'queue_done_at' in fact:  # R6b receipt-bearing generation, never an ordinary outbox ID
+            try:
+                db = self._conversation_db(write=True)
+                retired = False
+                if db is not None:
+                    with contextlib.closing(db):
+                        retired = held.invalidate(db, fact['card'], held.Binding(*(fact[k] for k in held.Binding._fields)))
+            except (OSError, KeyError, ValueError, sqlite3.Error, editor.UnsafeState): retired = False
         revoked = {**fact, 'state': 'revoked', 'nonce': None, 'proved_close': None}
         try:
             journal.atomic(self.cfg['admitFile'], revoked)
-            if not marked or self._phase(revoked) != 'closed': return False
+            if not marked or not retired or self._phase(revoked) != 'closed': return False
             # Record proof only AFTER both vetoes are durable. A crash before this
             # receipt leaves a permanent veto, not authority to re-arm on restart.
             journal.atomic(self.cfg['admitFile'], {**revoked, 'proved_close': fact['generation']})
@@ -496,7 +506,8 @@ class LiveEditor(conversation.Editor):
         change id and draft hash, after this generation's card was delivered to that chat (its outbox receipt) and before the
         admission expires, from a message id no other approval row carries; its draft is in state approved now. The message's
         provider send time is audit data, never authority. None when absent, ambiguous, reused or undelivered."""
-        if not fact or not chat or chat != fact.get('chat') or chat not in self._owner_chats() or type(fact.get('card')) is not int:
+        if not fact or 'queue_done_at' in fact: return None  # pickup is not a provider receipt; never alias held and outbox ids
+        if not chat or chat != fact.get('chat') or chat not in self._owner_chats() or type(fact.get('card')) is not int:
             return None
         try:
             db = self._conversation_db()
@@ -833,6 +844,48 @@ class LiveEditor(conversation.Editor):
         except (OSError, sqlite3.Error, editor.UnsafeState): return None
         finally:
             if db is not None: db.close()
+
+    def pickup_held(self, generation, handoff):
+        """One synchronous handoff to a future authenticated pickup transport, NOT delivery.
+
+        No CLI, worker or network caller yet. handoff must be the actual transport effect,
+        pre-prepared, not an enqueue or callback that does more preparation. A provider
+        acknowledgement must be checked separately before reservation. A lost response
+        is uncertain; a consumed claim cannot be replayed, even in another process.
+        """
+        if not HELD_CARD_READY or not self.attended(): return {'result': 'refused', 'reason': 'held-card'}
+        with self._admit_lock():
+            f = self._read_admission()
+            if not f or f['generation'] != generation or f['state'] != 'armed' or not f.get('queue_done_at'):
+                return {'result': 'refused', 'reason': 'not-open'}  # never close someone else's generation
+            try:
+                binding = held.Binding(*(f[k] for k in held.Binding._fields))
+                done, until = journal.instant(f['queue_done_at']), journal.instant(f['cutoff'])
+                db = self._conversation_db(write=True)
+                if db is None: return self._close_opening(f, 'card')
+                with contextlib.closing(db):
+                    row = held.pickup_row(db, f['card'], binding)
+                    if row and row[0] == 'delivered': return {'result': 'refused', 'reason': 'already-delivered'}
+                    if not row or row[0] != 'held': return self._close_opening(f, 'no-fresh-card')
+                    _, created, token = row
+                    if (binding.chat not in self._owner_chats() or not CHALLENGE.fullmatch(token)
+                            or not hmac.compare_digest(sha(token.encode()), f['challenge_sha'])
+                            or not journal.instant(f['opened_at']) <= journal.instant(created) <= done < until):
+                        return self._close_opening(f, 'card-proof')
+                    sample, _, why = self._window(f, ('armed',), 'open', after=done, until=until)
+                    if why: return self._close_opening(f, why)
+                    if not held.claim(db, f['card'], binding): return self._close_opening(f, 'claim')
+                    claimed = held.pickup_row(db, f['card'], binding)
+                    if not claimed or tuple(claimed) != ('claimed', created, token): return self._close_opening(f, 'claim')
+                    text = f"To put this one change on the website ({f['summary']}), reply exactly: yes {binding.code} {token}"
+                    _, _, why = self._window(f, ('armed',), 'open', after=sample, until=until)
+                    if why: return self._close_opening(f, why)
+                    try: handoff(binding.chat, text)
+                    except Exception:  # response may already be on the wire; never log provider text or refund the claim
+                        return {'result': 'uncertain', 'closed': self._close(f)}
+                    return {'result': 'handed-off'}  # never call record_delivery from here
+            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, journal.BooksError, editor.UnsafeState):
+                return self._close_opening(f, 'card-proof')
 
     def unadmit(self):
         """Revoke: the close row for the current generation (CLOSED.<g> in its own namespace, then revoked; the record keeps

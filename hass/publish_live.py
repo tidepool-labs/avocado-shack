@@ -820,28 +820,33 @@ class LiveEditor(conversation.Editor):
             fact = {**fact, 'state': 'armed', 'opened_at': opened.isoformat()}
             sample, why = step(fact, ('armed',), 'open', opened)  # 3. the open record is durable
             if why: return self._close_opening(fact, why)
-            card = self._send_card(fact['chat'], fact['code'], fact.get('summary') or 'the waiting change', challenge)
+            card = self._queue_held(fact, challenge, sample)  # R6b: one private row, committed under the lock; never the outbox
             if card is None: return self._close_opening(fact, 'card')
-            fact = {**fact, 'card': card}
-            sample, why = step(fact, ('armed',), 'open', sample)  # 4. the card id is durable, still in time
-            if why: return self._close_opening(fact, why)  # closed: that card's challenge reserves nothing
+            # The row is durable but not yet proved in time. W is read against the open record as it stands on disk (no card
+            # yet); a veto here closes the generation AND tombstones the row, since `_close` retires every generation that
+            # carries `queue_done_at` (proved or not).
+            queued = {**fact, 'card': card, 'queue_done_at': None}
+            done, _f, why = self._window(fact, ('armed',), 'open', after=sample, until=until)  # 4. post-commit sample (R6B order)
+            if why: return self._close_opening(queued, why)
+            fact = {**queued, 'queue_done_at': done.isoformat()}
+            sample, why = step(fact, ('armed',), 'open', done)  # 5. row id + post-commit sample durable, still in time
+            if why: return self._close_opening(fact, why)  # closed: that row's challenge reserves nothing
         return {'result': 'ok', 'code': fact['code'], 'expires': fact['expires'], 'generation': fact['generation'],
                 'opened': fact['opened_at']}
 
-    def _send_card(self, chat, ref, summary, challenge):
-        """Queue this generation's one card to the bound chat in the conversation's own outbox (the worker delivers it and
-        records its receipt, outbox.sent_at). The outbox id, or None when it cannot be queued. The fixed words carry the
-        challenge, which the chat's voice rules would replace as a long code, so they are not run here; the summary is the
-        draft's own, already shown to the owner. Reached only with HELD_CARD_READY (R6b replaces this ordinary row).
-        """
-        text = f'To put this one change on the website ({summary}), reply exactly: yes {ref} {challenge}'
+    def _queue_held(self, fact, challenge, created_at):
+        """R6b opening producer: this generation's one challenge, committed as a private `held_challenges` row on a dedicated
+        connection (held_challenge.enqueue: UNIQUE(generation), durable journal, commit before return), under the caller's
+        admission lock. `created_at` is the last proved host sample before the insert; the caller takes the post-commit
+        sample. The row id, or None when it cannot be committed. Nothing is sent: `pickup_held` is the only reader of the
+        plaintext, and only after its own window checks. No outbox row is ever written for an attended challenge."""
         db = None
         try:
             db = self._conversation_db(write=True)
             if db is None: return None
-            with db: return db.execute("INSERT INTO outbox(chat, text, attachments, created_at) VALUES (?, ?, '[]', ?)",
-                                       (chat, text, self.clock().isoformat())).lastrowid
-        except (OSError, sqlite3.Error, editor.UnsafeState): return None
+            binding = held.Binding(*(fact[k] for k in held.Binding._fields))
+            return held.enqueue(db, binding, challenge, created_at)
+        except (OSError, KeyError, ValueError, TypeError, sqlite3.Error, editor.UnsafeState): return None
         finally:
             if db is not None: db.close()
 

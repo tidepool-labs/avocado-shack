@@ -24,10 +24,11 @@ import hashlib
 import json
 import os
 import secrets
+import stat
 import time
 
 from hass.clover import drafts as d
-from hass.clover.cache import _private_dir
+from hass.clover.cache import CacheUnsafe, _private_dir
 from hass.clover.client import SessionEnded
 from hass.clover.credential import load_write_token
 
@@ -57,13 +58,49 @@ def _valid_marker(name):
     return head.isdigit() and len(tail) == 16 and all(c in "0123456789abcdef" for c in tail)
 
 
+def _open_stop_dir(journal, create=False):
+    """#695 RETURN 1: the ONE way reading, putting down and clearing reach `STOP.d`. Opened without following a link, then
+    checked on the open folder itself (a directory of this user with no group/other bits). Returns its fd, or None when it
+    does not exist (create=False). Anything else - a link (dangling or not), another file type, owner or mode, or an error -
+    raises CacheUnsafe: dispatch treats that as stopped, close as unverified, open and clear-stop refuse."""
+    folder = stop_dir(journal)
+    if create:
+        _private_dir(journal.path.parent, True)
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(folder, 0o700)
+    try:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        if create or os.path.lexists(folder):
+            raise CacheUnsafe("stop folder") from None
+        return None
+    except OSError:
+        raise CacheUnsafe("stop folder") from None
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        os.close(fd)
+        raise CacheUnsafe("stop folder")
+    return fd
+
+
 def stop_markers(journal):
-    """The marker ids present now (sorted). None = cannot tell (unreadable folder, or an entry that is not a marker)."""
+    """The marker ids present now (sorted); [] only when `STOP.d` is truly absent. None = cannot tell (a folder that fails
+    the private no-follow check, an unreadable listing, a folder replaced during the listing, or an entry that is not a
+    marker) - callers treat None as stopped and never as proof of any marker."""
+    try:
+        fd = _open_stop_dir(journal)
+    except CacheUnsafe:
+        return None
+    if fd is None:
+        return []
     try:
         names = os.listdir(stop_dir(journal))
-    except FileNotFoundError:
-        return []
+        now, held = os.lstat(stop_dir(journal)), os.fstat(fd)
     except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if (now.st_dev, now.st_ino) != (held.st_dev, held.st_ino):
         return None
     if not all(_valid_marker(n) for n in names):
         return None
@@ -110,6 +147,10 @@ def open_session(journal, config, minutes, now):
         return {"result": "refused", "reason": "minutes"}
     if stopped(journal):
         return {"result": "refused", "reason": "stop-present"}
+    try:   # #695: the private STOP folder exists and passes the no-follow check before any session opens
+        os.close(_open_stop_dir(journal, create=True))
+    except (CacheUnsafe, OSError):
+        return {"result": "refused", "reason": "stop-unreadable"}
     try:
         bound = bound_settings(config)
     except OSError:
@@ -129,17 +170,14 @@ def open_session(journal, config, minutes, now):
 def put_stop(journal):
     """C-LIVE-1: puts a NEW marker down (O_CREAT|O_EXCL, a name never used before) without any lock, so it holds at once even
     mid-change. It never touches another marker, so nothing that was already there - or put down at the same time - is lost.
-    Returns the new marker id."""
-    _private_dir(journal.path.parent, True)
-    folder = stop_dir(journal)
+    Returns the new marker id. Raises CacheUnsafe when `STOP.d` fails the same private no-follow check the readers use."""
+    folder = _open_stop_dir(journal, create=True)
     try:
-        os.mkdir(folder, 0o700)
-    except FileExistsError:
-        pass
-    _private_dir(folder, False)
-    name = f"{time.time_ns()}-{secrets.token_hex(8)}"
-    fd = os.open(folder / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    os.close(fd)
+        name = f"{time.time_ns()}-{secrets.token_hex(8)}"
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder)
+        os.close(fd)
+    finally:
+        os.close(folder)
     return name
 
 
@@ -164,9 +202,17 @@ def clear_stop(journal, now, confirm=None):
         confirm = list(confirm)
         if not confirm or not all(isinstance(c, str) and _valid_marker(c) for c in confirm):
             return {"result": "refused", "reason": "confirm", "stop": stopped(journal)}
-        for name in confirm:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(stop_dir(journal) / name)
+        try:
+            folder = _open_stop_dir(journal)   # the same check as the listing; never through a link
+        except CacheUnsafe:
+            return {"result": "refused", "reason": "stop-unreadable", "stop": True}
+        if folder is not None:   # absent now: nothing of what was listed is left to remove
+            try:
+                for name in confirm:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(name, dir_fd=folder)
+            finally:
+                os.close(folder)
     left = stop_markers(journal)
     stop = stopped(journal)
     return {"result": "ok" if not stop else "still-stopped", "stop": stop, "markers": left if left is not None else "unreadable"}
@@ -175,16 +221,25 @@ def clear_stop(journal, now, confirm=None):
 def close_session(journal, now):
     """Attended operator (or anyone at the shop): a new STOP marker first, with no lock - it holds at once, even mid-change -
     then, under the journal lock, the session is closed and that exact marker is checked before `stop` is reported. A clear
-    cannot remove it unless the operator confirmed its id after it was listed (that is a deliberate, later clear)."""
-    mine = put_stop(journal)
+    cannot remove it unless the operator confirmed its id after it was listed (that is a deliberate, later clear).
+    #695 RETURN 1: `stop` (and result ok) needs POSITIVE proof - a listing that passed the private no-follow check and shows
+    that exact marker. An unreadable listing is unverified (failed, CLI exit 1). When `STOP.d` itself fails the check, no
+    marker can be put down: the session row is still closed under the lock, then CacheUnsafe is raised (CLI: error, exit 1);
+    dispatch treats that folder as stopped meanwhile."""
+    try:
+        mine, unsafe = put_stop(journal), None
+    except (CacheUnsafe, OSError) as exc:
+        mine, unsafe = None, exc
     with journal.locked() as db:
         old = session(db)
         if old:
             db.execute("INSERT OR REPLACE INTO meta VALUES('session',?)",
                        (json.dumps({**old, "closed": True, "until": min(old["until"], now)}),))
         present = stop_markers(journal)
-        stop = stopped(journal) and (present is None or mine in present)
-    return {"result": "ok" if stop else "failed", "stop": stop, "marker": mine}
+    if unsafe is not None:
+        raise CacheUnsafe("stop folder") from None
+    stop = present is not None and mine in present
+    return {"result": "ok" if stop else "failed", "stop": stop, "marker": mine, "stopped": stopped(journal)}
 
 
 class SessionGate:

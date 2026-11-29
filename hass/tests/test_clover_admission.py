@@ -321,7 +321,7 @@ class SessionCli(CliCase):
         self.write_host(clover=self.block(liveApproved=True, writes=True, writeTokenFile=str(write), writeMode="live"))
         self.assertEqual(self.run_cli("session", "open")[0], 0)
         folder = self.state / "clover" / "STOP.d"
-        folder.mkdir(0o700)
+        self.assertTrue(folder.is_dir())   # #695: open made the private STOP folder
         by_hand = folder / "1-00112233aabbccdd"
         by_hand.touch(0o600)
         code, out, _ = self.run_cli("session", "clear-stop")
@@ -746,6 +746,124 @@ class StopVersusClear(Admitted):
             out = admission.close_session(journal, self.clock())
         self.assertEqual((out["result"], out["stop"]), ("failed", False))
         self.assertTrue(admission.stopped(journal))
+
+
+class StopStorage(Admitted):
+    """#695 RETURN 1: reading, putting down and clearing STOP all go through ONE private, no-follow check of `STOP.d`.
+    Storage that fails it (wrong mode, a link, dangling or not, a read error, a folder swapped mid-listing) is STOPPED for
+    every write and UNVERIFIED for close; open and clear-stop refuse. Scenarios from scratch/checkers/hass_695_stop_readback.py."""
+
+    def session_closed(self):
+        with self.engine.journal.locked() as db:
+            return admission.session(db)["closed"]
+
+    def refused_yes(self, code):
+        with self.assertRaises(d.DraftRefused):
+            self.yes(code)
+
+    def assert_fenced(self, journal):
+        self.assertTrue(admission.stopped(journal))
+        self.assertIsNone(admission.stop_markers(journal))
+        self.assertEqual(admission.open_session(journal, self.cfg, 10, self.clock())["result"], "refused")
+        self.assertEqual(admission.clear_stop(journal, self.clock())["reason"], "stop-unreadable")
+        self.assertEqual(admission.clear_stop(journal, self.clock(), ["1-00112233aabbccdd"])["reason"], "stop-unreadable")
+        with self.assertRaises(d.DraftRefused):
+            self.offer(self.counted())
+        self.assertEqual(self.writes(), [])
+
+    def bad_storage_close(self, spoil):
+        """A session is open with a code shown; then STOP.d is spoiled. Close cannot put a marker down: it still closes the
+        session row, then raises; the shown code sends nothing."""
+        self.open()
+        code = self.offer(self.counted())
+        journal = self.engine.journal
+        spoil(admission.stop_dir(journal))
+        with self.assertRaises(admission.CacheUnsafe):
+            admission.close_session(journal, self.clock())
+        self.assertTrue(self.session_closed())
+        self.refused_yes(code)
+        self.assert_fenced(journal)
+
+    def test_group_readable_stop_folder_is_stopped_and_close_unverified(self):
+        self.bad_storage_close(lambda folder: folder.chmod(0o750))
+
+    def test_dangling_link_in_place_of_the_stop_folder_is_not_absence(self):
+        def dangling(folder):
+            os.rmdir(folder)
+            folder.symlink_to(self.state / "missing", target_is_directory=True)
+        self.bad_storage_close(dangling)
+
+    def test_link_to_a_private_folder_is_never_followed(self):
+        elsewhere = self.state / "elsewhere"
+        elsewhere.mkdir(0o700)
+        kept = elsewhere / "1-00112233aabbccdd"
+        kept.touch(0o600)
+
+        def linked(folder):
+            os.rmdir(folder)
+            folder.symlink_to(elsewhere, target_is_directory=True)
+        self.bad_storage_close(linked)
+        self.assertEqual(sorted(os.listdir(elsewhere)), [kept.name])   # nothing put down or removed through the link
+
+    def test_spoiled_before_any_session_open_refuses(self):
+        journal = self.engine.journal
+        folder = admission.stop_dir(journal)
+        folder.parent.mkdir(mode=0o700, exist_ok=True)
+        folder.mkdir(0o750)
+        folder.chmod(0o750)
+        self.assertEqual(admission.open_session(journal, self.cfg, 10, self.clock()),
+                         {"result": "refused", "reason": "stop-present"})
+        with self.assertRaises(admission.CacheUnsafe):
+            admission.put_stop(journal)
+        self.assert_fenced(journal)
+
+    def test_open_makes_the_private_stop_folder(self):
+        self.open()
+        st = os.lstat(admission.stop_dir(self.engine.journal))
+        self.assertEqual((oct(st.st_mode & 0o777), admission.stop_markers(self.engine.journal)), ("0o700", []))
+
+    def test_read_error_leaves_close_unverified_and_dispatch_stopped(self):
+        from unittest.mock import patch
+        self.open()
+        code = self.offer(self.counted())
+        journal, real_listdir = self.engine.journal, admission.os.listdir
+
+        def unreadable(path):
+            if path == admission.stop_dir(journal):
+                raise PermissionError("fixture: STOP folder unreadable")
+            return real_listdir(path)
+        with patch.object(admission.os, "listdir", unreadable):
+            self.assertTrue(admission.stopped(journal))
+            out = admission.close_session(journal, self.clock())
+            self.assertEqual((out["result"], out["stop"], out["stopped"]), ("failed", False, True))
+            self.refused_yes(code)
+        self.assertEqual(self.writes(), [])
+        self.assertTrue(self.session_closed())
+        self.assertIn(out["marker"], admission.stop_markers(journal))   # it was put down; only the proof was missing
+
+    def test_folder_swapped_during_the_listing_cannot_tell(self):
+        from unittest.mock import patch
+        self.open()
+        journal, real_listdir = self.engine.journal, admission.os.listdir
+        folder = admission.stop_dir(journal)
+
+        def swapped(path):
+            names = real_listdir(path)
+            if path == folder:
+                os.rename(folder, self.state / "old-stop")
+                folder.mkdir(0o700)   # a fresh, empty private folder by the time the listing is compared
+            return names
+        with patch.object(admission.os, "listdir", swapped):
+            self.assertIsNone(admission.stop_markers(journal))
+        self.assertEqual(admission.stop_markers(journal), [])
+
+    def test_spoiled_mid_session_sends_nothing_even_before_close(self):
+        self.open()
+        code = self.offer(self.counted())
+        admission.stop_dir(self.engine.journal).chmod(0o750)
+        self.refused_yes(code)
+        self.assertFalse(self.session_closed())
+        self.assertEqual(self.writes(), [])
 
 
 class FakeConnection:

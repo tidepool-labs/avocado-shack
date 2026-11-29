@@ -533,7 +533,12 @@ never removes one. `session clear-stop` (said out loud, only while no session
 is open) lists the marker ids; `session clear-stop --confirm ID[,ID]` removes
 exactly those names. A marker put down after the listing has another id and
 always survives (`still-stopped`); an older `STOP` file is removed by hand. A
-new `session open` is still needed after it. Every create read-back (final read,
+new `session open` is still needed after it. `STOP.d` must be a real folder of
+this user with no group/other access; it is opened without following links for
+reading, putting down and clearing alike. Anything else (a link, wrong mode, a
+read error) counts as STOPPED for every write, `open` and `clear-stop` refuse
+(`stop-unreadable`), and `close` still closes the session but reports an error
+or `failed` (exit 1): fix the folder by hand. `open` creates the folder. Every create read-back (final read,
 lost reply, session ended) counts only for a NEW item (an id not on the till
 before the create, and exactly the verified receipt id once there is one);
 anything else stays `uncertain` with no undo target - check the till by hand.

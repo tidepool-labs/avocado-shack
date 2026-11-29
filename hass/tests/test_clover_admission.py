@@ -73,7 +73,15 @@ class Admitted(NoNetwork):
         return [(r.method, r.url.split("/FAKEMERCH0001")[1]) for r in self.till.seen if r.method != "GET"]
 
     def stop(self):
-        admission.stop_file(self.engine.journal).touch(0o600)
+        return admission.put_stop(self.engine.journal)
+
+    def clear(self, now=None):
+        """The two attended steps: list, then confirm exactly the ids listed."""
+        journal, now = self.engine.journal, self.clock() if now is None else now
+        shown = admission.clear_stop(journal, now)
+        if shown["result"] != "confirm":
+            return shown
+        return admission.clear_stop(journal, now, shown["markers"])
 
     def rows(self, table="changes"):
         with self.engine.journal.locked() as db:
@@ -285,14 +293,20 @@ class SessionCli(CliCase):
                  (("session", "close"), 0, {"stop": True}),
                  (("session", "status"), 0, {"open": False, "stop": True}),
                  (("session", "open"), 2, {"reason": "stop-present"}),
-                 (("session", "clear-stop"), 0, {"result": "ok", "stop": False}),
+                 (("session", "clear-stop"), 0, {"result": "confirm", "stop": True}),
+                 (("session", "clear-stop", "--confirm", None), 0, {"result": "ok", "stop": False}),
                  (("session", "open", "--minutes", "5"), 0, {"result": "ok"})]
+        listed: list = []
         for argv, want_code, want in steps:
+            if argv[-1] is None:
+                argv = argv[:-1] + (",".join(listed),)   # exactly the ids the listing showed
             with self.subTest(argv=argv):
                 code, out, text = self.run_cli(*argv)
                 self.assertEqual(code, want_code, out)
                 self.assertEqual({k: out.get(k) for k in want}, want)
                 self.assertNotIn(FAKE_TOKEN, text)
+                if out.get("result") == "confirm":
+                    listed = out["markers"]
 
     def test_read_only_block_cannot_open(self):
         code, out, _ = self.run_cli("session", "open")
@@ -306,19 +320,28 @@ class SessionCli(CliCase):
         write.chmod(0o600)
         self.write_host(clover=self.block(liveApproved=True, writes=True, writeTokenFile=str(write), writeMode="live"))
         self.assertEqual(self.run_cli("session", "open")[0], 0)
-        stop = self.state / "clover" / "STOP"
-        stop.touch(0o600)
+        folder = self.state / "clover" / "STOP.d"
+        folder.mkdir(0o700)
+        by_hand = folder / "1-00112233aabbccdd"
+        by_hand.touch(0o600)
         code, out, _ = self.run_cli("session", "clear-stop")
-        self.assertEqual((code, out["reason"], stop.exists()), (2, "session-open", True))
+        self.assertEqual((code, out["reason"], by_hand.exists()), (2, "session-open", True))
         self.assertEqual({k: v for k, v in self.run_cli("session", "status")[1].items() if k in ("stop",)}, {"stop": True})
-        self.assertEqual(self.run_cli("session", "close")[0], 0)
+        code, closed, _ = self.run_cli("session", "close")
+        self.assertEqual((code, closed["stop"]), (0, True))
         code, out, _ = self.run_cli("session", "open", "--minutes", "5")
-        self.assertEqual((code, out["reason"], stop.exists()), (2, "stop-present", True))
+        self.assertEqual((code, out["reason"], by_hand.exists()), (2, "stop-present", True))
         with self.assertRaises(SystemExit):   # the old `open --clear-stop` flag is gone (argparse refusal)
             self.run_cli("session", "open", "--clear-stop")
-        self.assertTrue(stop.exists())
-        code, out, _ = self.run_cli("session", "clear-stop")
-        self.assertEqual((code, out["stop"], stop.exists()), (0, False, False))
+        code, shown, _ = self.run_cli("session", "clear-stop")   # step 1: list only, nothing removed
+        self.assertEqual((code, shown["result"], sorted(shown["markers"])), (0, "confirm", sorted([by_hand.name, closed["marker"]])))
+        self.assertTrue(by_hand.exists())
+        code, out, _ = self.run_cli("session", "clear-stop", "--confirm", by_hand.name)   # only one of the two confirmed
+        self.assertEqual((code, out["result"], out["markers"]), (2, "still-stopped", [closed["marker"]]))
+        code, out, _ = self.run_cli("session", "clear-stop", "--confirm", "../STOP")
+        self.assertEqual((code, out["reason"]), (2, "confirm"))
+        code, out, _ = self.run_cli("session", "clear-stop", "--confirm", closed["marker"])
+        self.assertEqual((code, out["stop"], os.listdir(folder)), (0, False, []))
         code, out, _ = self.run_cli("session", "open", "--minutes", "5")
         self.assertEqual((code, out["result"], out["stop"]), (0, "ok", False))
 
@@ -373,7 +396,7 @@ class StopDuringOpen(Admitted):
         self.assertEqual(admission.clear_stop(self.engine.journal, self.clock()), {"result": "refused", "reason": "session-open"})
         self.assertTrue(admission.stopped(self.engine.journal))
         self.clock.now += 3601   # ended by time: nothing can be written in it; clearing is allowed, a new open is needed
-        self.assertEqual(admission.clear_stop(self.engine.journal, self.clock()), {"result": "ok", "stop": False})
+        self.assertEqual(self.clear(), {"result": "ok", "stop": False, "markers": []})
         with self.assertRaises(d.DraftRefused):
             self.offer(self.counted())
         self.assertEqual(self.writes(), [])
@@ -385,7 +408,7 @@ class EarlierSession(Admitted):
     def reopen(self):
         admission.close_session(self.engine.journal, self.clock())
         self.clock.now += 10
-        assert admission.clear_stop(self.engine.journal, self.clock())["result"] == "ok"
+        assert self.clear()["result"] == "ok"
         return admission.open_session(self.engine.journal, self.cfg, 60, self.clock())
 
     def test_code_from_a_closed_session_writes_nothing_in_the_next(self):
@@ -578,17 +601,61 @@ class CreateReceipt(Admitted):
 
 
 class StopVersusClear(Admitted):
-    """C-FIX-S item 2 (#691 RETURN 3): a STOP put down by `close` survives a `clear-stop` running at the same time."""
+    """C-LIVE-1 (CL1-C; #693 RETURN): STOP is a set of create-only markers. clear-stop removes only the ids the operator was
+    shown; a marker put down at any moment after that listing - by a running, interrupted or overlapping close - survives."""
 
-    def test_close_overlapping_a_clear_leaves_stop_down_and_the_next_open_refused(self):
-        """The checker's interleaving on a real temporary journal: clear holds the journal lock (inside its session read)
-        while close puts STOP down and waits for that lock."""
+    def closed(self):
+        self.open()
+        out = admission.close_session(self.engine.journal, self.clock())
+        self.assertEqual((out["result"], out["stop"]), ("ok", True))
+        return out["marker"]
+
+    def assert_held(self):
+        journal = self.engine.journal
+        self.assertTrue(admission.stopped(journal))
+        self.assertEqual(admission.open_session(journal, self.cfg, 10, self.clock()), {"result": "refused", "reason": "stop-present"})
+        with self.assertRaises(d.DraftRefused):
+            self.offer(self.counted())
+        self.assertEqual(self.writes(), [])
+
+    def test_checker_interruption_a_stop_put_down_during_the_unlink_survives(self):
+        """scratch/checkers/hass_693_stop_atomicity.py, on markers: while clear unlinks the confirmed id, a close puts a new
+        marker down and is interrupted before it can take the journal lock. Its marker stays; the next open is refused."""
         from contextlib import contextmanager
         from unittest.mock import patch
-        self.open()
         journal = self.engine.journal
-        self.assertTrue(admission.close_session(journal, self.clock())["stop"])
-        self.assertEqual(admission.clear_stop(journal, self.clock())["result"], "ok")
+        first = self.closed()
+        shown = admission.clear_stop(journal, self.clock())
+        self.assertEqual(shown["markers"], [first])
+
+        class Interrupted(Exception):
+            pass
+
+        @contextmanager
+        def interrupted_lock():
+            raise Interrupted
+            yield  # pragma: no cover
+        real_unlink, late = admission.os.unlink, []
+
+        def unlink_with_a_late_close(path, *args, **kwargs):
+            with patch.object(journal, "locked", interrupted_lock), self.assertRaises(Interrupted):
+                admission.close_session(journal, self.clock())
+            late.extend(m for m in admission.stop_markers(journal) if m != first)
+            return real_unlink(path, *args, **kwargs)
+        with patch.object(admission.os, "unlink", unlink_with_a_late_close):
+            out = admission.clear_stop(journal, self.clock(), shown["markers"])
+        self.assertEqual(len(late), 1)
+        self.assertEqual(out, {"result": "still-stopped", "stop": True, "markers": late})
+        self.assert_held()
+
+    def test_threaded_close_waiting_for_the_lock_clear_holds_keeps_its_marker(self):
+        """A real temporary journal: clear (confirming the listed id) holds the journal lock while close puts its marker down
+        and waits for that lock. Close then reports stop from its own marker; the next open is refused."""
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        journal = self.engine.journal
+        first = self.closed()
+        shown = admission.clear_stop(journal, self.clock())
         lock, real_session = journal.locked, admission.session
         waiting, closed = threading.Event(), []
         closer = threading.Thread(target=lambda: closed.append(admission.close_session(journal, self.clock())))
@@ -596,7 +663,7 @@ class StopVersusClear(Admitted):
         @contextmanager
         def observed_lock():
             if threading.current_thread() is closer:
-                waiting.set()   # close has put STOP down and now waits for the lock clear is holding
+                waiting.set()   # close has put its marker down and now waits for the lock clear is holding
             with lock() as db:
                 yield db
 
@@ -608,36 +675,77 @@ class StopVersusClear(Admitted):
             return value
         with patch.object(journal, "locked", observed_lock), patch.object(admission, "session", overlapping):
             try:
-                cleared = admission.clear_stop(journal, self.clock())
+                cleared = admission.clear_stop(journal, self.clock(), shown["markers"])
             finally:
                 closer.join(5)
         self.assertFalse(closer.is_alive())
-        self.assertEqual(cleared, {"result": "refused", "reason": "stop-changed", "stop": True})
-        self.assertEqual(closed, [{"result": "ok", "stop": True}])
-        self.assertTrue(admission.stopped(journal))
-        self.assertEqual(admission.open_session(journal, self.cfg, 10, self.clock()), {"result": "refused", "reason": "stop-present"})
+        self.assertEqual(shown["markers"], [first])
+        self.assertEqual(cleared["result"], "still-stopped")
+        self.assertEqual(closed[0]["result"], "ok")
+        self.assertEqual(cleared["markers"], [closed[0]["marker"]])
+        self.assert_held()
 
-    def test_clear_removes_only_the_stop_it_saw(self):
-        """A STOP put down again between the operator's clear starting and its lock (close re-asserts it): refused, kept."""
+    def test_a_stop_put_down_between_the_listing_and_the_confirm_is_never_removed(self):
+        journal = self.engine.journal
+        self.closed()
+        shown = admission.clear_stop(journal, self.clock())
+        self.assertEqual(shown["result"], "confirm")
+        later = self.stop()   # someone at the shop, after the operator read the list
+        out = admission.clear_stop(journal, self.clock(), shown["markers"])
+        self.assertEqual(out, {"result": "still-stopped", "stop": True, "markers": [later]})
+        self.assert_held()
+        self.assertEqual(self.clear(), {"result": "ok", "stop": False, "markers": []})   # a fresh, deliberate clear
+
+    def test_listing_removes_nothing_and_bad_confirmations_are_refused(self):
+        journal = self.engine.journal
+        first = self.closed()
+        for _ in range(2):
+            self.assertEqual(admission.clear_stop(journal, self.clock())["markers"], [first])
+        for bad in ([], ["../STOP"], ["STOP"], [first + "/x"], ["1-short"]):
+            out = admission.clear_stop(journal, self.clock(), bad)
+            self.assertEqual((out["result"], out["reason"], out["stop"]), ("refused", "confirm", True), bad)
+        self.assertEqual(admission.stop_markers(journal), [first])
+        self.assert_held()
+
+    def test_an_older_stop_file_is_honoured_and_never_removed_by_clear(self):
+        journal = self.engine.journal
+        self.closed()
+        admission.stop_file(journal).touch(0o600)
+        out = self.clear()
+        self.assertEqual((out["result"], out["stop"], out["markers"]), ("still-stopped", True, []))
+        self.assertTrue(admission.stop_file(journal).exists())
+        self.assert_held()
+
+    def test_an_unknown_entry_in_the_stop_folder_fails_closed(self):
+        journal = self.engine.journal
+        self.closed()
+        self.assertEqual(self.clear()["result"], "ok")
+        (admission.stop_dir(journal) / "not-a-marker").touch(0o600)
+        self.assertIsNone(admission.stop_markers(journal))
+        self.assertEqual(admission.clear_stop(journal, self.clock()), {"result": "refused", "reason": "stop-unreadable", "stop": True})
+        self.assert_held()
+
+    def test_put_stop_never_touches_an_existing_marker(self):
+        journal = self.engine.journal
+        names = [self.stop() for _ in range(5)]
+        self.assertEqual(len(set(names)), 5)
+        self.assertEqual(admission.stop_markers(journal), sorted(names))
+
+    def test_close_reports_stop_only_after_checking_its_own_marker(self):
         from unittest.mock import patch
         self.open()
         journal = self.engine.journal
-        admission.close_session(journal, self.clock())
-        real_session = admission.session
+        real_put = admission.put_stop
 
-        def close_again(db):
-            admission._put_stop(journal)   # a fresh STOP identity while clear is under the lock, before its unlink
-            return real_session(db)
-        with patch.object(admission, "session", close_again):
-            self.assertEqual(admission.clear_stop(journal, self.clock())["reason"], "stop-changed")
+        def put_then_lost(j):
+            name = real_put(j)
+            os.unlink(admission.stop_dir(j) / name)   # its own marker gone before the check under the lock
+            real_put(j)                                 # another marker is present, but it is not close's own
+            return name
+        with patch.object(admission, "put_stop", put_then_lost):
+            out = admission.close_session(journal, self.clock())
+        self.assertEqual((out["result"], out["stop"]), ("failed", False))
         self.assertTrue(admission.stopped(journal))
-        self.assertEqual(admission.clear_stop(journal, self.clock()), {"result": "ok", "stop": False})   # unchanged: cleared
-
-    def test_close_reports_stop_only_after_checking_the_marker(self):
-        from unittest.mock import patch
-        self.open()
-        with patch.object(admission, "stopped", return_value=False):
-            self.assertEqual(admission.close_session(self.engine.journal, self.clock()), {"result": "failed", "stop": False})
 
 
 class FakeConnection:

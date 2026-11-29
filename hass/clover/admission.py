@@ -14,14 +14,17 @@ At an owner's `yes CODE` the live engine (ApplyEngine with attended=True):
   4. before EVERY write, after the connection is set up and before any request byte is handed over, `check` refuses
      (SessionEnded, nothing sent) on STOP, a paused till, expiry, a closed/ended/replaced session, or a draft that no longer
      hashes to the admitted one. A change whose earlier call went out is uncertain: read back once, never resent.
-STOP is the file `STOP` beside the journal; `session close` creates it before it takes the journal lock, so it holds at once,
-and puts it down again under that lock (C-FIX-S), so a concurrent `clear-stop` can never leave it removed.
+STOP (C-LIVE-1, CL1-C) is a set of create-only markers in `STOP.d` beside the journal, one uniquely named file per put-down
+(an older single `STOP` file is still honoured, never written or removed). `session close` puts a new marker down first,
+with no lock, so it holds at once. `clear-stop` lists the marker ids, and a second call with the ids the operator was shown
+removes exactly those names - a marker put down meanwhile has another id and always survives.
 """
 import contextlib
 import hashlib
 import json
 import os
 import secrets
+import time
 
 from hass.clover import drafts as d
 from hass.clover.cache import _private_dir
@@ -40,17 +43,43 @@ SCHEMA = ("CREATE TABLE IF NOT EXISTS admissions(code TEXT PRIMARY KEY, session 
 
 
 def stop_file(journal):
+    """An older single STOP file: still honoured (stopped), never written or removed by this code - remove it by hand."""
     return journal.path.with_name("STOP")
 
 
+def stop_dir(journal):
+    """C-LIVE-1: STOP is a set of create-only markers, one uniquely named file per put-down, in this folder."""
+    return journal.path.with_name("STOP.d")
+
+
+def _valid_marker(name):
+    head, _, tail = name.partition("-")
+    return head.isdigit() and len(tail) == 16 and all(c in "0123456789abcdef" for c in tail)
+
+
+def stop_markers(journal):
+    """The marker ids present now (sorted). None = cannot tell (unreadable folder, or an entry that is not a marker)."""
+    try:
+        names = os.listdir(stop_dir(journal))
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    if not all(_valid_marker(n) for n in names):
+        return None
+    return sorted(names)
+
+
 def stopped(journal):
+    """True while any marker (or an older STOP file) is present, or when that cannot be told (fail closed)."""
     try:
         os.lstat(stop_file(journal))
+        return True
     except FileNotFoundError:
-        return False
+        pass
     except OSError:
-        return True   # cannot tell: fail closed
-    return True
+        return True
+    return stop_markers(journal) != []
 
 
 def bound_settings(config):
@@ -97,67 +126,65 @@ def open_session(journal, config, minutes, now):
     return {"result": "ok", "session": new["id"], "until": new["until"], "stop": stopped(journal)}
 
 
-def _stop_identity(journal):
-    """What STOP is right now: None when absent, else (dev, inode, mtime_ns). Unreadable -> 'unknown' (never equal)."""
+def put_stop(journal):
+    """C-LIVE-1: puts a NEW marker down (O_CREAT|O_EXCL, a name never used before) without any lock, so it holds at once even
+    mid-change. It never touches another marker, so nothing that was already there - or put down at the same time - is lost.
+    Returns the new marker id."""
+    _private_dir(journal.path.parent, True)
+    folder = stop_dir(journal)
     try:
-        st = os.lstat(stop_file(journal))
-    except FileNotFoundError:
-        return None
-    except OSError:
-        return object()
-    return (st.st_dev, st.st_ino, st.st_mtime_ns)
-
-
-def _put_stop(journal):
-    """Puts STOP down as a NEW file (fresh inode, atomic replace): STOP is never absent while this runs, and a STOP put down
-    now never has the identity a clear saw earlier (the new inode exists while the old file still does)."""
-    target = stop_file(journal)
-    tmp = target.with_name(f".STOP.{os.getpid()}.{secrets.token_hex(4)}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        os.mkdir(folder, 0o700)
+    except FileExistsError:
+        pass
+    _private_dir(folder, False)
+    name = f"{time.time_ns()}-{secrets.token_hex(8)}"
+    fd = os.open(folder / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     os.close(fd)
-    try:
-        os.replace(tmp, target)
-    except OSError:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+    return name
 
 
-def clear_stop(journal, now):
-    """Attended operator only, said out loud: removes STOP, under the journal lock, ONLY while no session is open (closed or
-    ended). Nothing can be written until a separate `open` after this, and that open refuses if STOP is back.
-    C-FIX-S item 2 (#691 RETURN 3): fail closed against a concurrent STOP - it removes only the STOP the operator saw when the
-    command began; if STOP was put down (or touched) since, it is refused with STOP kept. `close` re-asserts STOP under this
-    same lock, so a close overlapping a clear always ends with STOP present."""
-    seen = _stop_identity(journal)
+def clear_stop(journal, now, confirm=None):
+    """Attended operator only, said out loud, ONLY while no session is open (closed or ended). Two steps (CL1-C):
+      1. without `confirm`: lists the marker ids present; removes nothing.
+      2. with `confirm` = the ids the operator was shown: removes exactly those names, nothing else. A marker put down at any
+         moment after the listing has an id that is not in the confirmed set, so it always survives, and the next `open`
+         refuses. Nothing is ever removed by pathname guess, and no lock is needed to put STOP down.
+    An older single STOP file is never removed here (by hand only). A new `open` is still needed after clearing."""
     with journal.locked() as db:
         db.executescript(SCHEMA)
         old = session(db)
         if old and not old["closed"] and now < old["until"]:
             return {"result": "refused", "reason": "session-open"}
-        if _stop_identity(journal) != seen:
-            return {"result": "refused", "reason": "stop-changed", "stop": stopped(journal)}
-        try:
-            os.unlink(stop_file(journal))
-        except FileNotFoundError:
-            pass
-    return {"result": "ok", "stop": stopped(journal)}
+        present = stop_markers(journal)
+        if present is None:
+            return {"result": "refused", "reason": "stop-unreadable", "stop": True}
+        if confirm is None:
+            return {"result": "confirm", "markers": present, "oldStopFile": os.path.lexists(stop_file(journal)),
+                    "stop": stopped(journal)}
+        confirm = list(confirm)
+        if not confirm or not all(isinstance(c, str) and _valid_marker(c) for c in confirm):
+            return {"result": "refused", "reason": "confirm", "stop": stopped(journal)}
+        for name in confirm:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(stop_dir(journal) / name)
+    left = stop_markers(journal)
+    stop = stopped(journal)
+    return {"result": "ok" if not stop else "still-stopped", "stop": stop, "markers": left if left is not None else "unreadable"}
 
 
 def close_session(journal, now):
-    """Attended operator (or anyone at the shop): STOP first - it holds at once, even mid-change - then, under the journal
-    lock, STOP is put down AGAIN (so a clear that held the lock meanwhile cannot have erased it), the session is closed, and
-    the marker is checked under that lock before `stop` is reported."""
-    _private_dir(journal.path.parent, True)
-    _put_stop(journal)
+    """Attended operator (or anyone at the shop): a new STOP marker first, with no lock - it holds at once, even mid-change -
+    then, under the journal lock, the session is closed and that exact marker is checked before `stop` is reported. A clear
+    cannot remove it unless the operator confirmed its id after it was listed (that is a deliberate, later clear)."""
+    mine = put_stop(journal)
     with journal.locked() as db:
-        _put_stop(journal)
         old = session(db)
         if old:
             db.execute("INSERT OR REPLACE INTO meta VALUES('session',?)",
                        (json.dumps({**old, "closed": True, "until": min(old["until"], now)}),))
-        stop = stopped(journal)
-    return {"result": "ok" if stop else "failed", "stop": stop}
+        present = stop_markers(journal)
+        stop = stopped(journal) and (present is None or mine in present)
+    return {"result": "ok" if stop else "failed", "stop": stop, "marker": mine}
 
 
 class SessionGate:

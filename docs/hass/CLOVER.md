@@ -525,13 +525,15 @@ nothing of that write is sent. A change whose earlier call went out is read
 back once and never resent (`applied` only if the till shows exactly the
 approved item, else `uncertain` with the item id read). A counted create
 (`new item` with a count) is one yes: create, (category,) count, read back.
-`session close` puts the `STOP` file (beside the journal) down at once, puts
-it down again under the journal lock, closes the session and reports `stop`
-only from a real check (exit 1 if the marker is missing); `session open`
-refuses while STOP is there and never removes it. `session clear-stop` (said
-out loud) removes STOP only while no session is open and only if it is the
-same STOP it saw when it started (`stop-changed` = refused, STOP kept); a new
-`session open` is still needed after it. Every create read-back (final read,
+`session close` puts a new STOP marker (a uniquely named file in `STOP.d`
+beside the journal) down at once, with no lock, closes the session and reports
+`stop` only after checking that exact marker (exit 1 if it is missing);
+`session open` refuses while any marker (or an older `STOP` file) is there and
+never removes one. `session clear-stop` (said out loud, only while no session
+is open) lists the marker ids; `session clear-stop --confirm ID[,ID]` removes
+exactly those names. A marker put down after the listing has another id and
+always survives (`still-stopped`); an older `STOP` file is removed by hand. A
+new `session open` is still needed after it. Every create read-back (final read,
 lost reply, session ended) counts only for a NEW item (an id not on the till
 before the create, and exactly the verified receipt id once there is one);
 anything else stays `uncertain` with no undo target - check the till by hand.

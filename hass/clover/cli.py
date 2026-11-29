@@ -23,7 +23,8 @@
           of exactly CODE's item (and, with --count, to N); then the same fresh read checks that item's id + SKU. Else refused, no read.
   session open --minutes N | close | clear-stop | status   the attended live till session (hass/clover/admission.py): open binds
           the write settings and an end <= 120 min ahead in the journal (no token opened or printed) and never removes STOP; close
-          puts STOP down first; clear-stop (said out loud) removes STOP only while no session is open.
+          puts a new STOP marker down first; clear-stop (said out loud, only while no session is open) lists the marker ids, and
+          clear-stop --confirm ID[,ID] removes exactly those (a marker put down after the listing survives).
 
 Exit 0 ok (sync: also "skipped" by the backoff), 1 Clover failed or an unexpected error (class name only), 2 not configured, config,
 state, cache or token refused. Output never holds a header, the token, a response body, an item name, a price, a path, or any customer
@@ -376,8 +377,9 @@ def session_cmd(args, clock=time.time):
         out = admission.open_session(journal, clover, args.minutes, clock())
         return out, 0 if out["result"] == "ok" else 2
     if args.action == "clear-stop":
-        out = admission.clear_stop(journal, clock())
-        return out, 0 if out["result"] == "ok" else 2
+        confirm = [c for c in (args.confirm or "").split(",") if c] if args.confirm is not None else None
+        out = admission.clear_stop(journal, clock(), confirm)
+        return out, 0 if out["result"] in ("ok", "confirm") else 2
     with journal.locked() as db:
         db.executescript(admission.SCHEMA)
         sess, now = admission.session(db), clock()
@@ -414,6 +416,7 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
     p = sub.add_parser("session")
     p.add_argument("action", choices=("open", "close", "clear-stop", "status"))
     p.add_argument("--minutes", type=int, default=60)
+    p.add_argument("--confirm", help="clear-stop only: the marker ids it listed, comma separated")
     p.add_argument("--host", required=True)
     args = ap.parse_args(argv)
     os.umask(0o077)

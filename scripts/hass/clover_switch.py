@@ -1,27 +1,37 @@
 #!/usr/bin/env python3
-"""Attended Clover write switch for ONE session: `practice | live | off | status` on host.json's `clover` block (Clover builder, #679).
+"""Attended Clover write switch for ONE session: `practice | arm | live | off | fence | status` on host.json's `clover` block (#679).
 
   practice  writeMode dry-run + dailyWriteCap N (default 4). Practice "yes" replies are recorded in rehearsal.sqlite3; nothing reaches the till.
-  live      writeMode live + writes + liveApproved + writeTokenFile P + dailyWriteCap N. The write token file is checked by stat only
-            (hass/clover/credential.inspect); it is never opened. It must differ from the read token file.
-  off       puts the pre-session `clover` block back. When nothing else in host.json changed, the file is byte-identical to before.
-            When another key changed during the session (for example the site owner's own edit), only the clover block is restored,
-            the other keys stay as they are, and `byteIdentical` is false.
+  arm       arms the fail-closed fence: a transient user timer `hass-clover-fence` that runs `fence` at --at "YYYY-MM-DD HH:MM" (local
+            time = the session's end), then checks the timer is active. An already armed fence is never replaced.
+  live      writeMode live + writes + liveApproved + writeTokenFile P + dailyWriteCap N. REFUSED unless hass-clover-fence.timer is active
+            (no fence = no live). The write token file is checked by stat only (hass/clover/credential.inspect); it is never opened.
+            It must differ from the read token file.
+  off       puts the pre-session `clover` block back (attended; restart the worker afterwards). When nothing else in host.json changed,
+            the file is byte-identical to before. When another key changed during the session (for example the site owner's own edit),
+            only the clover block is restored, the other keys stay as they are, and `byteIdentical` is false.
+  fence     the fail-closed end (the timer, or the operator on any failure): FIRST stops hass-worker and checks it is inactive - so a
+            worker that loaded a live block can no longer write, whatever happens to the host lock - THEN restores the pre-session
+            block (waiting up to --wait seconds for the host writer lock), verifies it, and only then restarts the worker.
+            writeGate = `closed` (restarted after a verified restore) or `closed-worker-stopped` (worker proven stopped and left
+            stopped); anything else is `unknown`. Every outcome other than `closed` exits 1 - never a silent give-up.
   status    which mode is set, and whether the pre-session copy is kept.
 
 The first practice/live keeps the exact pre-session bytes beside host.json (<host>.clover-before, 0600, created once, never overwritten).
-Every switch is computed from that copy, so practice -> live -> practice never carries keys over. `off` removes the copy only after the
-restore has loaded. Each change holds the host writer lock, is written atomically and must load through hass/host.load_host, or the old
-file stays. `off --restart` also runs `systemctl --user restart hass-worker` (for a fail-closed timer).
+Every switch is computed from that copy, so practice -> live -> practice never carries keys over. The copy is removed only after a restore
+is verified, and kept whenever a switch's outcome is uncertain. Each change holds the host writer lock, is written atomically and must load
+through hass/host.load_host, or the old file stays.
 Prints ONE JSON line: mode, key names, short sha256 values. Never a path, token, merchant id or price.
-Exit 0 ok, 1 restart failed after a good `off`, 2 refused (nothing changed).
+Exit 0 ok, 1 fence/arm not fully done (see writeGate / reason), 2 refused.
 """
 import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -32,6 +42,8 @@ from hass.clover import credential  # noqa: E402
 
 DEFAULT_CAP = 4
 SUFFIX = ".clover-before"
+WORKER = "hass-worker"
+FENCE = "hass-clover-fence"
 
 
 class Refused(Exception):
@@ -96,7 +108,35 @@ def _mode_word(block):
     return {"dry-run": "practice", "live": "live", None: "read-only"}.get(mode, "unknown")
 
 
-def switch(path, mode, cap=DEFAULT_CAP, write_token_file=None, restart=False, run=subprocess.run):
+def _active(run, unit):
+    """True only when systemd answers exactly `active` for the unit."""
+    done = run(["systemctl", "--user", "is-active", unit], check=False, capture_output=True, text=True)
+    return done.returncode == 0 and (done.stdout or "").strip() == "active"
+
+
+def _restore(path):
+    """Put the pre-session clover block back and VERIFY it; only then is the kept copy removed. The writer lock must be held."""
+    current = _load(path)
+    before_bytes, before = _read_before(path)
+    if before is None:
+        if _mode_word(current.get("clover")) == "read-only":
+            return {"mode": "read-only", "already": True}
+        raise Refused("no-before-copy")
+    others_same = {k: v for k, v in current.items() if k != "clover"} == {k: v for k, v in before.items() if k != "clover"}
+    if others_same:
+        _write_exact(path, before_bytes)
+    else:
+        host._replace_host(path, {**current, "clover": before["clover"]})
+    after = path.read_bytes()
+    if (others_same and after != before_bytes) or _load(path).get("clover") != before["clover"]:
+        raise Refused("restore-differs")        # the kept copy stays for the next try
+    _before_path(path).unlink()
+    return {"mode": _mode_word(before["clover"]), "byteIdentical": after == before_bytes,
+            "otherKeysChanged": sorted(k for k in set(current) | set(before) if k != "clover" and current.get(k) != before.get(k)),
+            "beforeSha": _sha(before_bytes), "afterSha": _sha(after)}
+
+
+def switch(path, mode, cap=DEFAULT_CAP, write_token_file=None, run=subprocess.run):
     path = Path(path)
     with editor._writer_lock(path.resolve().parent) as held:
         if not held:
@@ -109,24 +149,11 @@ def switch(path, mode, cap=DEFAULT_CAP, write_token_file=None, restart=False, ru
         if mode == "off":
             if before is None:
                 raise Refused("no-before-copy")
-            others_same = {k: v for k, v in current.items() if k != "clover"} == {k: v for k, v in before.items() if k != "clover"}
-            if others_same:
-                _write_exact(path, before_bytes)
-            else:
-                host._replace_host(path, {**current, "clover": before["clover"]})
-            after = path.read_bytes()
-            _before_path(path).unlink()
-            out = {"result": "ok", "mode": _mode_word(before["clover"]), "byteIdentical": after == before_bytes,
-                   "otherKeysChanged": sorted(k for k in set(current) | set(before) if k != "clover" and current.get(k) != before.get(k)),
-                   "beforeSha": _sha(before_bytes), "afterSha": _sha(after)}
-            if restart:
-                done = run(["systemctl", "--user", "restart", "hass-worker"], check=False, capture_output=True)
-                out["restart"] = "ok" if done.returncode == 0 else "failed"
-                return out, 0 if done.returncode == 0 else 1
-            out["next"] = "systemctl --user restart hass-worker"
-            return out, 0
+            return {"result": "ok", **_restore(path), "next": "systemctl --user restart hass-worker"}, 0
         if type(cap) is not int or not 1 <= cap <= 200:
             raise Refused("cap")
+        if mode == "live" and not _active(run, FENCE + ".timer"):
+            raise Refused("no-fence")            # arm the fail-closed fence before the till can be written
         if before is None:
             block = current.get("clover")
             if not isinstance(block, dict):
@@ -141,8 +168,15 @@ def switch(path, mode, cap=DEFAULT_CAP, write_token_file=None, restart=False, ru
         try:
             return _switch_on(path, mode, cap, write_token_file, current, before, before_bytes)
         except BaseException:
-            if kept_now:            # a refused first switch leaves nothing behind
-                _before_path(path).unlink()
+            # A refused first switch leaves nothing behind - but only when host.json is PROVEN unchanged. An uncertain outcome
+            # (for example a failed readback after the rename) keeps the copy, so `off` / `fence` can still restore.
+            if kept_now:
+                try:
+                    unchanged = path.read_bytes() == before_bytes
+                except OSError:
+                    unchanged = False
+                if unchanged:
+                    _before_path(path).unlink()
             raise
 
 
@@ -168,17 +202,76 @@ def _switch_on(path, mode, cap, write_token_file, current, before, before_bytes)
             "beforeSha": _sha(before_bytes), "afterSha": _sha(path.read_bytes()), "next": "systemctl --user restart hass-worker"}, 0
 
 
-def main(argv=None, run=subprocess.run):
+def fence(path, wait=120, run=subprocess.run, sleep=time.sleep, monotonic=time.monotonic):
+    """Stop the worker first (independent of the host lock), then restore + verify, then restart. Never returns quietly."""
+    path = Path(path)
+    out: dict = {"result": "fence"}
+    run(["systemctl", "--user", "stop", WORKER], check=False, capture_output=True)
+    stopped = not _active(run, WORKER)
+    out["workerStopped"] = stopped
+    restored, deadline = None, monotonic() + max(0, wait)
+    while True:
+        try:
+            with editor._writer_lock(path.resolve().parent) as held:
+                if held:
+                    restored = _restore(path)
+        except Refused as exc:
+            out["restore"] = exc.word
+            break
+        except (OSError, host.HostConfigError, editor.UnsafeState) as exc:
+            out["restore"] = type(exc).__name__
+            break
+        if restored is not None or monotonic() >= deadline:
+            break
+        sleep(1)
+    if restored is None:
+        out.setdefault("restore", "busy")
+        # Settings may still say live, so the worker stays down. Proven stopped = Hass cannot write to the till.
+        out["writeGate"] = "closed-worker-stopped" if stopped else "unknown"
+        return out, 1
+    out.update(restore="ok", settings=restored)
+    done = run(["systemctl", "--user", "restart", WORKER], check=False, capture_output=True)
+    running = done.returncode == 0 and _active(run, WORKER)
+    out["workerRestarted"] = running
+    if running:
+        out["writeGate"] = "closed"                      # restarted after a verified read-only restore
+        return out, 0
+    out["writeGate"] = "closed-worker-stopped" if not _active(run, WORKER) else "unknown"
+    return out, 1
+
+
+def arm(path, at, run=subprocess.run):
+    """Arm the fence timer for `at` (local "YYYY-MM-DD HH:MM") and prove it is active. An armed fence is never replaced."""
+    if not isinstance(at, str) or not re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d", at):
+        raise Refused("at")
+    if _active(run, FENCE + ".timer"):
+        raise Refused("already-armed")
+    argv = ["systemd-run", "--user", "--unit", FENCE, f"--on-calendar={at}:00", "--timer-property=AccuracySec=1s",
+            sys.executable, "-B", str(Path(__file__).resolve()), "fence", "--host", str(Path(path).resolve())]
+    if run(argv, check=False, capture_output=True).returncode != 0:
+        return {"result": "arm", "armed": False, "reason": "systemd-run"}, 1
+    if not _active(run, FENCE + ".timer"):
+        return {"result": "arm", "armed": False, "reason": "not-active"}, 1
+    return {"result": "ok", "armed": True, "at": at, "next": f"systemctl --user list-timers {FENCE}.timer"}, 0
+
+
+def main(argv=None, run=subprocess.run, sleep=time.sleep, monotonic=time.monotonic):
     ap = argparse.ArgumentParser(prog="scripts/hass/clover_switch.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=("practice", "live", "off", "status"))
+    ap.add_argument("mode", choices=("practice", "arm", "live", "off", "fence", "status"))
     ap.add_argument("--host", required=True)
     ap.add_argument("--cap", type=int, default=DEFAULT_CAP)
     ap.add_argument("--write-token-file")
-    ap.add_argument("--restart", action="store_true")
+    ap.add_argument("--at")
+    ap.add_argument("--wait", type=int, default=120)
     args = ap.parse_args(argv)
     os.umask(0o077)
     try:
-        out, code = switch(args.host, args.mode, args.cap, args.write_token_file, args.restart, run)
+        if args.mode == "fence":
+            out, code = fence(args.host, args.wait, run, sleep, monotonic)
+        elif args.mode == "arm":
+            out, code = arm(args.host, args.at, run)
+        else:
+            out, code = switch(args.host, args.mode, args.cap, args.write_token_file, run)
     except Refused as exc:
         out, code = {"result": "refused", "reason": exc.word}, 2
     except host.HostConfigError:

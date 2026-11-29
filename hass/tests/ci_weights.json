@@ -44,8 +44,6 @@
 "test_capabilities_check_errors": 1,
 "test_catalog_badge": 6,
 "test_catalog_clear_filters": 1,
-"test_catalog_copy_overlap": 4,
-"test_catalog_copy_overlap_no_products": 2,
 "test_catalog_dupes": 9,
 "test_catalog_file_check": 2,
 "test_catalog_limits": 7,

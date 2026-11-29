@@ -82,6 +82,10 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Public tree privacy scan (report only)
+        continue-on-error: true
+        run: python3 tools/check_public_tree.py
+
       - name: Install pinned Pillow (per job, no shared files)
         run: |
           dir="$RUNNER_TEMP/pillow"

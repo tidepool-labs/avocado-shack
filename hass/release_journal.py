@@ -16,7 +16,7 @@ ANCHOR = {'anchor_site_commit', 'anchor_build_today', 'anchor_seq', 'anchor_at'}
 REQUIRED = {'change_id', 'code', 'kind', 'orig', 'draft_hash', 'writer_before', 'site_before', 'today',
             'seq', 'push_attempts', 'state', 'notified', 'at'}
 OPTIONAL = {'writer_after', 'manifest', 'site_commit', 'step', 'reason', 'observed_before', 'checked_at',
-            'pushed_at', 'next_check', 'unchecked', 'alerted', 'summary', 'chat'}
+            'pushed_at', 'next_check', 'unchecked', 'alerted', 'summary', 'chat', 'removed'}
 SHA = re.compile(r'[0-9a-f]{40}')
 CID = re.compile(r'chg-[0-9a-f]{12}')
 MAX_BYTES = 1048576  # one ceiling: the reader refuses more, so the writer must never install more
@@ -128,6 +128,10 @@ def validate(j):
             for path, digest in j['manifest'].items():
                 if not path or path.startswith('/') or any(p in ('..', '.', '.git') for p in path.split('/')): raise ValueError
                 if not re.fullmatch(r'[0-9a-f]{64}', digest): raise ValueError
+        if 'removed' in j:  # site files the release deletes (an undo's unreferenced photo), never also in the manifest
+            if not isinstance(j['removed'], list) or set(j['removed']) & set(j.get('manifest', ())): raise ValueError
+            for path in j['removed']:
+                if not isinstance(path, str) or not path or path.startswith('/') or any(p in ('..', '.', '.git') for p in path.split('/')): raise ValueError
         return j
     except (ValueError, TypeError, KeyError, AttributeError): raise BooksError('release-books') from None
 

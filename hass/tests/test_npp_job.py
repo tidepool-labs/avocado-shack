@@ -229,6 +229,36 @@ class JobTests(unittest.TestCase):
         self.flush()
         self.assertIn("already saved", self.transport.texts[-1])
 
+    def test_the_approval_row_records_the_card_version_named_and_the_send_time(self):
+        # MP-C: the live writer only takes a yes that names the exact card version; a bare yes for a sole card names none.
+        for n in (None, 1):
+            with self.subTest(n=n):
+                if n is not None: self.setUp()
+                self.say("sell $2", photos=1)
+                self.work()
+                self.confirm(1)
+                self.start()
+                self.flush()
+                self.assertEqual(self.yes(n), "approved")
+                row = self.conv.db.execute("SELECT named, sent_at FROM approvals").fetchone()
+                self.assertEqual(row["named"], None if n is None else f"{self.job()['job_id']}-1")
+                self.assertTrue(row["sent_at"])
+
+    def test_a_reply_with_an_attended_challenge_records_only_its_hash_on_the_card_approval(self):
+        # DESIGN 687-R4: `yes <job>-<n> <challenge>` is G's yes for that card version; the approval row keeps sha256 of the
+        # challenge (the live writer's authority), and no stored row keeps the challenge itself.
+        import hashlib
+        challenge = "0123456789abcdef" * 2
+        self.say("sell $2", photos=1)
+        self.work()
+        self.confirm(1)
+        self.start()
+        self.flush()
+        self.assertEqual(self.say(f"Yes {self.job()['job_id']}-1 {challenge}"), "approved")
+        row = self.conv.db.execute("SELECT named, proof FROM approvals").fetchone()
+        self.assertEqual((row["named"], row["proof"]), (f"{self.job()['job_id']}-1", hashlib.sha256(challenge.encode()).hexdigest()))
+        self.assertNotIn(challenge, "\n".join(self.conv.db.iterdump()))
+
     def test_fold_and_supersede_keep_one_card_per_segment(self):
         # 25 / 35: early edits fold; after freeze a new version wins. Replaced or ambiguous yes writes nothing.
         self.say("sell $2", photos=2)

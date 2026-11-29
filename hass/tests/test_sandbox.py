@@ -354,20 +354,45 @@ class LiveRoutingTests(pl.ReleaseCase):
         self.assertEqual(result['undid'], draft['change_id'])
         self.assertEqual(self.push_calls, pushes + 1)
 
-    def test_cli_admit_lets_exactly_one_chat_change_through(self):
+    def test_cli_admit_then_gs_real_chat_yes_publishes_exactly_that_change_once(self):
+        # The actual route: G's coded yes goes through the real Conversation's yes handler and the SiteEditor to LiveEditor.
+        from hass import conversation
+        from hass.fixture_chat import FixtureAdapter
+        from hass.tests.test_conversation import CHAT, OWNER, _ops
         mode = {'approvals': 'live', 'live': ['site']}
         ids = {('site', 'sandbox'): str(self.repo.wt), ('site', 'live'): 'fixture-remote-main'}
         self.cfg['admitFile'] = str(self.hostdir / 'admit.json')
         ed = self.adapter(mode)
-        draft = ed.prepare([{'op': HOURS, 'args': {'hours': NEW_HOURS}}])['draft']
-        other = ed.prepare([{'op': HOURS, 'args': {'hours': ['Fixture other hours']}}])['draft']
-        code, result = self.cli_run(mode, ids, 'admit', draft['change_id'], '--minutes', '2')
-        self.assertEqual((code, result['result'], result['change_id']), (0, 'ok', draft['change_id']))
-        self.assertEqual(ed.apply(other['change_id'], other['draft_hash'])['result'], 'refused')
+        interp = conversation.FixtureInterpreter({'hours': _ops((HOURS, {'hours': NEW_HOURS})),
+                                                  'other': _ops((HOURS, {'hours': ['Fixture other hours']}))})
+        conv = conversation.Conversation(str(self.repo.state), ed, interp, lambda: self.now)
+        ed.conv, n = conv, iter(range(1, 100))
+        say = lambda text: conv.handle(conversation.Inbound(f'm{next(n)}', CHAT, OWNER, text, False, 'new', self.now.isoformat()))  # noqa: E731
+        code_of = lambda: conv.db.execute('SELECT code FROM drafts ORDER BY row_id DESC LIMIT 1').fetchone()[0]  # noqa: E731
+        self.assertEqual(say('hours'), 'proposed')
+        listing = code_of()
+        conv.flush(FixtureAdapter())
+        self.now += timedelta(seconds=5)
+        self.assertEqual(self.cli_run(mode, ids, 'admit', ed.prepare([{'op': HOURS, 'args': {'hours': NEW_HOURS}}])['draft']['change_id'])[1],
+                         {'result': 'refused', 'reason': 'bare-id'})
+        self.assertEqual(say('yes ' + listing), 'approved')  # G's yes before the operator armed it: refused, nothing sent
         self.assertEqual(self.push_calls, 0)
-        self.assertEqual(ed.apply(draft['change_id'], draft['draft_hash'])['result'], 'applied')
+        self.now += timedelta(seconds=5)
+        self.assertEqual(say('hours'), 'proposed')  # written up again; armed this time, then G's fresh yes
+        listing = code_of()
+        self.assertEqual(say('other'), 'proposed')
+        other = code_of()
+        conv.flush(FixtureAdapter())
+        code, result = self.cli_run(mode, ids, 'admit', listing, '--minutes', '2')
+        self.assertEqual((code, result['result'], result['code']), (0, 'ok', listing))
+        self.assertEqual(self.cli_run(mode, ids, 'capability')[1]['admission']['state'], 'armed')
+        self.now += timedelta(seconds=5)
+        say('yes ' + other)  # a genuine yes for a change that was not armed
+        self.assertEqual(self.push_calls, 0)
+        self.assertEqual(say('yes ' + listing), 'approved')
         self.assertEqual(self.push_calls, 1)
-        self.assertEqual(self.cli_run(mode, ids, 'admit', draft['change_id'], '--minutes', '60')[1], {'result': 'refused', 'reason': 'minutes'})
+        self.assertEqual(self.cli_run(mode, ids, 'capability')[1]['admission']['state'], 'spent')
+        self.assertEqual(self.cli_run(mode, ids, 'admit', listing, '--minutes', '60')[1], {'result': 'refused', 'reason': 'minutes'})
         self.assertEqual(self.cli_run(mode, ids, 'unadmit'), (0, {'result': 'ok'}))
 
     def cli_retry(self, mode, ids, cid):

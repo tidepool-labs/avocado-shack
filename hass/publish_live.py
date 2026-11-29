@@ -1,17 +1,23 @@
 """Fixture-tested live release engine. Installing this module does not enable live use.
 Attended operations: python3 -m hass.publish_live COMMAND --host host.json.
-Attended session with `release.admitFile`: `admit <code|change id> --minutes N` lets exactly that one change through, once, for N
-(1-15) minutes; `unadmit` closes it. While admitFile is set nothing else is applied (other approvals, stock queue), `baseline`,
-`retry` and `revert-last` are refused, and every push attempt re-checks the spent admission's expiry (a slow build pushes nothing).
+Attended session with `release.admitFile`: `admit <chat code|job-n card> --minutes N` arms exactly one admission for N (1-15)
+minutes; only G's coded yes for that change, made after arming, can then use it, once; `unadmit` revokes it; `capability` reads
+the attended policy, STOP and the admission's state without touching any publish path. At dispatch (the one `git push`, one
+attempt) the reserved admission, the exact built site commit, STOP and the deadline are checked under the admission lock and
+the admission is spent. `baseline`, `retry` and `revert-last` are refused while admitFile is set.
 """
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import io
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -202,53 +208,133 @@ class LiveEditor(conversation.Editor):
         try: os.lstat(self.cfg['stopFile']); return True
         except FileNotFoundError: return False
 
-    def admission(self, change_id, draft_hash):
-        """The expiry of the operator's unexpired admission of exactly this change id and draft hash, or None. A missing,
-        linked, group/other-readable, unreadable, mismatched, expired or too-long admission is None."""
+    # ---- Attended admission (ASTRA-PUBLISH-GATE invariant) ------------------------------------------------------------------
+    # Hass may start one site push only when, at dispatch, STOP is absent and a single unspent, unrevoked admission within its
+    # deadline binds G's authenticated coded yes (an approvals row the conversation wrote after the admission was armed) to this
+    # change id, draft hash and the exact site commit built for it; dispatch spends it whether or not a reply comes back.
+    # The admission file is one private record per generation: armed (operator) -> reserved (by that one yes, in apply) -> spent
+    # (at dispatch). Every change of it happens under the admission lock shared by admit, unadmit and dispatch.
+
+    def attended(self): return 'admitFile' in self.cfg
+
+    @contextlib.contextmanager
+    def _admit_lock(self):
+        fd = os.open(self.cfg['admitFile'] + '.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally: os.close(fd)
+
+    def _read_admission(self):
+        """The admission record, or None: missing, linked, not the operator's, group/other-readable or malformed is None."""
         try:
             st = os.lstat(self.cfg['admitFile'])
             if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != os.getuid(): return None
-            data = json.loads(Path(self.cfg['admitFile']).read_text())
-            expires = journal.instant(data['expires'])
-        except (OSError, ValueError, KeyError, TypeError, journal.BooksError): return None
-        now = self.clock()
-        ok = (data.get('change_id') == change_id and data.get('draft_hash') == draft_hash
-              and now < expires <= now + timedelta(minutes=ADMIT_MAX_MINUTES))
-        return expires if ok else None
+            fact = json.loads(Path(self.cfg['admitFile']).read_text())
+            armed, expires = journal.instant(fact['armed_at']), journal.instant(fact['expires'])
+            if (not isinstance(fact.get('generation'), str) or fact.get('state') not in ('armed', 'reserved', 'spent')
+                    or not journal.CID.fullmatch(str(fact.get('change_id'))) or not isinstance(fact.get('draft_hash'), str)
+                    or not armed < expires <= armed + timedelta(minutes=ADMIT_MAX_MINUTES)): return None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, journal.BooksError): return None
+        return fact
 
-    def admitted(self, change_id, draft_hash):
-        """True when no `admitFile` is configured, or when the operator admitted exactly this change (see admission)."""
-        return 'admitFile' not in self.cfg or self.admission(change_id, draft_hash) is not None
+    def _live_admission(self, fact, change_id, draft_hash, state):
+        return bool(fact) and fact['state'] == state and (fact['change_id'], fact['draft_hash']) == (change_id, draft_hash) \
+            and self.clock() < journal.instant(fact['expires'])
 
-    def spend_admission(self, change_id, draft_hash):
-        """Used once: removed before the release record is written, so a second apply (or a retry of the same yes) is refused.
-        The spent admission stays bound, in memory only, to this one transaction until its expiry: every push attempt
-        re-checks it (push_allowed), so a build that outlives the admission never reaches the site remote."""
+    def _owner_chats(self):
+        st = self.settings
+        return {st['ownerChat'], *st.get('ownerChats', ()), *((st['gChat'],) if st.get('gOwner') and st.get('gChat') else ())}
+
+    def _conversation_db(self):
+        path = Path(editor.open_state(self.state_dir)) / 'conversation.sqlite3'
+        if not path.is_file(): return None
+        db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=10)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def approval(self, fact, chat):
+        """The id of G's one coded yes for exactly the admitted change: an approvals row (written by the conversation's
+        authenticated yes handler) in this owner chat, for this change id and draft hash, made after the admission was armed
+        and before it expires, whose draft is in state approved now. None when absent, ambiguous or already used."""
+        if not fact or not chat or chat not in self._owner_chats(): return None
+        try:
+            db = self._conversation_db()
+            if db is None: return None
+            try:
+                rows = db.execute('SELECT id, approved_at FROM approvals WHERE change_id = ? AND draft_hash = ? AND chat = ?',
+                                  (fact['change_id'], fact['draft_hash'], chat)).fetchall()
+                waiting = db.execute("SELECT 1 FROM drafts WHERE change_id = ? AND draft_hash = ? AND chat = ? AND state = 'approved'",
+                                     (fact['change_id'], fact['draft_hash'], chat)).fetchall()
+            finally: db.close()
+            armed, expires, now = journal.instant(fact['armed_at']), journal.instant(fact['expires']), self.clock()
+            fresh = [r['id'] for r in rows if armed < journal.instant(r['approved_at']) <= now and journal.instant(r['approved_at']) < expires]
+        except (OSError, ValueError, TypeError, sqlite3.Error, journal.BooksError, editor.UnsafeState): return None
+        return fresh[0] if len(fresh) == 1 and waiting else None
+
+    def admitted(self, change_id, draft_hash, chat=None):
+        """True when not attended, or when an armed admission of exactly this change has G's fresh coded yes (see approval)."""
+        if not self.attended(): return True
+        fact = self._read_admission()
+        return self._live_admission(fact, change_id, draft_hash, 'armed') and self.approval(fact, chat) is not None
+
+    def reserve_admission(self, change_id, draft_hash, chat):
+        """armed -> reserved by this transaction (a fresh nonce kept in memory only), before the release record exists. A second
+        apply, a retry or a restart holds no nonce, so it can never dispatch this generation."""
         self.grant = None
-        if 'admitFile' not in self.cfg: return True
-        expires = self.admission(change_id, draft_hash)
-        if expires is None: return False
-        try: os.unlink(self.cfg['admitFile'])
-        except OSError: return False
-        self.grant = (change_id, draft_hash, expires)
+        if not self.attended(): return True
+        with self._admit_lock():
+            fact = self._read_admission()
+            if not self._live_admission(fact, change_id, draft_hash, 'armed'): return False
+            approval = self.approval(fact, chat)
+            if approval is None: return False
+            nonce = secrets.token_hex(16)
+            journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'reserved', 'nonce': nonce, 'approval_id': approval,
+                                                   'reserved_at': self.clock().isoformat()})
+            self.grant = (fact['generation'], nonce)
         return True
 
     def push_allowed(self, j):
-        """In an attended session (admitFile set) only the transaction holding the unexpired spent admission may push; a
-        baseline, a retry or any other entry into the pipeline holds none. Without admitFile nothing changes."""
-        if 'admitFile' not in self.cfg: return True
-        grant = getattr(self, 'grant', None)
-        return bool(grant) and j['kind'] != 'baseline' and grant[:2] == (j['change_id'], j['draft_hash']) \
-            and self.clock() < grant[2]
+        """Early, cheap refusal: in an attended session only the transaction holding this generation's reservation, before its
+        expiry, may go on to dispatch. A baseline, a retry or any other entry into the pipeline holds none."""
+        if not self.attended(): return True
+        fact, grant = self._read_admission(), getattr(self, 'grant', None)
+        return bool(grant) and j['kind'] != 'baseline' and self._live_admission(fact, j['change_id'], j['draft_hash'], 'reserved') \
+            and (fact['generation'], fact.get('nonce')) == grant
+
+    def _exact_commit(self, j):
+        try: return self.git('rev-parse', 'HEAD') == j['site_commit'] and self.git('rev-parse', j['site_commit'] + '^') == j['site_before']
+        except (OSError, subprocess.SubprocessError, KeyError): return False
+
+    def dispatch(self, j):
+        """The sole caller of `git push`. Attended: under the admission lock the reserved generation, change, draft hash and
+        exact built commit must match; the admission is marked spent; then STOP and the deadline are checked with nothing
+        in between and the push starts (one network attempt). Returns a not-published step, or None once the push ran."""
+        if not self.attended():
+            self.git('push', 'origin', j['site_commit'] + ':refs/heads/main')
+            return None
+        with self._admit_lock():
+            if not self.push_allowed(j) or not self._exact_commit(j): return 'not-admitted'
+            fact = self._read_admission()
+            journal.atomic(self.cfg['admitFile'], {**fact, 'state': 'spent', 'site_commit': j['site_commit'], 'spent_at': self.clock().isoformat()})
+            self.grant = None  # spent: never re-armed or reused, even when the check below refuses
+            if self.stopped(): return 'stopped'
+            if not self.clock() < journal.instant(fact['expires']): return 'not-admitted'
+            self.git('push', 'origin', j['site_commit'] + ':refs/heads/main')
+        return None
 
     ATTENDED_REFUSED = ('baseline', 'retry', 'revert-last')  # entries into the publishing pipeline with no admission of their own
 
     def admit(self, ref, minutes=3):
-        """Operator: let exactly one waiting change through for `minutes` (1..15). `ref` is the change id or the chat code."""
-        if 'admitFile' not in self.cfg: return {'result': 'refused', 'reason': 'no-admit-file'}
+        """Operator: arm one admission for `minutes` (1..15) for the change behind `ref`, a waiting chat draft code (also a
+        receipt-bound undo) or a delivered listing card `<job>-<n>`. A bare change id is refused. Arming never applies and
+        never counts as a yes: G's coded yes must come after it. A new admission replaces (revokes) any earlier one."""
+        if not self.attended(): return {'result': 'refused', 'reason': 'no-admit-file'}
         if type(minutes) is not int or not 1 <= minutes <= ADMIT_MAX_MINUTES: return {'result': 'refused', 'reason': 'minutes'}
-        change_id = ref if journal.CID.fullmatch(str(ref or '')) else self._waiting_code(ref)
-        if not change_id: return {'result': 'not-found'}
+        if journal.CID.fullmatch(str(ref or '')): return {'result': 'refused', 'reason': 'bare-id'}
+        found = self._waiting_ref(ref)
+        if not found: return {'result': 'not-found'}
+        change_id, draft_hash = found
         with self.books.lock() as held:
             if not held: return {'result': 'busy'}
             try: _books, entries = self.load()
@@ -256,28 +342,47 @@ class LiveEditor(conversation.Editor):
             if any(j['state'] not in journal.CLOSED for j in entries): return {'result': 'open-release'}
             if any(j['change_id'] == change_id for j in entries): return {'result': 'refused', 'reason': 'already-released'}
             draft = self.show(change_id).get('draft')
-            if not draft or not draft.get('draft_hash'): return {'result': 'not-found'}
-            expires = (self.clock() + timedelta(minutes=minutes)).isoformat()
-            fact = dict(change_id=change_id, draft_hash=draft['draft_hash'], expires=expires)
-            journal.atomic(self.cfg['admitFile'], fact)
-            os.chmod(self.cfg['admitFile'], 0o600)
-            return {'result': 'ok', 'change_id': change_id, 'code': self._code(change_id), 'expires': expires}
+            if not draft or draft.get('draft_hash') != draft_hash: return {'result': 'not-found'}
+            now = self.clock()
+            fact = dict(generation=secrets.token_hex(8), change_id=change_id, draft_hash=draft_hash, code=str(ref), state='armed',
+                        armed_at=now.isoformat(), expires=(now + timedelta(minutes=minutes)).isoformat(), nonce=None)
+            with self._admit_lock(): journal.atomic(self.cfg['admitFile'], fact)
+            return {'result': 'ok', 'change_id': change_id, 'code': str(ref), 'expires': fact['expires'], 'generation': fact['generation']}
 
     def unadmit(self):
-        if 'admitFile' not in self.cfg: return {'result': 'refused', 'reason': 'no-admit-file'}
-        try: os.unlink(self.cfg['admitFile'])
-        except FileNotFoundError: pass
+        """Revoke: an armed or reserved admission is gone at once; a push already launched cannot be recalled."""
+        if not self.attended(): return {'result': 'refused', 'reason': 'no-admit-file'}
+        with self._admit_lock():
+            try: os.unlink(self.cfg['admitFile'])
+            except FileNotFoundError: pass
         return {'result': 'ok'}
 
-    def _waiting_code(self, code):
-        """The change id behind a chat code that is still waiting for its yes (state proposed), or None."""
-        path = Path(editor.open_state(self.state_dir)) / 'conversation.sqlite3'
-        if not code or not path.is_file(): return None
-        import sqlite3
-        db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=10)
-        try: rows = db.execute("SELECT change_id FROM drafts WHERE code = ? AND state = 'proposed' AND change_id IS NOT NULL", (code,)).fetchall()
-        finally: db.close()
-        return rows[0][0] if len(rows) == 1 else None
+    def capability(self):
+        """Read-only attended check for the runbook (no build, no publish path): policy, STOP and the admission's state."""
+        fact = self._read_admission() if self.attended() else None
+        shown = {k: fact[k] for k in ('state', 'code', 'expires', 'generation')} if fact else None
+        return {'result': 'ok', 'attended': self.attended(), 'stopped': self.stopped(), 'pushAttempts': 1 if self.attended() else 4,
+                'admission': shown}
+
+    def _waiting_ref(self, ref):
+        """(change id, draft hash) behind an owner-chat code still waiting for its yes, or behind the current delivered card
+        `<job>-<n>` of a listing job whose card is out; None when absent, ambiguous, stale or in another chat."""
+        if not isinstance(ref, str) or not ref: return None
+        try:
+            db = self._conversation_db()
+            if db is None: return None
+            try:
+                job, _, n = ref.rpartition('-')
+                if job and n.isdigit() and db.execute("SELECT 1 FROM sqlite_master WHERE name = 'npp_versions'").fetchone():
+                    rows = db.execute("SELECT v.change_id, v.draft_hash, j.chat FROM npp_versions v JOIN npp_jobs j ON j.job_id = v.job_id"
+                                      " WHERE v.job_id = ? AND v.n = ? AND j.current_version = v.n AND j.state = 'card_out'"
+                                      " AND v.state = 'delivered' AND v.delivered_at IS NOT NULL", (job, int(n))).fetchall()
+                else:
+                    rows = db.execute("SELECT change_id, draft_hash, chat FROM drafts WHERE code = ? AND state = 'proposed'", (ref,)).fetchall()
+            finally: db.close()
+        except (OSError, ValueError, sqlite3.Error, editor.UnsafeState): return None  # an unreadable chat record admits nothing
+        if len(rows) != 1 or not rows[0]['change_id'] or not rows[0]['draft_hash'] or rows[0]['chat'] not in self._owner_chats(): return None
+        return rows[0]['change_id'], rows[0]['draft_hash']
 
     def refuse(self, reason): return {'result': 'refused', 'reason': reason + '. The website is unchanged.'}
 
@@ -396,7 +501,7 @@ class LiveEditor(conversation.Editor):
             shown = self.show(change_id)
             draft = shown.get('draft')
             if not draft or draft.get('draft_hash') != draft_hash: return self.refuse('the draft no longer matches')
-            if not self.admitted(change_id, draft_hash): return self.refuse(NOT_ADMITTED)
+            if not self.admitted(change_id, draft_hash, chat): return self.refuse(NOT_ADMITTED)
             undo = bool(draft['ops']) and all(c['op'] == 'history.revert' for c in draft['ops'])
             # HASS-SEC-2 (M1): an undo may only take back a change that went live through this engine; a change saved in private
             # mode before live never passed the live gate, and its undo would publish the content it replaced, unchecked.
@@ -415,8 +520,8 @@ class LiveEditor(conversation.Editor):
             except (ValueError, subprocess.SubprocessError, OSError):
                 self.alert('baseline')
                 return self.refuse("the website and Hass's copy differ; G must check")
-            # Re-read at the last moment (expiry included) and spend it before the release record exists: used once.
-            if not self.spend_admission(change_id, draft_hash): return self.refuse(NOT_ADMITTED)
+            # Re-read at the last moment (expiry and G's yes included) and reserve it before the release record exists: used once.
+            if not self.reserve_admission(change_id, draft_hash, chat): return self.refuse(NOT_ADMITTED)
             j = dict(change_id=change_id, code=self._code(change_id), kind='undo' if undo else 'change',
                      orig=draft['ops'][0]['args']['changeId'] if undo else None, draft_hash=draft_hash,
                      writer_before=self.git('rev-parse', 'HEAD', cwd=self.wt), site_before=books['last_site_commit'],
@@ -429,7 +534,7 @@ class LiveEditor(conversation.Editor):
                 return result
             self.books.write(j, 'applied', writer_after=result['commit'])
             try: self.pipeline(j)
-            finally: self.grant = None  # the spent admission ends with this transaction
+            finally: self.grant = None  # the reservation ends with this transaction, spent or not
             return result
 
     def message(self, j):
@@ -500,22 +605,25 @@ class LiveEditor(conversation.Editor):
         return self.message(j) in subjects
 
     def push(self, j):
-        for delay in (0, 10, 30, 60):
+        delays = (0,) if self.attended() else (0, 10, 30, 60)  # attended: one network attempt, never a retry
+        for delay in delays:
             if delay: self.sleep(delay)
             if self.stopped():
                 self.fail(j, 'stopped')
                 return
-            if not self.push_allowed(j):  # re-checked before every attempt: an admission that expired during the build is spent
+            if not self.push_allowed(j):  # early refusal; dispatch re-checks everything at launch
                 self.fail(j, 'not-admitted')
                 return
             self.books.write(j, 'pushing', push_attempts=[*j['push_attempts'], self.clock().isoformat()])
             try:
-                self.git('push', 'origin', j['site_commit'] + ':refs/heads/main')
+                if step := self.dispatch(j):  # refused before any push started: positive proof of no send
+                    self.fail(j, step)
+                    return
             except subprocess.CalledProcessError as exc:
                 text = (exc.stderr or b'').decode(errors='replace') if isinstance(exc.stderr, bytes) else exc.stderr or ''
                 # Only these connect-stage errors prove no send. A timeout is ambiguous.
                 if re.search(r'connect to host [^\n]+: Connection refused|Could not resolve hostname', text):
-                    if delay != 60: continue
+                    if delay != delays[-1]: continue
                     self.fail(j, 'connect')
                     return
                 self.books.write(j, 'unknown')
@@ -759,7 +867,8 @@ class LiveEditor(conversation.Editor):
 def main(argv=None):
     from hass import host
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('command', choices=['status', 'adopt', 'baseline', 'retry', 'resolve', 'unblock', 'revert-last', 'admit', 'unadmit'])
+    ap.add_argument('command', choices=['status', 'adopt', 'baseline', 'retry', 'resolve', 'unblock', 'revert-last', 'admit', 'unadmit',
+                                        'capability'])
     ap.add_argument('change_id', nargs='?')
     ap.add_argument('--host', required=True)
     ap.add_argument('--confirm')
@@ -781,6 +890,7 @@ def main(argv=None):
         live.undo_preparer = site.prepare  # the operator's undo carries the recorded target binding
         if args.command == 'admit': out = live.admit(args.change_id, args.minutes)
         elif args.command == 'unadmit': out = live.unadmit()
+        elif args.command == 'capability': out = live.capability()
         else: out = live.operate(args.command, args.change_id, args.confirm, args.resolution, args.from_remote)
         # CLI never emits paths, sender, owner text or push history.
         out = {k: v for k, v in out.items() if k not in ('pushes', 'latest_attempt')}

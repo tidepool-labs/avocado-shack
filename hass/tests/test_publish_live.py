@@ -1211,6 +1211,112 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
     def test_17_stop_during_the_gate_config_read_stops_the_push(self):
         self.cross_during_config_read('stop', 'stopped')
 
+    def prepare_pickup(self):
+        # Stand in only for the future R6b opening producer; the pickup itself
+        # uses real lock, journal, W, storage and independent connections.
+        from hass import held_challenge as held
+        code = self.offer(self.draft())
+        self.assertEqual(self.live.admit(code)['result'], 'ok')
+        f = self.admission()
+        binding = held.Binding(*(f[k] for k in held.Binding._fields))
+        self.assertTrue(self.live._create_marker(f['fence_dir'], 'OPEN', f['generation']))
+        token = 'e' * 32
+        row = held.enqueue(self.db, binding, token, self.now)
+        fact = dict(f, opened_at=self.now.isoformat(), cutoff=(self.now + timedelta(minutes=1)).isoformat(),
+                    challenge_sha=p.sha(token.encode()), card=row, queue_done_at=self.now.isoformat())
+        p.journal.atomic(self.admit_path, fact)
+        return fact, row, binding, token
+
+    def test_pickup_consumes_exactly_once_but_never_certifies_delivery(self):
+        from hass import held_challenge as held
+        fact, row, binding, token = self.prepare_pickup()
+        sink = mock.Mock()
+        self.assertEqual(self.live.pickup_held('0' * 32, sink)['result'], 'refused')
+        self.assertEqual(self.live.pickup_held(binding.generation, sink)['result'], 'handed-off')
+        sink.assert_called_once_with(binding.chat, f"To put this one change on the website ({fact['summary']}), reply exactly: yes {binding.code} {token}")
+        self.assertIsNone(held.delivered(self.db, row, binding))
+        self.assertEqual(self.open().pickup_held(binding.generation, sink)['result'], 'refused')
+        # A repeated poll must neither resend nor destroy the first handoff's pending ack.
+        self.assertIsNone(held.delivered(self.db, row, binding))
+        with self.live._admit_lock():
+            self.assertTrue(held.record_delivery(self.db, row, binding, self.now))
+        self.assertEqual(self.admission()['state'], 'armed')
+        self.assertEqual(self.open().pickup_held(binding.generation, sink)['reason'], 'already-delivered')
+        self.assertEqual(sink.call_count, 1)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+
+    def check_consumed_pickup_veto(self, veto):
+        from hass import held_challenge as held
+        fact, row, binding, _ = self.prepare_pickup()
+        sink = mock.Mock()
+        self.assertEqual(self.live.pickup_held(binding.generation, sink)['result'], 'handed-off')
+        if veto == 'stopped': self.put_stop()
+        elif veto == 'cutoff': self.now = journal_instant(fact['cutoff'])
+        else: self.assertEqual(self.live.unadmit()['result'], 'ok')
+        self.assertEqual(self.open().pickup_held(binding.generation, sink)['reason'], veto)
+        self.assertEqual(self.admission()['state'], 'revoked')
+        self.assertFalse(held.record_delivery(self.db, row, binding, self.now))
+        self.assertEqual(sink.call_count, 1)
+
+    def test_duplicate_pickup_after_stop(self): self.check_consumed_pickup_veto('stopped')
+    def test_duplicate_pickup_at_cutoff(self): self.check_consumed_pickup_veto('cutoff')
+    def test_duplicate_pickup_after_revocation(self): self.check_consumed_pickup_veto('not-open')
+
+    def test_pickup_stop_during_claim_prevents_any_handoff_even_after_restart(self):
+        from hass import held_challenge as held
+        fact, row, binding, _ = self.prepare_pickup()
+        claim, sink = held.claim, mock.Mock()
+        def slow(*args):
+            result = claim(*args)
+            self.put_stop()
+            return result
+        with mock.patch.object(held, 'claim', slow):
+            out = self.live.pickup_held(binding.generation, sink)
+        self.assertEqual(out, {'result': 'refused', 'reason': 'stopped', 'closed': True})
+        self.assertEqual(self.db.execute('SELECT state FROM held_challenges WHERE id=?', (row,)).fetchone()[0], 'invalid')
+        self.assertEqual(self.open().pickup_held(binding.generation, sink)['result'], 'refused')
+        sink.assert_not_called()
+        self.assertTrue(self.live.stop_present())
+
+    def test_pickup_requires_committed_interval_and_verified_row_retirement(self):
+        from hass import held_challenge as held
+        fact, row, binding, _ = self.prepare_pickup()
+        # A pre-insert sample cannot attest the commit. A failed tombstone
+        # cannot produce a verified close, even if the physical fence closed.
+        self.db.execute('UPDATE held_challenges SET created_at=? WHERE id=?',
+                        ((self.now + timedelta(seconds=1)).isoformat(), row))
+        self.db.commit()
+        sink = mock.Mock()
+        with mock.patch.object(held, 'invalidate', return_value=False):
+            self.assertEqual(self.live.pickup_held(binding.generation, sink),
+                             {'result': 'refused', 'reason': 'card-proof', 'closed': False})
+        self.assertEqual(self.open().unadmit()['result'], 'refused')
+        sink.assert_not_called()
+
+    def test_pickup_cannot_borrow_an_ordinary_message_receipt(self):
+        fact, row, binding, token = self.prepare_pickup()
+        self.db.execute("INSERT INTO outbox(id, chat, text, attachments, created_at, sent_at) VALUES (?, ?, 'ordinary', '[]', ?, ?)",
+                        (row, binding.chat, self.now.isoformat(), self.now.isoformat()))
+        self.db.commit()
+        draft = {'change_id': binding.change_id, 'draft_hash': binding.draft_hash}
+        self.assertEqual(self.yes(draft, named=binding.code, challenge=token)['result'], 'refused')
+        self.assertEqual(self.admission()['state'], 'armed')
+        self.assertEqual(self.push_calls, 0)
+
+    def test_pickup_refuses_at_cutoff_even_if_generation_has_time_left(self):
+        fact, _, binding, _ = self.prepare_pickup()
+        self.now = journal_instant(fact['cutoff'])
+        sink = mock.Mock()
+        self.assertEqual(self.live.pickup_held(binding.generation, sink)['reason'], 'cutoff')
+        sink.assert_not_called()
+
+    def test_pickup_uncertain_after_adapter_exception_is_never_replayed(self):
+        fact, _, binding, _ = self.prepare_pickup()
+        sink = mock.Mock(side_effect=RuntimeError('private adapter error'))
+        self.assertEqual(self.live.pickup_held(binding.generation, sink)['result'], 'uncertain')
+        self.assertEqual(self.open().pickup_held(binding.generation, sink)['result'], 'refused')
+        self.assertEqual(sink.call_count, 1)
+
     def test_18_a_remote_changing_command_cannot_run_unguarded_or_past_its_guard(self):
         spawned = []
         with self.live._launch_context(self.live.launch_inputs()) as (run, _repo), \

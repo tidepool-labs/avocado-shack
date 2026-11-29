@@ -20,8 +20,9 @@ from hass import itemstd, voice
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "hass" / "itemstd.py"
 CONTENT = REPO / "hass" / "content"
-REPORT = REPO / "reports" / "hass" / "catalog-gaps.json"
-SOURCE_COMMIT = "56c907093b6ba62c2e5a6188d5363961b560b00b"  # the content reports/hass/catalog-gaps.json was built from
+HISTORY = REPO / "hass" / "tests" / "fixtures" / "itemstd" / "catalog-gaps.json"  # report built from SOURCE_COMMIT
+REPORT = itemstd.REPORT_PATH  # where --write puts the live report (may be absent)
+SOURCE_COMMIT = "56c907093b6ba62c2e5a6188d5363961b560b00b"  # the content HISTORY was built from
 SOURCE_BLOBS = {"products.json": "62d54a487d150904bbc670782664d599bc57ffab",
                 "makers.json": "94272f260afde7e7a19abc63b46c19bc8ed6030a"}
 KEYS = {"complete", "missing", "display_problems", "needs_a_look", "ask_order", "question"}
@@ -43,7 +44,7 @@ def git_blob(data: bytes) -> str:
 
 
 def tree_hashes(*paths):
-    return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+    return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None for p in paths}
 
 
 class PureContractTest(unittest.TestCase):
@@ -261,7 +262,7 @@ class ReportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             content = self.historical_content(Path(tmp))
             report = itemstd.report_for(content)
-            hist = json.loads(REPORT.read_text(encoding="utf-8"))
+            hist = json.loads(HISTORY.read_text(encoding="utf-8"))
         self.assertEqual(hist["source_commit"], SOURCE_COMMIT)
         s, h = report["summary"], hist["summary"]
         self.assertEqual((s["products_active"], s["products_held"], s["makers"]), (170, 2, 26))

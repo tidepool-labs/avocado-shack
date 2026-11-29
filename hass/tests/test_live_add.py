@@ -67,7 +67,7 @@ class FullRepo(CatalogRepo):
         self._tmp = tempfile.TemporaryDirectory(prefix="hass-live-add-")
         tmp = Path(self._tmp.name)
         self.main, self.wt, self.state, self.media = tmp / "main", tmp / "writer", tmp / "state", tmp / "media"
-        for name in ("hass", "storefront-mockup", "reports/hermes-handoff"):
+        for name in ("hass", "storefront-mockup"):
             shutil.copytree(REPO_ROOT / name, self.main / name, ignore=shutil.ignore_patterns("__pycache__", "node_modules"))
         git(tmp, "init", "-q", "-b", "main", str(self.main))
         for key, value in (("maintenance.auto", "false"), ("gc.auto", "0"), ("user.name", "hass-test"),

@@ -1,68 +1,137 @@
-"""The fast check may not certify working bytes in place of a staged change."""
+"""The fast check binds selection to Git trees and refuses ambiguous inputs."""
 
 import contextlib
 import io
+import os
+from pathlib import Path
 import subprocess
-import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from scripts import check_fast
 
+PUBLISHER = Path('hass/publish_live.py')
+PROBE_FILE = Path('hass/tests/test_publish_live.py')
+HEAD = r'[0-9a-f]{40}'
 
-class StagedSnapshot(unittest.TestCase):
-    BASE = 'e10b964bc1d91943e16d67a33c75dc3d1a6c6567'
-    PUBLISHER_TEST = b'hass/tests/test_publish_live.py\0'
 
-    def check(self, *, staged=b'', working=b'', removed=b'', present=(), fail=False):
-        def git(*args):
-            if args[0] in {'rev-parse', 'merge-base'}:
-                return self.BASE.encode() + b'\n'
-            if args[0] == 'ls-files' or self.BASE in args:
-                return b''
-            if args[0] == 'diff':
-                if '--cached' in args:
-                    return removed if '--diff-filter=D' in args else staged
-                if fail:
-                    raise subprocess.CalledProcessError(128, args)
-                return working
-            raise AssertionError(args)
+class TestedTree(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(tmp.name)
+        # Real Git is needed to cover rename, index vs. disk, and object ids.
+        self.git('init', '-q')
+        self.git('config', 'user.name', 'Fixture')
+        self.git('config', 'user.email', 'fixture@example.invalid')
+        self.git('config', 'commit.gpgsign', 'false')
+        PROBE_FILE.parent.mkdir(parents=True)
+        for path in (PUBLISHER, PROBE_FILE, Path('README.md')):
+            path.write_text('original\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'fixture')
+        self.head = self.git('rev-parse', 'HEAD')
 
-        out, err = io.StringIO(), io.StringIO()
+    @staticmethod
+    def git(*args):
+        return subprocess.check_output(['git', *args], text=True).strip()
+
+    def check(self, expected, *, base='HEAD', probe_pass=True, during_checks=None):
+        out = io.StringIO()
         with (
-            patch.object(sys, 'argv', ['check-fast', self.BASE]),
-            patch.object(check_fast, 'git', side_effect=git),
-            patch.object(check_fast.os.path, 'lexists', side_effect=present.__contains__),
-            patch.object(check_fast, 'run_named', return_value=True) as run,
-            patch.object(check_fast.attended_invariants, 'main') as invariants,
-            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+            patch.object(check_fast, 'run_named', side_effect=[True, probe_pass]) as run,
+            patch.object(check_fast, 'lint', return_value=True) as lint,
+            patch.object(check_fast.attended_invariants, 'main', side_effect=during_checks) as invariants,
+            contextlib.redirect_stdout(out),
         ):
-            try:
-                check_fast.main()
-            except SystemExit as exc:
-                self.assertEqual(exc.code, 1)
-                run.assert_not_called()
-                invariants.assert_not_called()
-                return err.getvalue()
+            self.assertEqual(check_fast.main(['--', base]), expected)
+        binding, *_ = out.getvalue().splitlines()
+        if expected == 4:
+            self.assertRegex(binding, rf'^TESTED tree=unknown head=(?:unknown|{HEAD}) certifies=none base=(?:unknown|{HEAD})$')
+        else:
+            self.assertRegex(binding, rf'^TESTED tree={HEAD} head={self.head} certifies=(none|{self.head}) base={HEAD}$')
+        if expected >= 2:
+            lint.assert_not_called()
+            run.assert_not_called()
+            invariants.assert_not_called()
+        elif expected == 0:
             invariants.assert_called_once_with()
-            return out.getvalue()
+        return out.getvalue(), run
 
-    def test_staged_failure_hidden_by_restoring_working_copy_refuses(self):
-        # A diff from fork to working tree is empty when that file was restored.
-        result = self.check(staged=self.PUBLISHER_TEST, working=self.PUBLISHER_TEST)
-        self.assertIn('Staged and working-tree bytes differ', result)
-        self.assertIn('hass/tests/test_publish_live.py', result)
+    def test_unstaged_covered_edit_is_tested_but_cannot_certify_head(self):
+        PUBLISHER.write_text('working\n')
+        output, run = self.check(0)
+        self.assertIn('certifies=none', output)
+        self.assertIn('CHANGED n=1', output)
+        self.assertEqual(run.call_args.args, (check_fast.PUBLISH_PROBES,))
+        self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
 
-    def test_matching_staged_bytes_and_unrelated_working_edits_are_allowed(self):
-        for working in (b'', b'hass/content/unrelated.py\0notes.txt\0'):
-            with self.subTest(working=working):
-                self.assertIn('== focused hass/tests ==', self.check(staged=self.PUBLISHER_TEST, working=working))
+    def test_committed_change_certifies_only_the_tested_head(self):
+        base = self.head
+        Path('README.md').write_text('changed\n')
+        self.git('commit', '-qam', 'change')
+        self.head = self.git('rev-parse', 'HEAD')
+        output, run = self.check(0, base=base)
+        self.assertIn(f'tree={self.git("rev-parse", "HEAD^{tree}")}', output)
+        self.assertIn(f'certifies={self.head} base={base}', output)
+        self.assertIn('SELECTED 0 of 3: (none:', output)
+        run.assert_called_once_with(check_fast.SMOKE)
+
+    def test_staged_rename_selects_missing_probe_at_its_old_path(self):
+        self.git('mv', str(PROBE_FILE), 'renamed test.py')
+        output, run = self.check(1, probe_pass=False)
+        self.assertIn('CHANGED n=2', output)
+        self.assertIn('RESULT FAIL exit=1', output)
+        self.assertEqual(run.call_args.args, (check_fast.PUBLISH_PROBES,))
+
+    def test_hidden_staged_publisher_change_refuses_before_any_checks(self):
+        self.stage_then_restore(PUBLISHER)
+        output, _ = self.check(2)
+        self.assertIn('RESULT REFUSE-MIXED exit=2', output)
+        self.assertIn(str(PUBLISHER), output)
+        self.assertIn(self.git('rev-parse', 'HEAD^{tree}'), output)
+
+    def test_hidden_uncovered_change_is_not_a_checked_change(self):
+        self.stage_then_restore(Path('README.md'))
+        output, _ = self.check(3)
+        self.assertIn('RESULT REFUSE-NOTHING exit=3', output)
+
+    def stage_then_restore(self, path):
+        original = path.read_bytes()
+        path.write_text('staged\n')
+        self.git('add', str(path))
+        path.write_bytes(original)
+
+    def test_clean_main_is_not_a_pass(self):
+        output, _ = self.check(3)
+        self.assertIn('CHANGED n=0', output)
+
+    def test_persistent_worktree_change_during_checks_cannot_pass(self):
+        Path('README.md').write_text('before checks\n')
+        output, _ = self.check(1, during_checks=lambda: Path('README.md').write_text('during checks\n'))
+        self.assertIn('working tree changed during checks', output)
+
+    def test_bad_base_does_not_fall_back_to_running_probes(self):
+        output, _ = self.check(4, base='--unknown-base')
+        self.assertIn('RESULT REFUSE-GIT exit=4', output)
+
+    def test_unreadable_index_refuses_even_with_valid_base(self):
+        git = check_fast.git
+
+        def fail_index(*args, **kwargs):
+            if args == ('write-tree',) and not kwargs:
+                raise subprocess.CalledProcessError(128, args)
+            return git(*args, **kwargs)
+
+        with patch.object(check_fast, 'git', side_effect=fail_index):
+            self.check(4)
 
     def test_recreated_staged_removal_refuses_even_if_ignored(self):
-        result = self.check(staged=self.PUBLISHER_TEST, removed=self.PUBLISHER_TEST,
-                            present=('hass/tests/test_publish_live.py',))
-        self.assertIn('Staged and working-tree bytes differ', result)
-
-    def test_unreadable_index_comparison_does_not_fall_back_to_working_tree(self):
-        result = self.check(staged=self.PUBLISHER_TEST, fail=True)
-        self.assertIn('Cannot determine changed paths', result)
+        self.git('rm', '-q', str(PROBE_FILE))
+        Path('.git/info/exclude').write_text(f'{PROBE_FILE}\n')
+        PROBE_FILE.parent.mkdir(exist_ok=True)
+        PROBE_FILE.write_text('original\n')
+        output, _ = self.check(2)
+        self.assertIn(str(PROBE_FILE), output)

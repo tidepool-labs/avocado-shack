@@ -3,6 +3,7 @@
 import argparse
 import os
 import subprocess
+import tempfile
 import unittest
 
 from hass.tests import attended_invariants
@@ -24,41 +25,31 @@ PUBLISH_PROBES = (
 CLOVER_PROBES = (
     'test_clover_admission.TransportBoundary.test_stop_while_final_guard_checks_fence_sends_no_request',
 )
+RUNNER_FILES = {'scripts/check_fast.py', 'scripts/check-fast.sh'}
 
 
-def git(*args):
-    return subprocess.check_output(['git', *args])
+def git(*args, env=None):
+    return subprocess.check_output(['git', *args], env=env, stderr=subprocess.PIPE)
 
 
-def nul_paths(raw):
+def tree_diff(old, new):
+    raw = git('diff-tree', '--no-renames', '-r', '--name-only', '-z', old, new)
     return set(os.fsdecode(raw).split('\0')) - {''}
 
 
-def staged_mismatches():
-    # The checks read working files, not the index. Comparing only with the
-    # branch point can hide a staged edit if the working file was restored.
-    diff = ('diff', '--no-renames', '--name-only', '-z')
-    scope = ('--', 'hass/', 'scripts/check_fast.py', 'scripts/check-fast.sh')
-    staged = nul_paths(git(*diff, '--cached', *scope))
-    if not staged:
-        return set()
-    working = nul_paths(git(*diff, *scope))
-    # A staged deletion recreated on disk is untracked, even if ignored.
-    removed = nul_paths(git(*diff, '--cached', '--diff-filter=D', *scope))
-    return (staged & working) | {path for path in removed if os.path.lexists(path)}
-
-
-def changed_paths(base):
-    # Compare the files being tested to the branch point. Include new files
-    # and both sides of renames.
-    ref = git('rev-parse', '--verify', '--end-of-options', f'{base}^{{commit}}').decode().strip()
-    fork = git('merge-base', ref, 'HEAD').decode().strip()
-    tracked = git('diff', '--no-renames', '--name-only', '-z', fork, '--')
-    untracked = git('ls-files', '--others', '--exclude-standard', '-z')
-    return nul_paths(tracked + untracked)
+def working_tree(head):
+    # The temporary index records tracked and nonignored untracked disk bytes,
+    # without staging anything for the user.
+    with tempfile.TemporaryDirectory(prefix='hass-check-fast-') as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(tmp, 'index'))
+        git('read-tree', head, env=env)
+        git('add', '-A', '--', '.', env=env)
+        return git('write-tree', env=env).decode().strip()
 
 
 def probes_for(paths):
+    if paths & RUNNER_FILES:
+        return PUBLISH_PROBES + CLOVER_PROBES
     probes = ()
     if paths & {
         'hass/publish_live.py', 'hass/fence_bootstrap.py', 'hass/release_journal.py',
@@ -73,6 +64,12 @@ def probes_for(paths):
     return probes
 
 
+def lint():
+    print('\n== ruff ==', flush=True)
+    return subprocess.call(['ruff', 'check', '--no-cache', '--select', 'E9,F63,F7,F82',
+                            'hass/', 'scripts/check_fast.py']) == 0
+
+
 def run_named(names):
     suite = unittest.defaultTestLoader.loadTestsFromNames([f'hass.tests.{name}' for name in names])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
@@ -80,32 +77,65 @@ def run_named(names):
             and not result.skipped and not result.expectedFailures)
 
 
-def main():
+def result(status, code, why):
+    print(f'RESULT {status} exit={code}: {why}', flush=True)
+    return code
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('base', nargs='?', default='origin/main', help='base ref (default: origin/main)')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    head = base = 'unknown'
     try:
-        mismatches = staged_mismatches()
-        if mismatches:
-            paths = ', '.join(repr(path) for path in sorted(mismatches))
-            parser.exit(1, f'Staged and working-tree bytes differ: {paths}. '
-                           'Make those files match the index or unstage them, then rerun.\n')
-        probes = probes_for(changed_paths(args.base))
-    except subprocess.CalledProcessError:
-        parser.exit(1, 'Cannot determine changed paths; check the index and base ref.\n')
+        head = git('rev-parse', '--verify', 'HEAD^{commit}').decode().strip()
+        ref = git('rev-parse', '--verify', '--end-of-options', f'{args.base}^{{commit}}').decode().strip()
+        base = git('merge-base', ref, head).decode().strip()
+        head_tree = git('rev-parse', f'{head}^{{tree}}').decode().strip()
+        tested = working_tree(head)
+        index = git('write-tree').decode().strip()
+        changed = tree_diff(f'{base}^{{tree}}', tested)
+        # Keep the existing wider refusal scope: smoke and invariants load hass/
+        # even when none of the extra probes are selected.
+        mixed = tree_diff(head_tree, index) & tree_diff(index, tested)
+        covered = sorted(path for path in mixed if path.startswith('hass/') or path in RUNNER_FILES)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f'TESTED tree=unknown head={head} certifies=none base={base}', flush=True)
+        return result('REFUSE-GIT', 4, f'cannot determine tested tree; check the index and base ref ({exc})')
 
-    print('\n== focused hass/tests ==', flush=True)
-    if not run_named(SMOKE):
-        parser.exit(1, 'Focused checks did not all pass (no skips allowed).\n')
-    print('\n== probes ==', flush=True)
-    if probes:
-        if not run_named(probes):
-            parser.exit(1, 'Changed-path probes did not all pass (see failing case above).\n')
-    else:
-        print('No extra probes matched changed paths.', flush=True)
-    # Same cross-cutting invariant gate as CI, even with no path match.
-    attended_invariants.main()
+    certifies = head if tested == head_tree else 'none'
+    print(f'TESTED tree={tested} head={head} certifies={certifies} base={base}', flush=True)
+    print(f'CHANGED n={len(changed)}', flush=True)
+    if covered:
+        paths = ', '.join(map(repr, covered))
+        return result('REFUSE-MIXED', 2, f'staged and working files differ on covered paths: {paths}; commit or stash')
+    if not changed:
+        return result('REFUSE-NOTHING', 3, f'nothing to check against {base}; staged-only changes were not tested')
+
+    probes = probes_for(changed)
+    names = ' '.join(probes) or '(none: no changed path is covered by extra probes)'
+    total = len(PUBLISH_PROBES) + len(CLOVER_PROBES)
+    print(f'SELECTED {len(probes)} of {total}: {names}', flush=True)
+    try:
+        if not lint():
+            return result('FAIL', 1, 'ruff did not pass')
+        print('\n== focused hass/tests ==', flush=True)
+        if not run_named(SMOKE):
+            return result('FAIL', 1, 'focused checks did not all pass (no skips allowed)')
+        print('\n== probes ==', flush=True)
+        if probes and not run_named(probes):
+            return result('FAIL', 1, 'changed-path probes did not all pass (no skips allowed)')
+        # Same cross-cutting invariant gate as CI, even with no path match.
+        attended_invariants.main()
+    except (OSError, SystemExit, KeyboardInterrupt) as exc:
+        return result('FAIL', 1, str(exc) or 'interrupted')
+    try:
+        if working_tree(head) != tested:
+            return result('FAIL', 1, 'working tree changed during checks; rerun without concurrent edits')
+    except (OSError, subprocess.CalledProcessError) as exc:
+        return result('REFUSE-GIT', 4, f'cannot recheck tested tree ({exc})')
+    return result('PASS', 0, 'ruff, focused checks, selected probes and attended invariants passed')
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

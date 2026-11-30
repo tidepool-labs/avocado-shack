@@ -478,6 +478,8 @@ def make_worker(cfg, store, *, editor=None, build=None, clock=_now, stage=stagel
         try: conv.answer_reader = (cloud_codex.reader(answer_reader.AnswerReader, itp, think=itp["fallback"].get("think")) if itp.get("api") == "codex" else
                                    answer_reader.AnswerReader(itp["url"], itp["model"], timeout=itp.get("timeout", 30), api=itp.get("api", "ollama"), think=itp.get("think")))
         except (KeyError, ValueError): conv.answer_reader = None  # none set up: an odd answer is asked again, never guessed
+        from hass.skills import intake_llm  # HASS-LLM-INTAKE-1: the listing brain on the same Codex model (HASS_LLM_INTAKE=0: off)
+        conv.intake_brain = intake_llm.brain_for(cfg["interpreter"])
     if (settings := cfg.get("clover")) is not None:
         from hass.clover.chat import TillDesk
         engine = None

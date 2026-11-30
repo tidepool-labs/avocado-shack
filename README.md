@@ -4,6 +4,8 @@
 
 The working website is a food catalog for in-person visits, with the North Coast Hiking Club and a newsletter signup (not open on the static build). Hass will let Michael manage it by sending texts, photos and voice notes. Hass's editing tools already work on test conversations (fixtures); the messaging connection to a phone is planned, not running. The website has a private preview but no public deployment.
 
+Reports are kept privately, not in this public repo.
+
 ## Start here
 
 | What you need | Read this |

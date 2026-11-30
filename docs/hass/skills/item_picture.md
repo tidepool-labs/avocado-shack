@@ -1,7 +1,7 @@
 # Item picture: put a new photo on one product
 
 Code: `hass/skills/item_picture.py` (SKILLS-ITEMPIC-1). Cases: `hass/tests/fixtures/skills/item_picture/item.picture.jsonl`.
-Tests: `hass/tests/test_skills_item_picture.py`. Design: `reports/hass/SKILLS-SPEC.md` section 3.5. Authoring guide:
+Tests: `hass/tests/test_skills_item_picture.py`. Design: `SKILLS-SPEC.md` (private report archive on AgentOrange) section 3.5. Authoring guide:
 `docs/hass/SKILLS.md`. Wording: `docs/hass/VOICE.md`.
 
 Mike sends a photo and names the product. Hass drafts **one** change, `product.set_photo`, that points that product's picture

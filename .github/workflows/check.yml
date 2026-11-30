@@ -101,7 +101,7 @@ jobs:
         run: python3 hass/tests/ci_shards.py plan --event "$GITHUB_EVENT_NAME" --base HEAD^1 --shards "$HASS_SHARD_JOBS"
 
       - name: Python syntax check
-        run: python3 -m compileall -q storefront-mockup reports/hermes-handoff
+        run: python3 -m compileall -q storefront-mockup
 
       - name: Commerce gateway unit tests (pure logic, no dependencies)
         # owner-photo needs the sharp image library; the commerce prototype is

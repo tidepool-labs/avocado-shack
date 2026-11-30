@@ -89,9 +89,56 @@ class Rehearse(unittest.TestCase):
     def test_line_names_this_plan_digest(self):
         a, b = self.plan(GOOD), Path(self.tmp.name) / "other.md"
         b.write_text(GOOD + "\nnote\n", encoding="utf-8")
-        line_a, line_b = rr.rehearsal_line(a, []), rr.rehearsal_line(b, [])
+        line_a = rr.rehearsal_line(rr.run(a)[1]["plan_sha12"], [])
+        line_b = rr.rehearsal_line(rr.run(b)[1]["plan_sha12"], [])
         self.assertNotEqual(line_a.split()[2], line_b.split()[2])
         self.assertEqual(line_a.split()[1], line_b.split()[1])
+
+    def test_edit_during_the_run_cannot_take_the_checked_digest(self):
+        # The sheet is replaced by a RED revision after it was read: the line must name the bytes actually checked.
+        path = self.plan(GOOD)
+        red = GOOD.replace("`$P open --cutoff 2026-11-30T09:05:00-08:00`", "`rm $S`")
+        real_plan = rr.Plan
+
+        def plan_then_edit(text):
+            path.write_text(red, encoding="utf-8")
+            return real_plan(text)
+
+        with mock.patch.object(rr, "Plan", side_effect=plan_then_edit):
+            code, lines, _ = self.call(path)
+        self.assertEqual(path.read_text(encoding="utf-8"), red)
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[-1].split()[2], hashlib.sha256(GOOD.encode()).hexdigest()[:12])
+        self.assertNotEqual(lines[-1].split()[2], hashlib.sha256(red.encode()).hexdigest()[:12])
+        code, lines, _ = self.call(path)   # the red bytes, once actually read, are red under their own digest
+        self.assertEqual(code, 1)
+        fails = sum(1 for line in lines if line.startswith("FAIL "))
+        self.assertIn("FAIL     RB3 OPENING-CLEARS-STOP", "\n".join(lines))
+        self.assertEqual(lines[-1], self.expected_line(path, len(rr.RULES) - fails, fails))
+
+    def assert_unbound(self, declaration):
+        path = self.plan(GOOD.replace(f"T = main {T}", declaration))
+        with mock.patch.object(rr, "run_probes", wraps=rr.run_probes) as probes:
+            code, lines, boom = self.call(path)
+        self.assertEqual(code, 2, declaration)
+        probes.assert_not_called()
+        boom.assert_not_called()
+        self.assertTrue(lines[-1].endswith(" 0/7"), lines[-1])
+
+    def test_bare_full_sha_does_not_bind(self):
+        self.assert_unbound(f"T = {T}")
+
+    def test_quoted_or_historical_declaration_does_not_bind(self):
+        self.assert_unbound(f"Historical example only: `T = main {T}`")
+        self.assert_unbound(f"see `T = main {T}` from the earlier sheet")
+        self.assert_unbound(f"> T = main {T}")
+        self.assert_unbound(f"```\nT = main {T}\n```")
+        self.assert_unbound(f"Old rev 8 had T = main {T}")
+
+    def test_supported_declarations_bind(self):
+        for declaration in (f"T = main {T}", f"T = main `{T}`", f"**Rev 7 (owner):** T = main {T}"):
+            binding = rr.run(self.plan(GOOD.replace(f"T = main {T}", declaration)))[1]
+            self.assertEqual(binding["T"], T, declaration)
 
 
 if __name__ == "__main__":

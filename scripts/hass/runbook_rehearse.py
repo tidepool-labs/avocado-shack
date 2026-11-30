@@ -11,7 +11,7 @@ built it is reported NOT-RUN and counts as declared-but-not-run in the last line
     REHEARSAL <harness sha256-12> <plan sha256-12> <pass>/<fail> <probes run>/<probes declared>
 A review request is complete only with fail 0 and every declared probe run.
 """
-import hashlib, json, re, sys
+import hashlib, io, json, re, sys
 from datetime import timedelta
 
 HEX = r'[0-9a-f]{7,40}'
@@ -258,15 +258,41 @@ def sha12(data):
     return hashlib.sha256(data).hexdigest()[:12]
 
 
+# The ONLY supported operative target declarations (one per line, outside code spans, fences and quotes):
+#     T = main <40-hex>          T = main `<40-hex>`
+# A bare `T = <40-hex>`, an 8-hex pin, or a declaration inside a code span / fenced block / `>` quote, or on a line
+# that calls itself an example or history, is prose and never binds. The last operative declaration wins.
+OPERATIVE_T = re.compile(r'(?<![A-Za-z`])T\s*=\s*main\s+`?([0-9a-f]{40})`?(?![0-9a-zA-Z])')
+NOT_OPERATIVE_LINE = re.compile(r'\b(example|historical|history|old rev|previous|superseded|retired)\b', re.I)
+
+
+def operative_target(text):
+    found, fenced = None, False
+    for line in text.splitlines():
+        if line.lstrip().startswith(('```', '~~~')):
+            fenced = not fenced
+            continue
+        if fenced or line.lstrip().startswith('>') or NOT_OPERATIVE_LINE.search(line):
+            continue
+        for m in OPERATIVE_T.finditer(line):
+            if line[:m.start()].count('`') % 2 == 0:     # not inside an inline code span
+                found = m.group(1)
+    return found
+
+
 def run_probes(p):
     """Executable probes at T. Called only once T is bound. No probe is built yet: every declared probe is NOT-RUN."""
     return [{'rule': pid, 'reproduces': src, 'status': 'NOT-RUN', 'findings': [how]} for pid, src, how in PROBES]
 
 
 def run(path):
-    with open(path, encoding='utf-8') as fh:
-        text = fh.read()
+    # Read the sheet ONCE: the rules parse and the REHEARSAL digest names exactly these bytes, so an edit made while
+    # the run is in progress can never be reported under the digest of text that was not checked.
+    with open(path, 'rb') as fh:
+        data = fh.read()
+    text = io.TextIOWrapper(io.BytesIO(data), encoding='utf-8').read()
     p = Plan(text)
+    p.T = operative_target(text)   # only an operative `T = main <40-hex>` binds; Plan's own scan is wider
     table = []
     for rid, src, fn in RULES:
         f = fn(p)
@@ -277,15 +303,15 @@ def run(path):
         table.extend({'rule': pid, 'reproduces': src, 'status': 'NOT-RUN', 'findings': ['not run: no T bound']}
                      for pid, src, _ in PROBES)
     binding = {'T': p.T, 'OLD': p.OLD, 'start': fmt(p.start) if p.start is not None else None,
-               'session_end': fmt(p.end) if p.end is not None else None, 'step_rows': len(p.rows)}
+               'session_end': fmt(p.end) if p.end is not None else None, 'step_rows': len(p.rows),
+               'plan_sha12': sha12(data)}
     return p, binding, table
 
 
-def rehearsal_line(path, table):
+def rehearsal_line(plan, table):
+    """`plan` is the sha256-12 of the exact bytes the rules checked (binding['plan_sha12']), never a re-read."""
     with open(__file__, 'rb') as fh:
         harness = sha12(fh.read())
-    with open(path, 'rb') as fh:
-        plan = sha12(fh.read())
     fails = sum(1 for r in table if r['status'] == 'FAIL')
     passes = sum(1 for r in table if r['status'] == 'PASS')
     ran = sum(1 for r in table if r['rule'][:1] == 'X' and r['status'] in ('PASS', 'FAIL'))
@@ -305,7 +331,7 @@ def main(argv):
             print('%-8s %-34s %-22s' % (row['status'], row['rule'], row['reproduces']))
             for f in row['findings'][:6]:
                 print('         - ' + f)
-    print(rehearsal_line(path, table))
+    print(rehearsal_line(binding['plan_sha12'], table))
     if p.T is None:
         return 2
     return 1 if any(r['status'] == 'FAIL' for r in table) else 0

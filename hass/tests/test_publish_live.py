@@ -913,6 +913,29 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.assertEqual(self.admit(self.offer(undo)), {'result': 'refused', 'reason': 'undo-not-this-session'})
         self.assertFalse(self.admit_path.exists())
 
+    def test_unknown_record_presence_never_arms_a_replacement(self):
+        import errno
+        self.arm(self.draft())
+        other = self.offer(self.draft(['Other fixture hours']))
+        os.chmod(self.admit_path, 0o644)  # existing but not a valid private record
+        original = self.admit_path.read_bytes()
+        markers = set((self.hostdir / p.FENCE_DIR).iterdir())
+        lstat = os.lstat
+        faulted = []
+
+        def read_stat(path, *args, **kwargs):
+            if not faulted and path == str(self.admit_path):
+                faulted.append(path)
+                raise OSError(errno.EIO, 'fixture read fault')
+            return lstat(path, *args, **kwargs)
+
+        with mock.patch.object(os, 'lstat', side_effect=read_stat):
+            result = self.admit(other)
+        self.assertEqual(faulted, [str(self.admit_path)])
+        self.assertEqual(result, {'result': 'refused', 'reason': 'admission'})
+        self.assertEqual(self.admit_path.read_bytes(), original)
+        self.assertEqual(set((self.hostdir / p.FENCE_DIR).iterdir()), markers)
+
     def test_admit_refuses_malformed_records_unknown_refs_and_an_open_release(self):
         d = self.draft()
         self.assertEqual(self.admit('ZZZZ'), {'result': 'not-found'})

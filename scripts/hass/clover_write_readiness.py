@@ -101,6 +101,8 @@ def _testitem(state, config):
                 new_id = json.loads(result)["result_item_id"]
                 if isinstance(new_id, str) and new_id:
                     changes[new_id] = [entry]
+                    if entry["after"].get("hidden") is True:   # G08: added hidden counts as the hidden proof
+                        hidden.add(new_id)
             elif kind in ("set_hidden", "set_stock") and entry["item_id"] in changes:
                 if kind == "set_stock":
                     stocked.add(entry["item_id"])
@@ -130,6 +132,10 @@ def _testitem_inventory(changes):
     for entries in counted:
         last = entries[-1]
         if last["kind"] == "set_hidden" and last["after"]["hidden"] is True:
+            return "ok"
+        # G08: added hidden and never shown since (no set_hidden False row) is hidden too
+        if entries[0]["after"].get("hidden") is True and not any(
+                e["kind"] == "set_hidden" and e["after"]["hidden"] is False for e in entries[1:]):
             return "ok"
     return "not-hidden"
 

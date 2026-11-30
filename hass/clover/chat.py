@@ -27,7 +27,7 @@ TILL_WRITES = (("received", re.compile(r"(?:we )?received (?P<n>\d+(?:\.\d+)?) (
                ("price", re.compile(r"change (?:the )?price (?:of|for) (?P<q>.+?) to (?P<n>\$?[\d,]+(?:\.\d+)?)", re.I)),
                ("set", re.compile(r"set (?!(?:the )?price\b)(?:the count of )?(?P<q>.+?) to (?P<n>\d+(?:\.\d+)?)", re.I)),
                ("sold_out", re.compile(r"(?P<q>.+?) (?:is |are )?(?:now )?sold out", re.I)),
-               ("new", re.compile(r"new (?:till )?item ?: ?(?P<q>.+)", re.I)),
+               ("new", re.compile(r"new (?:(?P<v>hidden) )?(?:till )?item ?: ?(?P<q>.+)", re.I)),
                ("hide", re.compile(r"(?P<v>hide|show) (?P<q>.+?) on the till", re.I)))
 CODED, SITE_OPS = re.compile(r"(yes|no|undo) ([0-9a-f]{8})"), frozenset({"product.set_availability", "product.clear_availability"})
 HOW = "I change the till only with a few fixed sentences, like " + voice.quote("set Sunshine olive oil to 7") + ". Say help to see them all."
@@ -43,7 +43,8 @@ SITE_MOVED = ("The website word for that item changed after you were shown this 
               "kept the newer word. Send the change again if it is still needed.")
 HELP = "Till (each needs your yes and its code): " + "; ".join(map(voice.quote, (
     "received 12 Sunshine olive oil", "set Sunshine olive oil to 7", "Sunshine olive oil is sold out", "new item: Sunshine olive oil, 12.50, pantry",
-    "change price of Sunshine olive oil to 14.00", "hide Sunshine olive oil on the till", "show Sunshine olive oil on the till", "undo <code>"))) + "." \
+    "new hidden item: Sunshine olive oil, 12.50, pantry", "change price of Sunshine olive oil to 14.00",
+    "hide Sunshine olive oil on the till", "show Sunshine olive oil on the till", "undo <code>"))) + "." \
        + " Website links (owner only): " + "; ".join(map(voice.quote, ("link all <code>", "link Sunshine olive oil to <SKU>", "unlink Sunshine olive oil",
                                                                        "stock yes <code>", "stock no <code>"))) + "."
 LINKS = re.compile(r"(?:link all (?P<all>\S+)|link (?P<x>.+) to (?P<sku>\S+)|unlink (?P<u>.+)|stock (?P<w>yes|no) (?P<c>\S+))")
@@ -95,6 +96,11 @@ class BundleEngine(ApplyEngine):
         The count stays and nothing is deleted. Anything that is not that exact, still-showing item is refused unchanged."""
         if current is None or current.id != entry.get("result_item_id") or not current.sku or current.sku != entry["after"].get("sku"):
             raise d.DraftRefused("I can't find the item that change added in the till any more, so I changed nothing. Check the till.")
+        if entry["after"].get("hidden") is True:
+            if current.hidden:
+                raise d.DraftRefused(f"{current.name} was added hidden, so it is not on the register and there is nothing to take off. "
+                                     "Nothing is deleted and its count stays.")
+            raise d.DraftRefused(f"{current.name} was changed again after that, so I will not undo over the newer value.")
         if current.hidden:
             raise d.DraftRefused(f"{current.name} is already hidden on the till. Nothing to change.")
         hide = d.build_set_hidden(current, True, self.config, undo_of=entry["change_id"])
@@ -123,7 +129,7 @@ PRICE_WRITE = re.compile(r"\b(?:change|set|update|raise|lower|increase|decrease|
                          r"|\bprices? (?:of|for|on) .+? (?:to|=) ?\$?\d|\bnew prices?\b")
 TILL_WRITE = re.compile(r"\b(?:add|put|create|change|update|set|edit|rename|remove|delete|hide|unhide|mark|enter|ring up)\b.*"
                         r"\b(?:the till|clover|cash register|pos|point of sale)\b")
-STOCK_WRITE = re.compile(r"^(?:we )?received \d|^new (?:till )?item ?:|\bgive .+ an? sku\b"
+STOCK_WRITE = re.compile(r"^(?:we )?received \d|^new (?:hidden )?(?:till )?item ?:|\bgive .+ an? sku\b"
                          r"|\b(?:set|change|update|fix|adjust) (?:the )?(?:count|stock count|stock level|quantity|inventory)\b"
                          r"|\b(?:count|quantity|inventory) (?:of|for) .+ to \d")
 SITE_WORDS = re.compile(r"\b(?:description|headline|website|web site|site|page|photo|picture|hikes?|makers?|notice|banner|specials?|post)\b")
@@ -195,7 +201,7 @@ class TillDesk:
                 q = _query(m["q"].lower()) if kind != "new" else m["q"].strip()
                 if kind == "sold_out" and not ((snap := self._snapshot()[0]) is not None and reads.exact(q, snap)):
                     return None
-                return ("till", kind, q, m["v"].lower() if kind == "hide" else m.groupdict().get("n"))
+                return ("till", kind, q, m["v"].lower() if kind == "hide" else (m["v"] or "").lower() or None if kind == "new" else m.groupdict().get("n"))
 
     def _claim(self, text, kind, query):
         if not query:
@@ -321,7 +327,7 @@ class TillDesk:
             category = parts.pop().lower() if len(parts) > 2 and parts[-1].lower() in CATEGORIES else None
             if len(parts) < 2: raise MapError("Send a new item like this: new item: Sunshine olive oil, 12.50, pantry")  # noqa: E701
             cents, cats = cents_from_text(parts.pop(), cfg.max_price_cents), [(c.get("id"), c.get("name")) for c in client.list_categories()]
-            return d.build_create_item(", ".join(parts), cents, category, items, cfg, categories=cats)
+            return d.build_create_item(", ".join(parts), cents, category, items, cfg, categories=cats, hidden=value == "hidden")
         hidden = [i for i in items if i.hidden and norm_name(i.name) == norm_name(query)]
         item = hidden[0] if value == "show" and len(hidden) == 1 else resolve_exact(query, items)
         if kind in ("price", "hide"):

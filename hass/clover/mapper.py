@@ -207,11 +207,12 @@ def site_category(item, category_map):
     return next((reverse[norm_name(c)] for c in item.categories if norm_name(c) in reverse), None)
 
 
-def create_payload(name, price_cents, sku):
-    """The body of POST /items for a new item. Cents are integers; FIXED price; tax and everything else are the till's defaults."""
+def create_payload(name, price_cents, sku, hidden=False):
+    """The body of POST /items for a new item. Cents are integers; FIXED price; tax and everything else are the till's defaults.
+    `hidden=True` (G08) adds the item hidden from the register: nobody sees it until an owner says `show <name> on the till`."""
     if type(price_cents) is not int or price_cents <= 0:
         raise MapError("not a price in cents")
-    return {"name": clean_name(name), "price": price_cents, "priceType": "FIXED", "sku": sku, "hidden": False}
+    return {"name": clean_name(name), "price": price_cents, "priceType": "FIXED", "sku": sku, "hidden": hidden is True}
 
 
 # ---------------------------------------------------------------------------------------------------------- matching

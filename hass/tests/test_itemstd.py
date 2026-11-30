@@ -20,7 +20,7 @@ from hass import itemstd, voice
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "hass" / "itemstd.py"
 CONTENT = REPO / "hass" / "content"
-HISTORY = REPO / "hass" / "tests" / "fixtures" / "itemstd" / "catalog-gaps.json"  # report built from SOURCE_COMMIT
+HISTORY = REPO / "hass" / "tests" / "fixtures" / "itemstd" / "catalog-gap-counts.json"  # counts of the report built from SOURCE_COMMIT
 REPORT = itemstd.REPORT_PATH  # where --write puts the live report (may be absent)
 SOURCE_COMMIT = "56c907093b6ba62c2e5a6188d5363961b560b00b"  # the content HISTORY was built from
 SOURCE_BLOBS = {"products.json": "62d54a487d150904bbc670782664d599bc57ffab",

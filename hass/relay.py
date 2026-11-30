@@ -183,6 +183,52 @@ class RelayStore:
             "CREATE TABLE IF NOT EXISTS card_receipt(outbox_id INTEGER PRIMARY KEY, relay_id INTEGER UNIQUE NOT NULL,"
             " png_sha256 TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', provider_guid TEXT, confirmed_at TEXT);")
 
+    def prepare_held_receipts(self):
+        """Explicit storage upgrade, not a send. Never run it from startup, pull or a status read.
+
+        SQLite assigns an INTEGER PRIMARY KEY even when given NULL. An ALTER alone
+        would expose held receipts via unrelated legacy outbox ids. Keep the two
+        identities disjoint; old writers still use their original named columns.
+        """
+        prefix = 'CREATE TABLE card_receipt('
+        rest = "relay_id INTEGER UNIQUE NOT NULL, png_sha256 TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', provider_guid TEXT, confirmed_at TEXT"
+        old = prefix + 'outbox_id INTEGER PRIMARY KEY, ' + rest + ')'
+        new = prefix + 'outbox_id INTEGER UNIQUE, ' + rest + ', held_generation TEXT UNIQUE, CHECK ((outbox_id IS NULL) != (held_generation IS NULL)))'
+        cols = 'outbox_id,relay_id,png_sha256,state,provider_guid,confirmed_at'
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            definition, = self.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='card_receipt'").fetchone()
+            if definition != new:
+                extras = self.db.execute("SELECT 1 FROM sqlite_master WHERE sql IS NOT NULL AND name!='card_receipt' "
+                                         "AND (tbl_name='card_receipt' OR lower(sql) LIKE '%card_receipt%')").fetchone()
+                if definition != old or extras:
+                    raise RelayRefused('unknown receipt schema')
+                self.db.execute('ALTER TABLE card_receipt RENAME TO prior_card_receipt')
+                self.db.execute(new)
+                self.db.execute(f'INSERT INTO card_receipt({cols}) SELECT {cols} FROM prior_card_receipt')
+                self.db.execute('DROP TABLE prior_card_receipt')
+            self.db.execute('COMMIT')
+        except BaseException:
+            if self.db.in_transaction: self.db.execute('ROLLBACK')
+            raise
+
+    def held_receipt(self, generation):
+        """Read only; absent is distinct from pending. No ordinary outbox fallback.
+
+        Call on a fresh connection under the admission lock. A confirmed result
+        is transport evidence only, not permission to reserve or publish.
+        """
+        if not isinstance(generation, str) or not re.fullmatch('[0-9a-f]{32}', generation):
+            return None
+        if not any(col[1] == 'held_generation' for col in self.db.execute('PRAGMA table_info(card_receipt)')):
+            return None
+        row = self.db.execute('SELECT state,png_sha256,provider_guid,confirmed_at FROM card_receipt '
+                              'WHERE held_generation=? AND outbox_id IS NULL', (generation,)).fetchone()
+        if row is None: return None
+        state, digest, guid, stamp = row
+        if state == 'confirmed' and not valid_receipt_guid(guid): state = 'unconfirmed'
+        return dict(zip(('state', 'png_sha256', 'provider_guid', 'confirmed_at'), (state, digest, guid, stamp)))
+
     def add(self, chat, text, pictures, now, shots=(), *, card=None) -> int:
         """`shots`: PNG bytes (already checked) stored with the row, in one transaction."""
         self.db.execute("BEGIN IMMEDIATE")
@@ -212,7 +258,8 @@ class RelayStore:
     def picture(self, rid, idx):
         """(sha256 hex, bytes) of a stored shot whose row is not yet acknowledged, else None."""
         row = self.db.execute("SELECT p.sha256, p.data FROM picture p JOIN relay r ON r.id = p.relay_id WHERE p.relay_id = ?"
-                              " AND p.idx = ? AND r.acked_at IS NULL AND p.data IS NOT NULL", (rid, idx)).fetchone()
+                              " AND p.idx = ? AND r.acked_at IS NULL AND p.data IS NOT NULL"
+                              " AND NOT EXISTS (SELECT 1 FROM card_receipt c WHERE c.relay_id=r.id AND c.outbox_id IS NULL)", (rid, idx)).fetchone()
         return tuple(row) if row else None
 
     def pull(self, n, now, *, card_receipts=False) -> list:
@@ -221,7 +268,7 @@ class RelayStore:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             rows = self.db.execute("SELECT r.id,r.chat,r.text,r.pictures,c.relay_id FROM relay r"
-                                   " LEFT JOIN card_receipt c ON c.relay_id=r.id WHERE acked_at IS NULL AND"
+                                   " LEFT JOIN card_receipt c ON c.relay_id=r.id WHERE acked_at IS NULL AND (c.relay_id IS NULL OR c.outbox_id IS NOT NULL) AND"
                                    " (? OR c.relay_id IS NULL) AND (handed_at IS NULL OR ? - handed_at > ?) ORDER BY r.id LIMIT ?",
                                    (card_receipts, now, HAND_AFTER_S, n)).fetchall()
             self.db.executemany("UPDATE relay SET handed_at = ? WHERE id = ?", [(now, r[0]) for r in rows])
@@ -252,6 +299,7 @@ class RelayStore:
             stamp = int(now.timestamp()) if receipt is not None else int(now)
             sql = "UPDATE relay SET acked_at=? WHERE id=? AND acked_at IS NULL"
             if receipt is not None: sql += " AND handed_at IS NOT NULL AND id IN (SELECT relay_id FROM card_receipt)"
+            else: sql += " AND id NOT IN (SELECT relay_id FROM card_receipt WHERE outbox_id IS NULL)"
             changed = self.db.execute(sql, (stamp, rid)).rowcount
             if changed:
                 state, digest, guid, at = "unconfirmed", None, None, None

@@ -3,6 +3,7 @@
 import os
 from pathlib import Path, PurePosixPath
 import re
+import socket
 import subprocess
 import sys
 
@@ -14,10 +15,8 @@ def host_path_patterns(home: str, hostname: str) -> list[str]:
     if home_path.is_absolute() and len(home_path.parts) > 1 and home_path.parts != ("/", "home", "runner"):
         patterns.append(re.escape(str(home_path)) + r"($|[^a-zA-Z0-9_.-])")
     if hostname:
-        short, dot, _ = hostname.partition(".")
-        host = re.escape(hostname)
-        if dot:
-            host = rf"({host}|{re.escape(short)}\.[a-zA-Z0-9-]+\.ts\.net)"
+        short = hostname.partition(".")[0]
+        host = rf"({re.escape(hostname)}|{re.escape(short)}\.[a-zA-Z0-9-]+\.ts\.net)"
         patterns.append(r"(^|[^a-zA-Z0-9_.-])" + host + r"($|[^a-zA-Z0-9_.-])")
     return patterns
 
@@ -38,8 +37,9 @@ def count_findings(root: Path, patterns: list[str]) -> int:
 
 def main() -> int:
     try:
-        hostname = subprocess.check_output(["hostname", "-f"], stderr=subprocess.DEVNULL, text=True).strip()
-    except (OSError, subprocess.SubprocessError):
+        # Read the kernel nodename; unlike hostname -f, this does not invoke name resolution.
+        hostname = socket.gethostname().strip()
+    except OSError:
         hostname = ""
     patterns = host_path_patterns(os.environ.get("HOME", ""), hostname)
     try:

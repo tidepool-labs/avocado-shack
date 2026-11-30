@@ -657,14 +657,38 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         if out['result'] == 'ok' and deliver: self.deliver()
         return out
 
+    def held_rows(self):
+        """Private challenge rows of this conversation (the table exists only after the first opening)."""
+        try: return self.db.execute('SELECT id, generation, chat, code, challenge, state, delivered_at FROM held_challenges ORDER BY id').fetchall()
+        except sqlite3.OperationalError: return []
+
     def card(self):
-        row = self.db.execute('SELECT id, chat, text, sent_at FROM outbox WHERE id = ?', (self.admission()['card'],)).fetchone()
-        return dict(zip(('id', 'chat', 'text', 'sent_at'), row))
+        """The one private row of the current generation, in the old card's shape: the text pickup_held would hand off,
+        `sent_at` = its delivery receipt (None until record_delivery). Never an outbox row (R6b)."""
+        fact = self.admission()
+        row = self.db.execute('SELECT id, chat, code, challenge, delivered_at FROM held_challenges WHERE id = ?', (fact['card'],)).fetchone()
+        text = f"To put this one change on the website ({fact.get('summary') or 'the waiting change'}), reply exactly: yes {row[2]} {row[3]}"
+        return dict(id=row[0], chat=row[1], text=text, sent_at=row[4])
 
     def deliver(self):
+        """The worker's delivery: the real guarded pickup (one handoff) then the transport's receipt (record_delivery under the
+        admission lock). A generation pickup refuses (closed/revoked) gets the receipt forced onto its row instead, as the old
+        fixture forced `outbox.sent_at`: the tests then show that even a delivered challenge of a closed generation reserves
+        nothing."""
+        from hass import held_challenge as held
         self.now += timedelta(seconds=1)
-        self.db.execute('UPDATE outbox SET sent_at = ? WHERE id = ?', (self.now.isoformat(), self.admission()['card']))
-        self.db.commit()
+        fact = self.admission()
+        binding = held.Binding(*(fact[k] for k in held.Binding._fields))
+        texts = []
+        out = self.live.pickup_held(fact['generation'], lambda chat, text: texts.append((chat, text)))
+        self.now += timedelta(seconds=1)
+        if out == {'result': 'handed-off'}:
+            self.assertEqual(texts, [(binding.chat, self.card()['text'])])
+            with self.live._admit_lock(): self.assertTrue(held.record_delivery(self.db, fact['card'], binding, self.now))
+        else:
+            self.assertEqual(texts, [])
+            self.db.execute("UPDATE held_challenges SET state='delivered', delivered_at=? WHERE id=?", (self.now.isoformat(), fact['card']))
+            self.db.commit()
         self.challenge = self.card()['text'].rsplit(' ', 1)[1]
 
     def arm(self, draft, minutes=3, chat=CHAT):
@@ -1022,7 +1046,7 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.assert_nothing_sent(before)
         self.reset_yes()
         # A card that cannot be queued leaves an armed record with no card: nothing can reserve it.
-        with mock.patch.object(p.LiveEditor, '_send_card', return_value=None):
+        with mock.patch.object(p.LiveEditor, '_queue_held', return_value=None):
             self.assertEqual(self.admit(self.offer(d), deliver=False), {'result': 'refused', 'reason': 'card', 'closed': True})
         self.assertEqual((self.admission()['state'], self.phase()), ('revoked', 'closed'))
         self.assertIsNone(self.admission()['card'])
@@ -1211,6 +1235,31 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
     def test_17_stop_during_the_gate_config_read_stops_the_push(self):
         self.cross_during_config_read('stop', 'stopped')
 
+    def test_real_opening_claim_needs_its_own_delivery_receipt(self):
+        # A private pickup transfers the card once. Only its own recorded delivery,
+        # not a claim or a receipt for the same ordinary outbox id, admits a reply.
+        d = self.draft()
+        self.last_code = self.offer(d)
+        self.assertEqual(self.admit(self.last_code, deliver=False)['result'], 'ok')
+        fact = self.admission()
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+        handoffs = []
+        self.assertEqual(self.live.pickup_held(fact['generation'], lambda _, text: handoffs.append(text)),
+                         {'result': 'handed-off'})
+        self.assertEqual(len(handoffs), 1)
+        token = handoffs[0].rsplit(' ', 1)[1]
+        self.db.execute("INSERT INTO outbox(id, chat, text, attachments, created_at, sent_at) VALUES (?, ?, 'other', '[]', ?, ?)",
+                        (fact['card'], fact['chat'], self.now.isoformat(), self.now.isoformat()))
+        self.db.commit()
+        self.assertEqual(self.yes(d, challenge=token)['result'], 'refused')
+        self.assertEqual(self.push_calls, 0)
+        self.reset_yes()
+        binding = p.held.Binding(*(fact[k] for k in p.held.Binding._fields))
+        with self.live._admit_lock():
+            self.assertTrue(p.held.record_delivery(self.db, fact['card'], binding, self.now))
+        self.assertEqual(self.yes(d, challenge=token)['result'], 'applied')
+        self.assertEqual(self.push_calls, 1)
+
     def prepare_pickup(self):
         # Stand in only for the future R6b opening producer; the pickup itself
         # uses real lock, journal, W, storage and independent connections.
@@ -1328,9 +1377,11 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
     # ---- R6 (DESIGN 697-R6 + 698-R3): create-only generation markers; STOP is emergency-only; order W after every blocking step
 
     def assert_fenced(self, before, cards=0):
-        """Not physically granted (ARMED only, or CLOSED), no card (beyond `cards`) ever queued, nothing sent."""
+        """Not physically granted (ARMED only, or CLOSED), no card (beyond `cards`) ever queued, nothing sent. R6b: an
+        attended challenge never reaches the outbox at all; `cards` counts private rows."""
         self.assertIn(self.phase(), ('armed', 'closed'))
-        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], cards)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+        self.assertEqual(len(self.held_rows()), cards)
         self.assert_nothing_sent(before)
 
     def put_stop(self):
@@ -1350,6 +1401,7 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.live.cfg['fenceFile'] = self.cfg['fenceFile'] = str(self.fence)
         if self.admit_path.exists(): self.admit_path.unlink()
         self.db.execute('DELETE FROM outbox'); self.db.commit()
+        if self.held_rows(): self.db.execute('DELETE FROM held_challenges'); self.db.commit()
 
     def swap_namespace(self, populated):
         """Replace `hass-fence` by another 0700 folder: empty, or holding the very same marker files (moved, so even their
@@ -1524,19 +1576,19 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         listing, before = self.draft(), self.remote_head()
         code = self.last_code = self.offer(listing)
         self.assertEqual(self.live.admit(code)['result'], 'ok')
-        with mock.patch.object(p.LiveEditor, '_send_card', return_value=None):
+        with mock.patch.object(p.LiveEditor, '_queue_held', return_value=None):
             self.assertEqual(self.live.open_window((self.now + timedelta(minutes=5)).isoformat()), {'result': 'refused', 'reason': 'card', 'closed': True})
         self.assertEqual(self.admission()['state'], 'revoked')
         self.assert_fenced(before)
         self.assertFalse(os.path.lexists(self.cfg['stopFile']))
         # A slow card queue that crosses the expiry: refused and closed (no longer `ok`), the reply refused.
         self.assertEqual(self.live.admit(code)['result'], 'ok')
-        real = p.LiveEditor._send_card
+        real = p.LiveEditor._queue_held
         def slow(live, *a):
             out = real(live, *a)
             self.now += timedelta(minutes=4)
             return out
-        with mock.patch.object(p.LiveEditor, '_send_card', slow):
+        with mock.patch.object(p.LiveEditor, '_queue_held', slow):
             self.assertEqual(self.live.open_window((self.now + timedelta(minutes=10)).isoformat()), {'result': 'refused', 'reason': 'expired', 'closed': True})
         self.assertEqual((self.admission()['state'], self.phase()), ('revoked', 'closed'))
         self.deliver()
@@ -1546,7 +1598,7 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
 
     # Every blocking point of `open`: each os.fsync it (or the journal) makes and the card queue's return.
     def open_with(self, at, action, cutoff):
-        real_fsync, real_send, hits = os.fsync, p.LiveEditor._send_card, []
+        real_fsync, real_send, hits = os.fsync, p.LiveEditor._queue_held, []
         def point():
             hits.append(1)
             if len(hits) == at: action()
@@ -1557,7 +1609,7 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
             out = real_send(live, *a)
             point()
             return out
-        with mock.patch.object(p.os, 'fsync', fsync), mock.patch.object(p.LiveEditor, '_send_card', send):
+        with mock.patch.object(p.os, 'fsync', fsync), mock.patch.object(p.LiveEditor, '_queue_held', send):
             out = self.live.open_window(cutoff.isoformat())
         return out, len(hits)
 
@@ -1570,6 +1622,7 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         self.assertEqual(points, 9)  # opening write (2), OPEN file + folder sync (2), open write (2), card (1), card-id write (2)
         self.live.unadmit()
         self.db.execute("UPDATE drafts SET state = 'expired'"); self.db.execute('DELETE FROM outbox'); self.db.commit()
+        if self.held_rows(): self.db.execute('DELETE FROM held_challenges'); self.db.commit()
         return points
 
     def assert_no_use(self, listing, before, cards):
@@ -1578,17 +1631,21 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         veto removed by hand."""
         fact = self.admission()
         self.assertEqual((fact['state'], self.phase()), ('revoked', 'closed'))
-        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], cards)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)  # R6b: never an ordinary row
+        rows = self.held_rows()
+        self.assertEqual(len(rows), cards)
+        self.assertEqual([r[5] for r in rows], ['invalid'] * cards)  # every row a closed open left behind is a tombstone
         if os.path.lexists(self.cfg['stopFile']): os.unlink(self.cfg['stopFile'])
         self.marker('CLOSED').unlink()
-        for text, in self.db.execute('SELECT text FROM outbox').fetchall():
-            self.db.execute('UPDATE outbox SET sent_at = ?', (self.now.isoformat(),)); self.db.commit()
-            self.assertEqual(self.yes(listing, challenge=text.rsplit(' ', 1)[1])['result'], 'refused')
+        for row in rows:  # even a row forced to 'delivered' by hand, with its real challenge, reserves nothing
+            self.db.execute("UPDATE held_challenges SET state='delivered', delivered_at=? WHERE id=?", (self.now.isoformat(), row[0])); self.db.commit()
+            self.assertEqual(self.yes(listing, challenge=row[4])['result'], 'refused')
             self.reset_yes()
         self.assertEqual(self.yes(listing, challenge='0' * 32)['result'], 'refused')
         self.reset_yes()
         self.assert_nothing_sent(before)
         self.db.execute('DELETE FROM outbox'); self.db.commit()
+        if rows: self.db.execute('DELETE FROM held_challenges'); self.db.commit()
         # Removing the proved veto above damages this fixture permanently. Never
         # treat it as reconciled just to start the next independent schedule.
         self.assertEqual(self.live.unadmit()['result'], 'refused')
@@ -1847,7 +1904,7 @@ class AdmittedSession(SealedLaunch, ReleaseCase):
         def late_close():
             self.assertEqual(self.live.admit(code)['result'], 'ok')
             def run():
-                with mock.patch.object(p.LiveEditor, '_send_card', return_value=None):
+                with mock.patch.object(p.LiveEditor, '_queue_held', return_value=None):
                     return self.live.open_window((self.now + timedelta(minutes=5)).isoformat())
             return run
         cases = (('ARMED', 'first arm', None), ('ARMED', 're-arm', re_arm), ('OPEN', 'grant', grant),

@@ -124,7 +124,7 @@ class Made(unittest.TestCase):
         self.assertEqual(scaffold.live_boundary("product.edit", True, {"description": "description"})[0], "chat-live")
         self.assertEqual(scaffold.live_boundary("product.edit", True, {"name": "name"})[0], "private-only")  # name is never live
         self.assertEqual(scaffold.live_boundary("store.set_phone", False, {"phone": "phone"})[0], "private-only")
-        self.assertEqual(scaffold.live_boundary("store.set_hours", False, {})[0], "private-only")
+        self.assertEqual(scaffold.live_boundary("store.set_hours", False, {"hours": "hours"})[0], "chat-live")
         self.assertEqual(scaffold.live_boundary("route.add", False, {})[0], "private-only")
         # and it agrees with the gate that does decide: a real draft of the sample's plan passes live_policy.check
         draft = {"ops": [{"op": "product.hide", "args": {"id": "photo-product-042"}}],

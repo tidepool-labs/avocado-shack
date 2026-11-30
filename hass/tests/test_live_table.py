@@ -39,7 +39,11 @@ class TableShape(unittest.TestCase):
             "product.hide", "product.restore", "product.edit", "product.set_availability", "product.clear_availability",
             "store.confirm_selection", "specials.add", "specials.edit", "specials.remove", "specials.clear_expired",
             "hike.create", "hike.update", "hike.cancel", "maker.edit", "history.revert",
-            "product.add", "maker.add", "product.set_photo"]))  # HASS-LIVE-ADD-1 (G, 2026-11-09); HASS-LIVE-ADD-2: a picture
+            "product.add", "maker.add", "product.set_photo", "maker.restore", "store.set_hours", "store.set_faq"]))
+        self.assertEqual(policy.LIVE["store.set_hours"], {"hours"})
+        self.assertEqual(policy.LIVE["store.set_faq"], {"answer", "question"})
+        self.assertEqual(policy.LIVE["maker.restore"], {"key"})
+        self.assertIn("store.remove_faq", policy.PRIVATE)
         self.assertEqual(policy.LIVE["product.edit"], {"id", "description", "category"})
         self.assertEqual(policy.LIVE["maker.edit"], {"key", "story"})
         self.assertEqual(policy.LIVE["product.add"], {"name", "brand", "category", "description", "photo", "imageAlt", "producerKey",
@@ -80,6 +84,8 @@ class RealDrafts(unittest.TestCase):
             "edit description": [op("product.edit", id=PRODUCT, description="Soft, sweet and easy to slice.")],
             "edit category": [op("product.edit", id=PRODUCT, category="pantry")],
             "stock word": [op("store.confirm_selection"), op("product.set_availability", id=PRODUCT, available="limited")],
+            "hours": [op("store.set_hours", hours=["Monday 9am-5pm"])],
+            "FAQ question and answer": [op("store.set_faq", question="May I stop by?", answer="We would love to see you.")],
             "special without a price": [op("specials.add", title="Sample Saturday", deal="Free sample Saturday", end="2026-11-15")],
             "hike, sign-up off": [op("hike.create", title="Mill Creek walk", date="2026-11-14", time="08:00",
                                      meetingPoint="Mill Creek trailhead", rsvpEnabled=False)],
@@ -96,14 +102,12 @@ class RealDrafts(unittest.TestCase):
                 reasons = self.refused(op("maker.edit", key=key, **{field: value}))
                 self.assertTrue(reasons, reasons)
 
-    def test_a_product_name_and_maker_hide_and_restore_are_private_and_named_in_plain_words(self):
-        """G's list is description and category, and the maker's about text: not a name, not hiding or restoring a maker."""
+    def test_a_product_name_and_maker_hide_stay_private_when_restore_is_live(self):
         self.assertEqual(self.refused(op("product.edit", id=PRODUCT, name="New plain name")), ["not live: product.edit.name"])
         self.assertIn("more than the part I can change from chat", policy.refusal(["not live: product.edit.name"]))
-        for name in ("maker.hide", "maker.restore"):
-            self.assertIn(name, policy.PRIVATE)
-            self.assertNotIn(name, policy.LIVE)
-            self.assertIn("I've kept it on the list of changes to make by hand", policy.refusal([f"not live: {name}"]))
+        self.assertIn("maker.hide", policy.PRIVATE)
+        self.assertNotIn("maker.hide", policy.LIVE)
+        self.assertIn("I've kept it on the list of changes to make by hand", policy.refusal(["not live: maker.hide"]))
         self.assertEqual(self.refused(op("maker.hide", key=self.maker_key(), withProducts=True)), ["not live: maker.hide"])
 
     def test_undo_always_passes(self):
@@ -140,7 +144,6 @@ class RealDrafts(unittest.TestCase):
             "maker hide": [op("maker.hide", key=self.maker_key(), withProducts=True)],
             "new item with a picture file that is already on the site (image argument)": [op("product.add", name="Test jam", brand="Test Orchard", category="pantry", image="assets/products/photo-product-001.webp",
                             description="Sweet jam.")],
-            "hours": [op("store.set_hours", hours=["Monday 9am-5pm"])],
             "phone": [op("store.set_phone", phone="805 555 0123")],
             "address": [op("store.set_address", town="Somewhere")],
             "hike with trail": [op("hike.create", title="Walk", date="2026-11-14", time="08:00", meetingPoint="Trailhead",

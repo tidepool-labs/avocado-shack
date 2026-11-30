@@ -190,6 +190,8 @@ LIVE = {
     "specials.add": None, "specials.edit": None, "specials.remove": None, "specials.clear_expired": None,
     "hike.create": None, "hike.update": None, "hike.cancel": None,           # sign-up off only (see _signup)
     "maker.edit": {"key", "story"},                                          # the maker's about text only
+    "maker.restore": {"key"},
+    "store.set_hours": {"hours"}, "store.set_faq": {"answer", "question"},
     "product.set_photo": {"id", "photo", "imageAlt"},                        # HASS-LIVE-ADD-2: a picture of a stored photo, house style
     # HASS-LIVE-ADD-1 (G, 2026-11-09): a NEW product may go live, with the brand, display brand and producer key the owner said in
     # this request (see unsaid) and with the picture that comes with it (the op needs one; the shop has no placeholder). Never the
@@ -207,16 +209,16 @@ LONE_MAKER = "maker.add without a new product"
 # Why an operation stays private. Plain words, finishing "it ..."; an operation in neither table gets the general line.
 PRIVATE = {
     "product.set_availability_all": "changes availability for a shelf or maker",
-    "maker.hide": "takes a maker off the website", "maker.restore": "brings a maker back onto the website",
+    "maker.hide": "takes a maker off the website",
     "hike.repeat": "copies a hike", "hike.complete": "records how a hike went", "hike.recap": "records how a hike went",
     "hike.samples": "changes the sample hikes",
     "store.set_phone": "is contact details", "store.clear_phone": "is contact details", "store.set_address": "is contact details",
-    "store.set_hours": "changes the shop hours", "store.set_notice": "changes the shop notice", "store.clear_notice": "changes the shop notice",
+    "store.set_notice": "changes the shop notice", "store.clear_notice": "changes the shop notice",
     "store.set_headline": "changes the home page words", "store.set_intro": "changes the home page words",
     "store.set_sections": "changes the home page parts", "store.reset_sections": "changes the home page parts",
     "store.set_banner": "changes the dated top banner", "store.clear_banner": "changes the dated top banner",
     "store.set_page": "changes a template page", "store.hide_page": "hides a template page",
-    "store.set_faq": "changes the Questions page", "store.remove_faq": "changes the Questions page",
+    "store.remove_faq": "changes the Questions page",
     "store.set_story": "changes the home page words", "club.set_intro": "changes the hiking club words",
     "store.set_home_image": "changes the home page photo", "store.clear_home_image": "changes the home page photo",
     "route.add": "is trail details", "route.edit": "is trail details", "route.hide": "is trail details", "route.restore": "is trail details",

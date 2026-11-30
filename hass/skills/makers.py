@@ -597,7 +597,7 @@ SKILLS = (
         cases=_CASES.format("maker.hide"),
     ),
     Skill(
-        pack='site', targets=('site',), approval_class='A1', sandbox='preview', logs=('subjects', 'fields'), who='owner',
+        pack='site', targets=('site',), approval_class='A1', sandbox='full', logs=('subjects', 'fields'), who='owner',
         name="maker.restore", label="bring a maker back", version=1,
         summary="Bring a hidden maker back; their products come back one by one when you ask.",
         triggers=(
@@ -614,7 +614,7 @@ SKILLS = (
         plan=plan_restore,
         edits=((_MAKERS, "makers[key].hidden"),) + _GEN,
         side_effects=("none",),
-        preview="home", approval="owner-yes", live_class="private-only",
+        preview="home", approval="owner-yes", live_class="chat-live",
         undo=Undo("revert", "none"),
         refuse=(
             ("the maker is already on the site", "<Maker> is already on the site."),

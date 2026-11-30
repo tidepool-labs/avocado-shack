@@ -69,10 +69,13 @@ class ApplyEngine:
         return code, draft.render(code)
 
     def _gate(self, db, undo):
-        """Returns the open attended session (None without one); its id goes into every draft offered in it."""
+        """Returns the open attended session (None without one); its id goes into every draft offered in it. CL2a-2: the
+        chat worker sees it from the journal (enough to draft and hand over); only the sender may send (admit)."""
         if not self.config.writes_allowed:
             raise d.DraftRefused(REFUSED)
-        sess = self.session.require_open(db) if self.session else None
+        sess = None
+        if self.session is not None:
+            sess = self.session.require_open(db) if self.session.holds() else self.session.visible(db)
         if db.execute("SELECT 1 FROM meta WHERE k='paused'").fetchone():
             raise d.DraftRefused("Till changes are paused.")
         used = db.execute("SELECT count(*) FROM changes WHERE day=? AND json_extract(draft,'$.undo_of') IS NULL", (self._day(),)).fetchone()[0]
@@ -80,10 +83,13 @@ class ApplyEngine:
             d._gate(self.config, used)  # includes uncertain/failed attempts, conservatively
         return sess
 
-    def handle(self, text, *, sender, chat, edited=False, reaction=False, group=False):
+    def handle(self, text, *, sender, chat, edited=False, reaction=False, group=False, started=None):
         if (sender, chat) not in self.owners or edited or reaction or group:
             raise d.DraftRefused("Only an owner's original private message can approve a till change.")
-        started = self.session.started() if self.session else None   # 699-R2: before the lock and every journal read
+        if self.session:   # 699-R2: before the lock and every journal read; a handed-over yes keeps the chat's instant
+            started = self.session.started() if started is None else min(started, self.session.started())
+        if self.session and not self.session.holds() and text != "stop changes":
+            return self._hand_off(text, sender, chat, started)   # CL2a-2: only the foreground sender sends
         with self.journal.locked() as db:
             if text == "stop changes":
                 db.execute("INSERT OR REPLACE INTO meta VALUES('paused','1')")
@@ -151,6 +157,19 @@ class ApplyEngine:
                 if admitted:
                     return self._read_back(db, row["code"], entry, client, item_id, before)
                 return "uncertain"  # leave intent durable; never resend even if the call succeeded
+
+    def _hand_off(self, text, sender, chat, started):
+        """CL2a-2: this process (the chat worker) cannot send. The same checks as a direct yes, then the yes goes to the one
+        attended sender through the journal; its outcome comes back the same way (hass/clover/sender.py)."""
+        from hass.clover import sender as snd
+        with self.journal.locked() as db:
+            code = text.removeprefix("yes ")
+            row = db.execute("SELECT * FROM changes WHERE code=? AND sender=? AND chat=?", (code, sender, chat)).fetchone()
+            if not text.startswith("yes ") or row is None or row["status"] != "draft" or row["expires"] <= self.clock():
+                raise d.DraftRefused("That is not a current till approval code.")
+            self._gate(db, json.loads(row["draft"])["undo_of"])
+            snd.hand_off(self.journal, db, text, sender, chat, code, started)
+        return snd.wait_result(self.journal, code, started)
 
     def _read_back(self, db, code, entry, client, item_id, before=None):
         """C-FIX: an uncertain admitted change is read back once (reads are not gated) and NEVER resent: applied only when the

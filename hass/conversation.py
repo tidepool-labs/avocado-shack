@@ -22,7 +22,7 @@ from hass.social_message import classify_social  # noqa: E402
 from hass import audit as audit_mod, corrlog, hike_chat, hike_lookup, live_policy, nl_prep, voice  # noqa: E402
 from hass import capabilities, photo_polish, stagelog, transcript  # noqa: E402
 from hass.stagelog import short as _short  # noqa: E402
-from hass.skills import dispatch as dispatch_mod, intake_simple, item_intake, openreq  # noqa: E402
+from hass.skills import dispatch as dispatch_mod, intake_llm, intake_simple, item_intake, openreq  # noqa: E402
 from hass.clover import approvals as till_approvals  # noqa: E402
 from hass import npp as npp_package  # noqa: E402
 from hass.npp import job as listing_jobs, reply as npp_reply  # noqa: E402
@@ -827,6 +827,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         finally: self._to = before
 
     _lookup_prefix = None  # AV1104-06: text put before the next reply only (set and restored by _lookup)
+    intake_brain = None  # HASS-LLM-INTAKE-1: set by the host (hass.skills.intake_llm.Brain); None keeps the word-rule intake
     _lapsed = ()  # AV1104-06: lapsed drafts whose move to `expired` waits for the interpreter's answer (a lookup never moves them)
     _said = None  # SKILLS-FW-3: the text of the newest reply queued while handling a message (a question kept on the open request)
     _last_draft_code = None  # SKILLS-FW-3: the code of the draft row the last _draft call proposed or asked about
@@ -2427,7 +2428,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         if self.skills_mode != dispatch_mod.DEFAULT_MODE and self.dispatch.photo_skills():  # SKILLS-FW-3 (spec 2.7): the photo joins the open request
             prior = self.db.execute("SELECT COALESCE(MAX(id), 0) FROM outbox").fetchone()[0]
             intake_answers = None
-            if self.settings.get("itemIntake") is True:
+            if self.settings.get("itemIntake") is True and not intake_llm.active(self):  # HASS-LLM-INTAKE-1: the model reads it
                 caption, intake_answers = item_intake.caption_answers(caption, self._intake_fields)
             as_text = Inbound(**{**vars(msg), "text": caption})
             done = self.dispatch.photo(as_text, now, sha, caption, intake_answers=intake_answers)

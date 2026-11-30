@@ -93,6 +93,33 @@ class TestedTree(unittest.TestCase):
         self.assertIn(str(PUBLISHER), output)
         self.assertIn(self.git('rev-parse', 'HEAD^{tree}'), output)
 
+    def test_refusal_does_not_store_untracked_content_in_repository(self):
+        # A temporary index alone still writes working-only blobs to .git/objects.
+        self.stage_then_restore(PUBLISHER)
+        note = Path('fixture note.txt')
+        note.write_text('synthetic untracked content\n')
+        oid = self.git('hash-object', str(note))
+        self.check(2)
+        result = subprocess.run(['git', 'cat-file', '-e', oid], capture_output=True)
+        self.assertNotEqual(result.returncode, 0, 'working-only blob was retained')
+
+    def test_force_added_ignored_file_matches_disk(self):
+        # A HEAD-only index mistakes force-tracked files for ignored untracked files.
+        new = Path('hass/new fixture.py')
+        ignored = Path('hass/ignored.py')
+        Path('.git/info/exclude').write_text(f'/{new}\n/{ignored}\n')
+        new.write_text('matching staged and working bytes\n')
+        ignored.write_text('ignored and not staged\n')
+        self.git('add', '-f', '--', str(new))
+        index_before = Path('.git/index').read_bytes()
+        output, _ = self.check(0)
+        self.assertIn('CHANGED n=1', output)
+        self.assertIn('certifies=none', output)
+        self.assertEqual(Path('.git/index').read_bytes(), index_before)
+        new.write_text('different working bytes\n')
+        output, _ = self.check(2)
+        self.assertIn(str(new), output)
+
     def test_hidden_uncovered_change_is_not_a_checked_change(self):
         self.stage_then_restore(Path('README.md'))
         output, _ = self.check(3)
@@ -118,15 +145,8 @@ class TestedTree(unittest.TestCase):
         self.assertIn('RESULT REFUSE-GIT exit=4', output)
 
     def test_unreadable_index_refuses_even_with_valid_base(self):
-        git = check_fast.git
-
-        def fail_index(*args, **kwargs):
-            if args == ('write-tree',) and not kwargs:
-                raise subprocess.CalledProcessError(128, args)
-            return git(*args, **kwargs)
-
-        with patch.object(check_fast, 'git', side_effect=fail_index):
-            self.check(4)
+        Path('.git/index').write_bytes(b'not a Git index')
+        self.check(4)
 
     def test_recreated_staged_removal_refuses_even_if_ignored(self):
         self.git('rm', '-q', str(PROBE_FILE))

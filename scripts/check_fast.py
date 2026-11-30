@@ -1,7 +1,9 @@
 """Offline fixtures for check-fast.sh; keep the extra probes small and explicit."""
 
 import argparse
+from contextlib import contextmanager
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -28,23 +30,49 @@ CLOVER_PROBES = (
 RUNNER_FILES = {'scripts/check_fast.py', 'scripts/check-fast.sh'}
 
 
-def git(*args, env=None):
-    return subprocess.check_output(['git', *args], env=env, stderr=subprocess.PIPE)
+def git(*args, env=None, input=None):
+    return subprocess.run(['git', *args], env=env, input=input, check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
 
 
-def tree_diff(old, new):
-    raw = git('diff-tree', '--no-renames', '-r', '--name-only', '-z', old, new)
-    return set(os.fsdecode(raw).split('\0')) - {''}
+def tree_diff(old, new, *, env, filters=()):
+    raw = git('diff-tree', '--no-renames', '-r', '--name-only', '-z', *filters, old, new, env=env)
+    return set(raw.split(b'\0')) - {b''}
 
 
-def working_tree(head):
-    # The temporary index records tracked and nonignored untracked disk bytes,
-    # without staging anything for the user.
+@contextmanager
+def snapshot(head, head_tree):
+    real_index = os.fsdecode(git('rev-parse', '--path-format=absolute', '--git-path', 'index').removesuffix(b'\n'))
+    real_objects = os.fsdecode(git('rev-parse', '--path-format=absolute', '--git-path', 'objects').removesuffix(b'\n'))
+    # A C-quoted alternate remains one path even if it contains a separator.
+    alternate = '"' + real_objects.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    inherited = os.environ.get('GIT_ALTERNATE_OBJECT_DIRECTORIES')
     with tempfile.TemporaryDirectory(prefix='hass-check-fast-') as tmp:
-        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(tmp, 'index'))
+        objects = os.path.join(tmp, 'objects')
+        os.mkdir(objects)
+        staged_index = os.path.join(tmp, 'staged-index')
+        try:
+            shutil.copyfile(real_index, staged_index)
+        except FileNotFoundError:
+            pass  # Git treats a missing index as empty.
+        env = dict(os.environ, GIT_OBJECT_DIRECTORY=objects, GIT_INDEX_FILE=staged_index,
+                   GIT_ALTERNATE_OBJECT_DIRECTORIES=alternate + (os.pathsep + inherited if inherited else ''))
+        index = git('write-tree', env=env).decode().strip()
+        added = tree_diff(head_tree, index, env=env, filters=('--diff-filter=A',))
+
+        # Seed from HEAD so a staged removal recreated on disk is still seen,
+        # even if the recreated file is ignored. The real index is never written.
+        env = dict(env, GIT_INDEX_FILE=os.path.join(tmp, 'working-index'))
         git('read-tree', head, env=env)
         git('add', '-A', '--', '.', env=env)
-        return git('write-tree', env=env).decode().strip()
+        if added:
+            # Force in only ignored working files already added to the real index.
+            ignored = git('ls-files', '--others', '--ignored', '--exclude-standard', '-z', env=env)
+            force = added.intersection(ignored.split(b'\0'))
+            if force:
+                git('update-index', '--add', '-z', '--stdin', env=env, input=b'\0'.join(sorted(force)) + b'\0')
+        tested = git('write-tree', env=env).decode().strip()
+        yield tested, index, env
 
 
 def probes_for(paths):
@@ -92,13 +120,12 @@ def main(argv=None):
         ref = git('rev-parse', '--verify', '--end-of-options', f'{args.base}^{{commit}}').decode().strip()
         base = git('merge-base', ref, head).decode().strip()
         head_tree = git('rev-parse', f'{head}^{{tree}}').decode().strip()
-        tested = working_tree(head)
-        index = git('write-tree').decode().strip()
-        changed = tree_diff(f'{base}^{{tree}}', tested)
-        # Keep the existing wider refusal scope: smoke and invariants load hass/
-        # even when none of the extra probes are selected.
-        mixed = tree_diff(head_tree, index) & tree_diff(index, tested)
-        covered = sorted(path for path in mixed if path.startswith('hass/') or path in RUNNER_FILES)
+        with snapshot(head, head_tree) as (tested, index, env):
+            changed = {os.fsdecode(path) for path in tree_diff(f'{base}^{{tree}}', tested, env=env)}
+            # Smoke and invariants load hass/ even if no extra probe is selected.
+            mixed = tree_diff(head_tree, index, env=env) & tree_diff(index, tested, env=env)
+        covered = sorted(path for path in map(os.fsdecode, mixed)
+                         if path.startswith('hass/') or path in RUNNER_FILES)
     except (OSError, subprocess.CalledProcessError) as exc:
         print(f'TESTED tree=unknown head={head} certifies=none base={base}', flush=True)
         return result('REFUSE-GIT', 4, f'cannot determine tested tree; check the index and base ref ({exc})')
@@ -130,8 +157,9 @@ def main(argv=None):
     except (OSError, SystemExit, KeyboardInterrupt) as exc:
         return result('FAIL', 1, str(exc) or 'interrupted')
     try:
-        if working_tree(head) != tested:
-            return result('FAIL', 1, 'working tree changed during checks; rerun without concurrent edits')
+        with snapshot(head, head_tree) as (rechecked, _, _):
+            if rechecked != tested:
+                return result('FAIL', 1, 'working tree changed during checks; rerun without concurrent edits')
     except (OSError, subprocess.CalledProcessError) as exc:
         return result('REFUSE-GIT', 4, f'cannot recheck tested tree ({exc})')
     return result('PASS', 0, 'ruff, focused checks, selected probes and attended invariants passed')

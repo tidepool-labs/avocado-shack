@@ -452,6 +452,14 @@ class LiveEditor(conversation.Editor):
             yield
         finally: os.close(fd)
 
+    def _admit_present(self):
+        """Is anything at admitFile? Only ENOENT means absent. Every other error (EIO, EACCES, ...) raises: an admission that
+        cannot be examined is 'unreadable', never 'absent' (os.path.lexists would answer False and `unadmit` would report
+        `ok` with the window still open; `admit` would bootstrap a new generation over a record it never read)."""
+        try: os.lstat(self.cfg['admitFile'])
+        except FileNotFoundError: return False
+        return True
+
     def _read_admission(self):
         """The admission record, or None: missing, linked, not the operator's, group/other-readable or malformed is None."""
         try:
@@ -742,7 +750,8 @@ class LiveEditor(conversation.Editor):
             launch = self.launch_inputs()
             if launch is None: return {'result': 'refused', 'reason': 'launch'}
             with self._admit_lock():
-                exists = os.path.lexists(self.cfg['admitFile'])
+                try: exists = self._admit_present()
+                except OSError: return {'result': 'refused', 'reason': 'admission'}  # cannot tell: never treat as absent
                 previous = self._read_admission()
                 if exists and previous is None: return {'result': 'refused', 'reason': 'admission'}  # unreadable: never replaced
                 session = (previous or {}).get('session', [])
@@ -905,7 +914,9 @@ class LiveEditor(conversation.Editor):
         if not self.attended(): return {'result': 'refused', 'reason': 'no-admit-file'}
         with self._admit_lock():
             self.grant = None
-            if not os.path.lexists(self.cfg['admitFile']): return {'result': 'ok', 'admission': None}
+            try: present = self._admit_present()
+            except OSError: return {'result': 'refused', 'reason': 'admission'}  # cannot tell: never `ok`
+            if not present: return {'result': 'ok', 'admission': None}
             fact = self._read_admission()
             if not fact: return {'result': 'refused', 'reason': 'admission'}
             closed = self._close(fact)

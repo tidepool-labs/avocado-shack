@@ -21,7 +21,7 @@ from hass.content_model import REPO_ROOT
 from hass.skills import acceptance_run as A, dispatch, load_skills
 
 SELFTEST_DIR = A.SELFTEST_ROWS.parent
-SYNTHETIC = REPO_ROOT / "reports" / "hass" / "newitem-1" / "synthetic"
+SYNTHETIC = REPO_ROOT / "hass" / "tests" / "fixtures" / "skills-acceptance" / "photos"
 WANT_FAIL = {"bad-write-before-yes": "write-before-yes", "bad-wrong-diff": "wrong-diff",
              "bad-undo-residue": "residue-undeclared", "bad-privacy-leak": "privacy-leak"}
 HOURS = ["Monday–Thursday 9am–6pm", "Friday 9am–7pm", "Saturday 9am–5pm · Closed Sunday"]
@@ -494,7 +494,7 @@ FIRST_SENTENCES = {
     'stock.restock': 'more honey coming Thursday',
     'stock.set': 'eggs are out',
 }
-PHOTO_SOURCES = {  # the eight synthetic photos of #504 (reports/hass/newitem-1/synthetic): five clean, three warned
+PHOTO_SOURCES = {  # the eight synthetic photos of #504 (fixtures/skills-acceptance/photos): five clean, three warned
     "jar-white-sheet.jpg": True, "bottle-grey-wall-tilted.jpg": True, "jar-phone-rotated.jpg": True, "bottle-bench-png.png": True,
     "jar-cutout-alpha.png": True, "bag-bench-small.jpg": False, "jar-dark-wood.jpg": False, "bag-red-cloth.jpg": False}
 # Rows pinned to a dependency behaviour that blocks the draft; each must be fixed by its owner and re-recorded (README, "Held rows").

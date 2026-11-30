@@ -84,7 +84,7 @@ class IdentifyTests(unittest.TestCase):
                 self.assertEqual(decision.maker.state, "contradictory" if is_product else "new")
                 expected = output if is_product else dict(
                     output, item=None, brand_on_label=None, size_text=None, category_guess=None,
-                    label_words=[], visible_claims=[], confidence=dict.fromkeys(product["confidence"], 0),
+                    label_words=[], visible_claims=[], confidence=dict(product["confidence"], item=0, brand=0, size=0),
                 )
                 self.assertEqual(reading.evidence, expected)
 

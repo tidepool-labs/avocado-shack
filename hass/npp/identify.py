@@ -44,9 +44,12 @@ def _normalize(raw, schema):
     if not _valid(raw, schema):
         raise _Failed("identify-schema")
     if not raw["is_product"]:
-        # Keep the safety flag and required kind, but no facts from a rejected photo.
+        # Keep the safety flag and required kind, but no facts from a rejected photo. The kind
+        # and category scores stay as pinned (examples 05/06): nothing reads them without an item
+        # or a category guess, both cleared here.
         return dict(raw, item=None, brand_on_label=None, size_text=None, category_guess=None,
-                    label_words=[], visible_claims=[], confidence=dict.fromkeys(raw["confidence"], 0))
+                    label_words=[], visible_claims=[],
+                    confidence=dict(raw["confidence"], item=0, brand=0, size=0))
     result: dict[str, Any] = dict(raw, confidence=dict(raw["confidence"]))
     clean = label_reader.identity_text
     # Do not change the label's brand spelling or use it as a public slot.

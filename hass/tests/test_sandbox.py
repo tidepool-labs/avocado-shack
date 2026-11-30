@@ -355,7 +355,7 @@ class LiveRoutingTests(pl.ReleaseCase):
         self.assertEqual(self.push_calls, pushes + 1)
 
     def test_cli_admit_then_gs_real_chat_reply_with_the_challenge_publishes_exactly_that_change_once(self):
-        # The actual route (DESIGN 687-R4): the operator arms under STOP, the real worker outbox delivers the new card, and
+        # The operator arms the change, guarded pickup hands the private card to a fixture transport, and
         # G's reply `yes <code> <challenge>` goes through the real Conversation's yes handler and the SiteEditor to LiveEditor,
         # whose launch reaches the fixed endpoint through the recording SSH fixture.
         from pathlib import Path
@@ -370,7 +370,7 @@ class LiveRoutingTests(pl.ReleaseCase):
         self.cfg['sessionEnd'] = (self.now + timedelta(hours=2)).isoformat()
         self.cfg['fenceFile'] = str(self.hostdir / 'hass-fence' / 'FENCE')  # a locator: admit makes `hass-fence`
         ns = Path(self.cfg['fenceFile']).parent
-        held = patch.object(pl.p, 'HELD_CARD_READY', True)  # offline stand-in for R6b (the held card is not built yet)
+        held = patch.object(pl.p, 'HELD_CARD_READY', True)  # test-only transport; production remains disabled
         held.start()
         self.addCleanup(held.stop)
         marker = lambda kind: ns / f"{kind}.{json.loads(Path(self.cfg['admitFile']).read_text())['generation']}"  # noqa: E731
@@ -403,10 +403,20 @@ class LiveRoutingTests(pl.ReleaseCase):
         self.assertEqual((marker('ARMED').exists(), marker('OPEN').exists(), stop.exists()), (True, True, False))
         armed = self.cli_run(mode, ids, 'capability')[1]['admission']
         self.assertEqual((armed['state'], armed['cardQueued'], armed['opened'] is not None), ('armed', True, True))
-        self.assertEqual(conv.flush(FixtureAdapter()), 1)  # the worker delivers the card (its receipt: outbox.sent_at)
-        card = conv.db.execute('SELECT text, sent_at FROM outbox ORDER BY id DESC LIMIT 1').fetchone()
-        challenge = card[0].rsplit(' ', 1)[1]
-        self.assertTrue(card[1] and card[0].endswith(f'yes {listing} {challenge}'))
+        self.assertEqual(conv.flush(FixtureAdapter()), 0)  # the challenge never goes through the ordinary outbox
+        from hass import held_challenge
+        fact = json.loads(Path(self.cfg['admitFile']).read_text())
+        binding = held_challenge.Binding(*(fact[k] for k in held_challenge.Binding._fields))
+        transport = FixtureAdapter()
+        self.assertEqual(self.live.pickup_held(binding.generation, lambda chat, text: transport.send(chat, text, [])),
+                         {'result': 'handed-off'})
+        card, = transport.sent
+        challenge = card['text'].rsplit(' ', 1)[1]
+        self.assertEqual(card['chat'], CHAT)
+        self.assertTrue(card['text'].endswith(f'yes {listing} {challenge}'))
+        with self.live._admit_lock():
+            self.assertIsNone(held_challenge.delivered(conv.db, fact['card'], binding))
+            self.assertTrue(held_challenge.record_delivery(conv.db, fact['card'], binding, self.now))  # fixture ack only
         self.now += timedelta(seconds=5)
         say(f'yes {other} {challenge}')  # G's genuine reply with the challenge, but naming a change that was not armed
         self.assertEqual(launches(), 0)

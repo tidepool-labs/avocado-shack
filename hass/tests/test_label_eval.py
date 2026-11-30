@@ -95,8 +95,13 @@ class ScoreTests(Base):
         for rows in ([], [" \t", ""]):
             with self.subTest(rows=rows):
                 cases = self.write("cases.jsonl", rows)
+                self.assertEqual(ev.load_cases(cases), [])  # the loader still parses; label_case_coverage reports "cases 0"
                 self.assertEqual(run("score", "--cases", cases, "--replies", empty_replies),
                                  (2, "", "cases: no records"))
+                calls, out = [], self.tmp / "never.jsonl"
+                self.assertEqual(run("--live", "--url", URL, "--model", "m", "--photos", self.tmp, "--out", out, "--cases", cases,
+                                     transport=lambda *a: calls.append(a)), (2, "", "cases: no records"))
+                self.assertEqual((calls, out.exists()), ([], False))
 
         expected = {"name": "Moonberry Jam", "brand": "Starlight Orchard", "category": "fruit"}
         cases = self.write("cases.jsonl", [{"id": "k1", "photo": "invented.jpg", "expected": expected}])

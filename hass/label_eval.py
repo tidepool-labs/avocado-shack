@@ -43,8 +43,6 @@ def load_cases(path) -> list:
         if not all(v is None or isinstance(v, str) for v in expected.values()):
             raise EvalError(f"cases line {n}: expected value is neither text nor null")
         cases.append({**row, "_line": n})
-    if not cases:
-        raise EvalError("cases: no records")
     return cases
 
 
@@ -153,6 +151,7 @@ def main(argv=None, transport=None) -> int:
         parser.error("use: score --cases C --replies R, or --live --url U --model M --photos DIR --out FILE --cases C")
     try:
         cases = load_cases(args.cases or CASES)
+        if not cases: raise EvalError("cases: no records")  # here, not in load_cases: coverage reports an empty set itself
         summary = (live(cases, args.url, args.model, args.photos, args.out, transport=transport, api=args.api or "ollama") if args.live
                    else score(cases, load_replies(args.replies, cases), catalog_categories()))
     except EvalError as exc:

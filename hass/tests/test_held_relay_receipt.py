@@ -28,9 +28,9 @@ class HeldReceipt(unittest.TestCase):
         # Fixture for a FUTURE guarded handoff, not a production enqueue. Already handed;
         # no ordinary delivery path or live adapter is invoked by these storage tests.
         db = self.store.db
-        rid = db.execute("INSERT INTO relay(chat,text,pictures,created_at,handed_at) VALUES ('fixture','',0,1,2)").lastrowid
-        db.execute('INSERT INTO picture VALUES (?,?,?,?,?)', (rid, 0, self.digest, len(self.pixels), self.pixels))
-        db.execute('INSERT INTO card_receipt(held_generation,relay_id,png_sha256) VALUES (?,?,?)', (generation, rid, self.digest))
+        rid = db.execute("INSERT INTO relay(chat,text,pictures,created_at,acked_at) VALUES ('','',0,1,1)").lastrowid
+        db.execute('INSERT INTO held_card_receipt(held_generation,relay_id,png_sha256,png,released_at) VALUES (?,?,?,?,?)',
+                   (generation, rid, self.digest, self.pixels, 2))
         return rid
 
     def test_upgrade_preserves_old_receipts_and_separates_both_namespaces(self):
@@ -46,7 +46,7 @@ class HeldReceipt(unittest.TestCase):
         store.prepare_held_receipts()  # restart/second preparer does not replace rows
         self.assertEqual(store.receipt_for(1), old)
         rid = self.seed_handed(self.gen)
-        self.assertIsNone(store.db.execute('SELECT outbox_id FROM card_receipt WHERE relay_id=?', (rid,)).fetchone()[0])
+        self.assertIsNone(store.db.execute('SELECT outbox_id FROM card_receipt WHERE relay_id=?', (rid,)).fetchone())
         self.assertEqual(store.held_receipt(self.gen)['state'], 'pending')
         store.acknowledge_receipt(rid, dict(good, provider_guid='fixture-held'), self.when)
         restarted = self.open_store()
@@ -70,10 +70,10 @@ class HeldReceipt(unittest.TestCase):
     def test_duplicate_or_ambiguous_identity_refused(self):
         self.store.prepare_held_receipts()
         self.seed_handed(self.gen)
-        for outbox, gen in ((None, self.gen), (2, self.gen), (2, 'c' * 32), (None, None)):
+        for gen, rid in ((self.gen, 50), ('c' * 32, 1), (None, 50)):
             with self.assertRaises(sqlite3.IntegrityError):
-                self.store.db.execute('INSERT INTO card_receipt(outbox_id,held_generation,relay_id,png_sha256) VALUES (?,?,?,?)',
-                                      (outbox, gen, 50, self.digest))
+                self.store.db.execute('INSERT INTO held_card_receipt(held_generation,relay_id,png_sha256) VALUES (?,?,?)',
+                                      (gen, rid, self.digest))
 
     def test_ordinary_pull_picture_and_plain_ack_cannot_consume_a_held_row(self):
         store = self.store
@@ -84,16 +84,35 @@ class HeldReceipt(unittest.TestCase):
         self.assertEqual(store.ack([rid], 200), 0)
         self.assertEqual(store.held_receipt(self.gen)['state'], 'pending')
 
+    def test_provider_ack_before_picture_release_is_ignored(self):
+        store = self.store
+        store.prepare_held_receipts()
+        rid = self.seed_handed(self.gen)
+        store.db.execute('UPDATE held_card_receipt SET released_at=NULL WHERE relay_id=?', (rid,))
+        store.acknowledge_receipt(rid, {'outcome':'sent', 'provider_guid':'early', 'png_sha256':self.digest}, self.when)
+        self.assertEqual(store.held_receipt(self.gen)['state'], 'pending')
+        self.assertEqual(store.db.execute('SELECT png FROM held_card_receipt WHERE relay_id=?', (rid,)).fetchone(), (self.pixels,))
+
     def test_aborted_upgrade_leaves_original_schema_and_rows(self):
         store = self.store
         store.add('fixture', '', 0, 1, [self.pixels], card=(1, self.digest))
         original = list(store.db.iterdump())
         store.db.set_authorizer(lambda op, a, b, db, src: sqlite3.SQLITE_DENY
-                                if op == sqlite3.SQLITE_INSERT and a == 'card_receipt' else sqlite3.SQLITE_OK)
+                                if op == sqlite3.SQLITE_CREATE_TABLE and a == 'held_card_receipt' else sqlite3.SQLITE_OK)
         try:
             with self.assertRaises(sqlite3.DatabaseError): store.prepare_held_receipts()
         finally: store.db.set_authorizer(None)
         self.assertEqual(list(store.db.iterdump()), original)
+
+    def test_prepared_store_passes_the_installers_real_primary_key_check(self):
+        import subprocess
+        import sys
+        repo = Path(__file__).resolve().parents[2]
+        self.store.prepare_held_receipts()
+        check = subprocess.run([sys.executable, '-B', str(repo / 'scripts/hass/install_keys_preflight.py'),
+                                '--store', 'relay', str(Path(self.directory) / 'relay.sqlite3')],
+                               capture_output=True, text=True, timeout=15)
+        self.assertEqual((check.returncode, check.stdout.strip()), (0, 'store=relay mismatches=0'))
 
     def test_preparation_is_offline_and_observation_never_installs(self):
         store = self.store

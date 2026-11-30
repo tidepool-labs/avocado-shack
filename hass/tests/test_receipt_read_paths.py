@@ -112,6 +112,11 @@ class ReceiptReadPaths(unittest.TestCase):
         cases = (
             ('still served', {'/removed.webp': (200, b'old photo'), '/removed.webp?hass=fixture-p': (200, b'old photo')},
              'removed.webp', 'STILL-SERVED'),
+            # An authorization failure or outage is not evidence of removal.
+            ('forbidden', {'/removed.webp': (403, b''), '/removed.webp?hass=fixture-p': (403, b'')},
+             'removed.webp', 'unreadable (HTTPError 403)'),
+            ('unavailable', {'/removed.webp': (503, b''), '/removed.webp?hass=fixture-p': (503, b'')},
+             'removed.webp', 'unreadable (HTTPError 503)'),
             ('stale page', {'/': (200, b'old page')}, 'index.html', 'DIFFERS'),
             ('cache split', {'/?hass=fixture-p': (200, b'old page')}, 'index.html', 'split (public MATCH, probe DIFFERS)'),
         )
@@ -121,6 +126,16 @@ class ReceiptReadPaths(unittest.TestCase):
                 self.assertEqual(result['paths'][path], verdict)
                 self.assertIs(result['remote_is_site_commit'], True)
                 self.assertIs(result['paths_all_ok'], False)
+
+    def test_empty_change_refuses(self):
+        # A matching remote with no changed paths cannot certify a write.
+        (self.root / 'releases' / 'fixture.json').write_text(json.dumps({
+            'site_before': self.after, 'site_commit': self.after,
+        }))
+        result = self.read()
+        self.assertIs(result['remote_is_site_commit'], True)
+        self.assertEqual(result['paths'], {})
+        self.assertIs(result['paths_all_ok'], False)
 
     def test_older_remote_refuses_then_fresh_read_recovers(self):
         # A stale bare-remote ref cannot be masked by perfectly matching served bytes.

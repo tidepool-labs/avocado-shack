@@ -11,7 +11,7 @@ from hass.content_model import REPO_ROOT, load_and_validate
 from hass.skills import item_picture as ip
 
 CONTENT = load_and_validate(REPO_ROOT / "hass" / "content", REPO_ROOT / "storefront-mockup")
-JAR = "reports/hass/newitem-1/synthetic/jar-white-sheet.jpg"
+JAR = "hass/tests/fixtures/skills-acceptance/photos/jar-white-sheet.jpg"
 SHA = hashlib.sha256((REPO_ROOT / JAR).read_bytes()).hexdigest()
 LEMONS, HELD = "photo-product-017", "photo-product-040"
 SLOTS = {"item": LEMONS, "photo": SHA, "image_alt": "Lemons in a bowl"}

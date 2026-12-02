@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
+import struct
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -224,6 +225,20 @@ class StageTests(unittest.TestCase):
                 self.assertEqual(len(self.saved), int(refusal == 'stale'))
                 self.no_draft()
 
+    def test_missing_render_witness_is_a_controlled_refusal(self):
+        def no_witness(*args, **kwargs):
+            result = self.capture(*args, **kwargs)
+            del result['cardEvidence']
+            return result
+
+        self.conv.previewer = SimpleNamespace(capture=no_witness)
+        self.start_render()
+        self.case.scheduler.run()  # no uncaught missing-witness error
+        self.case.work()
+        assert self.conv.npp is not None
+        self.assertIn(self.conv.npp.replies['guards']['render_failed'], self.case.transport.texts)
+        self.no_draft()
+
     def test_caption_reaches_discovery_but_only_visible_official_facts_reach_the_listing(self):
         # S4 previously stopped at the production composer even though isolated S4 passed.
         world = research_fixture.World(research_fixture.fixture(31))
@@ -381,6 +396,9 @@ class StageTests(unittest.TestCase):
         self.start_render('made by Elm Farm; sell $7 each; cost $3; qty 12')
         case.work()
         self.assertTrue(case.transport.cards, case.transport.texts)
+        [(_, png, digest)] = case.transport.cards.values()
+        self.assertEqual(struct.unpack('>I', png[16:20]), (390,))
+        self.assertEqual(hashlib.sha256(png).hexdigest(), digest)
         self.assertEqual(self.saved[0]['records'][-1]['after']['producerKey'], 'Elm Farm')
         case.confirm(1)
         self.assertEqual(case.job()['state'], 'card_out')

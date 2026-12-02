@@ -43,6 +43,8 @@ class Context:
     facts: tuple[Fact, ...] = ()
     private: frozenset = field(default=frozenset(), repr=False)
     other_descriptions: tuple[str, ...] = ()
+    corroborated_size: bool = False  # independently matched to the actual pack by the caller
+    label_maker: str | None = None  # exact existing maker key checked against the source photo
 
 
 @dataclass(frozen=True)
@@ -151,7 +153,8 @@ class Writer:
             value = getattr(ctx, slot)
             if not plain(value):
                 continue
-            if live_policy._owner_said(value, '\n'.join(map(claims.fold, ctx.owner_words.splitlines()))):
+            if ((slot == 'brand' and field_name == 'name' and ctx.label_maker)
+                    or live_policy._owner_said(value, '\n'.join(map(claims.fold, ctx.owner_words.splitlines())))):
                 bindings[slot] = (value, None)
             elif field_name != 'description' and (fact := kept.get(fact_slot)) and fact.value == value:
                 bindings[slot] = (value, fact.id if field_name == 'story' else None)
@@ -284,6 +287,12 @@ class Writer:
         if not isinstance(choices, dict) or choices.keys() - set(FIELDS):
             choices = {}
         choices = self._owner_named(choices, ctx)
+        if ctx.corroborated_size and proposed is None:
+            choice = choices.get('name') or {'template_id': 'name-item'}
+            if isinstance(choice, dict) and choice.get('template_id') in ('name-item', 'name-brand-item'):
+                sized = {**choice, 'template_id': choice['template_id'] + '-size'}
+                if self._usable('name', self._render('name', sized, ctx), ctx):
+                    choices = {**choices, 'name': sized}
         if proposed is not None and (not isinstance(proposed, dict) or proposed.keys() - set(FIELDS)):
             choices, proposed = {}, None
         basic, text, used = False, {}, {}

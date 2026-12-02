@@ -183,7 +183,8 @@ function cardEvidence(card){
               checks.itemPage=vp==='phone'&&await card.evaluate((el,id)=>
                 innerWidth===390&&new URL(location.href).searchParams.get('item')===id&&
                 document.activeElement===el&&!!el.querySelector('.food-identity h3'),target.id);
-            }else await card.locator('details').evaluateAll(els=>els.forEach(e=>e.open=true));
+            }
+            if(!itemPage||target.expandMakerStory===true)await card.locator('details').evaluateAll(els=>els.forEach(e=>e.open=true));
             await card.locator('img').first().evaluate(e=>e.decode()).catch(()=>{});
             if(target.status==='active'){
               checks.description=(await card.locator('.food-description').textContent())===target.description;
@@ -247,25 +248,21 @@ function cardEvidence(card){
     }
     await page.waitForTimeout(150);
     let cardOutput={};
-    if(cardShot&&target.itemPage){
-      const clip=await cardShot.evaluate(el=>{
+    if(cardShot){
+      const clip=target.itemPage?await cardShot.evaluate(el=>{
         el.blur(); // selection was already checked; omit only the focus ring
         el.scrollIntoView({block:'start',behavior:'instant'});
         const box=el.getBoundingClientRect();
         return {x:0,y:Math.ceil(box.top+scrollY),width:innerWidth,height:Math.floor(box.height)};
-      });
-      await page.screenshot({path:out,fullPage:true,clip});
-      cardOutput.cardText=await cardShot.innerText();
-    }else if(cardShot){
+      }):null;
       const before=await cardShot.evaluate(cardEvidence);
-      const png=await cardShot.screenshot({path:out});
+      const png=clip?await page.screenshot({path:out,fullPage:true,clip}):await cardShot.screenshot({path:out});
       const after=await cardShot.evaluate(cardEvidence);
       cardOutput.cardText=await cardShot.innerText();
       if(JSON.stringify(before)===JSON.stringify(after)){
         cardOutput.cardEvidence={...after,pngSha256:createHash('sha256').update(png).digest('hex')};
       }
-    }
-    else await page.screenshot({path:out});
+    }else await page.screenshot({path:out});
     checks.noPageErrors=errors.length===0;
     checks.noPosts=!blocked.some(m=>m!=='GET'&&m!=='HEAD');
     console.log(JSON.stringify({checks,blockedRequests:blocked.length,...cardOutput,...(unshown?{unshown:true}:{})}));

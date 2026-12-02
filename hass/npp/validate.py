@@ -279,8 +279,8 @@ def listing(writer, ctx, copy, draft, *, finance, origin, makers, live_site, pho
             or [op.get('op') for op in draft.get('ops', ())] != (['maker.add'] if new_makers else []) + ['product.add']):
         return Verdict(('listing-records',), ())
     product = products[0]['after']
-    key = products[0].get('key')
-    if not isinstance(key, str) or not ID_RE.fullmatch(key) or key != product.get('id'):
+    product_key = products[0].get('key')
+    if not isinstance(product_key, str) or not ID_RE.fullmatch(product_key) or product_key != product.get('id'):
         return Verdict(('listing-records',), ())
     text = copy.text
     if (ctx.category not in CATEGORIES or product.get('category') != ctx.category
@@ -364,7 +364,18 @@ def listing(writer, ctx, copy, draft, *, finance, origin, makers, live_site, pho
     origin_ok = bool(supplier) or not maker.get('place') or (_panel_clean(maker.get('place')) and _panel_clean(origin))
     shown_ok = {_flat(v) for v in (text.get('name'), text.get('description'), text.get('story'), product.get('displayBrand'), product.get('brand'),
                                    *([origin] if origin_ok else []), *panel) if isinstance(v, str) and v.strip()}
-    claims_passed = not claims.unstated(draft, ctx.owner_words, makers)
+    # Label evidence can authorize the exact existing maker reference of this one new product.
+    # Do not feed it into owner words or waive other claims, fields or operations.
+    args = draft['ops'][0].get('args', {}) if not new_makers else {}
+    label_bound = (not new_makers and ctx.label_maker and args.get('producerKey') == product.get('producerKey') == ctx.label_maker
+                   and maker.get('hidden') is not True and args.get('brand') == ctx.brand == maker.get('name') == product.get('brand')
+                   and live_policy._owner_said(ctx.brand, claims.fold(ctx.source_read))
+                   and product.get('displayBrand') in (None, '', ctx.brand))
+    if ctx.label_maker and not label_bound:
+        problems.append('label-maker-binding')
+    label_hits = {(f'products {product_key} {field}', term) for field, term in
+                  (('producerKey', 'maker'), ('brand', 'brand'), ('displayBrand', 'displayBrand'))} if label_bound else set()
+    claims_passed = not (set(claims.unstated(draft, ctx.owner_words, makers)) - label_hits)
     maker_count = None
     if card_evidence is not None or card_png is not None:
         card_nodes, price_index, maker_count = captured_dom(card_evidence, card_png, product.get('id'))
@@ -380,7 +391,8 @@ def listing(writer, ctx, copy, draft, *, finance, origin, makers, live_site, pho
     if not claims_passed:
         problems.append('existing-claims')
     if live_site:
-        if live_policy.unsaid(draft, ctx.owner_words):
+        unsaid = live_policy.unsaid(draft, ctx.owner_words)
+        if any(not label_bound or value != ctx.brand for value in unsaid):
             problems.append('existing-identity')
         if live_policy.check(draft):
             problems.append('existing-live-policy')

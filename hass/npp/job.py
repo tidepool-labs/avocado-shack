@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS npp_approvals(
 CREATE TABLE IF NOT EXISTS npp_polishes(photo_sha TEXT PRIMARY KEY, started_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS npp_wording(
  job_id TEXT NOT NULL, digest TEXT NOT NULL, choice_json TEXT NOT NULL, PRIMARY KEY(job_id,digest));
+CREATE TABLE IF NOT EXISTS npp_packaging(
+ job_id TEXT PRIMARY KEY, digest TEXT NOT NULL, notes_json TEXT NOT NULL);
 """
 ACTIVE = "'working','asking','card_out','editing','retake'"
 YES = re.compile(r"yes ([0-9a-f]{4,12})(?:-([1-9][0-9]{0,8}))?", re.I)
@@ -107,6 +109,7 @@ class Plan:
     questions: tuple = ()  # (question id, rendered sentence), limited by the pinned reply rules
     retake: str | None = None
     identified: bool = False  # allow styling during a price question, never for an unidentified photo
+    packaging: tuple[str, dict] | None = None  # checked binding and provisional source notes; never public copy
 
 
 @dataclass(frozen=True)
@@ -131,6 +134,8 @@ class Work:
     ask_counts: dict[str, int] = field(default_factory=dict)
     answered: tuple[str, ...] = ()
     wording: dict = field(default_factory=dict)  # wording already shown in this job (npp_wording), a snapshot read by the pump
+    packaging_digest: str | None = None  # prior bounded lookup for this job; compare to the checked current photo identity
+    packaging_notes: dict = field(default_factory=dict, repr=False)  # private stage input, never card data
 
 
 class Jobs:
@@ -197,6 +202,7 @@ class Jobs:
         self.db.execute("UPDATE npp_questions SET state='expired' WHERE job_id=? AND state='open'", (jid,))
         self.db.execute("UPDATE npp_versions SET state='superseded' WHERE job_id=? AND state IN ('building','queued','delivered')", (jid,))
         self.db.execute("DELETE FROM npp_wording WHERE job_id=?", (jid,))  # held wording ends with its job
+        self.db.execute("DELETE FROM npp_packaging WHERE job_id=?", (jid,))  # provisional source notes end with the job
         if self.request(job, now):
             self.c.requests.mark(job["open_request_id"], "closed", now)
         self.dirty.add(jid)
@@ -451,8 +457,16 @@ class Jobs:
             counts = {}
             for qid, _ in questions:
                 counts[qid] = counts.get(qid, 0) + 1
+            prior_packaging = (self.one("SELECT digest,notes_json FROM npp_packaging WHERE job_id=?", jid)
+                               if self.c.settings.get('nppPackagingResearch') is True and parent is None else None)
+            try:
+                notes = json.loads(prior_packaging[1]) if prior_packaging else {}
+            except ValueError:
+                notes = {}  # unreadable private evidence cannot add copy or trigger a replay
             work = Work(jid, req, dict(parent) if parent else None, instant(seg["deadline_at"]), answers,
-                        counts, tuple(qid for qid, state in questions if state == 'answered'), self.wording(jid))
+                        counts, tuple(qid for qid, state in questions if state == 'answered'), self.wording(jid),
+                        packaging_digest=prior_packaging[0] if prior_packaging else None,
+                        packaging_notes=notes if isinstance(notes, dict) else {})
             listing = json.loads(version["listing_json"]) if version else None
             ticket = seg["segment_id"], seg["revision"], version["n"] if version else None
             if now >= work.deadline:
@@ -477,6 +491,9 @@ class Jobs:
                     result = None
                     self.c._problem("error", "npp-stage-failed")
                 with self.c._tx():
+                    if isinstance(result, Plan) and result.packaging is not None:
+                        digest, notes = result.packaging
+                        self.db.execute("INSERT OR REPLACE INTO npp_packaging VALUES (?,?,?)", (jid, digest, dump(notes)))
                     if isinstance(result, Plan) and (result.identified or result.listing is not None):
                         self.db.execute("UPDATE npp_jobs SET polish_eligible=1 WHERE job_id=?", (jid,))
                     if not version and isinstance(result, Plan) and result.listing is not None and not result.questions and not result.retake:

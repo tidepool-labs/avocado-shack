@@ -102,6 +102,19 @@ class ValidateTests(unittest.TestCase):
                 row['key'] = self.product['id'] = value
                 self.assertEqual(self.verdict().problems, ('listing-records',))
 
+    def test_pack_maker_claims_are_bound_to_the_new_product_record(self):
+        brand, maker_key = 'Oak Farm', 'oak-farm'
+        catalog = {maker_key: {'name': brand, 'place': 'Cambria'}}
+        self.ctx = replace(self.ctx, brand=brand, label_maker=maker_key, source_read='Oak Farm Plum Jam 12 oz')
+        self.product.update(brand=brand, displayBrand=brand, producerKey=maker_key)
+        self.draft['ops'][0]['args'].update(brand=brand, producerKey=maker_key)
+        kw = dict(makers=catalog, origin='Based in Cambria', picture_read='Oak Farm Plum Jam 12 oz')
+        self.assertEqual(self.verdict(**kw).problems, ())
+
+        # The very same catalog reference needs corroboration on the source photo.
+        self.ctx = replace(self.ctx, source_read='Plum Jam 12 oz')
+        self.assertIn('existing-claims', self.verdict(**kw).problems)
+
     def test_assembled_record_cannot_override_checked_copy_or_legacy_gates(self):
         # Valid text alone is insufficient: S7 must check the exact records that apply uses.
         self.product['description'] = 'This cures colds. It is made the old way.'

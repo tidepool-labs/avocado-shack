@@ -10,7 +10,7 @@ import time
 
 from hass import claims, editor, live_policy, maker_site, media, photo_polish
 from hass.content_model import load_content
-from hass.npp import copy, edits, identify, missing, picture, private_numbers, research, research_hermes, validate
+from hass.npp import copy, edits, identify, missing, packaging_research, picture, private_numbers, research, research_hermes, validate
 from hass.npp.job import Card, Plan, owner_item
 from hass.npp.reply import NAME_FROM_PHOTO, Stages, compose
 from hass.ops import photos
@@ -237,6 +237,23 @@ class ProductionStages(Stages):
                                        near_maker_confirmed=work.answers.get('near_maker'),
                                        count_known=bool(slot.get('qty_known')) if self.c.settings.get('tillSummary') is True
                                        else None)
+        packaging = None
+        researched_size = None
+        if (not local and self.c.settings.get('nppPackagingResearch') is True
+                and shas and not decision.duplicate_sources and decision.item
+                and decision.maker.state not in ('contradictory', 'near')
+                and (fields := packaging_research.identity(reading))
+                and missing.agrees_with_photo(decision.item, fields[1])
+                and (budget := self._remaining(work) - 10) > 0):
+            digest = packaging_research.binding(shas, fields)
+            if digest != work.packaging_digest:
+                # Executed by the stage worker, not under the conversation transaction.
+                # The pump binds the result to this segment's unchanged revision before retaining it.
+                notes = packaging_research.lookup(fields, budget)
+                packaging = digest, notes
+            else:
+                notes = work.packaging_notes
+            researched_size = packaging_research.proposed_size(notes, reading.get('size_text'))
         if not decision.ready:
             if decision.missing == ('identity',) and shas:
                 # He gave a price and only the item is unknown: when the photo itself cannot be used (screen or
@@ -247,7 +264,7 @@ class ProductionStages(Stages):
                     retake = None
                 if retake is not None:
                     return Plan(retake=retake.reason, identified=False)
-            return Plan(questions=decision.questions, identified=decision.identified)
+            return Plan(questions=decision.questions, identified=decision.identified, packaging=packaging)
         maker = decision.maker
         town, url = _site_words(maker.phrase, texts)
         facts = self._research(work, maker, town, url, reading) if not local else ()
@@ -261,6 +278,11 @@ class ProductionStages(Stages):
         label_claims = _widest_claims([claim for claim in reading.get('visible_claims') or [] if isinstance(claim, str)
                                        and not validate._contact(claim) and not private_numbers.problem(claim, private)])
         supplier = self._owner_supplier(texts)
+        pack_identity = (packaging_research.identity(reading)
+                         if self.c.settings.get('nppPackagingResearch') is True and len(shas) == 1
+                         and maker.state == 'absent' and not supplier else None)
+        if pack_identity and claims.fold(decision.item) != claims.fold(pack_identity[1]):
+            pack_identity = None
         # The durable listing is a narrow projection, not a caption, full model read, or research transcript.
         return Plan(listing={
             'name': decision.item, 'category': decision.category or 'general', 'kind': reading.get('kind') or 'non-food',
@@ -271,9 +293,11 @@ class ProductionStages(Stages):
             'facts': [{**{k: fact[k] for k in ('id', 'slot', 'value', 'url', 'quote')}, 'verdict': 'supports'} for fact in facts],
             'photo': shas[0], 'personOrScreen': reading.get('has_person_or_screen'),
             'size': reading.get('size_text'), 'labelWords': label_words, 'labelClaims': label_claims,
+            **({'researchedSize': researched_size} if researched_size else {}),
+            **({'packIdentity': pack_identity} if pack_identity else {}),
             **({'supplier': supplier} if supplier else {}),
             **({NAME_FROM_PHOTO: True} if decision.name_from_photo else {}),
-        }, identified=True)
+        }, identified=True, packaging=packaging)
 
     def _owner_supplier(self, texts):
         """The source he typed as its own clause ("from Etto $3.50 a lb" keeps "from Etto" after the price is read),
@@ -337,11 +361,22 @@ class ProductionStages(Stages):
         fresh = bool(value and not key and listing.get('newMaker') and value == listing.get('maker') and town)
         facts = tuple(copy.Fact(**fact) for fact in listing['facts']) if fresh and town == listing['town'] and url == listing['url'] else ()
         brand = name if live_policy._owner_said(name, '\n'.join(map(claims.fold, texts))) else ''
+        label_maker = None
+        if (not value and not listing.get('supplier') and sha == listing['photo']
+                and self.c.settings.get('nppPackagingResearch') is True
+                and (match := packaging_research.maker_on_pack(listing.get('packIdentity'), listing['name'], source,
+                                                               owner, content.makers))
+                and copy.plain(match[1])):
+            label_maker = key = match[0]
+            brand = match[1]
+        researched_size = (packaging_research.size_on_pack(listing.get('researchedSize'), source)
+                           if sha == listing['photo'] and self.c.settings.get('nppPackagingResearch') is True else None)
         context = copy.Context(listing['kind'], listing['category'], frozen.variant, listing['name'], owner,
                                brand=brand, maker_name=name if fresh else '', town=town if fresh else '',
-                               size_text=(listing['size'] or '') if sha == listing['photo'] else '', source_read=source or '',
+                               size_text=(researched_size or listing['size'] or '') if sha == listing['photo'] else '', source_read=source or '',
                                facts=facts, private=finance.private, label_claims=tuple(listing.get('labelClaims') or ()),
-                               other_descriptions=tuple(p['description'] for p in content.active_products() if p.get('description')))
+                               other_descriptions=tuple(p['description'] for p in content.active_products() if p.get('description')),
+                               corroborated_size=bool(researched_size), label_maker=label_maker)
         selector = self._job_selector(work, remote=not (local or self._remaining(work) < 26))
         draft, written, origin = self._candidate(context, listing, finance, content.makers, key, fresh, url, sha, selector)
         if draft is None or written is None or not frozen.matches_draft(draft):
@@ -361,7 +396,7 @@ class ProductionStages(Stages):
                                    makers=content.makers, live_site=self.c.settings.get('liveSite'), photo_sha=sha,
                                    frozen_sha=frozen.image_sha256, rendered_sha=hashlib.sha256(image).hexdigest(),
                                    picture_read=picture.read_text(image), label_words=label_words,
-                                   card_evidence=shot['cardEvidence'], card_png=png, added_on_now=added_on_now)
+                                   card_evidence=shot.get('cardEvidence'), card_png=png, added_on_now=added_on_now)
         if not verdict.ok:
             return None
         parts = {}

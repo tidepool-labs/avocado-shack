@@ -50,6 +50,28 @@ class Brain:
 
 
 class LlmIntake(unittest.TestCase):
+    def test_delivered_preview_reminder_uses_the_current_code(self):
+        # The model can talk about waiting for the card even after it arrives. The same
+        # question while a newer draft is unsent must not remind the owner of either code.
+        waiting = answer('question', 'Reply when the card appears.')
+        edit = answer('edit_listing', 'Done.', name='Pancake Mix')
+        chat, _ = self.chat(NEW, waiting, edit, waiting, waiting)
+        self.assertEqual(chat.say(CAPTION, base.JAR)[0], 'proposed')
+        code = chat.live()['draft_code']
+        _, (said,) = chat.say('Did you send the preview?')
+        delivered = f'I sent the preview above. Reply yes {code} to post it.'
+        self.assertEqual(said, delivered)
+        with mock.patch.object(chat.conv, 'flush', return_value=0):
+            self.assertEqual(chat.say('call it Pancake Mix')[0], 'proposed')
+            self.assertEqual(chat.live()['draft_code'], code)
+            chat.say('Did you send this new preview?')
+        _, pending_question = chat.conv.outbox.unsent()
+        self.assertNotIn(code, pending_question['text'])
+        self.assertNotIn('I sent the preview', pending_question['text'])
+        chat.conv.flush(chat.out)
+        _, (said,) = chat.say('Has the new preview been sent?')
+        self.assertEqual(said, delivered)
+
     def setUp(self):
         patcher = mock.patch.dict(os.environ, {intake_llm.FLAG: "1"})
         patcher.start()

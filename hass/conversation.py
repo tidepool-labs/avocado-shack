@@ -141,6 +141,16 @@ SHELF_CLOCK = "The last shelf check is dated in the future, so the date on this 
 MEET_NO = "Okay. Where should people meet? Tell me the spot, like a trailhead or a parking lot."  # HASS-CHAT-1
 # HASS-CHAT-1 (C): a proposal whose picture could not be drawn is never silent; the picture is tried once more a bit later
 PREVIEW_FAILED_HEAD = "I could not draw the picture right now; here is exactly what will change:"
+# P1F: a live approval preview that cannot go as its exact tracked card is never sent another way; the owner hears this.
+CARD_NOT_SENT = "I couldn't send the website preview, so nothing was posted. Say '?' to get a fresh preview."
+FRESH_PREVIEW_LINE = "I haven't sent you a preview of this version, so nothing was posted. Say '?' to get a fresh preview."
+
+
+def _png_sha256(path):
+    """P1F: sha256 of the PNG at `path`, or None when it is missing, unreadable or not a PNG."""
+    try: data = Path(path).read_bytes()
+    except (OSError, TypeError, ValueError): return None
+    return hashlib.sha256(data).hexdigest() if data.startswith(b"\x89PNG\r\n\x1a\n") else None
 PREVIEW_RETRY_LINE = "I'll try the picture again in a moment."
 PREVIEW_RETRY_SECONDS = 30
 PREVIEW_LATER = "Here is the picture of how {what} will look."
@@ -166,7 +176,8 @@ CREATE TABLE IF NOT EXISTS approvals(id INTEGER PRIMARY KEY, sender TEXT NOT NUL
   provider_id TEXT NOT NULL, change_id TEXT NOT NULL, draft_hash TEXT NOT NULL, base TEXT NOT NULL,
   expires_at TEXT NOT NULL, approved_at TEXT NOT NULL, sent_at TEXT, named TEXT, proof TEXT);
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, chat TEXT NOT NULL, text TEXT NOT NULL,
-  attachments TEXT NOT NULL, created_at TEXT NOT NULL, sent_at TEXT, reply_to TEXT);
+  attachments TEXT NOT NULL, created_at TEXT NOT NULL, sent_at TEXT, reply_to TEXT,
+  preview_draft INTEGER, preview_failure TEXT);
 """
 
 
@@ -250,6 +261,8 @@ class Outbox:
     emoji_ok = False  # the owner used an emoji first
     private_chat = None  # HASS-VOICE-1: G's own chat (set by Conversation); a reply there that cannot be sent never blocks the owner's
     job_dispatch: Callable | None = None  # NPP cards never go through the legacy text-first send path
+    card_for: Callable | None = None  # P1C: row -> (png path, sha256) for an approval preview that must go as a tracked card
+    card_required: Callable | None = None  # P1F: row -> None (not a live approval preview) or the PNG sha256 bound at preview ("" = unknown)
 
     def __init__(self, db, now):
         self.db, self._now = db, now
@@ -263,11 +276,13 @@ class Outbox:
                                      msg=self.msg_id)
         return voice.SAFE_LINE
 
-    def add(self, chat, text, attachments=(), reply_to=None, *, long_ok=False, ids_ok=False):
+    def add(self, chat, text, attachments=(), reply_to=None, *, long_ok=False, ids_ok=False, preview_retry=None):
         text = self.clean(text, long_ok, ids_ok)
         attachments = list(attachments)
-        row = self.db.execute("INSERT INTO outbox(chat, text, attachments, created_at, reply_to) VALUES (?, ?, ?, ?, ?)",
-                              (chat, text, json.dumps(attachments), _iso(self._now()), reply_to)).lastrowid
+        draft_id, failure = preview_retry if preview_retry else (None, None)
+        row = self.db.execute("INSERT INTO outbox(chat, text, attachments, created_at, reply_to, preview_draft, preview_failure)"
+                              " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                              (chat, text, json.dumps(attachments), _iso(self._now()), reply_to, draft_id, failure)).lastrowid
         transcript.outgoing(self, chat, text, attachments, reply_to)
         return row
 
@@ -288,7 +303,20 @@ class Outbox:
         for row in self.unsent():
             head = self._late(row["reply_to"]) or self._delayed(row["created_at"])  # the longer wait is the one named
             try:
-                if self.job_dispatch is None:
+                tracked = callable(getattr(adapter, "send_card", None))
+                required, card = self._resolve_card(row, tracked)
+                if required is not None and not (card is not None and required and card[1] == required):
+                    # P1F: a live approval preview goes only as the tracked card of the exact PNG bound at preview time.
+                    # Missing/unreadable/changed PNG, no card transport or no marker: no ordinary send, no receipt; say so.
+                    self._refuse_card(adapter, row)
+                elif card is not None:
+                    # P1C: an approval preview goes as a tracked card; only its relay receipt can confirm delivery.
+                    self.db.execute("CREATE TABLE IF NOT EXISTS listing_card (outbox_id INTEGER PRIMARY KEY, png_sha256 TEXT NOT NULL)")
+                    self.db.execute("INSERT OR IGNORE INTO listing_card VALUES (?, ?)", (row["id"], card[1]))
+                    try: adapter.send_card(row["id"], row["chat"], head + row["text"], *card)
+                    except Exception:  # noqa: BLE001  P1F: never fall back to an ordinary picture send; it stays unconfirmed
+                        self._refuse_card(adapter, row)
+                elif self.job_dispatch is None:
                     adapter.send(row["chat"], head + row["text"], json.loads(row["attachments"]))
                 elif not self.job_dispatch(adapter, row, head + row["text"]):
                     continue
@@ -306,6 +334,27 @@ class Outbox:
         if card_error is not None:
             raise card_error
         return sent
+
+    def _resolve_card(self, row, tracked):
+        must_track = row["preview_draft"] is not None
+        if not must_track and row["attachments"] == "[]":
+            return None, None  # ordinary text does not depend on preview tables
+        try:
+            required = self.card_required(row) if self.card_required is not None else None
+            if must_track and (not required or row["text"] == row["preview_failure"]):
+                return "", None  # no binding (or already downgraded to the retry notice), never ordinary delivery
+            return required, self.card_for(row) if self.card_for is not None and tracked else None
+        except sqlite3.Error:
+            if not must_track:
+                raise
+            return "", None
+
+    def _refuse_card(self, adapter, row):
+        notice = row["preview_failure"] or CARD_NOT_SENT
+        # Clear the original bytes before send: a fallback is not an attached approval preview, even if the
+        # association comes back or the process restarts between sending the notice and setting sent_at.
+        self.db.execute("UPDATE outbox SET text = ?, attachments = '[]' WHERE id = ?", (notice, row["id"]))
+        adapter.send(row["chat"], notice, [])
 
     def _slow(self, row):
         """HASS-VOICE-1: a reply that left more than corrlog.SLOW_SECONDS after the message it answers is a problem moment."""
@@ -558,8 +607,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         columns = {r["name"] for r in self.db.execute("PRAGMA table_info(drafts)")}
         for column in ("screenshot", "checked_at", "proposed_at", "missing_json"):  # an H05 database gains the H06 + AVB-03 + AV0007-03 columns
             if column not in columns: self.db.execute(f"ALTER TABLE drafts ADD COLUMN {column} TEXT")
-        if "reply_to" not in {r["name"] for r in self.db.execute("PRAGMA table_info(outbox)")}:  # AV0022-10 (H16)
-            self.db.execute("ALTER TABLE outbox ADD COLUMN reply_to TEXT")
+        outbox_columns = {r["name"] for r in self.db.execute("PRAGMA table_info(outbox)")}
+        for column, kind in (("reply_to", "TEXT"), ("preview_draft", "INTEGER"), ("preview_failure", "TEXT")):
+            if column not in outbox_columns:
+                self.db.execute(f"ALTER TABLE outbox ADD COLUMN {column} {kind}")
         columns = {r["name"] for r in self.db.execute("PRAGMA table_info(approvals)")}
         for column in ("sent_at", "named", "proof"):  # MP-C / R4: send time (audit only), the code it named, the challenge hash
             if column not in columns: self.db.execute(f"ALTER TABLE approvals ADD COLUMN {column} TEXT")
@@ -680,6 +731,11 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
     def flush(self, adapter) -> int:
         if self.npp is not None:
             self.npp.pump()
+        # P1C: a tracked sender carries approval previews as cards; its receipts are the only delivery proof for them.
+        receipt_for = getattr(adapter, "receipt_for", None)
+        self._card_receipts = receipt_for if callable(receipt_for) and callable(getattr(adapter, "send_card", None)) else None
+        self.outbox.card_for = self._listing_card
+        self.outbox.card_required = self._card_required
         sent = self.outbox.flush(adapter)
         if self.npp is not None:
             self.npp.refresh_receipts()
@@ -833,12 +889,15 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
     _last_draft_code = None  # SKILLS-FW-3: the code of the draft row the last _draft call proposed or asked about
 
     def _reply(self, text, attachments=(), **flags):
+        self._queue_reply(text, attachments, **flags)
+
+    def _queue_reply(self, text, attachments=(), **flags):
         chat = self._chat()
         if chat not in self._owner_chats: attachments = ()  # G's chat is text only (the Mac sends no pictures there); every owner chat gets pictures
         if self._lookup_prefix is not None:  # AV1104-06: the first reply of a lookup says nothing was drafted; consumed once
             text, self._lookup_prefix, flags = self._lookup_prefix + text, None, {**flags, "long_ok": True}
         self._said = text
-        self.outbox.add(chat, text, attachments, self._answering or None, **flags)
+        return self.outbox.add(chat, text, attachments, self._answering or None, **flags)
 
     def _problem(self, kind, reason, **extra):
         """HASS-VOICE-1: one row in the correspondence log (state folder only) for the message being answered."""
@@ -897,6 +956,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             target.update(cardOnly=True, image=record["after"].get("image"))
             if price := record["after"].get("sellingPrice"):
                 target["price"] = "$" + price
+        if not candidate and target.get("cardOnly") and self.settings.get("liveSite"):
+            target["itemPage"] = True
         if rendered.get("result") != "ok":
             return {"ok": False, "png": None, "error": _reason(rendered)}
         shot = self.previewer.capture(rendered["files"], target,
@@ -905,7 +966,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             shot = {**shot, "picture": rendered.get("assets", {}).get("storefront-mockup/" + target["image"])}
         return shot
 
-    def _proposal_reply(self, row, draft, prefix="", notes=()):
+    def _proposal_reply(self, row, draft, prefix="", notes=(), *, retry_listing=False):
         """The proposal text plus, with a previewer, a private screenshot of the rendered draft (H06). HASS-CHAT-1: a picture
         that could not be drawn is never silent: the text says so first, the proposal is complete without it, and the picture
         is tried once more later for ordinary proposals. Simple listings answer once; '?' can ask for a new card."""
@@ -916,6 +977,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             req = self.requests.get(self._chat(), self._now())
             if req and req["draft_code"] == row["code"] and req["slots"].get("intake", {}).get("simple"):
                 listing = req["slots"]
+        if retry_listing and not listing:
+            listing = {"name": "this item"}  # fields below come from the original frozen draft
         shot, shots, head, tail = None, [], "", ""
         if self.previewer is not None:
             if listing: self.stage("card-start", self.outbox.msg_id)
@@ -936,6 +999,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         text = prefix + proposal_text(row["code"], draft, row["expires_at"], coded, head=head, undo=undo,
                                       live_site=self.settings.get("liveSite") if draft.get("environment", {}).get("env") != "sandbox" else None,
                                       now=self._now(), notes=notes, routes=self._routes(), reasons=reasons) + tail
+        can_approve, preview_retry, card_sha = False, None, None
         if listing:
             from hass.skills import intake_simple
             if shot is not None and not shot.get("ok"):
@@ -950,28 +1014,124 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 shots = [picture]
                 head = "I couldn't render the website card. The product picture is attached; the text below is the listing."
                 tail = ""
-            can_approve = not reasons and bool(shots)
-            text = (head + "\n" if head else "") + intake_simple.preview(listing, row["code"] if can_approve else None)
-            text += self._listing_public_notes(listing, product)
-            if shot and shot.get("ok") and shot.get("cardText"):
-                text += "\nAll website card text:\n" + q(shot["cardText"])
-            if reasons:
-                text += "\n" + live_policy.refusal(reasons)
-            elif can_approve:
-                text += "\nNothing changes until your yes."
+            item_page = bool(shot and shot.get("ok") and shot.get("png") and shot.get("checks", {}).get("itemPage"))  # P1C: no PNG, no item view
+            card_sha = _png_sha256(shot["png"]) if item_page else None  # P1F: bind the exact PNG now; unreadable -> no item view
+            item_page = item_page and card_sha is not None
+            # A live-bound draft can only be approved against the checked item view, never a raw photo.
+            live_bound = draft.get("environment", {}).get("env") == "live"
+            can_approve = not reasons and bool(shots) and (item_page or not live_bound)
+            approval = f"Reply yes {row['code']} to post it."
+            if item_page and can_approve:
+                text = approval
+                if live_bound:
+                    name = " ".join((listing["name"] or "this item").split())
+                    notice = f"I couldn't show the preview for {name}. Reply 'again {row['code']}' to retry."
+                    preview_retry = (row["row_id"], notice)
             else:
-                text += "\nI couldn't attach a picture. Please send the photo again before confirming."
-            text += tail
+                text = (head + "\n" if head else "") + intake_simple.preview(listing)
+                text += self._listing_public_notes(listing, product)
+                if shot and shot.get("ok") and shot.get("cardText"):
+                    text += "\nAll website card text:\n" + q(shot["cardText"])
+                if reasons:
+                    text += "\n" + live_policy.refusal(reasons)
+                elif can_approve:
+                    text += "\n" + approval + "\nNothing changes until your yes."
+                elif live_bound:
+                    text += "\nSay '?' to try the website preview again. Nothing was published."
+                else:
+                    text += "\nI couldn't attach a picture. Please send the photo again before confirming."
+                text += tail
         if self._paused(): text += "\n" + PAUSED_LINE
-        self._reply(text, shots, long_ok=True)
+        reply_id = self._queue_reply(text, shots, long_ok=True, preview_retry=preview_retry)
         if listing:
             self.db.execute(self.LISTING_PREVIEW)
-            outbox_id = self.db.execute("SELECT MAX(id) FROM outbox").fetchone()[0] if shots else None
+            outbox_id = reply_id if can_approve else None
             self.db.execute("INSERT OR REPLACE INTO listing_preview(row_id, draft_hash, outbox_id) VALUES (?, ?, ?)",
                             (row["row_id"], draft["draft_hash"], outbox_id))
+            if preview_retry is not None:  # exact PNG bound separately from the outbox delivery requirement
+                self.db.execute(self.LISTING_CARD)
+                self.db.execute("INSERT OR REPLACE INTO listing_card(outbox_id, png_sha256) VALUES (?, ?)", (outbox_id, card_sha))
 
     LISTING_PREVIEW = ("CREATE TABLE IF NOT EXISTS listing_preview (row_id INTEGER PRIMARY KEY,"
                        " draft_hash TEXT NOT NULL, outbox_id INTEGER)")
+    LISTING_CARD = "CREATE TABLE IF NOT EXISTS listing_card (outbox_id INTEGER PRIMARY KEY, png_sha256 TEXT NOT NULL)"
+
+    def _live_listing(self, row) -> bool:
+        """P1F: this draft row is a listing bound for the live website (draft environment live and made by item.add, or it
+        has a listing preview record). Every approval of one needs a confirmed preview card. Unreadable draft -> True."""
+        if not self.settings.get("liveSite"):
+            return False
+        try:
+            env = (self.editor.show(row["change_id"]).get("draft") or {}).get("environment") or {}
+        except Exception:  # noqa: BLE001  fail closed: an unknown draft is treated as live
+            return True
+        if env.get("env") != "live":
+            return False
+        if any(isinstance(m, dict) and m.get("skill") == "item.add" for m in env.get("members") or []):
+            return True
+        self.db.execute(self.LISTING_PREVIEW)
+        return self.db.execute("SELECT 1 FROM listing_preview WHERE row_id = ?", (row["row_id"],)).fetchone() is not None
+
+    def _card_marker(self, outbox_id):
+        if not self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'listing_card' AND type = 'table'").fetchone():
+            return None
+        found = self.db.execute("SELECT png_sha256 FROM listing_card WHERE outbox_id = ?", (outbox_id,)).fetchone()
+        return found[0] if found else None
+
+    def _card_required(self, out):
+        """P1F (Outbox.card_required): for the outbox row of a live listing approval preview, the PNG sha256 bound when it was
+        made ("" when that marker is gone); None for every other row."""
+        if not self.settings.get("liveSite") or not self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'listing_preview' AND type = 'table'").fetchone():
+            return None
+        shown = self.db.execute("SELECT row_id, draft_hash FROM listing_preview WHERE outbox_id = ?", (out["id"],)).fetchone()
+        if shown is None:
+            return None
+        draft_row = self._row(shown[0])
+        if out["preview_draft"] is not None:
+            if (shown[0] != out["preview_draft"] or draft_row is None or shown[1] != draft_row["draft_hash"]
+                    or _row_chat(draft_row) != out["chat"] or draft_row["state"] != "proposed"
+                    or not self._live_listing(draft_row)):
+                return ""
+        elif draft_row is not None and not self._live_listing(draft_row):
+            return None
+        return self._card_marker(out["id"]) or ""
+
+    def _listing_preview_sent(self, row):
+        """Only this chat's current draft hash and its sent, attached approval preview count. A preview that went as a
+        tracked card (P1C) counts only once the relay confirms delivery of that exact PNG; a queued card is not sent."""
+        if not self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'listing_preview' AND type = 'table'").fetchone():
+            return False
+        live = self._live_listing(row)
+        shown = self.db.execute(
+            "SELECT p.outbox_id, o.text FROM listing_preview p JOIN outbox o ON o.id = p.outbox_id "
+            "WHERE p.row_id = ? AND p.draft_hash = ? AND o.chat = ? AND o.sent_at IS NOT NULL AND o.attachments != '[]'",
+            (row["row_id"], row["draft_hash"], self._chat())).fetchone()
+        if not shown:
+            return False
+        if live and f"Reply yes {row['code']} to post it." not in (shown[1] or ""):
+            return False  # P1F: a live approval binds the code shown on that exact card
+        card = self._card_marker(shown[0])
+        if card is None:
+            return not live  # P1F: a live listing needs its confirmed card; no marker is never a delivery
+        receipts = getattr(self, "_card_receipts", None)
+        if receipts is None:
+            return False  # not known since this start: wait for the next flush, never guess
+        try: receipt = receipts(shown[0])
+        except Exception: return False  # noqa: BLE001
+        return receipt.get("state") == "confirmed" and receipt.get("png_sha256") == card
+
+    def _listing_card(self, row):
+        """(path, sha256) when this outbox row is a listing approval preview with exactly one PNG, else None."""
+        if not self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'listing_preview' AND type = 'table'").fetchone() or \
+                not self.db.execute("SELECT 1 FROM listing_preview WHERE outbox_id = ?", (row["id"],)).fetchone():
+            return None
+        try:
+            (path,) = json.loads(row["attachments"])
+            data = Path(path).read_bytes()
+        except (OSError, TypeError, ValueError):
+            return None
+        return (str(path), hashlib.sha256(data).hexdigest()) if data.startswith(b"\x89PNG\r\n\x1a\n") else None
 
     def _listing_picture(self, draft, product):
         """Attach only the product pixels bound into this frozen draft, never reselect the original."""
@@ -1495,12 +1655,19 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             self._reply(live_policy.refusal(reasons, understood=q(target["summary"])))
             self._record(msg, "no-target")
             return "no-target", None
-        self.db.execute(self.LISTING_PREVIEW)
-        shown = self.db.execute("SELECT * FROM listing_preview WHERE row_id = ?", (target["row_id"],)).fetchone()
-        if shown is not None and (shown["draft_hash"] != target["draft_hash"] or not self.db.execute(
-                "SELECT 1 FROM outbox WHERE id = ? AND chat = ? AND sent_at IS NOT NULL AND attachments != '[]'",
-                (shown["outbox_id"], self._chat())).fetchone()):
-            self._reply("I haven't sent the picture for this version yet. Please wait for the picture before confirming.")
+        try:
+            self.db.execute(self.LISTING_PREVIEW)
+            shown = self.db.execute("SELECT p.outbox_id, o.attachments FROM listing_preview p LEFT JOIN outbox o"
+                                    " ON p.outbox_id = o.id WHERE p.row_id = ?", (target["row_id"],)).fetchone()
+            live_listing = self._live_listing(target)
+            preview_missing = (shown is not None or live_listing) and not self._listing_preview_sent(target)
+        except sqlite3.Error:
+            live_listing, shown, preview_missing = True, None, True
+        if preview_missing:
+            if live_listing and (shown is None or shown["attachments"] in (None, "[]")):
+                self._reply(FRESH_PREVIEW_LINE)  # no record (older draft, removed) or an unsent card: never a silent publish
+            else:
+                self._reply("I haven't sent the picture for this version yet. Please wait for the picture before confirming.")
             self._record(msg, "no-target")
             return "no-target", None
         self.db.execute(
@@ -2766,6 +2933,19 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         """The audit action of a draft row, or None when it cannot be read (an undo is never stopped for it)."""
         try: return self._audit_of(row)[0]
         except Exception: return None  # noqa: BLE001,E701
+
+    def _again(self, msg, now, arg) -> str:
+        # Retry only this owner's unexpired frozen listing after a delivery refusal; no new draft or write.
+        row = self._by_code(arg, ("proposed",)) if re.fullmatch(r"[0-9a-f]{4,12}", arg or "") else None
+        if row is not None and self._expiry(row) > now and not self._paused() and self.db.execute(
+                "SELECT 1 FROM outbox WHERE preview_draft = ? AND chat = ? AND sent_at IS NOT NULL"
+                " AND text = preview_failure AND id = (SELECT MAX(id) FROM outbox WHERE preview_draft = ?)",
+                (row["row_id"], msg.chat, row["row_id"])).fetchone():
+            draft = self._again_original(row)
+            if draft is not None and draft.get("environment", {}).get("env") == "live":
+                self._proposal_reply(row, draft, retry_listing=True)
+                return "proposed"
+        return super()._again(msg, now, arg)
 
     def _command(self, msg, now, verb, code) -> str:
         if verb == "help" and code is not None:  # AV1052-12: help <command>: that command's lines; nothing else happens

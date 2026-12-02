@@ -144,10 +144,16 @@ function cardEvidence(card){
       else if(places>0)checks.routeShown=got.lines.every(l=>!!l&&l.before===(l.link?`Route: ${title} ·`:`Route: ${title}`))&&got.archive.every(a=>a===title)&&(got.sample===null||got.sample===title);
       else unshown=true;
     }else{
-      await page.goto(base+'/?view=all',{waitUntil:'networkidle'});
+      const itemPage=target.kind==='product'&&target.itemPage===true;
+      await page.goto(base+(itemPage?'/?item='+encodeURIComponent(target.id)+'#market':'/?view=all'),{waitUntil:'networkidle'});
       if(target.kind==='product'||target.kind==='maker'){
-        await page.locator('#product-search').fill(target.name||'');
-        await page.waitForTimeout(200);
+        if(!itemPage){
+          const search=page.locator('#product-search');
+          if(await search.count()){
+            await search.fill(target.name||'');
+            await page.waitForTimeout(200);
+          }
+        }
         const cards=page.locator('#catalog-grid').first();
         await cards.scrollIntoViewIfNeeded();
         if(target.kind==='maker'){  // the place search first; if no card names the maker, every card (old place still shown)
@@ -173,7 +179,11 @@ function cardEvidence(card){
           if(count===1){
             if(target.cardOnly)cardShot=card;
             await card.scrollIntoViewIfNeeded();
-            await card.locator('details').evaluateAll(els=>els.forEach(e=>e.open=true));
+            if(itemPage){
+              checks.itemPage=vp==='phone'&&await card.evaluate((el,id)=>
+                innerWidth===390&&new URL(location.href).searchParams.get('item')===id&&
+                document.activeElement===el&&!!el.querySelector('.food-identity h3'),target.id);
+            }else await card.locator('details').evaluateAll(els=>els.forEach(e=>e.open=true));
             await card.locator('img').first().evaluate(e=>e.decode()).catch(()=>{});
             if(target.status==='active'){
               checks.description=(await card.locator('.food-description').textContent())===target.description;
@@ -237,7 +247,16 @@ function cardEvidence(card){
     }
     await page.waitForTimeout(150);
     let cardOutput={};
-    if(cardShot){
+    if(cardShot&&target.itemPage){
+      const clip=await cardShot.evaluate(el=>{
+        el.blur(); // selection was already checked; omit only the focus ring
+        el.scrollIntoView({block:'start',behavior:'instant'});
+        const box=el.getBoundingClientRect();
+        return {x:0,y:Math.ceil(box.top+scrollY),width:innerWidth,height:Math.floor(box.height)};
+      });
+      await page.screenshot({path:out,fullPage:true,clip});
+      cardOutput.cardText=await cardShot.innerText();
+    }else if(cardShot){
       const before=await cardShot.evaluate(cardEvidence);
       const png=await cardShot.screenshot({path:out});
       const after=await cardShot.evaluate(cardEvidence);

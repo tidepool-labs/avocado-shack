@@ -24,6 +24,295 @@ SOURCE_EDIT = 'Nice. Just change one thing “ask us about the source in the sto
 
 
 class PublishGate(unittest.TestCase):
+    class ReachedLiveExecutor(AssertionError):
+        """The live executor boundary: a yes reached it, so the draft would have been applied."""
+
+    def live_preview_chat(self, mac='sent', transport=True):
+        """Live-bound chat whose flush goes through the real relay store and sender.
+
+        `chat.mac` is the fixture Mac after each flush: 'sent' confirms each queued card with its
+        exact PNG digest, 'failed' reports a failed send, None leaves the card pending. A queued
+        card (enqueue only) is never a delivery; only RelayStore.receipt_for() can confirm one.
+        """
+        from types import SimpleNamespace
+        from hass import relay, sandbox, sandbox_editor
+        chat = self.chat(settings={'approvalNeedsCode': True})
+        cfg = {'approvals': 'private', 'live': ['site']}
+        ids = {('site', 'live'): 'fixture-release', ('site', 'sandbox'): 'fixture-writer'}
+        chat.factory = mock.Mock(side_effect=self.ReachedLiveExecutor('a yes reached the live executor'))
+        chat.conv.editor = sandbox_editor.SiteEditor(chat.kit.repo.state,
+            sandbox.Gate(lambda: cfg, lambda: ids), chat.factory, clock=lambda: chat.now)
+        host = chat.conv.sdir / 'preview-relay-fixture'
+        host.mkdir(mode=0o700)
+        shots = chat.conv.sdir / 'screenshots'
+        shots.mkdir(mode=0o700, exist_ok=True)
+        store = relay.RelayStore(host)
+        self.addCleanup(store.db.close)
+        sender = relay.RelaySender(store, testkit.CHAT, lambda: int(chat.now.timestamp()), shots)
+        chat.store, chat.mac, chat.cards = store, mac, []
+
+        chat.card_error = False  # P1F: the tracked card transport refuses the card
+
+        def send_card(oid, to, text, path, digest):
+            if chat.card_error:
+                raise OSError('fixture relay refused the card')
+            rid = sender.send_card(oid, to, text, path, digest)  # enqueue only
+            chat.cards.append(dict(outbox_id=oid, relay_id=rid, digest=digest))
+            chat.out.send(to, text, [path])  # what the phone would show once delivered
+            return rid
+
+        def mac_step():
+            if chat.mac is None:
+                return  # the Mac has not pulled anything yet: every queued card stays pending
+            rows = store.pull(10, chat.now.timestamp(), card_receipts=True)
+            for row in rows:
+                if not row.get('card'):
+                    continue
+                (shot,) = row['shots']
+                sha, data = store.picture(row['id'], shot['idx'])
+                self.assertEqual(sha, hashlib.sha256(data).hexdigest())
+                receipt = {'outcome': chat.mac, 'png_sha256': sha}
+                if chat.mac == 'sent':
+                    receipt['provider_guid'] = 'fixture-guid-%d' % row['id']
+                store.acknowledge_receipt(row['id'], receipt, chat.now)
+
+        adapter = SimpleNamespace(send=chat.out.send, send_card=send_card, receipt_for=sender.receipt_for)
+        if not transport:  # P1F: a sender with no tracked card transport at all
+            adapter = SimpleNamespace(send=chat.out.send, receipt_for=sender.receipt_for)
+        flush = chat.conv.flush
+
+        def relay_flush(_):
+            sent = flush(adapter)
+            mac_step()
+            return sent
+        chat.conv.flush = relay_flush
+        return chat
+
+    def fixture_item_view(self, chat):
+        from PIL import Image
+        shot = chat.conv.sdir / 'screenshots' / 'fixture-item.png'
+        Image.new('RGB', (390, 400), (240, 230, 210)).save(shot)
+        chat.conv.previewer.capture = mock.Mock(return_value={'ok': True, 'png': str(shot), 'checks': {'itemPage': True}})
+        return shot
+
+    def assert_not_applied(self, chat):
+        chat.factory.assert_not_called()
+        self.assertEqual(chat.commits(), 0)
+        self.assertEqual(chat.conv.db.execute('SELECT COUNT(*) FROM approvals').fetchone()[0], 0)
+
+    def test_live_preview_one_phone_page_for_each_version(self):
+        # Confirmed delivery: the private item deep link as one 390 px phone PNG plus one approval line.
+        chat = self.live_preview_chat()
+        self.real_previewer(chat)
+        with mock.patch.object(chat.conv.previewer, 'capture', wraps=chat.conv.previewer.capture) as capture:
+            self.assert_live_preview_versions(chat, capture)
+
+    def assert_live_preview_versions(self, chat, capture):
+        from PIL import Image
+        old_bytes, old_hash, code = None, None, None
+        for words, photo in ((LIVE_GLUE_CAPTION, base.JAR), ('add: Useful for furniture.', None)):
+            with self.subTest(words=words):
+                start, cards = len(chat.out.sent), len(chat.cards)
+                result, said = chat.say(words, photo)
+                self.assertEqual(result, 'proposed', said)
+                current = chat.live()['draft_code']
+                if code is not None: self.assertEqual(current, code)
+                code = current
+                product, draft = self.product(chat)
+                self.assertEqual(draft['environment']['env'], 'live')
+                self.assertNotEqual(draft['draft_hash'], old_hash)
+                self.assertEqual(said, [f'Reply yes {code} to post it.'])
+                (sent,) = chat.out.sent[start:]
+                (path,) = sent['attachments']
+                with Image.open(path) as png:
+                    self.assertEqual((png.format, png.width), ('PNG', 390))
+                new_bytes = Path(path).read_bytes()
+                self.assertNotEqual(new_bytes, old_bytes)
+                self.assertEqual(capture.call_args.args[1].get('itemPage'), True)
+                (card,) = chat.cards[cards:]
+                self.assertEqual(card['digest'], hashlib.sha256(new_bytes).hexdigest())
+                self.assertEqual(chat.store.receipt_for(card['outbox_id'])['state'], 'confirmed')
+                old_bytes, old_hash = new_bytes, draft['draft_hash']
+        self.assert_not_applied(chat)
+
+    def test_live_preview_rejects_missing_or_failed_view(self):
+        # Failed render / missing picture: a fallback JPEG is context, never a checked item preview.
+        for capture in ({'ok': False, 'png': None, 'error': 'fixture renderer failed'},
+                        {'ok': True, 'png': None, 'checks': {'itemPage': True}}):
+            with self.subTest(capture=capture):
+                chat = self.live_preview_chat()
+                chat.conv.previewer.capture = mock.Mock(return_value=capture)
+                result, (said,) = chat.say(LIVE_GLUE_CAPTION, base.JAR)
+                self.assertEqual(result, 'proposed')
+                code = chat.live()['draft_code']
+                self.assertNotIn('yes ' + code, said)
+                self.assertEqual(chat.cards, [])
+                outcome, _ = chat.say('yes ' + code)
+                self.assertEqual(outcome, 'no-target')
+                self.assert_not_applied(chat)
+
+    def test_live_preview_pending_or_failed_delivery_is_not_sent(self):
+        # A queued card is not a delivery: pending and failed receipts never apply the draft.
+        for mac in (None, 'failed'):
+            with self.subTest(mac=mac):
+                chat = self.live_preview_chat(mac=mac)
+                shot = self.fixture_item_view(chat)
+                result, said = chat.say(LIVE_GLUE_CAPTION, base.JAR)
+                self.assertEqual(result, 'proposed', said)
+                code = chat.live()['draft_code']
+                self.assertEqual(said, [f'Reply yes {code} to post it.'])
+                (card,) = chat.cards
+                self.assertEqual(card['digest'], hashlib.sha256(shot.read_bytes()).hexdigest())
+                self.assertEqual(chat.store.receipt_for(card['outbox_id'])['state'], 'pending' if mac is None else 'failed')
+                outcome, (refusal,) = chat.say('yes ' + code)
+                self.assertEqual(outcome, 'no-target')
+                self.assertNotIn(code, refusal)
+                self.assert_not_applied(chat)
+
+    def test_live_preview_confirmed_delivery_reaches_apply(self):
+        # Pending first, then the Mac confirms the exact PNG: only now may the yes apply the draft.
+        chat = self.live_preview_chat(mac=None)
+        self.fixture_item_view(chat)
+        chat.say(LIVE_GLUE_CAPTION, base.JAR)
+        code = chat.live()['draft_code']
+        self.assertEqual(chat.say('yes ' + code)[0], 'no-target')
+        chat.mac = 'sent'
+        chat.conv.flush(chat.out)
+        (card,) = chat.cards
+        self.assertEqual(chat.store.receipt_for(card['outbox_id'])['state'], 'confirmed')
+        with self.assertRaises(self.ReachedLiveExecutor):
+            chat.say('yes ' + code)
+
+    def test_live_preview_yes_requires_exact_delivery(self):
+        # Stale draft hash, wrong code, wrong chat, no attachment and STOP never apply the draft.
+        chat = self.live_preview_chat()
+        self.fixture_item_view(chat)
+        chat.say(LIVE_GLUE_CAPTION, base.JAR)
+        code = chat.live()['draft_code']
+        original = dict(chat.conv.db.execute('SELECT * FROM listing_preview').fetchone())
+        with mock.patch.object(chat.conv, 'flush', return_value=0):
+            chat.say('add: Useful for furniture.')
+            current = dict(chat.conv.db.execute('SELECT * FROM listing_preview').fetchone())
+            self.assertNotEqual(original['draft_hash'], current['draft_hash'])
+            self.assertEqual(chat.say('yes ' + code)[0], 'no-target')
+        chat.conv.flush(chat.out)
+        self.assertEqual(chat.store.receipt_for(current['outbox_id'])['state'], 'confirmed')
+        self.assertEqual(chat.say('yes zzzzzzzz')[0], 'no-target')
+        with chat.conv.db:
+            chat.conv.db.execute('UPDATE listing_preview SET draft_hash = ? WHERE row_id = ?',
+                                 (original['draft_hash'], current['row_id']))
+        self.assertEqual(chat.say('yes ' + code)[0], 'no-target')
+        with chat.conv.db:
+            chat.conv.db.execute('UPDATE listing_preview SET draft_hash = ? WHERE row_id = ?',
+                                 (current['draft_hash'], current['row_id']))
+        for field, invalid in (('chat', 'different-owner-chat'), ('attachments', '[]')):
+            with self.subTest(field=field):
+                oid = current['outbox_id']
+                with chat.conv.db:
+                    before = chat.conv.db.execute(f'SELECT {field} FROM outbox WHERE id = ?', (oid,)).fetchone()[0]
+                    chat.conv.db.execute(f'UPDATE outbox SET {field} = ? WHERE id = ?', (invalid, oid))
+                self.assertEqual(chat.say('yes ' + code)[0], 'no-target')
+                with chat.conv.db:
+                    chat.conv.db.execute(f'UPDATE outbox SET {field} = ? WHERE id = ?', (before, oid))
+        chat.say('stop')
+        self.assertNotEqual(chat.say('yes ' + code)[0], 'approved')
+        self.assert_not_applied(chat)
+
+    def test_live_preview_unsendable_card_fails_closed(self):
+        # P1F (TERRA-0535 #1): a queued live approval preview whose PNG is removed, unreadable or changed before flush,
+        # or whose tracked card transport or listing_card marker is unavailable, is never sent as an ordinary
+        # message, records no receipt, tells the owner plainly, and a following exact yes never applies.
+        from PIL import Image
+
+        def removed(chat, shot): shot.unlink()
+
+        def unreadable(chat, shot):
+            shot.chmod(0)
+            self.addCleanup(shot.chmod, 0o600)
+
+        def changed(chat, shot): Image.new('RGB', (390, 400), (10, 20, 30)).save(shot)
+
+        def refused(chat, shot): chat.card_error = True
+
+        def no_marker(chat, shot):
+            with chat.conv.db:
+                chat.conv.db.execute('DROP TABLE IF EXISTS listing_card')
+
+        # A lost association at flush must not downgrade a live approval preview to an ordinary message.
+        def no_association(chat, shot):
+            with chat.conv.db:
+                chat.conv.db.execute('DELETE FROM listing_preview')
+
+        def no_preview_table(chat, shot):
+            with chat.conv.db:
+                chat.conv.db.execute('DROP TABLE listing_preview')
+
+        def neither_table(chat, shot):
+            no_preview_table(chat, shot)
+            no_marker(chat, shot)
+
+        def unreadable_association(chat, shot):
+            with chat.conv.db:
+                chat.conv.db.execute('ALTER TABLE listing_preview RENAME COLUMN outbox_id TO legacy_outbox_id')
+
+        cases = (('png-removed', removed, True), ('png-unreadable', unreadable, True), ('png-changed', changed, True),
+                 ('card-refused', refused, True), ('no-card-transport', None, False), ('marker-missing', no_marker, True),
+                 ('association-missing', no_association, True), ('preview-table-missing', no_preview_table, True),
+                 ('both-tables-missing', neither_table, True), ('association-unreadable', unreadable_association, True))
+        for name, breaks, transport in cases:
+            with self.subTest(case=name):
+                chat = self.live_preview_chat(transport=transport)
+                shot = self.fixture_item_view(chat)
+                with mock.patch.object(chat.conv, 'flush', return_value=0):
+                    self.assertEqual(chat.say(LIVE_GLUE_CAPTION, base.JAR)[0], 'proposed')
+                code = chat.live()['draft_code']
+                if breaks is not None:
+                    breaks(chat, shot)
+                start = len(chat.out.sent)
+                chat.conv.outbox.add(testkit.CHAT, 'Here are the shop hours.')
+                chat.conv.flush(chat.out)
+                sent = chat.out.sent[start:]
+                self.assertEqual(chat.cards, [])
+                self.assertEqual(chat.store.db.execute('SELECT COUNT(*) FROM card_receipt').fetchone()[0], 0)
+                self.assertEqual([s for s in sent if s['attachments']], [])  # no ordinary picture send
+                product, draft = self.product(chat)
+                notice = f"I couldn't show the preview for {product['name']}. Reply 'again {code}' to retry."
+                self.assertEqual([m['text'] for m in sent], [notice, 'Here are the shop hours.'])
+                chat.conv.flush(chat.out)
+                self.assertEqual(chat.out.sent[start:], sent)  # no repeated failure notice
+                outcome, _ = chat.say('yes ' + code)
+                self.assertEqual(outcome, 'no-target')
+                self.assert_not_applied(chat)
+                if name == 'association-missing':
+                    outcome, replies = chat.say('again ' + code)
+                    self.assertEqual((outcome, replies), ('proposed', [f'Reply yes {code} to post it.']))
+                    self.assertEqual(self.product(chat)[1]['draft_hash'], draft['draft_hash'])
+                    (card,) = chat.cards
+                    self.assertEqual(chat.store.receipt_for(card['outbox_id'])['state'], 'confirmed')
+                    self.assert_not_applied(chat)
+
+    def test_live_preview_absent_record_never_applies(self):
+        # P1F (TERRA-0535 #2): a live listing approval with no confirmed preview record (record deleted, or a draft
+        # from before the record existed) never reaches the live executor; the owner is told to get a fresh preview.
+        for name, sql in (('record-deleted', ('DELETE FROM listing_preview',)),
+                          ('pre-existing-draft', ('DROP TABLE listing_preview', 'DROP TABLE IF EXISTS listing_card'))):
+            with self.subTest(case=name):
+                chat = self.live_preview_chat()
+                self.fixture_item_view(chat)
+                chat.say(LIVE_GLUE_CAPTION, base.JAR)
+                code = chat.live()['draft_code']
+                (card,) = chat.cards
+                self.assertEqual(chat.store.receipt_for(card['outbox_id'])['state'], 'confirmed')
+                with chat.conv.db:
+                    for statement in sql:
+                        chat.conv.db.execute(statement)
+                outcome, said = chat.say('yes ' + code)
+                self.assertEqual(outcome, 'no-target')
+                (reply,) = said
+                self.assertIn('fresh preview', reply)
+                self.assertIn('nothing was posted', reply)
+                self.assert_not_applied(chat)
+
     def chat(self, details=DETAILS, settings=None):
         chat = base.Chat([base.JAR], None, {"itemIntake": True, **(settings or {})})
         chat.base_commits = int(base.testkit._git(chat.kit.wt, 'rev-list', '--count', 'HEAD'))
@@ -47,6 +336,12 @@ class PublishGate(unittest.TestCase):
         base.testkit._git(chat.kit.wt, 'commit', '-s', '-m', 'Full fixture site')
         chat.base_commits = int(base.testkit._git(chat.kit.wt, 'rev-list', '--count', 'HEAD'))
         chat.conv.previewer = preview.Previewer(chat.kit.wt, viewports=('phone',))
+        capture = chat.conv.previewer.capture
+        def record(*args, **kwargs):
+            chat.rendered_preview = capture(*args, **kwargs)
+            return chat.rendered_preview
+        chat.conv.previewer.capture = record
+
 
     def test_exact_glue_photo_then_price_label_allowed_and_one_yes_applies_exact_copy(self):
         chat = self.chat()
@@ -105,9 +400,9 @@ class PublishGate(unittest.TestCase):
         chat = self.chat()
         self.real_previewer(chat)
         _, (initial,) = chat.say(LIVE_GLUE_CAPTION, base.JAR)
-        self.assertIn('Source line: Ask us about the source in store.', initial)
         original, draft = self.product(chat)
         code = chat.live()['draft_code']
+        self.assertEqual(initial, f'Reply yes {code} to post it.')
         for text, supplier in ((SOURCE_EDIT, 'Miners'), ('source is North Farm', 'North Farm'),
                                ('we get it from Ridge Farm', 'Ridge Farm')):
             disposition, (said,) = chat.say(text)
@@ -119,8 +414,8 @@ class PublishGate(unittest.TestCase):
             self.assertCountEqual(product['labelSource']['text'], original['labelSource']['text'])
             self.assertNotEqual(revised['draft_hash'], draft['draft_hash'])
             self.assertEqual(live_policy.check(revised), [])
-            self.assertIn('From ' + supplier, said.split('All website card text:', 1)[1])
-            self.assertIn(original['description'], said.split('All website card text:', 1)[1])
+            self.assertEqual(said, f'Reply yes {code} to post it.')
+            self.assertIn(original['description'], chat.rendered_preview['cardText'])
             self.assertNotIn('Just change one thing', said)
         for text in ('change that line', 'this is from Miners or Ridge Farm'):
             disposition, (question,) = chat.say(text)
@@ -459,13 +754,8 @@ class PublishGate(unittest.TestCase):
                 disposition, said = chat.say('add persimmons, Fuyu, $3.50/' + unit + ', 40 lb in stock, cost $1.75')
                 self.assertEqual(disposition, 'proposed', said)
                 code = chat.live()['draft_code']
-                self.assertIn('Price: $3.50 ' + shown, said[0].splitlines())
-                self.assertIn('Private (not shown on the website): cost $1.75, quantity 40 lb', said[0].splitlines())
-                self.assertIn('generated illustration', said[0])
-                self.assertIn('All website card text:', said[0])
-                self.assertIn('$3.50 ' + shown, said[0].split('All website card text:', 1)[1])
-                self.assertNotIn("couldn't render", said[0])
-                self.assertIn('yes ' + code, said[0])
+                self.assertEqual(said, [f'Reply yes {code} to post it.'])
+                self.assertIn('$3.50 ' + shown, chat.rendered_preview['cardText'])
                 with Image.open(chat.out.sent[-1]['attachments'][0]) as image:
                     self.assertEqual(image.format, 'PNG')
                 self.assertEqual(len(prompts), 1)
@@ -473,7 +763,7 @@ class PublishGate(unittest.TestCase):
                 self.assertNotIn('40', prompts[0])
                 product, draft = self.product(chat)
                 self.assertEqual(product['description'], 'Fuyu persimmons are sweet and crisp. Eat firm or let soften. Store in a cool place.')
-                self.assertIn('Website description: ' + product['description'], said[0])
+                self.assertIn(product['description'], chat.rendered_preview['cardText'])
                 self.assertEqual(live_policy.check(draft), [])
                 rendered = chat.conv.editor.render_draft(draft['change_id'])
                 public = b'\n'.join(rendered['files'].values())
@@ -525,19 +815,19 @@ class PublishGate(unittest.TestCase):
         sent = chat.out.sent[-1]
         self.assertIn('yes ' + code, sent['text'])
         self.assertNotIn("couldn't render", sent['text'])
-        self.assertIn('All website card text:', sent['text'])
-        self.assertIn('Link to this', sent['text'])
+        self.assertEqual(sent['text'], f'Reply yes {code} to post it.')
+        self.assertTrue(chat.rendered_preview['checks']['itemPage'])
         attachment = Path(sent['attachments'][0])
         from PIL import Image
         with Image.open(attachment) as im:
             self.assertEqual(im.format, 'PNG')
             self.assertGreater(im.height, 200)
-            self.assertLess(im.width, 390)  # actual product box, not the whole viewport
+            self.assertEqual(im.width, 390)  # G 11-30: the real item page at phone width, not a tight card crop
         before = hashlib.sha256(attachment.read_bytes()).hexdigest()
         chat.say('add: Useful for furniture.')
         self.assertEqual(chat.live()['draft_code'], code)
         sent = chat.out.sent[-1]
-        self.assertIn('Useful for furniture.', sent['text'])
+        self.assertIn('Useful for furniture.', chat.rendered_preview['cardText'])
         self.assertNotEqual(hashlib.sha256(Path(sent['attachments'][0]).read_bytes()).hexdigest(), before)
 
 

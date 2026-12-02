@@ -28,6 +28,11 @@ CLOVER_PROBES = (
     'test_clover_admission.TransportBoundary.test_stop_while_final_guard_checks_fence_sends_no_request',
 )
 RUNNER_FILES = {'scripts/check_fast.py', 'scripts/check-fast.sh'}
+CONVERSION_ATTRIBUTES = {b'filter', b'text', b'crlf', b'eol', b'ident', b'working-tree-encoding'}
+
+
+class UnsupportedSnapshot(ValueError):
+    """Git cannot safely represent the working bytes for this check."""
 
 
 def git(*args, env=None, input=None):
@@ -38,6 +43,24 @@ def git(*args, env=None, input=None):
 def tree_diff(old, new, *, env, filters=()):
     raw = git('diff-tree', '--no-renames', '-r', '--name-only', '-z', *filters, old, new, env=env)
     return set(raw.split(b'\0')) - {b''}
+
+
+def require_unconverted_paths(env, forced):
+    # Use the effective attributes of the same worktree and index as git add.
+    # Ruff and unittest read disk bytes, not files produced by Git conversions.
+    autocrlf = git('config', '--get', '--default', 'false', 'core.autocrlf', env=env)
+    if autocrlf.strip().lower() not in (b'false', b'off', b'no', b'0'):
+        raise UnsupportedSnapshot('core.autocrlf can change working bytes')
+    paths = git('ls-files', '--cached', '--others', '--exclude-standard', '-z', env=env)
+    paths += b''.join(path + b'\0' for path in sorted(forced))
+    # --all omits unspecified attributes, without conflating that state with
+    # literal values such as a custom clean driver named "unspecified".
+    attrs = git('check-attr', '--all', '-z', '--stdin', env=env, input=paths)
+    fields = iter(attrs.split(b'\0')[:-1])
+    for path, attr, _ in zip(fields, fields, fields, strict=True):
+        if attr in CONVERSION_ATTRIBUTES:
+            raise UnsupportedSnapshot(f'Git attribute {os.fsdecode(attr)} on {os.fsdecode(path)!r} '
+                                      'is not supported by the fast check')
 
 
 @contextmanager
@@ -64,13 +87,15 @@ def snapshot(head, head_tree):
         # even if the recreated file is ignored. The real index is never written.
         env = dict(env, GIT_INDEX_FILE=os.path.join(tmp, 'working-index'))
         git('read-tree', head, env=env)
-        git('add', '-A', '--', '.', env=env)
+        # Force in only ignored working files already added to the real index.
+        force = set()
         if added:
-            # Force in only ignored working files already added to the real index.
             ignored = git('ls-files', '--others', '--ignored', '--exclude-standard', '-z', env=env)
             force = added.intersection(ignored.split(b'\0'))
-            if force:
-                git('update-index', '--add', '-z', '--stdin', env=env, input=b'\0'.join(sorted(force)) + b'\0')
+        require_unconverted_paths(env, force)
+        git('add', '-A', '--', '.', env=env)
+        if force:
+            git('update-index', '--add', '-z', '--stdin', env=env, input=b'\0'.join(sorted(force)) + b'\0')
         tested = git('write-tree', env=env).decode().strip()
         yield tested, index, env
 
@@ -126,6 +151,9 @@ def main(argv=None):
             mixed = tree_diff(head_tree, index, env=env) & tree_diff(index, tested, env=env)
         covered = sorted(path for path in map(os.fsdecode, mixed)
                          if path.startswith('hass/') or path in RUNNER_FILES)
+    except UnsupportedSnapshot as exc:
+        print(f'TESTED tree=unknown head={head} certifies=none base={base}', flush=True)
+        return result('REFUSE-GIT', 4, str(exc))
     except (OSError, subprocess.CalledProcessError) as exc:
         print(f'TESTED tree=unknown head={head} certifies=none base={base}', flush=True)
         return result('REFUSE-GIT', 4, f'cannot determine tested tree; check the index and base ref ({exc})')
@@ -160,7 +188,7 @@ def main(argv=None):
         with snapshot(head, head_tree) as (rechecked, _, _):
             if rechecked != tested:
                 return result('FAIL', 1, 'working tree changed during checks; rerun without concurrent edits')
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except (OSError, subprocess.CalledProcessError, UnsupportedSnapshot) as exc:
         return result('REFUSE-GIT', 4, f'cannot recheck tested tree ({exc})')
     return result('PASS', 0, 'ruff, focused checks, selected probes and attended invariants passed')
 

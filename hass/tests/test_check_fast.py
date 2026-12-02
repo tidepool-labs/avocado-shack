@@ -27,6 +27,7 @@ class TestedTree(unittest.TestCase):
         self.git('config', 'user.name', 'Fixture')
         self.git('config', 'user.email', 'fixture@example.invalid')
         self.git('config', 'commit.gpgsign', 'false')
+        self.git('config', 'core.autocrlf', 'false')
         PROBE_FILE.parent.mkdir(parents=True)
         for path in (PUBLISHER, PROBE_FILE, Path('README.md')):
             path.write_text('original\n')
@@ -68,6 +69,22 @@ class TestedTree(unittest.TestCase):
         self.assertEqual(run.call_args.args, (check_fast.PUBLISH_PROBES,))
         self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
 
+    def test_filtered_working_edit_refuses_before_add_or_checks(self):
+        # Use effective attributes outside the tracked tree. The driver name
+        # is deliberately identical to Git's display for an unspecified attr.
+        Path('.git/info/attributes').write_text(f'/{PUBLISHER} filter=unspecified\n')
+        self.git('config', 'filter.unspecified.clean', 'false')
+        self.git('config', 'filter.unspecified.required', 'true')
+        PUBLISHER.write_text('working\n')
+        output, _ = self.check(4)
+        self.assertIn(f"Git attribute filter on '{PUBLISHER}'", output)
+
+    def test_normalization_without_attributes_refuses(self):
+        self.git('config', 'core.autocrlf', 'input')
+        PUBLISHER.write_bytes(b'original\r\n')
+        output, _ = self.check(4)
+        self.assertIn('core.autocrlf can change working bytes', output)
+
     def test_committed_change_certifies_only_the_tested_head(self):
         base = self.head
         Path('README.md').write_text('changed\n')
@@ -98,10 +115,12 @@ class TestedTree(unittest.TestCase):
         self.stage_then_restore(PUBLISHER)
         note = Path('fixture note.txt')
         note.write_text('synthetic untracked content\n')
-        oid = self.git('hash-object', str(note))
+        oid = self.git('hash-object', '--no-filters', str(note))
+        index_before = Path('.git/index').read_bytes()
         self.check(2)
         result = subprocess.run(['git', 'cat-file', '-e', oid], capture_output=True)
         self.assertNotEqual(result.returncode, 0, 'working-only blob was retained')
+        self.assertEqual(Path('.git/index').read_bytes(), index_before)
 
     def test_force_added_ignored_file_matches_disk(self):
         # A HEAD-only index mistakes force-tracked files for ignored untracked files.

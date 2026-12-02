@@ -7,6 +7,7 @@ settings exactly as before. Command routing stays in Conversation._command.
 import contextlib, copy, json, os, re, sqlite3, stat  # noqa: E401
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from hass import owner_answers as answers, audit as audit_mod, editor as editor_mod, margins, memory as memory_mod, morning_report as shelf, voice
 from hass.chat.shared import ALIAS_NAME_MAX, CANT_READ, CONTROL, COST_USAGE, LOCAL_TZ, _is_undo, _iso, load_content, NOTHING, q, STATUS_PLAIN
@@ -14,6 +15,9 @@ from hass.chat.wording import proposal_text, _record_lines
 from hass.content_model import _text as checked_text
 from hass.ops import catalog, hikes
 from hass.skills import dispatch as dispatch_mod
+
+if TYPE_CHECKING:
+    from hass.npp.job import Jobs
 
 MEMORY_LIST_MAX, HISTORY_MAX = 20, 5  # AV1537-14: docs/hass/LIMITS.md states these (test_limits_doc)
 ALIAS_LIST_MAX = 20  # AV0222-05: `memory` lists this many aliases apart from the notes (LIMITS.md)
@@ -37,6 +41,9 @@ AGAIN_UNDO = "That code is for an undo. Use again with the original change's cod
 
 class CorePack:
     """Core pack commands, mixed into Conversation."""
+
+    if TYPE_CHECKING:
+        npp: Jobs | None
 
     def _history_when(self, r) -> str:
         """AV0222-06: when this change's owner approval was recorded, in Pacific time ("Tue Nov 3 2:14 pm"), from the approval row
@@ -494,10 +501,13 @@ class CorePack:
         elif not since:
             self._reply("Changes are already on.")
         else:  # resume never applies anything by itself
+            expired = self.npp is not None and self.npp.resume_changes(since, now, msg.chat)
             self.db.execute("DELETE FROM control WHERE name = 'paused'")
             codes = [r["code"] for r in self._drafts("state = 'proposed'") if self._visible(r)]
-            self._reply("Changes are back on." + ("\nWaiting for your yes:\n" + self._choices(codes) if len(codes) > 1 else
-                                                    f"\nOne change is waiting. Reply {q('yes ' + codes[0])} to save it." if codes else ""), long_ok=True)
+            expired_note = "\nListing work expired while changes were paused. Send the photo again to start over." if expired else ""
+            waiting = ("\nWaiting for your yes:\n" + self._choices(codes) if len(codes) > 1 else
+                       f"\nOne change is waiting. Reply {q('yes ' + codes[0])} to save it." if codes else "")
+            self._reply("Changes are back on." + expired_note + waiting, long_ok=True)
         return verb
 
     def _status(self, now, since) -> str:

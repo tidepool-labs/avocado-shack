@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS npp_turns(
  provider_id TEXT PRIMARY KEY, job_id TEXT NOT NULL, kind TEXT NOT NULL, accepted_at TEXT NOT NULL,
  segment_id INTEGER, reply_outbox_id INTEGER, receipt_refs TEXT, reply_clock TEXT);
 CREATE INDEX IF NOT EXISTS npp_segment_turns ON npp_turns(segment_id);
+CREATE INDEX IF NOT EXISTS npp_turn_reply ON npp_turns(reply_outbox_id) WHERE reply_outbox_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS npp_questions(
  job_id TEXT NOT NULL, qid TEXT NOT NULL, asked_outbox_id INTEGER NOT NULL, asked_at TEXT NOT NULL,
  answered_by TEXT, answered_at TEXT, state TEXT NOT NULL);
@@ -175,6 +176,34 @@ class Jobs:
         if self.request(job, now):
             self.c.requests.mark(job["open_request_id"], "closed", now)
         self.dirty.add(jid)
+
+    def resume_changes(self, paused_at, now, chat):
+        """Restore remaining segment time, never the request or approval lifetime.
+
+        Runs in the same conversation transaction that removes the pause marker.
+        Return only whether a listing in the caller's chat had to be closed.
+        """
+        paused = instant(paused_at)
+        expired_here = False
+        for job in self.db.execute(f"SELECT * FROM npp_jobs WHERE state IN ({ACTIVE})").fetchall():
+            if not self.request(job, now):
+                self.close(job, "expired", now)
+                expired_here |= job["chat"] == chat
+                continue
+            if paused is None or paused >= now:
+                continue
+            seg = self.one("SELECT * FROM npp_segments WHERE job_id=? AND ended_at IS NULL", job["job_id"])
+            if seg is None:
+                continue
+            start, deadline = instant(seg["accepted_at"]), instant(seg["deadline_at"])
+            if start is not None and deadline is not None:
+                overlap = max(start, paused)
+                if overlap < min(now, deadline):  # never revive a segment that was already past its cap
+                    new_deadline = now + (deadline - overlap)
+                    self.db.execute("UPDATE npp_segments SET deadline_at=? WHERE segment_id=?",
+                                    (new_deadline.isoformat(), seg["segment_id"]))
+                    self.dirty.add(job["job_id"])
+        return expired_here
 
     def input(self, msg, sender, accepted, now, finance, photos=(), *, replace_price=False):
         """Save accepted input and fold before freeze, or supersede a frozen card atomically."""
@@ -440,11 +469,15 @@ class Jobs:
         """Only an explicit tracked sender may see a card. False means leave the outbox row alone."""
         v = self.one("SELECT v.*,j.state AS job_state,j.current_version,j.chat FROM npp_versions v "
                      "JOIN npp_jobs j USING(job_id) WHERE outbox_id=?", row["id"])
+        linked = self.one("SELECT t.segment_id, j.state FROM npp_turns t JOIN npp_jobs j USING(job_id) "
+                          "WHERE t.reply_outbox_id=? AND t.kind!='yes'", row["id"]) if v is None else None
         # Stop holds job replies, not ordinary conversation replies or synchronous coded-yes guards.
-        if self.c._paused() and (v is not None or self.one(
-                "SELECT 1 FROM npp_turns WHERE reply_outbox_id=? AND kind!='yes'", row["id"])):
+        if self.c._paused() and (v is not None or linked is not None):
             return False
         if v is None:
+            # A worker's stale question/retake is not the synchronous cancellation or expiry notice.
+            if linked is not None and linked["segment_id"] is not None and linked["state"] in ("cancelled", "expired"):
+                return False
             adapter.send(row["chat"], text, json.loads(row["attachments"]))
             return True
         if v["state"] != "queued" or v["job_state"] not in ("working", "editing") or v["n"] != v["current_version"]:

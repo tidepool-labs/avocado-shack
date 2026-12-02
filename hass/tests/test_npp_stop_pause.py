@@ -288,3 +288,52 @@ class StopPauseTests(unittest.TestCase):
         self.assertEqual(enabled.say(f"no {enabled.job['job_id']}"), "cancelled")
         self.assertEqual(enabled.flush(), 1)
         enabled.sink.send.assert_called_once_with(fixtures.CHAT, "Okay, I've cancelled that. Nothing changed.", [])
+
+    def test_resume_keeps_result_past_segment_cap(self):
+        # A pause must not spend the segment's remaining work budget.
+        replay = self.replay()
+        self.start_render(replay)
+        self.stop(replay)
+        replay.now += timedelta(minutes=5)
+        replay.executor.run()
+        self.assertEqual(replay.flush(), 1)
+        self.assertEqual(replay.say("resume changes"), "resume")
+        self.assertEqual((replay.flush(), replay.flush()), (2, 0))
+        replay.sink.send_card.assert_called_once()
+        self.assertEqual(replay.version["state"], "queued")
+
+    def test_resume_after_request_expiry_requires_a_fresh_listing(self):
+        # Pause must not turn an expired request (or its approval) back into live work.
+        replay = self.replay()
+        self.start_render(replay)
+        self.stop(replay)
+        self.assertEqual(replay.flush(), 1)
+        replay.now += timedelta(minutes=31)
+        replay.executor.run()
+        self.assertEqual(replay.say("resume changes"), "resume")
+        self.assertEqual((replay.flush(), replay.flush()), (1, 0))
+        self.assertIn("expired while changes were paused", replay.sink.send.call_args.args[1])
+        self.assertEqual(replay.job["state"], "expired")
+        self.assertEqual(replay.version["state"], "superseded")
+        self.assert_unpublished(replay)
+
+    def test_resume_does_not_send_cancelled_jobs_queued_question(self):
+        # A queued listing question is not a valid response once the owner cancels it.
+        replay = self.replay()
+        self.assertEqual(replay.say("Fixture jam", photo=True), "npp-working")
+        self.assertEqual(replay.flush(), 0)
+        replay.executor.run()
+        replay.pump()
+        [(question, sent_at)] = replay.outbox()
+        self.assertIsNone(sent_at)
+        self.stop(replay)
+        self.assertEqual(replay.flush(), 1)
+        self.assertEqual(replay.say(f"no {replay.job['job_id']}"), "cancelled")
+        self.assertEqual(replay.say("resume changes"), "resume")
+        self.assertEqual((replay.flush(), replay.flush()), (1, 0))
+        self.assertIsNone(dict(replay.outbox())[question])
+        self.assertEqual(replay.job["state"], "cancelled")
+        # Refusing the NPP runtime must not release the same row via ordinary text dispatch.
+        with patch.object(replay.conv.outbox, "job_dispatch", None):
+            self.assertEqual(replay.conv.outbox.flush(replay.sink), 0)
+        self.assertIsNone(dict(replay.outbox())[question])

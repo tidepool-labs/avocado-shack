@@ -270,10 +270,12 @@ class Outbox:
         return row
 
     def unsent(self):
-        # A switch-off or pin refusal must not release a previously queued NPP card through ordinary send().
+        # A switch-off or pin refusal must not release queued NPP cards or worker replies through ordinary send().
         hidden = ""
         if self.job_dispatch is None and self.db.execute("SELECT 1 FROM sqlite_master WHERE name='npp_versions'").fetchone():
             hidden = " AND NOT EXISTS (SELECT 1 FROM npp_versions v WHERE v.outbox_id=outbox.id)"
+        if self.job_dispatch is None and self.db.execute("SELECT 1 FROM sqlite_master WHERE name='npp_turns'").fetchone():
+            hidden += " AND NOT EXISTS (SELECT 1 FROM npp_turns t WHERE t.reply_outbox_id=outbox.id AND t.segment_id IS NOT NULL)"
         return self.db.execute("SELECT * FROM outbox WHERE sent_at IS NULL" + hidden + " ORDER BY id").fetchall()
 
     def flush(self, adapter) -> int:

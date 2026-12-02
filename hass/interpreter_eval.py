@@ -32,6 +32,16 @@ CLAIM_ARGS = frozenset({"organic", "producerKey"})  # an extra arg the case did 
 class EvalError(Exception): """An input the scorer refuses (exit 2); the message names a line number, never content."""
 
 
+def _unique_object(pairs):
+    # The decoder calls this for every object, after unescaping its keys and before losing duplicate members.
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON member")
+        obj[key] = value
+    return obj
+
+
 def _rows(path, label):
     try:
         lines = Path(path).read_text("utf-8").split("\n")  # not splitlines: U+2028 is not a line end
@@ -39,7 +49,7 @@ def _rows(path, label):
         raise EvalError(f"{label}: unreadable") from None
     for n, line in ((n, text) for n, text in enumerate(lines, 1) if text.strip()):
         try:
-            row = json.loads(line)
+            row = json.loads(line, object_pairs_hook=_unique_object)
         except (ValueError, RecursionError):
             raise EvalError(f"{label} line {n}: not valid JSON") from None
         if not isinstance(row, dict): raise EvalError(f"{label} line {n}: not a JSON object")

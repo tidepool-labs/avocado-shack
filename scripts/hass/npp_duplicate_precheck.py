@@ -62,12 +62,23 @@ def _reject_constant(_value):
     raise ValueError("invalid JSON constant")
 
 
+def _unique_members(pairs):
+    members = {}
+    for key, value in pairs:
+        if key in members:
+            raise ValueError("duplicate JSON member")
+        members[key] = value
+    return members
+
+
 def _read_content(directory):
     try:
         with _open_text(directory / "products.json") as source:
-            products = json.load(source, parse_constant=_reject_constant)["products"]
+            products = json.load(source, parse_constant=_reject_constant,
+                                 object_pairs_hook=_unique_members)["products"]
         with _open_text(directory / "makers.json") as source:
-            makers = json.load(source, parse_constant=_reject_constant)["makers"]
+            makers = json.load(source, parse_constant=_reject_constant,
+                               object_pairs_hook=_unique_members)["makers"]
         if (isinstance(products, list) and isinstance(makers, dict)
                 and all(isinstance(record, dict) and isinstance(record.get("name"), str)
                         for record in (*products, *makers.values()))):

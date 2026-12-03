@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,7 @@ class FixtureRelease(release.Release):
         self.pending_output = ("outbox_unsent 0\nrelay_unacked 0\ncard_receipt_pending 0\n"
                                "inbound_pending 0\nPASS install_pending_work")
         self.pending_commands = []
+        self.use_store_checker = False
         self.checkouts = []
         # Backup unit model: runs are (invocation, exec start us, exec exit us, job id) on
         # the real monotonic clock; the journal is rendered from them.
@@ -142,6 +144,8 @@ class FixtureRelease(release.Release):
             if self.active or self.health_state != "inactive":
                 raise AssertionError("pending work read before quiescence")
             self.pending_commands.append(argv)
+            if self.use_store_checker:
+                return super().command(label, argv, cwd=cwd, timeout=timeout, codes=codes, strip=strip)
             return self.pending_output.strip() if strip else self.pending_output
         elif label == "host-check":
             if json.loads(release.private_read(self.a.host))["runtimeCommit"] != self.git("rev-parse", "HEAD"):
@@ -469,6 +473,46 @@ class TransactionTests(unittest.TestCase):
         self.assertNotIn("start", obj.calls)
         self.assertFalse(obj.active)
         self.assertEqual(self.phase(obj), "rollback-failed")
+
+    def check_new_work_survives_failed_release(self, store, table):
+        # Use the real checker on three disposable stores. They are idle at the
+        # forward switch. Only the new version ever sees this bit of work.
+        paths = {"inbox": self.state / "inbox.sqlite3", "relay": self.host.parent / "relay.sqlite3",
+                 "conversation": self.state / "conversation.sqlite3"}
+        schemas = {"inbox": "CREATE TABLE inbound (state TEXT)", "conversation": "CREATE TABLE outbox (sent_at TEXT)",
+                   "relay": "CREATE TABLE relay (acked_at TEXT); CREATE TABLE card_receipt (state TEXT)"}
+        for role, path in paths.items():
+            path.write_bytes(b"")  # replace setUp's non-SQLite placeholder
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.executescript(schemas[role])
+        obj = FixtureRelease(self.args)
+        obj.use_store_checker = True
+        def hook(label):
+            if label == "selftest" and obj.write_attempted and not obj.rollback_mode:
+                self.assertTrue(obj.active)
+                with contextlib.closing(sqlite3.connect(paths[store])) as db, db:
+                    db.execute(f"INSERT INTO {table} VALUES ('pending')")
+                raise release.Refused("selftest")
+        obj.pending_hook = hook
+        with contextlib.redirect_stdout(self.out):
+            self.assertEqual(obj.run(), 2)
+        self.assertEqual(self.phase(obj), "rollback-failed")
+        assert obj.pending is not None
+        self.assertTrue(obj.pending.exists())
+        self.assertEqual(len(obj.pending_commands), 2)
+        self.assertEqual(obj.checkouts, [self.new])
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
+        self.assertEqual(json.loads(release.private_read(self.host))["runtimeCommit"], self.new)
+        self.assertFalse(obj.active)
+        self.assertEqual(obj.calls.count("start"), 1)
+        with contextlib.closing(sqlite3.connect(paths[store])) as db:
+            self.assertEqual(db.execute(f"SELECT state FROM {table}").fetchall(), [("pending",)])
+
+    def test_new_card_receipt_blocks_automatic_downgrade(self):
+        self.check_new_work_survives_failed_release("relay", "card_receipt")
+
+    def test_new_inbound_reply_blocks_automatic_downgrade(self):
+        self.check_new_work_survives_failed_release("inbox", "inbound")
 
     def test_start_failure_restores_bytes_head_and_services(self):
         obj, code = self.run_release(["start"])

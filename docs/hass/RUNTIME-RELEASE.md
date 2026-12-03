@@ -58,9 +58,13 @@ never point tests at live paths. Path overrides do not grant release authority.
 6. Switch the runtime, atomically change **only** `runtimeCommit` semantically,
    run the host check, start receiver/worker/health timer, wait 30 seconds, and
    require active services, zero restarts, a passing live self-test, and clean HEAD.
-7. On failure or SIGINT/SIGTERM after stopping begins: verify stopped, restore old
-   detached HEAD and exact host bytes, validate, start and self-test again. A dirty
-   checkout, unexpected HEAD or externally edited host is never overwritten.
+7. On failure or interruption after the checkout was attempted, stop the units and
+   check the inbox, outbox, relay and card receipts again. The target may have
+   accepted new work since the forward check. Only after a complete zero result,
+   with the units still stopped and host unchanged, restore the old checkout and
+   host pin, validate, start and self-test. If the check fails, keep the recovery
+   marker and inspect unit state (exit 2); do not start the old reader or rewind
+   messages to clear the check. A refusal before the checkout does not downgrade.
 
 Staging (`acceptance.py` + `run_parallel.py`) has its own shared 5400-second budget
 (`STAGING_BUDGET_SECONDS`), with no retries or timeout override flag. The value is
@@ -118,9 +122,14 @@ SIGKILL, power loss or a second interruption can prevent automatic recovery.
 `runtime-release.pending` in `git rev-parse --absolute-git-dir` points to the private
 run folder. A pending marker is a STOP, not permission to retry. The attended
 operator verifies the receipt and original pin, stops all three units, confirms
-inactive/health idle and a clean expected HEAD, checks out the receipt's old SHA,
-restores that run's `host.before` with mode preserved, runs the existing host check,
-then starts the three units and runs the live self-test. Preserve an externally
+inactive/health idle and a clean expected HEAD. Before switching back, run the
+stable tools checkout's `scripts/hass/install_pending_work.py --complete` with
+`--inbox` and `--conversation` pointing at their databases in the configured state
+directory and `--relay` at `relay.sqlite3` beside the host file. If it cannot prove
+all four counts zero, leave the marker and stores intact. With the units still
+stopped, the host unchanged and the checks passed, check out the receipt's old SHA,
+restore that run's `host.before` with mode preserved, run the existing host check,
+then start the three units and run the live self-test. Preserve an externally
 edited host for manual reconciliation; never restore over it blindly. Remove the
 pending marker only after verified recovery. No automatic resume or retry exists.
 

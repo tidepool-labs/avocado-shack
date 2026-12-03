@@ -529,6 +529,12 @@ class Release:
             current = private_read(self.a.host)
             if current not in (self.old_host, self.new_host):
                 raise Refused("rollback-host-changed")
+            # The target may have accepted work after the forward check, even
+            # if startup or self-test failed. Never give it to an older reader.
+            self.pending_work_clear()
+            self.require_stopped()
+            if private_read(self.a.host) != current:
+                raise Refused("rollback-host-changed")
             self.recover_checkout()
             self.clean_head(self.a.expected_old)
             if private_read(self.a.host) != current:

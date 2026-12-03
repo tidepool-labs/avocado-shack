@@ -82,6 +82,10 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Public tree privacy scan (report only)
+        continue-on-error: true
+        run: python3 tools/check_public_tree.py
+
       - name: Install pinned Pillow (per job, no shared files)
         run: |
           dir="$RUNNER_TEMP/pillow"
@@ -90,6 +94,10 @@ jobs:
 
       - name: Pillow is installed at the pinned version (fails, never skips, without it)
         run: python3 -m unittest discover -s tests -p test_pillow_ci.py -v
+
+      # Cross-cutting writer contracts must not depend on changed-path selection.
+      - name: Attended-write invariants (offline fixtures only)
+        run: python3 -m hass.tests.attended_invariants
 
       # Discovery imports test modules, so use the same dependencies as the shards.
       - name: Plan hass tests (tier, shards, union proof)
@@ -108,6 +116,11 @@ jobs:
 
       - uses: ./.github/actions/test-env
         if: steps.plan.outputs.tier == 'affected'
+
+      # The NPP replay runs the real local OCR privacy gate, even with taped captures.
+      - name: Install Tesseract for Hass replay
+        if: steps.plan.outputs.tier == 'affected'
+        run: sudo apt-get update && sudo apt-get install -y tesseract-ocr
 
       - name: Affected hass tests
         if: steps.plan.outputs.tier == 'affected'
@@ -161,19 +174,22 @@ jobs:
 
       - uses: ./.github/actions/test-env
 
+      - name: Install Tesseract for Hass replay
+        run: sudo apt-get update && sudo apt-get install -y tesseract-ocr
+
       - name: Install pinned Pillow (per job, no shared files)
         run: |
           dir="$RUNNER_TEMP/pillow"
           python3 -m pip install --quiet --disable-pip-version-check --no-input --only-binary=:all: --target "$dir" "Pillow==$PILLOW_VERSION"
           echo "PYTHONPATH=$dir" >> "$GITHUB_ENV"
 
-      # Each shard is one plain unittest run (verbosity 2) of its planned module list, printed as it runs,
-      # so the "=====" rule stays directly above every FAIL:/ERROR: header that bin/mergegate.py parses.
+      # Two timing-packed unittest processes share the existing hosted job, not additional runner slots.
+      # Replay complete worker logs so FAIL:/ERROR: headers stay with their unittest separators.
       - name: Hass tests
         env:
           HASS_PLAN: ${{ needs.quick.outputs.plan }}
           SHARD: ${{ matrix.shard }}
-        run: python3 -u hass/tests/ci_shards.py run --shard "$SHARD" --record-dir "$RUNNER_TEMP/hass-records"
+        run: python3 -u hass/tests/ci_shards.py run --shard "$SHARD" --workers 2 --record-dir "$RUNNER_TEMP/hass-records"
 
       - uses: actions/upload-artifact@v4
         if: always()

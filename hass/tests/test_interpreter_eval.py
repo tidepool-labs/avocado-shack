@@ -99,6 +99,23 @@ class ScoreTests(EvalTestCase):
         self.assertEqual(scored(dup_cases, REPLIES), (2, "", "cases line 104: duplicate id"))
         self.assertEqual(scored(CASES, dup_replies), (2, "", "replies line 3: duplicate id"))
 
+    def test_duplicate_members_are_refused_before_scoring(self):
+        # Last-value-wins decoding would silently score a different id or expected edit argument.
+        case = ('{"id":"demo","text":"hide\u2028sample","pending":[],"expect":'
+                '{"ops":[{"op":"product.hide","args":{"id":"sample"}}],"revises":null}}')
+        reply = '{"id":"demo","reply":{"ops":[{"op":"product.hide","args":{"id":"sample"}}],"revises":null}}'
+        cases = self.write("c.jsonl", [*self.rows[:103], case])
+        replies = self.write("r.jsonl", ["", reply])
+        code, out, err = scored(cases, replies)
+        self.assertEqual((code, err, json.loads(out)["passed"]), (0, "", 1))
+
+        dup_cases = self.write("dc.jsonl", [*self.rows[:103], case.replace(
+            '"id":"sample"', r'"id":"other","\u0069d":"sample"')])
+        dup_replies = self.write("dr.jsonl", ["", '{"id":"other",' + reply[1:]])
+        for c, r, diagnostic in ((cases, dup_replies, "replies line 2"), (dup_cases, replies, "cases line 104")):
+            with self.subTest(diagnostic=diagnostic):
+                self.assertEqual(scored(c, r), (2, "", f"{diagnostic}: not valid JSON"))
+
     def test_malformed_line_or_62_cases_exits_2_naming_only_the_line(self):
         broken = self.write("c.jsonl", self.rows[:3] + ['{"id": "e04", "text": "owner words"'] + self.rows[4:])
         self.assertEqual(scored(broken, REPLIES), (2, "", "cases line 4: not valid JSON"))

@@ -62,8 +62,20 @@ never point tests at live paths. Path overrides do not grant release authority.
    detached HEAD and exact host bytes, validate, start and self-test again. A dirty
    checkout, unexpected HEAD or externally edited host is never overwritten.
 
-Staging (`acceptance.py` + `run_parallel.py`) has its own shared 1800-second budget
-(`STAGING_BUDGET_SECONDS`), with no retries or timeout override flag. The normal
+Staging (`acceptance.py` + `run_parallel.py`) has its own shared 5400-second budget
+(`STAGING_BUDGET_SECONDS`), with no retries or timeout override flag. The value is
+at least 1.5 times a completed passing on-host rehearsal of both phases (service
+interpreter, Node 22, nothing else running): acceptance 971 s plus
+run_parallel 1944 s = 2915 s (2026-11-27; 1.5x = 4373 s). The old 1800-second cap refused that
+run before backup. Run the release from a terminal whose `node` is v22; a Node 18
+`PATH` (for example a bare `systemd-run`) fails the renderer tests and refuses.
+`run_parallel.py` gives every shard its own empty `TMPDIR`, as hosted CI does, so
+tests that inspect the temporary directory cannot see a sibling shard. The release
+runs both staging phases with a `TMPDIR` it creates and owns; a timeout SIGKILLs
+the children (so their own cleanup never runs) and the release then removes that
+whole tree. Shard directories add only `/hpXXXXXXXX/N` to the path, and tests that
+bind Unix sockets under `TMPDIR` bind a relative name, so a deep `TMPDIR` (for
+example an agent scratch directory) cannot hit the ~107-byte socket path limit. The normal
 work budget remains 900 seconds excluding those staging tests; switching only
 starts with at least 180 seconds left of that budget. Recovery gets a separate 180 seconds plus
 one bounded emergency-stop attempt. A timeout kills the whole child process group
@@ -77,7 +89,28 @@ before recovery. The backup timer is left alone; no units are installed/reloaded
   promise that the stop succeeded**. The operator must inspect actual unit state.
 
 Private receipts: `~/.local/state/hass-releases/run-*/receipt.json` contain only
-phase, commit IDs, paths and elapsed seconds. `host.before` is private config,
+phase, commit IDs, paths, elapsed seconds and a `witness`:
+- `backup_invocation` + `backup_job` + `backup_scope`: the one fresh successful backup
+  this run requested and waited for. Before any stop the unit must have been idle when
+  asked, then report a new successful InvocationID (not the all-zero ID) whose main
+  process ran between the ask and the return of `systemctl start` (monotonic clock), and
+  the user journal must hold exactly one start job of the unit since the ask, done, for
+  that same invocation. A second run, a journal that never shows the done record, or
+  any other value refuses. `backup_scope` is fixed to
+  `requested-and-waited; start job may be shared`: systemd merges identical start
+  requests, so a timer or manual request queued after the idle read can share this
+  run's job. The receipt therefore does NOT claim the installer was the only requester;
+  it claims the backup it waited for ran inside its window, before any stop, and
+  succeeded. That shared run is the same fresh backup used for rollback.
+- `boot_id` and `pinned_boottime_ns`: CLOCK_BOOTTIME read after the host pin replace
+  returned.
+- `units`: for receiver and worker, the InvocationID and `launch_boottime_min_ns` = the
+  kernel's start time of the current main PID (`/proc/<pid>/stat` starttime, rounded
+  down to a clock tick, so a lower bound). MainPID must equal ExecMainPID, NRestarts 0,
+  and the snapshot must be unchanged around the kernel read. A launch not after the pin,
+  another boot, or an unstable/unreadable process rolls the move back. systemd's
+  ExecMain timestamps are not used for this order (they can trail the fork), and no
+  wall-clock value is compared. `host.before` is private config,
 not a report attachment: never paste, commit or export it. Keep the same receipt
 root. Staging cleanup is best-effort, never forced.
 

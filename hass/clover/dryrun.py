@@ -51,7 +51,7 @@ def make_client_factory(config, read_loader, *, dry_run=True):
         return factory
     if not config.writes_allowed:
         raise drafts.DraftRefused(chat.WRITE_REPLY)
-    return lambda token: CloverWriteClient(config.merchant_id, token, UrllibTransport(), config.environment)
+    return lambda token, check=None: CloverWriteClient(config.merchant_id, token, UrllibTransport(), config.environment, check=check)
 
 
 class DryRunEngine(chat.BundleEngine):

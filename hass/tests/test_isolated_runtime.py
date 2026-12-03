@@ -1,0 +1,198 @@
+"""Isolated owner demo runtime image: scripts/hass/isolated_runtime.py.
+
+The image is exactly the committed manifest (isolated_runtime_manifest.txt): discovery must agree with it, each copied
+file's bytes must equal its pinned hash and its package's record, and a library listing counts only if it is complete
+(failed, empty, unresolved or unreadable listings refuse; "statically linked" only for an ELF that links nothing). The
+image is sealed, its digest stable, and (where bubblewrap and user namespaces are available; skipped with a reason
+otherwise) a guest given ONLY this image as /usr runs python3's stdlib and git with nothing else from the host. Tests
+that build the real image skip, with a reason, on a host whose interpreter is not the pinned one (e.g. hosted CI).
+Run: python3 -B -m unittest hass.tests.test_isolated_runtime -v
+"""
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from hass.content_model import REPO_ROOT
+
+SCRIPT = REPO_ROOT / "scripts" / "hass" / "isolated_runtime.py"
+spec = importlib.util.spec_from_file_location("isolated_runtime", SCRIPT)
+assert spec is not None and spec.loader is not None
+rt = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rt)
+PY = Path(os.path.realpath("/usr/bin/python3"))
+DYNLOAD = Path("/usr/lib") / PY.name / "lib-dynload"
+
+
+def _bwrap_usable():
+    if not shutil.which("bwrap"): return "bubblewrap is not installed"
+    r = subprocess.run(["bwrap", "--unshare-all", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                        "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "/usr/bin/true"],
+                       capture_output=True)
+    return None if r.returncode == 0 else "user namespaces are not available to bubblewrap here"
+
+
+def _pinned_host():
+    pin = rt.pinned_manifest().get("bin/python3")
+    if not pin or hashlib.sha256(PY.read_bytes()).hexdigest() != pin[0]:
+        return "the pinned runtime manifest was made on another host (its interpreter differs)"
+    return None
+
+
+def unseal_remove(base):
+    for p in [base, *base.rglob("*")]:
+        if p.is_dir() and not p.is_symlink(): os.chmod(p, 0o700)
+    shutil.rmtree(base)
+
+
+def fake_ldd(d, listing, code=0, err=""):
+    fake = Path(d) / "ldd"
+    fake.write_text(f"#!/bin/sh\nprintf '{listing}'\nprintf '{err}' >&2\nexit {code}\n"); fake.chmod(0o755)
+    return str(fake)
+
+
+class ListingTests(unittest.TestCase):
+    """The library listing and the ELF reading (no image build; runs on any host)."""
+    def test_unverifiable_listings_refuse(self):
+        cases = (("\\tlibmissing.so.9 => not found\\n", 0, "", "unresolved library"),
+                 ("\\tsomething odd\\n", 0, "", "unreadable library listing"),
+                 ("", 0, "", "empty library listing"),  # a successful but empty listing
+                 ("\\tlinux-vdso.so.1 (0x1)\\n", 0, "", "empty library listing"),
+                 ("", 1, "\\tstatically linked\\n", "cannot list"),  # a failed listing mentioning static
+                 ("\\tstatically linked\\n", 1, "", "cannot list"),
+                 ("\\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x1)\\n", 0, "warning\\n", "cannot list"))
+        with tempfile.TemporaryDirectory() as d:
+            for listing, code, err, reason in cases:
+                with self.subTest(listing=listing, code=code, err=err), self.assertRaisesRegex(rt.Refused, reason):
+                    rt.libraries(PY, fake_ldd(d, listing, code, err))
+
+    def test_static_result_refused_for_a_file_that_links_libraries(self):
+        with tempfile.TemporaryDirectory() as d:
+            static = fake_ldd(d, "\\tstatically linked\\n")
+            with self.assertRaisesRegex(rt.Refused, "static but it links libraries"): rt.libraries(PY, static)
+            (Path(d) / "x.so").write_bytes(b"not an elf")
+            with self.assertRaisesRegex(rt.Refused, "not a readable 64-bit ELF"): rt.libraries(Path(d) / "x.so", static)
+        self.assertFalse(rt.elf_links_nothing(PY))
+
+    @unittest.skipIf(_pinned_host(), _pinned_host() or "")
+    def test_static_result_accepted_for_a_file_that_links_nothing(self):
+        leaf = next(p for p in sorted(DYNLOAD.glob("_json.*.so")))  # on the pinned host: an extension needing no library
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(rt.libraries(leaf, fake_ldd(d, "\\tstatically linked\\n")), [])
+        self.assertTrue(rt.elf_links_nothing(leaf))
+
+    def test_caller_loader_override_never_reaches_the_listing(self):
+        lib = next(p for p in rt.libraries(Path(os.path.realpath("/usr/bin/git"))) if "libz.so" in p)
+        with tempfile.TemporaryDirectory() as d:
+            shutil.copyfile(lib, Path(d) / Path(lib).name)  # a look-alike outside every package
+            old = os.environ.get("LD_LIBRARY_PATH")
+            os.environ["LD_LIBRARY_PATH"] = d
+            try: self.assertNotIn(d, " ".join(rt.libraries(Path(os.path.realpath("/usr/bin/git")))))
+            finally:
+                if old is None: os.environ.pop("LD_LIBRARY_PATH")
+                else: os.environ["LD_LIBRARY_PATH"] = old
+            listing = f"\\tlibz.so.1 => {d}/{Path(lib).name} (0x1)\\n"  # a listing naming it is refused by provenance
+            with self.assertRaisesRegex(rt.Refused, "not a file of an installed package"):
+                rt.runtime_files(ldd=fake_ldd(d, listing))
+
+    def test_changed_package_file_refuses(self):
+        packages = rt.package_manifest()
+        git = os.path.realpath("/usr/bin/git")
+        key = git if git in packages else git.replace("/usr/bin/", "/bin/")
+        with self.assertRaisesRegex(rt.Refused, "differs from its package"):
+            rt.runtime_files(manifest={**packages, key: ("0" * 32, packages[key][1])})
+
+    def test_malformed_pinned_manifest_refuses(self):
+        good = "bin/git " + "a" * 64 + " 1 git /usr/bin/git"
+        for text in ("", "# only a comment\n", good + " extra\n", good.replace("a" * 64, "a" * 63) + "\n",
+                     good.replace(" 1 ", " x ") + "\n", good.replace("bin/git", "/bin/git") + "\n",
+                     good.replace("bin/git", "../git") + "\n", good.replace(" /usr/bin/git", " usr/bin/git") + "\n",
+                     f"{good}\n{good}\n"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as d:
+                (Path(d) / "m.txt").write_text(text)
+                with self.assertRaisesRegex(rt.Refused, "pinned runtime manifest"): rt.pinned_manifest(Path(d) / "m.txt")
+
+
+@unittest.skipIf(_pinned_host(), _pinned_host() or "")
+class RuntimeImageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.base = Path(tempfile.mkdtemp(prefix="hass-runtime-test-"))
+        (cls.base / "a").mkdir(); (cls.base / "b").mkdir()
+        cls.digest = rt.build_runtime(cls.base / "a")
+        cls.image = cls.base / "a"
+
+    @classmethod
+    def tearDownClass(cls):
+        unseal_remove(cls.base)
+
+    def test_image_is_exactly_the_pinned_manifest(self):
+        names = {p.relative_to(self.image).as_posix() for p in self.image.rglob("*") if p.is_file()}
+        self.assertEqual(names, set(rt.pinned_manifest()) | {rt.VERSION_FILE})
+        for rel, (sha, size, _, _) in rt.pinned_manifest().items():
+            data = (self.image / rel).read_bytes()
+            self.assertEqual((hashlib.sha256(data).hexdigest(), len(data)), (sha, size), rel)
+        self.assertEqual((self.image / rt.VERSION_FILE).read_text(), rt.RUNTIME_VERSION + "\n")
+        self.assertFalse([n for n in names if set(n.split("/")) & (rt.STDLIB_SKIP | {"sitecustomize.py"})])
+        self.assertLessEqual({n.split("/")[0] for n in names}, {"bin", "lib", "lib64", "share"})
+        self.assertEqual(sorted(os.listdir(self.image / "bin")), ["git", "python3"])
+        self.assertFalse([p for p in self.image.rglob("*") if p.is_symlink() or os.stat(p).st_mode & 0o222])
+
+    def test_committed_manifest_is_what_discovery_finds(self):
+        packages = rt.package_manifest()
+        self.assertEqual(rt.lock_text(rt.runtime_files(manifest=packages), packages), rt.PINNED.read_text())
+
+    def test_unpinned_missing_or_changed_inputs_refuse(self):
+        lines = rt.PINNED.read_text().splitlines(keepends=True)
+        row = next(i for i, ln in enumerate(lines) if ln.startswith("lib/x86_64-linux-gnu/libz.so"))
+        f = lines[row].split(" ")
+        cases = {"missing row (unpinned input)": lines[:row] + lines[row + 1:],
+                 "extra row (input not found)": lines + [lines[row].replace("libz.so", "libzz.so")],
+                 "other source": lines[:row] + [" ".join(f[:4] + ["/usr/lib/other.so\n"])] + lines[row + 1:],
+                 "other sha256": lines[:row] + [" ".join([f[0], "0" * 64] + f[2:])] + lines[row + 1:],
+                 "other size": lines[:row] + [" ".join(f[:2] + ["1"] + f[3:])] + lines[row + 1:],
+                 "other package": lines[:row] + [" ".join(f[:3] + ["zlib-other"] + f[4:])] + lines[row + 1:]}
+        for name, text in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as d:
+                (Path(d) / "m.txt").write_text("".join(text)); (Path(d) / "out").mkdir()
+                with self.assertRaisesRegex(rt.Refused, "differ.* from the pinned manifest"):
+                    rt.build_runtime(Path(d) / "out", pinned=Path(d) / "m.txt")
+                unseal_remove(Path(d) / "out")
+
+    def test_digest_is_stable_and_refuses_links_and_reuse(self):
+        self.assertEqual(rt.build_runtime(self.base / "b"), self.digest)
+        self.assertEqual(rt.image_digest(self.image), self.digest)
+        with self.assertRaisesRegex(rt.Refused, "not empty"): rt.build_runtime(self.base / "b")
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "x").symlink_to("/etc/passwd")
+            with self.assertRaisesRegex(rt.Refused, "not a plain file"): rt.image_digest(Path(d))
+
+    def test_cli_prints_version_and_digest(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = subprocess.run(["python3", "-B", str(SCRIPT), "build", f"{d}/rt"], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 2)  # destination must exist and be empty
+            os.mkdir(f"{d}/rt")
+            out = subprocess.run(["python3", "-B", str(SCRIPT), "build", f"{d}/rt"], capture_output=True, text=True)
+            self.assertEqual(json.loads(out.stdout), {"runtime": rt.RUNTIME_VERSION, "digest": self.digest})
+            unseal_remove(Path(d) / "rt")
+
+    @unittest.skipIf(_bwrap_usable(), _bwrap_usable() or "")
+    def test_guest_with_only_this_image_runs_stdlib_and_git(self):
+        argv = ["bwrap", "--unshare-all", "--die-with-parent", "--clearenv", "--ro-bind", str(self.image), "/usr",
+                "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--setenv", "PATH", "/usr/bin"]
+        for cmd in (["/usr/bin/python3", "-B", "-I", "-S", "-m", "platform"],
+                    ["/usr/bin/python3", "-B", "-I", "-S", "-m", "sqlite3", "--help"],
+                    ["/usr/bin/git", "init", "-q", "--template=", "/tmp/store"]):
+            with self.subTest(cmd=cmd[-1]):
+                r = subprocess.run(argv + ["--"] + cmd, capture_output=True, text=True, env={})
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

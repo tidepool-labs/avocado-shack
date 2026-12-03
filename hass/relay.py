@@ -183,6 +183,47 @@ class RelayStore:
             "CREATE TABLE IF NOT EXISTS card_receipt(outbox_id INTEGER PRIMARY KEY, relay_id INTEGER UNIQUE NOT NULL,"
             " png_sha256 TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', provider_guid TEXT, confirmed_at TEXT);")
 
+    def prepare_held_receipts(self):
+        """Explicit storage upgrade, not a send. Never run it from startup, pull or a status read.
+
+        Held rows have no ordinary outbox identity. The wire id is reserved by a
+        payload-free, already-acked relay row. OLD cannot pull a held PNG: it is
+        never put in the ordinary picture store. Leave every legacy key intact.
+        """
+        schema = ("CREATE TABLE held_card_receipt(held_generation TEXT PRIMARY KEY NOT NULL,"
+                  " relay_id INTEGER UNIQUE NOT NULL, png_sha256 TEXT NOT NULL, png BLOB, released_at INTEGER,"
+                  " state TEXT NOT NULL DEFAULT 'pending', provider_guid TEXT, confirmed_at TEXT)")
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            if not self._held_store_exists():
+                self.db.execute(schema)
+            elif self.db.execute("SELECT sql FROM sqlite_master WHERE name='held_card_receipt'").fetchone() != (schema,):
+                raise RelayRefused('unknown held receipt schema')
+            self.db.execute('COMMIT')
+        except BaseException:
+            if self.db.in_transaction: self.db.execute('ROLLBACK')
+            raise
+
+    def _held_store_exists(self):
+        return self.db.execute("SELECT 1 FROM sqlite_master WHERE name='held_card_receipt'").fetchone() is not None
+
+    def held_receipt(self, generation):
+        """Read only; absent is distinct from pending. No ordinary outbox fallback.
+
+        Call on a fresh connection under the admission lock. A confirmed result
+        is transport evidence only, not permission to reserve or publish.
+        """
+        if not isinstance(generation, str) or not re.fullmatch('[0-9a-f]{32}', generation):
+            return None
+        if not self._held_store_exists():
+            return None
+        row = self.db.execute('SELECT state,png_sha256,provider_guid,confirmed_at FROM held_card_receipt '
+                              'WHERE held_generation=?', (generation,)).fetchone()
+        if row is None: return None
+        state, digest, guid, stamp = row
+        if state == 'confirmed' and not valid_receipt_guid(guid): state = 'unconfirmed'
+        return dict(zip(('state', 'png_sha256', 'provider_guid', 'confirmed_at'), (state, digest, guid, stamp)))
+
     def add(self, chat, text, pictures, now, shots=(), *, card=None) -> int:
         """`shots`: PNG bytes (already checked) stored with the row, in one transaction."""
         self.db.execute("BEGIN IMMEDIATE")
@@ -271,6 +312,21 @@ class RelayStore:
         return changed
 
     def acknowledge_receipt(self, rid, receipt, now):
+        if self._held_store_exists():
+            # A held id is reserved before the Mac can learn it. Never reclassify
+            # it as ordinary, even if its picture wasn't released or was ACKed.
+            row = self.db.execute('SELECT state,released_at,png_sha256,png FROM held_card_receipt WHERE relay_id=?', (rid,)).fetchone()
+            if row is not None:
+                state, released, digest, png = row
+                if state == 'pending' and released is not None:
+                    valid = (receipt.get('outcome') == 'sent' and valid_receipt_guid(receipt.get('provider_guid'))
+                             and receipt.get('png_sha256') == digest and png and sha256(png).hexdigest() == digest)
+                    self.db.execute("UPDATE held_card_receipt SET state=?,provider_guid=?,confirmed_at=?,png=NULL "
+                                    "WHERE relay_id=? AND state='pending' AND released_at=? AND png_sha256=?",
+                                    ('confirmed' if valid else 'failed', receipt['provider_guid'] if valid else None,
+                                     now.astimezone(timezone.utc).isoformat(timespec='microseconds') if valid else None,
+                                     rid, released, digest))
+                return
         self._ack_one(rid, now, receipt)
         self.db.execute("DELETE FROM picture WHERE relay_id IN (SELECT id FROM relay WHERE acked_at < ?)",
                         (int(now.timestamp()) - 30 * 86400,))

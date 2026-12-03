@@ -712,6 +712,11 @@ class Dispatcher:
             text = intake_llm.NOT_READ + (" " + intake_llm.question_for(needed) if needed and state == "open" else "")
         else:
             text = answer["reply_text"] if not voice.check(answer["reply_text"], long_ok=True) else intake_llm.QUESTION_FALLBACK
+        # A reply that talks about the card/preview (e.g. "when the card appears") is stale once it was sent; other answers stand.
+        if state == "drafted" and code and re.search(r"\b(?:card|preview)\b", text, re.I):
+            row = conv._by_code(code, ("proposed",))
+            if row is not None and conv._expiry(row) > now and conv._listing_preview_sent(row):
+                text = f"I sent the preview above. Reply yes {code} to post it."
         asked = item_intake.PREFIX + needed if needed and state == "open" else (req["asked_slot"] if req else None)
         conv.requests.put(self._owner(), msg.provider_id, now, request_id=req["request_id"] if req else None, state=state,
                           skill="item.add", slots=slots, texts=texts, attachments=attachments, asked_slot=asked,

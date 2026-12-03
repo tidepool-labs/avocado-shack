@@ -33,10 +33,10 @@
   },
   "pins_sha256": "239556410bda9a421f8c4f989c66018101266812937fd0f169ff285829fa3627",
   "renderer_commit": null,
-  "renderer_sha256": "c813f584fec9d9e19289fd069219dda4b206abc319e9d0549951a8bd087d73dd",
+  "renderer_sha256": "75c73e736aae6a3b1208ce1efdf452072f649fc310e72f01e303a87c77760954",
   "runner_version": 2,
   "tape_files": {
-    "capture.json": "9eb6c305a92af2a15982f01d736e29ff0186e5264f6983139f8f0f4c5d44adc5",
+    "capture.json": "c54debb8102b081dc0a76a7166f7baa6761f63f4874943181a73e3391780048f",
     "s2.json": "b55ae96f242eba4fd9988739ccad69cf4acbc240f82dab893fa5546b5ee1ed37"
   }
 }

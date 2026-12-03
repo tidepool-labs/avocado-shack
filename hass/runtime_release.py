@@ -7,6 +7,7 @@ Run from a stable tools checkout, NOT the runtime being switched. See
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ import tempfile
 import time
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
+RUN_ID = re.compile(r"run-[a-z0-9_]{8}\Z")
 UNITS = ("hass-receiver.service", "hass-worker.service", "hass-health.timer")
 PENDING_WORK_ZERO = {"outbox_unsent 0", "relay_unacked 0", "card_receipt_pending 0", "inbound_pending 0"}
 STAGING_BUDGET_SECONDS = 5400  # >= 1.5x the measured on-host acceptance + run_parallel time (docs)
@@ -31,6 +33,13 @@ TICK_NS = 1_000_000_000 // os.sysconf("SC_CLK_TCK")  # /proc/<pid>/stat starttim
 
 class Refused(Exception):
     pass
+
+
+def release_notice(message):
+    # Diagnostics must not interrupt recovery when the output consumer is gone.
+    # Receipt and marker writes are still checked and never suppressed here.
+    with contextlib.suppress(OSError):
+        print("RELEASE " + message, flush=True)
 
 
 def boot_id():
@@ -66,6 +75,21 @@ def private_read(path):
         return stream.read(65537)
 
 
+def optional_private_read(path):
+    try:
+        return private_read(path)
+    except FileNotFoundError:
+        return None
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def private_write(path, data):
     """Atomic same-directory replace, including durable directory entry."""
     fd, tmp = tempfile.mkstemp(prefix=".release-", dir=path.parent)
@@ -75,14 +99,16 @@ def private_write(path, data):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp, path)
-        dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+        sync_directory(path.parent)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+def require_private_dir(path):
+    st = path.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+        raise Refused("receipt-directory")
 
 
 def host_pin(data, expected, target):
@@ -117,6 +143,10 @@ class Release:
         self.stage_tmp = None  # TMPDIR owned by this process for the staging children
         self.pending = None
         self.git_dir = None
+        self.target_ref = None  # ordinary forward releases land detached
+        self.last_release = None
+        self.previous_last = None
+        self.undo_preimage = None
         # Ordering evidence observed by this run (receipt "witness"): the backup this run
         # started, and the host pin and unit launches on ONE monotonic clock and boot.
         self.witness = {}
@@ -152,14 +182,38 @@ class Release:
     def git(self, *args):
         return self.command("git", ["git", "-C", self.a.runtime, *args])
 
-    def clean_head(self, expected):
+    def checkout_ref(self):
+        return self.command("detached", ["git", "-C", self.a.runtime, "symbolic-ref", "--no-recurse", "-q", "HEAD"],
+                            codes=(0, 1)) or None
+
+    def require_local_branch(self, ref, expected):
+        if not isinstance(ref, str) or not ref.startswith("refs/heads/"):
+            raise Refused("runtime-branch")
+        self.command("runtime-branch", ["git", "check-ref-format", ref])
+        if self.git("show-ref", "--hash", "--verify", ref) != expected:
+            raise Refused("runtime-branch-drift")
+        if self.command("runtime-branch", ["git", "-C", self.a.runtime, "symbolic-ref", "-q", ref], codes=(0, 1)):
+            raise Refused("runtime-branch")
+
+    def clean_head(self, expected, expected_ref=None):
         if self.git("rev-parse", "HEAD") != expected or self.git("status", "--porcelain", "--untracked-files=all"):
             raise Refused("runtime-identity")
         if Path(self.git("rev-parse", "--show-toplevel")).resolve() != self.a.runtime:
             raise Refused("runtime-root")
-        # Refuse a branch checkout: restoring only its SHA would lose its branch identity.
-        if self.command("detached", ["git", "-C", self.a.runtime, "symbolic-ref", "-q", "HEAD"], codes=(0, 1)):
-            raise Refused("runtime-not-detached")
+        ref = self.checkout_ref()
+        if ref != expected_ref:
+            raise Refused("runtime-not-detached" if expected_ref is None else "runtime-branch")
+        if ref is not None:
+            self.require_local_branch(ref, expected)
+
+    def clean_old_head(self):
+        self.clean_head(self.a.expected_old, self.a.expected_old_ref)
+
+    def attach_branch(self, ref, expected):
+        self.require_local_branch(ref, expected)
+        # Never reset the ref, guess a remote branch, or overwrite ignored files.
+        self.git("switch", "--no-guess", "--no-overwrite-ignore", "--", ref.removeprefix("refs/heads/"))
+        self.clean_head(expected, ref)
 
     def units(self, active):
         for unit in UNITS:
@@ -350,11 +404,39 @@ class Release:
         if len(lines) != 5 or lines[-1] != "PASS install_pending_work" or set(lines[:-1]) != PENDING_WORK_ZERO:
             raise Refused("pending-work-incomplete")
 
+    def finish_markers(self, phase):
+        assert self.last_release is not None and self.pending is not None and self.run_dir is not None
+        own = (str(self.run_dir) + "\n").encode()
+        if private_read(self.pending) != own:
+            raise Refused("release-pending-changed")
+        last = optional_private_read(self.last_release)
+        if phase == "released":
+            if last != self.previous_last:
+                raise Refused("release-last-changed")
+            private_write(self.last_release, own)
+        elif last == own:
+            # Finalization can fail after replacing last but before clearing pending.
+            if self.previous_last is None:
+                self.last_release.unlink()
+                sync_directory(self.last_release.parent)
+            else:
+                private_write(self.last_release, self.previous_last)
+        elif last != self.previous_last:
+            raise Refused("release-last-changed")
+        self.pending.unlink()
+        self.mutating = False
+
     def record(self, phase):
         if self.run_dir:
+            assert self.old_host is not None
             private_write(self.run_dir / "receipt.json", (json.dumps({
                 "phase": phase, "old": self.a.expected_old, "target": self.a.target,
                 "runtime": str(self.a.runtime), "host": str(self.a.host),
+                "state_root": str(self.a.state_root), "old_ref": self.a.expected_old_ref,
+                "target_ref": self.target_ref, "undo_from": self.a.undo_from,
+                "host_before_sha256": hashlib.sha256(self.old_host).hexdigest(),
+                "last_before_sha256": (None if self.previous_last is None else
+                                       hashlib.sha256(self.previous_last).hexdigest()),
                 "elapsed_seconds": round(time.monotonic() - self.start, 3),
                 "witness": self.witness,
             }, sort_keys=True) + "\n").encode())
@@ -362,22 +444,53 @@ class Release:
             if phase == "switching":
                 private_write(self.pending, (str(self.run_dir) + "\n").encode())
             elif phase in ("released", "rolled-back"):
-                self.pending.unlink()
-        print("RELEASE " + phase, flush=True)
+                self.finish_markers(phase)
+        release_notice(phase)
 
     def preflight(self):
-        self.clean_head(self.a.expected_old)
+        self.clean_old_head()
         self.git("cat-file", "-e", self.a.target + "^{commit}")
-        self.git("merge-base", "--is-ancestor", self.a.target, "origin/main")
+        if self.a.undo_from is None:
+            self.git("merge-base", "--is-ancestor", self.a.target, "origin/main")
         if self.a.target == self.a.expected_old:
             raise Refused("no-move")
         if Path(__file__).resolve().is_relative_to(self.a.runtime):
             raise Refused("use-stable-tools-checkout")
 
+    def load_undo(self, root):
+        """Called under the per-runtime lock before any service or host access."""
+        assert self.last_release is not None and self.a.undo_from is not None
+        origin = root / self.a.undo_from
+        try:
+            require_private_dir(origin)
+            if self.previous_last != (str(origin) + "\n").encode():
+                raise Refused("undo-not-last-release")
+            data = json.loads(private_read(origin / "receipt.json"))
+            if (not isinstance(data, dict) or data.get("phase") != "released"
+                    or data.get("runtime") != str(self.a.runtime) or data.get("host") != str(self.a.host)
+                    or data.get("state_root") != str(self.a.state_root) or data.get("undo_from") is not None
+                    or data.get("target_ref") is not None or "old_ref" not in data
+                    or data.get("target") != self.a.expected_old or data.get("old") != self.a.target):
+                raise Refused("undo-receipt-mismatch")
+            before = private_read(origin / "host.before")
+            if hashlib.sha256(before).hexdigest() != data.get("host_before_sha256"):
+                raise Refused("undo-host-preimage")
+            self.target_ref = data["old_ref"]
+            if self.target_ref is not None:
+                self.require_local_branch(self.target_ref, self.a.target)
+            self.undo_preimage = before
+        except (OSError, ValueError):
+            raise Refused("undo-receipt-invalid") from None
+
     def prepare(self):
         assert self.run_dir is not None
         self.old_host = private_read(self.a.host)
-        self.new_host = host_pin(self.old_host, self.a.expected_old, self.a.target)
+        if self.undo_preimage is None:
+            self.new_host = host_pin(self.old_host, self.a.expected_old, self.a.target)
+        else:
+            if host_pin(self.undo_preimage, self.a.target, self.a.expected_old) != self.old_host:
+                raise Refused("undo-host-changed")
+            self.new_host = self.undo_preimage
         self.units(True)
         if self.command("backup-timer", ["systemctl", "--user", "is-active", "hass-backup.timer"]) != "active":
             raise Refused("backup-timer")
@@ -418,12 +531,12 @@ class Release:
         self.record("switching")
         self.mutating = True
         self.stop()
-        self.clean_head(self.a.expected_old)
+        self.clean_old_head()
         if private_read(self.a.host) != self.old_host:
             raise Refused("host-changed")
         self.pending_work_clear()
         self.require_stopped()
-        self.clean_head(self.a.expected_old)
+        self.clean_old_head()
         if private_read(self.a.host) != self.old_host:
             raise Refused("host-changed")
         # A pre-existing (e.g. ignored) file where target adds a tracked path would be
@@ -433,9 +546,14 @@ class Release:
         # Recovery may remove an index lock left by our own killed checkout; it must not pre-date it.
         if self.git_dir is not None and os.path.lexists(self.git_dir / "index.lock"):
             raise Refused("runtime-index-locked")
+        if self.target_ref is not None:
+            self.require_local_branch(self.target_ref, self.a.target)
         self.write_attempted = True  # a failed or interrupted checkout may still change files
-        self.git("checkout", "--detach", self.a.target)
-        self.clean_head(self.a.target)
+        if self.target_ref is None:
+            self.git("checkout", "--detach", self.a.target)
+        else:
+            self.attach_branch(self.target_ref, self.a.target)
+        self.clean_head(self.a.target, self.target_ref)
         if private_read(self.a.host) != self.old_host:
             raise Refused("host-changed")
         assert self.new_host is not None
@@ -451,11 +569,10 @@ class Release:
         self.selftest()
         self.units(True)
         self.unit_launches()
-        self.clean_head(self.a.target)
+        self.clean_head(self.a.target, self.target_ref)
         if private_read(self.a.host) != self.new_host:
             raise Refused("host-changed")
         self.record("released")
-        self.mutating = False
 
     def target_only_paths(self):
         """Paths tracked by target but not by expected_old (Git tree listing, not status)."""
@@ -478,8 +595,10 @@ class Release:
         """
         old, target = self.a.expected_old, self.a.target
         head = self.git("rev-parse", "HEAD")
-        if head not in (old, target):
+        if head not in (old, target) or self.checkout_ref() not in (None, self.a.expected_old_ref, self.target_ref):
             raise Refused("rollback-runtime-changed")
+        if self.a.expected_old_ref is not None:
+            self.require_local_branch(self.a.expected_old_ref, old)
         if self.git_dir is not None:
             lock = self.git_dir / "index.lock"
             if os.path.lexists(lock):
@@ -519,6 +638,8 @@ class Release:
                 parent = parent.parent
         if dirty() or any(os.path.lexists(root / path) for path in added):
             raise Refused("rollback-runtime-changed")
+        if self.a.expected_old_ref is not None:
+            self.attach_branch(self.a.expected_old_ref, old)
 
     def rollback(self):
         # Rollback has a separate 3-minute budget; never start a mixed runtime/pin.
@@ -529,15 +650,21 @@ class Release:
             current = private_read(self.a.host)
             if current not in (self.old_host, self.new_host):
                 raise Refused("rollback-host-changed")
+            # The target may have accepted work after the forward check, even
+            # if startup or self-test failed. Never give it to an older reader.
+            self.pending_work_clear()
+            self.require_stopped()
+            if private_read(self.a.host) != current:
+                raise Refused("rollback-host-changed")
             self.recover_checkout()
-            self.clean_head(self.a.expected_old)
+            self.clean_old_head()
             if private_read(self.a.host) != current:
                 raise Refused("rollback-host-changed")
             assert self.old_host is not None
             private_write(self.a.host, self.old_host)
         else:
             # A pre-write refusal changed neither artifact. Do not rewrite them.
-            self.clean_head(self.a.expected_old)
+            self.clean_old_head()
         if private_read(self.a.host) != self.old_host:
             raise Refused("rollback-host-changed")
         self.state_path()
@@ -545,30 +672,31 @@ class Release:
         self.start_units()
         self.selftest()
         self.units(True)
-        self.clean_head(self.a.expected_old)
+        self.clean_old_head()
         if private_read(self.a.host) != self.old_host:
             raise Refused("rollback-host-changed")
         self.record("rolled-back")
-        self.mutating = False
 
     def run(self):
+        if self.a.undo_from is not None and (not self.a.apply or self.a.expected_old_ref is not None
+                or not RUN_ID.fullmatch(self.a.undo_from)):
+            raise Refused("undo-arguments")
         self.preflight()
         if not self.a.apply:
             print(json.dumps({"result": "plan-only", "old": self.a.expected_old,
-                              "target": self.a.target, "apply": False}))
+                              "old_ref": self.a.expected_old_ref, "target": self.a.target, "apply": False}))
             return 0
         if not self.a.attended or not sys.stdin.isatty():
             raise Refused("attended-terminal-required")
         # Private transaction root is deliberately separate from live state and Git.
         root = self.a.receipts
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        st = root.lstat()
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
-            raise Refused("receipt-directory")
+        require_private_dir(root)
         # Lock is tied to this runtime's Git metadata, not a caller-selected
         # receipt folder: alternate --receipts cannot run two moves together.
         git_dir = Path(self.git("rev-parse", "--absolute-git-dir"))
         self.git_dir = git_dir
+        self.last_release = git_dir / "runtime-release.last"
         lock_path = git_dir / "runtime-release.lock"
         self.pending = git_dir / "runtime-release.pending"
         with open(lock_path, "a+b", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as lock:
@@ -579,13 +707,18 @@ class Release:
             # Detect an interrupted earlier release rather than starting another one.
             if os.path.lexists(self.pending):
                 raise Refused("unfinished-release-operator-recovery-required")
+            self.previous_last = optional_private_read(self.last_release)
+            if self.a.undo_from is not None:
+                self.load_undo(root)
             self.run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=root))
             try:
+                if self.previous_last is not None:
+                    private_write(self.run_dir / "last.before", self.previous_last)
                 self.apply()
                 return 0
             except (Exception, KeyboardInterrupt) as exc:
                 cause = str(exc) if isinstance(exc, Refused) else "interrupted-or-error"
-                print("RELEASE refused " + cause, flush=True)
+                release_notice("refused " + cause)
                 if self.mutating:
                     try:
                         self.rollback()
@@ -606,8 +739,10 @@ class Release:
 def arguments(argv=None):
     home = Path.home()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", required=True, help="Reviewed merged-main full commit SHA")
-    parser.add_argument("--expected-old", required=True, help="Expected detached runtime full commit SHA")
+    parser.add_argument("--target", required=True, help="Reviewed merged-main SHA, or exact receipt-bound undo SHA")
+    parser.add_argument("--expected-old", required=True, help="Expected runtime full commit SHA")
+    parser.add_argument("--expected-old-ref", help="Full refs/heads/... of the existing runtime (default: detached)")
+    parser.add_argument("--undo-from", help="Run ID of the last completed forward release; attended apply only")
     parser.add_argument("--runtime", type=Path, default=home / ".local/share/hass/runtime")
     parser.add_argument("--host", type=Path, default=home / ".local/state/hass/host/host.json")
     parser.add_argument("--state-root", type=Path, default=home / ".local/state/hass")
@@ -633,10 +768,13 @@ def main(argv=None):
     def interrupt(signum, frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupt)
+    # Losing the attended terminal must not kill an authorized move mid-switch.
+    # The TTY check still gates apply; Ctrl-C and SIGTERM still request rollback.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
         return Release(arguments(argv)).run()
     except (Refused, OSError, ValueError):
-        print("RELEASE refused preflight", flush=True)
+        release_notice("refused preflight")
         return 1
 
 

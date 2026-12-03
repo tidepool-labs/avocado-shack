@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,7 @@ class FixtureRelease(release.Release):
         self.pending_output = ("outbox_unsent 0\nrelay_unacked 0\ncard_receipt_pending 0\n"
                                "inbound_pending 0\nPASS install_pending_work")
         self.pending_commands = []
+        self.use_store_checker = False
         self.checkouts = []
         # Backup unit model: runs are (invocation, exec start us, exec exit us, job id) on
         # the real monotonic clock; the journal is rendered from them.
@@ -142,6 +144,8 @@ class FixtureRelease(release.Release):
             if self.active or self.health_state != "inactive":
                 raise AssertionError("pending work read before quiescence")
             self.pending_commands.append(argv)
+            if self.use_store_checker:
+                return super().command(label, argv, cwd=cwd, timeout=timeout, codes=codes, strip=strip)
             return self.pending_output.strip() if strip else self.pending_output
         elif label == "host-check":
             if json.loads(release.private_read(self.a.host))["runtimeCommit"] != self.git("rev-parse", "HEAD"):
@@ -470,6 +474,46 @@ class TransactionTests(unittest.TestCase):
         self.assertFalse(obj.active)
         self.assertEqual(self.phase(obj), "rollback-failed")
 
+    def check_new_work_survives_failed_release(self, store, table):
+        # Use the real checker on three disposable stores. They are idle at the
+        # forward switch. Only the new version ever sees this bit of work.
+        paths = {"inbox": self.state / "inbox.sqlite3", "relay": self.host.parent / "relay.sqlite3",
+                 "conversation": self.state / "conversation.sqlite3"}
+        schemas = {"inbox": "CREATE TABLE inbound (state TEXT)", "conversation": "CREATE TABLE outbox (sent_at TEXT)",
+                   "relay": "CREATE TABLE relay (acked_at TEXT); CREATE TABLE card_receipt (state TEXT)"}
+        for role, path in paths.items():
+            path.write_bytes(b"")  # replace setUp's non-SQLite placeholder
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.executescript(schemas[role])
+        obj = FixtureRelease(self.args)
+        obj.use_store_checker = True
+        def hook(label):
+            if label == "selftest" and obj.write_attempted and not obj.rollback_mode:
+                self.assertTrue(obj.active)
+                with contextlib.closing(sqlite3.connect(paths[store])) as db, db:
+                    db.execute(f"INSERT INTO {table} VALUES ('pending')")
+                raise release.Refused("selftest")
+        obj.pending_hook = hook
+        with contextlib.redirect_stdout(self.out):
+            self.assertEqual(obj.run(), 2)
+        self.assertEqual(self.phase(obj), "rollback-failed")
+        assert obj.pending is not None
+        self.assertTrue(obj.pending.exists())
+        self.assertEqual(len(obj.pending_commands), 2)
+        self.assertEqual(obj.checkouts, [self.new])
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
+        self.assertEqual(json.loads(release.private_read(self.host))["runtimeCommit"], self.new)
+        self.assertFalse(obj.active)
+        self.assertEqual(obj.calls.count("start"), 1)
+        with contextlib.closing(sqlite3.connect(paths[store])) as db:
+            self.assertEqual(db.execute(f"SELECT state FROM {table}").fetchall(), [("pending",)])
+
+    def test_new_card_receipt_blocks_automatic_downgrade(self):
+        self.check_new_work_survives_failed_release("relay", "card_receipt")
+
+    def test_new_inbound_reply_blocks_automatic_downgrade(self):
+        self.check_new_work_survives_failed_release("inbox", "inbound")
+
     def test_start_failure_restores_bytes_head_and_services(self):
         obj, code = self.run_release(["start"])
         self.assertEqual(code, 1)
@@ -477,6 +521,96 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(obj.checkouts, [self.new, self.old])
         self.assert_old()
         self.assertTrue(obj.active)
+
+    def failed_selftest_with_disconnected_output(self, *, pending):
+        obj = FixtureRelease(self.args)
+        disconnected = False
+
+        class ReleaseOutput(io.StringIO):
+            def write(self, data):
+                if disconnected:
+                    raise BrokenPipeError("fixture: output consumer disconnected")
+                return super().write(data)
+
+        def hook(label):
+            nonlocal disconnected
+            if label == "selftest" and obj.write_attempted and not obj.rollback_mode:
+                self.assertTrue(obj.active)
+                disconnected = True
+                if pending:
+                    obj.pending_output = obj.pending_output.replace("card_receipt_pending 0", "card_receipt_pending 1")
+                raise release.Refused("selftest")
+
+        obj.pending_hook = hook
+        with contextlib.redirect_stdout(ReleaseOutput()):
+            code = obj.run()
+        self.assertTrue(disconnected)
+        self.assertEqual(len(obj.pending_commands), 2)
+        return obj, code
+
+    def test_disconnected_output_does_not_prevent_rollback(self):
+        obj, code = self.failed_selftest_with_disconnected_output(pending=False)
+        self.assertEqual((code, self.phase(obj)), (1, "rolled-back"))
+        self.assert_old()
+        self.assertTrue(obj.active)
+        assert obj.pending is not None
+        self.assertFalse(obj.pending.exists())
+
+    def test_disconnected_output_cannot_skip_pending_work_stop(self):
+        obj, code = self.failed_selftest_with_disconnected_output(pending=True)
+        self.assertEqual((code, self.phase(obj)), (2, "rollback-failed"))
+        self.assertFalse(obj.active)
+        assert obj.pending is not None
+        self.assertTrue(obj.pending.exists())
+        self.assertEqual(obj.checkouts, [self.new])
+
+    def hangup_during_failed_release(self, *, pending):
+        obj = FixtureRelease(self.args)
+        signal = release.signal
+        hup, term = signal.SIGHUP, signal.SIGTERM
+        old_hup, old_term = signal.getsignal(hup), signal.getsignal(term)
+        hung_up = False
+
+        def hook(label):
+            nonlocal hung_up
+            if label == "selftest" and obj.write_attempted and not obj.rollback_mode:
+                self.assertTrue(obj.active)
+                # Do not deliver a fatal signal to the test runner on a regression.
+                self.assertEqual(signal.getsignal(hup), signal.SIG_IGN)
+                signal.raise_signal(hup)
+                hung_up = True
+                if pending:
+                    obj.pending_output = obj.pending_output.replace("card_receipt_pending 0", "card_receipt_pending 1")
+                raise release.Refused("selftest")
+
+        obj.pending_hook = hook
+        try:
+            signal.signal(hup, signal.SIG_DFL)
+            with patch.object(release, "arguments", return_value=self.args), \
+                    patch.object(release, "Release", return_value=obj), contextlib.redirect_stdout(self.out):
+                code = release.main([])
+        finally:
+            signal.signal(hup, old_hup)
+            signal.signal(term, old_term)
+        self.assertTrue(hung_up, "release did not survive terminal hangup")
+        self.assertEqual(len(obj.pending_commands), 2)
+        return obj, code
+
+    def test_terminal_hangup_does_not_prevent_rollback(self):
+        obj, code = self.hangup_during_failed_release(pending=False)
+        self.assertEqual((code, self.phase(obj)), (1, "rolled-back"))
+        self.assert_old()
+        self.assertTrue(obj.active)
+        assert obj.pending is not None
+        self.assertFalse(obj.pending.exists())
+
+    def test_terminal_hangup_does_not_skip_pending_work_stop(self):
+        obj, code = self.hangup_during_failed_release(pending=True)
+        self.assertEqual((code, self.phase(obj)), (2, "rollback-failed"))
+        self.assertFalse(obj.active)
+        assert obj.pending is not None
+        self.assertTrue(obj.pending.exists())
+        self.assertEqual(obj.checkouts, [self.new])
 
     def add_target_with_new_files(self):
         """A target that also adds files (one nested), so a partial checkout can leave untracked files."""
@@ -691,6 +825,169 @@ class TransactionTests(unittest.TestCase):
         with self.assertRaisesRegex(release.Refused, "not-detached"):
             self.run_release()
         self.assertEqual(self.git("symbolic-ref", "--short", "HEAD"), "do-not-detach")
+
+    def on_named_old(self):
+        self.git("checkout", "-q", "-b", "retained-runtime")
+        self.args.expected_old_ref = "refs/heads/retained-runtime"
+        # Deliberately not on origin/main, like the retained deployed runtime.
+        self.git("commit", "-q", "-s", "--allow-empty", "-m", "local runtime")
+        self.old = self.args.expected_old = self.git("rev-parse", "HEAD")
+        self.before = (json.dumps(dict(json.loads(self.before), runtimeCommit=self.old)) + "\n").encode()
+        release.private_write(self.host, self.before)
+
+    def undo_args(self, obj):
+        self.args.undo_from = obj.run_dir.name
+        self.args.expected_old_ref = None
+        self.args.expected_old, self.args.target = self.new, self.old
+
+    def test_named_branch_is_restored_after_failed_start(self):
+        self.on_named_old()
+        obj, code = self.run_release(("start",))
+        self.assertEqual(code, 1)
+        self.assertEqual(self.phase(obj), "rolled-back")
+        self.assert_old()
+        self.assertEqual(self.git("symbolic-ref", "HEAD"), self.args.expected_old_ref)
+        self.assertTrue(obj.active)
+
+    def test_undo_only_restores_the_completed_release_preimage(self):
+        self.on_named_old()
+        ref = self.args.expected_old_ref
+        forward, code = self.run_release()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.git("rev-parse", ref), self.old)
+        self.undo_args(forward)
+        backward, code = self.run_release()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.phase(backward), "released")
+        self.assert_old()
+        self.assertEqual(self.git("symbolic-ref", "HEAD"), ref)
+        self.assertTrue(backward.active)
+        self.assertTrue(backward.pending_commands)
+
+    def test_failed_undo_restores_new_pin_and_detached_checkout(self):
+        self.on_named_old()
+        ref = self.args.expected_old_ref
+        forward, code = self.run_release()
+        self.assertEqual(code, 0)
+        forward_host = release.private_read(self.host)
+        self.undo_args(forward)
+        backward, code = self.run_release(("start",))
+        self.assertEqual(code, 1)
+        self.assertEqual(self.phase(backward), "rolled-back")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git("symbolic-ref", "-q", "HEAD")
+        self.assertEqual(self.git("rev-parse", ref), self.old)
+        self.assertEqual(release.private_read(self.host), forward_host)
+        self.assertTrue(backward.active)
+
+    def test_failed_undo_finalization_preserves_prior_undo(self):
+        self.on_named_old()
+        forward, code = self.run_release()
+        self.assertEqual(code, 0)
+        prior = release.private_read(forward.last_release)
+        assert forward.pending is not None
+        self.undo_args(forward)
+        unlink = Path.unlink
+        injected = False
+
+        def fail_once(path, *args, **kwargs):
+            nonlocal injected
+            if not injected and path == forward.pending and release.private_read(forward.last_release) != prior:
+                injected = True
+                raise OSError("fixture: pending cleanup failed after updating the last marker")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", fail_once):
+            failed, code = self.run_release()
+        self.assertTrue(injected)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.phase(failed), "rolled-back")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
+        self.assertEqual(release.private_read(forward.last_release), prior)
+        self.assertFalse(forward.pending.exists())
+        _, code = self.run_release()
+        self.assertEqual(code, 0)
+        self.assert_old()
+
+    def test_failed_first_release_finalization_restores_absent_last_marker(self):
+        self.on_named_old()
+        pending = self.rt / ".git" / "runtime-release.pending"
+        last = self.rt / ".git" / "runtime-release.last"
+        unlink = Path.unlink
+        injected = False
+
+        def fail_once(path, *args, **kwargs):
+            nonlocal injected
+            if not injected and path == pending and last.is_file():
+                injected = True
+                raise OSError("fixture: pending cleanup failed after updating the last marker")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", fail_once):
+            failed, code = self.run_release()
+        self.assertTrue(injected)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.phase(failed), "rolled-back")
+        self.assert_old()
+        self.assertFalse(pending.exists())
+        self.assertFalse(last.exists())
+
+    def test_undo_refuses_moved_branch_without_resetting_it(self):
+        self.on_named_old()
+        ref = self.args.expected_old_ref
+        forward, code = self.run_release()
+        self.assertEqual(code, 0)
+        self.undo_args(forward)
+        self.git("update-ref", ref, self.new, self.old)
+        with self.assertRaisesRegex(release.Refused, "runtime-branch-drift"):
+            self.run_release()
+        self.assertEqual(self.git("rev-parse", ref), self.new)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
+
+    def test_undo_refuses_non_latest_receipt_or_bad_host_preimage(self):
+        self.on_named_old()
+        forward, code = self.run_release()
+        self.assertEqual(code, 0)
+        self.undo_args(forward)
+        active_receipt = self.args.undo_from
+        stale = self.args.receipts / "run-aaaaaaaa"
+        stale.mkdir(mode=0o700)
+        self.args.undo_from = stale.name
+        with self.assertRaisesRegex(release.Refused, "undo-not-last-release"):
+            self.run_release()
+        self.args.undo_from = active_receipt
+        assert forward.run_dir is not None
+        release.private_write(forward.run_dir / "host.before", self.before + b"\n")
+        with self.assertRaisesRegex(release.Refused, "undo-host-preimage"):
+            self.run_release()
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
+
+    def test_undo_refuses_host_edit_before_stopping(self):
+        self.on_named_old()
+        forward, code = self.run_release()
+        self.assertEqual(code, 0)
+        self.undo_args(forward)
+        current = release.private_read(self.host) + b"\n"
+        release.private_write(self.host, current)
+        obj, code = self.run_release()
+        self.assertEqual(code, 1)
+        self.assertIn("undo-host-changed", self.out.getvalue())
+        self.assertNotIn("stop", obj.calls)
+        self.assertEqual(release.private_read(self.host), current)
+
+    def test_undo_does_not_switch_while_new_card_receipt_is_pending(self):
+        self.on_named_old()
+        forward, code = self.run_release()
+        self.assertEqual(code, 0)
+        self.undo_args(forward)
+        undo = FixtureRelease(self.args)
+        undo.pending_output = undo.pending_output.replace("card_receipt_pending 0", "card_receipt_pending 1")
+        with contextlib.redirect_stdout(self.out):
+            self.assertEqual(undo.run(), 1)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
+        self.assertTrue(undo.active)
+        self.assertEqual(undo.checkouts, [])
 
     def test_target_not_on_main_refused(self):
         self.git("update-ref", "refs/remotes/origin/main", self.old)

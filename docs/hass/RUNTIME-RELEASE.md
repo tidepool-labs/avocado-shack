@@ -1,9 +1,10 @@
 # One-command Hass runtime release (AVB-04)
 
 **The script is not a deployment, and it is not live proof.** An attended operator can
-move the detached runtime and its matching host pin together, or automatically put
+move the runtime and its matching host pin together, or automatically put
 both back after a failed move. Without `--apply --attended` it prints a plan using
-Git metadata only: no host/config reads, service calls or writes.
+Git metadata only: no host/config reads, service calls or writes. A receipt-bound
+undo is apply-only.
 
 ## Before the operator runs it
 
@@ -14,8 +15,9 @@ Git metadata only: no host/config reads, service calls or writes.
 - Choose an exact, independently reviewed and CI-green merged-main commit. Fetch
   main separately and confirm that commit is on it. The script checks local
   `origin/main` ancestry, not GitHub approval/CI freshness; it never fetches or merges.
-- Record the current full detached runtime SHA. Both SHAs must be 40 lowercase
-  hex characters; abbreviated IDs, symbolic refs and no-op moves are refused.
+- Record the current full runtime SHA. Both SHAs must be 40 lowercase hex
+  characters. If HEAD is named, also supply the exact local `--expected-old-ref`
+  (`refs/heads/...`); omission requires detached HEAD. No-op moves are refused.
 - The old runtime must be clean, correctly pinned, healthy, inbox clear, services
   and backup timer active, with zero receiver/worker restarts. **No pre-existing
   self-test failure is waived.** AVB-03's recorded `relay-stuck` failure must clear
@@ -39,9 +41,30 @@ terminal. `--runtime`, `--host`, `--state-root`, `--python` and `--receipts` are
 path overrides, intended for isolated fixtures or an operator-confirmed layout;
 never point tests at live paths. Path overrides do not grant release authority.
 
+## Undo a completed release
+
+Use the same reviewed tool, runtime, host, state and receipt paths. For the last
+successful forward run only, swap the full `OLD40` and `TARGET40` and supply its
+`run-XXXXXXXX` folder name (not a path):
+
+```text
+~/.local/share/hass/venv/bin/python3 -B TOOLS/hass/runtime_release.py --expected-old TARGET40 --target OLD40 --undo-from run-XXXXXXXX --apply --attended
+```
+
+The forward run must have used this tool version. The pointer in Git metadata
+binds undo to the latest completed run; a prior or incomplete receipt cannot
+authorize an undo. The current checkout must be detached at `TARGET40` and the
+host must still match what that run wrote. Undo stages and backs up again and
+requires a stopped, empty work queue before switching. It restores the exact
+previous host bytes and local branch (or detached state) without moving any ref.
+If the retained branch moved, or the host/config changed, stop and reconcile;
+do not reset the branch, bypass the checker, or restore message databases. A
+successful undo cannot itself be undone by receipt; use a normal reviewed release.
+
 ## What happens
 
-1. Verify the clean detached runtime and target ancestry. Acquire a nonblocking
+1. Verify the clean runtime and its checkout form, and target ancestry for a
+   forward release. Acquire a nonblocking
    per-runtime lock in Git metadata, independent of the receipt path. A pending
    interrupted move refuses a new move, even with a different receipt directory.
 2. Privately validate the host file and matching pin. Run the existing host check
@@ -58,9 +81,13 @@ never point tests at live paths. Path overrides do not grant release authority.
 6. Switch the runtime, atomically change **only** `runtimeCommit` semantically,
    run the host check, start receiver/worker/health timer, wait 30 seconds, and
    require active services, zero restarts, a passing live self-test, and clean HEAD.
-7. On failure or SIGINT/SIGTERM after stopping begins: verify stopped, restore old
-   detached HEAD and exact host bytes, validate, start and self-test again. A dirty
-   checkout, unexpected HEAD or externally edited host is never overwritten.
+7. On failure or interruption after the checkout was attempted, stop the units and
+   check the inbox, outbox, relay and card receipts again. The target may have
+   accepted new work since the forward check. Only after a complete zero result,
+   with the units still stopped and host unchanged, restore the old checkout and
+   host pin, validate, start and self-test. If the check fails, keep the recovery
+   marker and inspect unit state (exit 2); do not start the old reader or rewind
+   messages to clear the check. A refusal before the checkout does not downgrade.
 
 Staging (`acceptance.py` + `run_parallel.py`) has its own shared 5400-second budget
 (`STAGING_BUDGET_SECONDS`), with no retries or timeout override flag. The value is
@@ -88,8 +115,14 @@ before recovery. The backup timer is left alone; no units are installed/reloaded
 - Exit **2**: `RELEASE rollback-failed`; an emergency stop was attempted, **not a
   promise that the stop succeeded**. The operator must inspect actual unit state.
 
+Progress output is best-effort; losing it does not interrupt the recovery checks.
+Losing the terminal (SIGHUP) does not cancel a move that passed the attended TTY
+check. Ctrl-C and SIGTERM still request cancellation and recovery. If the terminal
+or output disconnects, inspect the receipt and unit state before retrying.
+
 Private receipts: `~/.local/state/hass-releases/run-*/receipt.json` contain only
-phase, commit IDs, paths, elapsed seconds and a `witness`:
+phase, commit IDs, paths, checkout identities, undo source, a hash of `host.before`,
+elapsed seconds and a `witness`:
 - `backup_invocation` + `backup_job` + `backup_scope`: the one fresh successful backup
   this run requested and waited for. Before any stop the unit must have been idle when
   asked, then report a new successful InvocationID (not the all-zero ID) whose main
@@ -118,11 +151,23 @@ SIGKILL, power loss or a second interruption can prevent automatic recovery.
 `runtime-release.pending` in `git rev-parse --absolute-git-dir` points to the private
 run folder. A pending marker is a STOP, not permission to retry. The attended
 operator verifies the receipt and original pin, stops all three units, confirms
-inactive/health idle and a clean expected HEAD, checks out the receipt's old SHA,
-restores that run's `host.before` with mode preserved, runs the existing host check,
-then starts the three units and runs the live self-test. Preserve an externally
+inactive/health idle and a clean expected HEAD. Before switching back, run the
+stable tools checkout's `scripts/hass/install_pending_work.py --complete` with
+`--inbox` and `--conversation` pointing at their databases in the configured state
+directory and `--relay` at `relay.sqlite3` beside the host file. If it cannot prove
+all four counts zero, leave the marker and stores intact. With the units still
+stopped, the host unchanged and the checks passed, restore the receipt's old SHA
+and checkout form. If it records `old_ref`, reattach only when that exact local
+ref still points at the old SHA, without moving it. Restore the run's `host.before`
+with mode preserved, run the existing host check,
+then start the three units and run the live self-test. Preserve an externally
 edited host for manual reconciliation; never restore over it blindly. Remove the
-pending marker only after verified recovery. No automatic resume or retry exists.
+pending marker only after verified recovery. If rolling back after the pointer to
+the latest release was updated, restore `runtime-release.last` from this run's
+`last.before`, verifying its `last_before_sha256` from the receipt (a null hash
+records that there was no prior pointer). Automatic rollback preserves that
+pointer and refuses to overwrite an unrelated value. No automatic resume or
+retry exists.
 
 ## Evidence boundary
 

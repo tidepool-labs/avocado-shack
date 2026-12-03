@@ -23,8 +23,10 @@ from hass.conversation import Conversation, Editor, FixtureInterpreter
 from hass.fixture_chat import FixtureAdapter, FixtureConversation, main
 from hass.tests.test_conversation import SETTINGS
 from hass.tests.test_demo_transcript import DEMO, MAPPING
+from hass.tests.test_demo_transcript_photo import DEMO as PHOTO_DEMO, MAPPING as PHOTO_MAPPING
 from hass.tests.test_editor import WriterRepo
 from hass.tests.test_fixture_chat_queue import START
+from hass.tests.test_set_photo import FIXTURES as MEDIA, PhotoRepo, _settings
 
 BAD_INTERPRETERS = [  # (file name, bytes or None for a directory or a missing file, expected message)
     ("absent.json", None, "--interpreter: unreadable"), ("folder.json", "dir", "--interpreter: unreadable"),
@@ -88,6 +90,45 @@ class FixtureChatInputTests(unittest.TestCase):
         repo, folder = self.fresh()
         (folder / "bad.jsonl").write_text("{not json\n", "utf-8")
         self.refused(self.run_cli(repo, folder / "bad.jsonl"), "fixture line 1: not JSON", repo, repo.head())
+
+    def test_fixture_checks_all_replay_text_before_processing_the_first_photo(self):
+        # A JSON escape can sneak past type checks and fail at SQLite (or be ignored) after a photo turn.
+        first = json.loads(PHOTO_DEMO.read_text("utf-8").splitlines()[0])
+        caption = first["text"] + " — cafe\u0301 🥑"
+        mapping = json.loads(PHOTO_MAPPING.read_text("utf-8"))
+        first = {**first, "text": caption}
+        later = {**first, "id": "later", "text": "history", "photos": [], "at": "2026-11-02T09:01:00-08:00"}
+        for queued in (False, True):
+            for field in (None, "chat", "sender", "text", "kind"):
+                with self.subTest(queued=queued, field=field):
+                    repo = PhotoRepo()
+                    self.addCleanup(repo.cleanup)
+                    _settings(repo, **SETTINGS, mediaRoot=str(repo.media))
+                    fixture, interpreter = (repo.state.parent / name for name in ("scalar.jsonl", "scalar-map.json"))
+                    interpreter.write_text(json.dumps({caption: next(iter(mapping.values()))}), "utf-8")
+                    rows = [first] if field is None else [first, {**later, field: "fixture-canary\ud800"}]
+                    fixture.write_text("".join(json.dumps(row) + "\n" for row in rows), "utf-8")
+                    args = ["--state", str(repo.state), "--fixture", str(fixture), "--interpreter", str(interpreter),
+                            "--photos", str(MEDIA)] + (["--queue", START] if queued else [])
+                    out, err = io.StringIO(), io.StringIO()
+                    with (contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+                          mock.patch.object(FixtureConversation, "handle", autospec=True,
+                                            side_effect=FixtureConversation.handle) as handle,
+                          mock.patch.object(FixtureAdapter, "send", autospec=True,
+                                            side_effect=FixtureAdapter.send) as send):
+                        code = main(args)
+                    if field is None:
+                        summary = "fixture_chat: queued=1 duplicate=0 history=0 handled=1\n" if queued else ""
+                        self.assertEqual((code, err.getvalue(), handle.call_count, send.call_count), (0, summary, 1, 1))
+                        msg = handle.call_args.args[1]
+                        self.assertEqual((msg.text, msg.attachments), (caption, 1))
+                    else:
+                        enqueued = 0
+                        if queued:
+                            with contextlib.closing(sqlite3.connect(repo.state / "inbox.sqlite3")) as db:
+                                enqueued, = db.execute("SELECT count(*) FROM inbound").fetchone()
+                        self.assertEqual((code, out.getvalue(), err.getvalue(), handle.call_count, send.call_count, enqueued),
+                                         (2, "", f"fixture_chat: fixture line 2: {field} must be UTF-8 text\n", 0, 0, 0))
 
     def test_later_os_error_prints_strerror_without_path(self):
         repo, folder = self.fresh()

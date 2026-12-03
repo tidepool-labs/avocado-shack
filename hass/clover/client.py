@@ -28,7 +28,7 @@ READ_PATHS = tuple(re.compile(p) for p in READ_PATH_TEXT)
 READ_METHODS = frozenset({"GET"})
 PAGE_SIZE = 1000                 # documented maximum `limit` for GET /items
 MAX_PAGES = 50                   # 50,000 items is far beyond a shop; a longer loop is a bug
-RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+RETRY_STATUS = frozenset({429, 500, 502, 503, 504, 507})
 BODY_LIMIT = 8 * 1024 * 1024
 EXPAND = "itemStock,categories,tags"
 
@@ -199,10 +199,17 @@ class CloverClient:
                 break
         self._raise(status, wait)
 
-    def _send(self, request):
-        """(failure, response): failure is a fixed word when the transport raised; its message is dropped (it may name a header)."""
+    def _send(self, request, before=None):
+        """(failure, response): failure is a fixed word when the transport raised; its message is dropped (it may name a header).
+        `before` (writes of an admitted change) runs after connection setup and before any request byte: a transport with
+        `send_checked` calls it itself; a fixture transport has no connection setup, so it runs right before the call."""
+        checked = getattr(self._transport, "send_checked", None) if before else None
         try:
-            response = self._transport(request)
+            if before and checked is None:
+                before()
+            response = checked(request, before) if checked else self._transport(request)
+        except SessionEnded:
+            raise  # raised only before any byte of this request was handed over: nothing was sent
         except Exception:  # noqa: BLE001 - any transport failure; the foreign message is deliberately not kept
             return "transport", None
         if not isinstance(response, Response) or not isinstance(response.status, int):
@@ -253,8 +260,17 @@ class CloverClient:
         raise CloverError(f"clover answered {status}", status)
 
 
+class SessionEnded(CloverRefused):
+    """STOP, expiry or a changed admission (hass/clover/admission.py) refused this write before any of it was sent."""
+
+
 class CloverWriteClient(CloverClient):
-    """Separate service write client; the existing read-only client remains read-only."""
+    """Separate service write client; the existing read-only client remains read-only. `check` (an admission's) runs before
+    every write, under the send lock, after pacing and connection setup; reads are not gated (read-backs need them)."""
+
+    def __init__(self, *args, check=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._check = check
 
     def write(self, method, path, payload):
         """One attempt only: an ambiguous write must be recovered by read-back, never retried."""
@@ -268,7 +284,7 @@ class CloverWriteClient(CloverClient):
                           json.dumps(payload, allow_nan=False).encode())
         with self._lock:
             self._pace()
-            failure, response = self._send(request)
+            failure, response = self._send(request, self._check)
         status = failure or response.status
         if failure is None and status in (200, 201, 204):
             return self._json(response) if response.body else {}

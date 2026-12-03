@@ -2,12 +2,14 @@
 from dataclasses import dataclass
 from hashlib import sha256
 import re
+import unicodedata
 
 from hass import claims, live_policy, publish_live
-from hass.content_model import CATEGORIES, TEXT_LIMITS, iso_day, shop_today, valid_supplier
+from hass.content_model import CATEGORIES, ID_RE, TEXT_LIMITS, iso_day, shop_today, valid_supplier
 from hass.house_style import OWNER_IMAGE_RE
 from hass.npp import private_numbers as numbers
-from hass.npp.copy import words
+from hass.npp.copy import TOKEN, words
+from hass.ops import catalog
 from hass.ops.photos import MAX_ALT, _alt_problem
 
 ORIGIN_UNKNOWN = 'Ask us about the source in store.'
@@ -51,8 +53,15 @@ def field_problem(writer, key, text, permits, ctx):
         return 'hype'
     if 'health/awards/endorsements' in live_policy._protected(text)[1]:
         return 'unsupported-claim'
-    # Only the exact typed slot value can excuse a shared four-word owner span.
-    spans = _spans(text, 4) - {span for value, _ in writer.bindings(ctx, key).values() for span in _spans(value, 4)}
+    # Only the exact typed slot value can excuse a shared four-word owner span. A name template is typed slots joined by
+    # spaces with no reviewed words of its own, so its rendering is the product's identity - for "made by Fair Hills Farm,
+    # Fair Hills Farm apple juice" the owner's own name for it - not chatter, in the name and in the alt text that carries it.
+    excused = {span for value, _ in writer.bindings(ctx, key).values() for span in _spans(value, 4)}
+    if key in ('name', 'imageAlt'):
+        excused |= {span for row in writer.templates.values() if row['field'] == 'name' and not TOKEN.sub('', row['text']).strip()
+                    for rendered in [writer._render('name', {'template_id': row['id']}, ctx)] if rendered
+                    for span in _spans(rendered[0], 4)}
+    spans = _spans(text, 4) - excused
     if any(spans & _spans(turn, 4) for turn in ctx.owner_words.splitlines()):
         return 'owner-chatter'
     if key == 'description':
@@ -64,6 +73,20 @@ def field_problem(writer, key, text, permits, ctx):
 
 def _flat(text):
     return ' '.join(text.split())
+
+
+# storefront-mockup/shop.js organic(): the shop shows an "Organic" badge on a product whose name says organic, and on
+# every product of the catalog makers in hass.ops.catalog.ORGANIC_MAKERS (kept equal to shop.js by test_organic_sync)
+# whatever its name.
+
+
+def _organic_badge(product, makers, new_makers):
+    """The badge shop.js draws for this product: by its own name, or because its EXISTING catalog maker is one the shop
+    badges. A maker this draft adds (even under one of those keys) or a key missing from the catalog never earns it."""
+    if re.search(r'\borganic\b', product.get('name') or '', re.I):
+        return True
+    key = product.get('producerKey')
+    return not new_makers and key in catalog.ORGANIC_MAKERS and isinstance((makers or {}).get(key), dict)
 
 
 def _fixed_ui(maker, count, organic):
@@ -89,7 +112,7 @@ def captured_dom(evidence, png, product_id):
 
 
 def dom_problem(nodes, price_index, price, name, approved=(), private=(), allowed=None, required=(), *,
-                maker=None, maker_count=None, organic=False):
+                maker=None, maker_count=None, organic=False, once=()):
     """`nodes` are visible DOM text fragments in order, with the exact price element identified.
 
     Keep numbers licensed in copy only in exact, already checked fields; no numeric-value
@@ -97,6 +120,7 @@ def dom_problem(nodes, price_index, price, name, approved=(), private=(), allowe
     When `allowed` is given, every other public fragment must equal one of those approved
     strings (whitespace-folded) and every `required` string must be rendered, so a swapped
     description or any extra claim fails even if it has no contact or number in it.
+    Each string in `once` may be rendered at most once (an exempted catalog fragment cannot be repeated).
     """
     if not isinstance(nodes, (tuple, list)):
         return 'card-text'
@@ -140,6 +164,8 @@ def dom_problem(nodes, price_index, price, name, approved=(), private=(), allowe
     # Also inspect adjacent fragments for OCR-like/spoken splits of numbers and money.
     if numbers.problem(' '.join(scan), private):
         return 'card-number'
+    if any(shown.count(_flat(text)) > 1 for text in once):
+        return 'card-copy'
     if allowed is not None:
         if any(text and text not in allowed for text in shown):
             return 'card-copy'
@@ -155,6 +181,71 @@ def _panel_clean(value):
     skeleton = claims.skeleton(value)
     names = (claims._pattern(skeleton),) if skeleton and live_policy._plain_name(skeleton) else ()
     return not live_policy._protected(value, 'makers', names)[1]
+
+
+# The shop's own published maker stories narrate where and how a maker works ("a family farm in Cambria", "an organic
+# orchard", "raw and unfiltered"); 17 of the 26 catalog stories trip the origin/organic class. That class exists to stop
+# a draft from adding an origin or organic claim the owner never made. An existing maker's catalog story is not written
+# by the draft (a draft can only add a new maker), it is the same text every other card of that maker already shows.
+# Every other claim kind (health/awards/endorsements, superlatives, mixed script, contacts, ...) still keeps it off.
+_CATALOG_STORY_KINDS = frozenset({'origin/organic'})
+
+
+def _catalog_story_shown(story):
+    """An existing maker's unchanged catalog story may be shown when its only protected claims are origin narration."""
+    if not isinstance(story, str) or not story.strip():
+        return False
+    return live_policy._protected(story, 'makers')[1] <= _CATALOG_STORY_KINDS
+
+
+def _catalog_story_numbers_ok(story, private):
+    """Published catalog text may carry a founded year or the bare word "point" ("The point is the fruit"), never a
+    money amount, a contact or a reading that equals one of this listing's private values (cost, quantity).
+
+    Fail closed: 'number-unclear' is tolerated only when its sole cause is "point" in a story with no number reading or
+    numeric character at all (so it cannot be a decimal separator). Any other unclear reading ("twelve hundred",
+    "a couple", Unicode numerals, NFKC changes) keeps the story off."""
+    if not isinstance(story, str) or _contact(story):
+        return False
+    found = numbers.problem(story, private, digits_allowed=True)
+    if found is None:
+        return True  # problem() already refuses money and any private reading
+    if found != 'number-unclear':
+        return False
+    if _years_with_distant_cues(story, private):
+        return True
+    if unicodedata.normalize('NFKC', story) != story or any(c.isnumeric() for c in story) or numbers.values(story):
+        return False
+    return numbers.problem(re.sub(r'\bpoint\b', ' ', story, flags=re.I), private, digits_allowed=True) is None
+
+
+def _years_with_distant_cues(story, private):
+    """A published story whose only numbers are four-digit founding years (1800-2026) may use "or", "about" ... as
+    ordinary words away from the year: "the conversation about American dairy ... certified organic in 1994", "a sauce,
+    or simply a cold glass". numbers.problem() calls any such cue anywhere in a text with a number unclear, which kept
+    the Straus and Sierra Nevada stories (and so every new card of theirs) off the card.
+
+    Fail closed: any non-year number (digits or words), a cue within three words of a year ("about 1994", "1994 or
+    1995"), NFKC changes, money, a contact or a private reading still keep the story off."""
+    if unicodedata.normalize('NFKC', story) != story:
+        return False
+    found = numbers.values(story)
+    if not found or any(not n.digits or not re.fullmatch(r'[0-9]{4}', story[n.start:n.end])
+                        or not 1800 <= int(story[n.start:n.end]) <= 2026 for n in found):
+        return False
+    spans = [m.span() for m in re.finditer(r'\S+', story)]
+
+    def word(pos):
+        return next(i for i, (a, b) in enumerate(spans) if a <= pos < b)
+
+    years = [word(n.start) for n in found]
+    cues = list(numbers._UNCLEAR.finditer(story))
+    if not cues or any(abs(word(m.start()) - y) <= 3 for m in cues for y in years):
+        return False
+    stripped = story
+    for m in reversed(cues):
+        stripped = stripped[:m.start()] + ' ' * (m.end() - m.start()) + stripped[m.end():]
+    return numbers.problem(stripped, private, digits_allowed=True) is None
 
 
 @dataclass(frozen=True)
@@ -188,6 +279,9 @@ def listing(writer, ctx, copy, draft, *, finance, origin, makers, live_site, pho
             or [op.get('op') for op in draft.get('ops', ())] != (['maker.add'] if new_makers else []) + ['product.add']):
         return Verdict(('listing-records',), ())
     product = products[0]['after']
+    key = products[0].get('key')
+    if not isinstance(key, str) or not ID_RE.fullmatch(key) or key != product.get('id'):
+        return Verdict(('listing-records',), ())
     text = copy.text
     if (ctx.category not in CATEGORIES or product.get('category') != ctx.category
             or any(not text.get(key) or text[key] != product.get(key) for key in ('name', 'description', 'imageAlt'))):
@@ -233,7 +327,12 @@ def listing(writer, ctx, copy, draft, *, finance, origin, makers, live_site, pho
     for key, value in maker.items():
         if key == 'story' and new_makers:
             continue  # conforming story, including a typed founded year
-        if isinstance(value, str) and (_contact(value) or numbers.problem(value, private, digits_allowed=not new_makers and key == 'story')):
+        if key == 'story' and isinstance(value, str):
+            # The existing maker's published catalog story (this draft cannot change it): same rule as its card fragment.
+            if not _catalog_story_numbers_ok(value, private):
+                problems.append('public-text')
+            continue
+        if isinstance(value, str) and (_contact(value) or numbers.problem(value, private)):
             problems.append('public-text')
     image, alt = product.get('image'), product.get('imageAlt')
     if (not isinstance(image, str) or not OWNER_IMAGE_RE.fullmatch(image)
@@ -250,8 +349,16 @@ def listing(writer, ctx, copy, draft, *, finance, origin, makers, live_site, pho
     # an existing maker's catalog name, place and story are not part of this copy, so each is shown only when it carries
     # no protected claim (health/awards/endorsements, superlatives, ...).
     panel = [maker.get(key) for key in ('name', 'place') if _panel_clean(maker.get(key))]
-    if not new_makers and _panel_clean(maker.get('story')):
+    # An existing maker's catalog story is already published text. Its exact fragment is shown when its only protected
+    # claim is origin narration (_catalog_story_shown) and it carries no money, contact or private reading; a founded
+    # year or "the point is" is fine. Without this every new product from most known makers failed as 'card-copy' or
+    # 'card-number' (private replay, golden cases 5, 6 and 11).
+    catalog_story, once = (), ()
+    if not new_makers and _catalog_story_shown(maker.get('story')):
         panel.append(maker.get('story'))
+        once = (maker['story'],)  # the maker panel shows it once; a repeated copy is an extra claim line
+        if _catalog_story_numbers_ok(maker['story'], private):
+            catalog_story = (maker['story'],)
     # The computed origin line is derived from the maker's place ("Based in <place>"), so it is bound the same way: it is
     # shown only when its source is clean (an owner-said supplier, no place, or a place with no protected claim).
     origin_ok = bool(supplier) or not maker.get('place') or (_panel_clean(maker.get('place')) and _panel_clean(origin))
@@ -262,11 +369,12 @@ def listing(writer, ctx, copy, draft, *, finance, origin, makers, live_site, pho
     if card_evidence is not None or card_png is not None:
         card_nodes, price_index, maker_count = captured_dom(card_evidence, card_png, product.get('id'))
     if price and (problem := dom_problem(card_nodes, price_index, price, text.get('name'),
-                                        tuple(text[k] for k in ('name', 'story') if text.get(k)), private,
+                                        tuple(text[k] for k in ('name', 'story') if text.get(k)) + catalog_story, private,
                                         allowed=shown_ok,
                                         maker=maker['name'] if _panel_clean(maker.get('name')) else None,
                                         maker_count=maker_count,
-                                        organic=claims_passed and bool(re.search(r'\borganic\b', product.get('name') or '', re.I)),
+                                        organic=claims_passed and _organic_badge(product, known, new_makers),
+                                        once=once,
                                         required=tuple(text[k] for k in ('name', 'description', 'story') if text.get(k)))):
         problems.append(problem)
     if not claims_passed:

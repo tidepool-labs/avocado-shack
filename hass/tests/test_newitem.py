@@ -464,7 +464,7 @@ class SourcePreservingTests(unittest.TestCase):
 @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
 class ImageCheckTests(unittest.TestCase):
     def test_a_kept_photo_background_never_passes(self):
-        committed = hs.REPO_ROOT / "reports" / "hass" / "newitem-1" / "rendered"
+        committed = hs.REPO_ROOT / "hass" / "tests" / "fixtures" / "newitem-rendered"
         for name in ("bag-red-cloth", "jar-dark-wood"):
             with self.subTest(name):
                 out = hs.check_image((committed / f"{name}.jpg").read_bytes(), SPEC)

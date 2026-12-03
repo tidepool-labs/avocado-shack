@@ -20,6 +20,62 @@ The closed `release` object requires absolute `siteCheckout` and `stopFile`,
 (1–50, default 10), minIntervalSeconds (60–3600, default 120), verifyMinutes
 (5–60, default 15). Nothing here creates credentials or starts a service.
 
+Optional `admitFile` (absolute; needs `launchIdentity`, the absolute path of the
+existing site deploy key, a private 0600 file of this user, never created or
+read here, and `fenceFile`) turns on the attended session, bounded by
+`sessionEnd` (the session's hard end, an ISO instant with its offset; without
+it nothing is armed). `fenceFile` (absolute, normalized, exactly
+`<private folder>/hass-fence/FENCE`; STOP, the admission file, its lock and the
+key may not be in `hass-fence`) only locates the writer's own marker
+namespace: `FENCE` itself is a reserved spelling, never a file. The first
+`admit` (no admission record at all) makes `hass-fence` by one exclusive mkdir
+(mode 0700) in a quiet private parent on local Linux storage. A parent watch
+must show exactly the writer's directory creation through acquisition of the
+child fd. A missing watch, unexpected event, or wrong mode refuses first arm;
+no folder is chmodded, removed, or adopted to recover. Each generation (a fresh
+128-bit id) is bound to that folder's
+identity, and every decision re-resolves it from `/` with no link on the path
+and compares that identity. The folder holds only empty 0600 single-link
+markers named `ARMED.<g>` (armed), `OPEN.<g>` (the window granted) and
+`CLOSED.<g>` (a permanent veto for that generation), each made by ONE
+exclusive create and synced; the writer never renames, replaces, truncates or
+removes anything there, so an entry it did not make is never lost: it makes
+the folder unsafe, which means closed. An existing name is a refused create,
+even a perfect marker. Markers of older generations are inert history (pruned
+only by the attended operator outside any window). Unsafe or missing storage
+means closed, never unattended. STOP is emergency-only: the writer only reads
+it, and reads it after every namespace check, so a STOP asserted during that
+check still wins; the clock is sampled after STOP. One G reply buys one
+launch: `admit <code|job-n> --minutes 1..15` first retires any earlier
+generation (CLOSED + revoked; nothing new when that cannot be shown), creates
+`ARMED.<g>` (STOP may be present) and arms one generation for exactly that card
+or undo (an undo only of a change spent in this session), ending no later than
+`sessionEnd`, and discloses nothing. `open --cutoff <instant>` then, under the
+admission lock, with STOP absent and strictly before the cutoff, the expiry and
+the session end, records the opening, re-checks the generation, its markers,
+STOP and the time after every fsync, creates `OPEN.<g>` and only after another
+check queues one new card to its owner chat ending `yes <card> <challenge>`
+(128 random bits; only its hash is stored, never printed). Any late or failed
+step creates `CLOSED.<g>` and revokes the generation (`closed: false` = could
+not be shown; hold for attended reconciliation). A fresh process can report an
+already closed generation only with its physical veto and its journal receipt,
+written after both that veto and revocation were synced. A visible marker alone
+never permits a new admission. Until the held challenge card
+(R6b) is built, `open`, the reservation and the launch all refuse
+(`held-card`): no challenge is disclosed. No challenge exists before the window
+is open, so no reply written earlier can carry one. Only the reply carrying
+that challenge, from that chat's owner, after the card's delivery receipt, from
+a message id no other approval carries, can reserve it; provider send time is
+not used. The launch uses no `origin`, SSH alias or ambient Git/SSH config: a
+gate-private repo built from the verified commit, the fixed endpoint
+`ssh://git@github.com:22/Grahammmm/theavocadoman-site.git`, the pinned
+github.com host key, one non-forced push of `<sha>:refs/heads/main`, read back
+by `ls-remote` in the same context. `unadmit` closes the current generation
+(CLOSED + revoked); `capability` is read-only and reports STOP and the
+generation's marker phase separately. Baseline, retry and revert-last are
+refused; one network attempt; reservation, the spend and the last check before
+the push each re-check the generation's namespace, markers, STOP and deadline.
+
 ## Durable books and recovery
 
 The host directory holds 0600 `publish.json` (adoption anchor only), a 0700

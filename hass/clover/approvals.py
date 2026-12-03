@@ -18,6 +18,7 @@ HELD = "I couldn't finish your approved till change. I won't send it again; plea
 PENDING = "That till change already has an approval being processed. I won't send it twice."
 SAVED = "Your approved till change was saved and read back. I won't send it again."
 FAILED = "Your approved till change did not finish. Please check that item on the till before asking for a new change."
+PRACTICED = "That was a practice change, already recorded. Nothing was sent to the till."
 
 
 def save(c, msg, job, allowed):
@@ -72,7 +73,7 @@ def recover(c):
                     if status == "draft" and row["allowed"] and not c._paused():
                         c._till_apply(msg, (row["code"], bool(row["shelf"])), True)
                         continue
-                    text = SAVED if status == "applied" else FAILED if status in ("failed", "dropped") else HELD
+                    text = {"applied": SAVED, "failed": FAILED, "dropped": FAILED, "dry-run": PRACTICED}.get(status, HELD)
                 with c._tx():
                     c._reply(text, long_ok=True)
                     if site: c._reply("Please check the website too; I haven't tried that part again.")

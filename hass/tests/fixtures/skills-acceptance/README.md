@@ -112,7 +112,7 @@ bag-red-cloth.jpg (item.add companions).
 ## Forty non-primary rows (AV1109-18)
 
 `messages.jsonl` appends exactly forty `acc-*` rows, one exclusive tag each: `vague` 10, `typo` 8, `multi` 8, `refuse` 8, `turns` 6 (counted by
-`hass/tests/test_skills_acceptance_groups.py`; the report template `reports/hass/SKILLS-ACCEPTANCE-TEMPLATE.md` shows the measured counts). Total corpus =
+`hass/tests/test_skills_acceptance_groups.py`; the report template `SKILLS-ACCEPTANCE-TEMPLATE.md` (this folder) shows the measured counts). Total corpus =
 registry-derived Primary + the five photo companions + 40 = 83 at this commit. Every text is synthetic. Two engine controls were added (the rest of the
 engine is unchanged): `senders` (a row text may come from a `stranger`, who is ignored before any model call) and `expect.approval: "paused"` (the
 proposal is made under the current policy and the real `yes <code>` is refused with no write; such a row has no golden and no undo).

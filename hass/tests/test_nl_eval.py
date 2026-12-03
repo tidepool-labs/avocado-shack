@@ -253,6 +253,22 @@ class CliTests(unittest.TestCase):
         dup.write_text("\n".join([lines[0], lines[0]]) + "\n", "utf-8")
         with self.assertRaises(nl.EvalError): nl.load_corpus(dup)
 
+    def test_corpus_admits_only_supported_saved_alias_kinds(self):
+        # A string-only alias check lets unsupported saved context reach the listing-edit replay.
+        lines = CORPUS.read_text("utf-8").splitlines()
+        row = json.loads(lines[0])
+        path = self.tmp / "aliases.jsonl"
+        for kind in ("product", "maker", "unsupported"):
+            with self.subTest(kind=kind):
+                aliases = [{"name": "Fixture nickname", "kind": kind, "id": "fixture-id"}]
+                path.write_text("\n".join([json.dumps({**row, "aliases": aliases}), *lines[1:]]) + "\n", "utf-8")
+                if kind == "unsupported":
+                    with self.assertRaises(nl.EvalError) as ctx:
+                        nl.load_corpus(path)
+                    self.assertEqual(str(ctx.exception), "corpus line 1: bad aliases")
+                else:
+                    self.assertEqual(nl.load_corpus(path)[0]["aliases"], aliases)
+
     def corpus_with_also(self, value, at=0, absent=False):
         lines = CORPUS.read_text("utf-8").splitlines()
         row = json.loads(lines[at])

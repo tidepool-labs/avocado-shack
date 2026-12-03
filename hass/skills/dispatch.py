@@ -38,7 +38,7 @@ from datetime import datetime
 
 from hass import content_model, nl_prep
 from hass.ops import DATE_RE, TIME_RE
-from hass.skills import item_intake, kinds, openreq
+from hass.skills import intake_llm, item_intake, kinds, openreq
 from hass.skills.model import MAX_OPS
 
 MODES = ("ops-only", "both", "skills-first")
@@ -505,6 +505,8 @@ class Dispatcher:
     def intake_text(self, msg, now, req):
         """Separate typed purchase facts before the general interpreter sees any text."""
         if not self.simple_intake(req): return msg, req
+        brain = intake_llm.active(self.conv)
+        if brain and req is not None: return msg, req  # HASS-LLM-INTAKE-1: the model reads this turn (_simple_answer)
         public, answers = item_intake.caption_answers(msg.text, getattr(self.conv, "_intake_fields", None))
         if not answers: return msg, req
         if not msg.attachments:
@@ -512,6 +514,7 @@ class Dispatcher:
         slots = dict(req["slots"]) if req else {}
         slots["intake"] = {**slots.get("intake", {}), **answers,
                            "simple": bool(slots.get("intake", {}).get("simple") or not public)}
+        if brain: slots = intake_llm.remember(slots, msg.text)  # his raw words for the model; ``texts`` keep only public words
         self.conv.requests.put(self._owner(), msg.provider_id, now, request_id=req["request_id"] if req else None,
                                state=req["state"] if req else "open", skill="item.add", slots=slots,
                                texts=req["texts"] if req else [], attachments=req["attachments"] if req else [],
@@ -553,8 +556,16 @@ class Dispatcher:
         if filled.problem:
             conv._reply(filled.problem)
             return "not-drafted"
+        brain = intake_llm.active(conv)
+        if brain and req is None and msg.text and msg.text.strip():
+            slots = intake_llm.remember(slots, msg.text)  # HASS-LLM-INTAKE-1: a fresh request's first words
+        if brain and intake_llm.unread(slots):
+            done = self._brain_turn(msg, now, req, slots, texts, attachments, revises, ctx)
+            if isinstance(done, str):
+                return done
+            slots = done
         from hass.skills import item_add
-        if item_add.several_products(slots.get("name"), texts):
+        if not brain and item_add.several_products(slots.get("name"), texts):
             conv.requests.put(self._owner(), msg.provider_id, now, request_id=req["request_id"] if req else None,
                               skill="item.add", slots=slots, texts=texts, attachments=attachments,
                               asked_slot=item_intake.PREFIX + "name", question=item_add.ONE_PHOTO, draft_code=revises)
@@ -594,6 +605,8 @@ class Dispatcher:
                 question = "I couldn't make the product picture (" + photo_polish.plain_reason(slots['intake']['generation_error']) + "). Please send a photo."
 
             if already: question = "Tell me what to change, or send the missing " + needed + "."
+            if brain and not (needed == "photo" and slots["intake"].get("generation_error")):
+                question = intake_llm.question_for(needed, again=already)  # one specific question, never the same loop
             conv.requests.put(self._owner(), msg.provider_id, now, request_id=req["request_id"] if req else None,
                               skill="item.add", slots=slots, texts=texts, attachments=attachments,
                               asked_slot=item_intake.PREFIX + needed, question=question, draft_code=revises)
@@ -663,6 +676,10 @@ class Dispatcher:
                 if shown:
                     self.conv._proposal_reply(row, shown)
                     return "proposed"
+        if intake_llm.active(self.conv):  # HASS-LLM-INTAKE-1: the model reads his words; code keeps the rails
+            public = item_intake.without_unresolved_finance(item_intake.caption_answers(msg.text)[0])
+            updated = {**req, "slots": intake_llm.remember(req["slots"], msg.text)}
+            return self._simple_advance(dataclasses.replace(msg, text=public), now, updated, {})
         slots, public, question = simple.edit(req["slots"], msg.text, asked)
         if question:
             if question == simple.SUPPLIER_QUESTION:
@@ -673,6 +690,34 @@ class Dispatcher:
         # Already-validated state plus fixed owner edits; validate the edit on the full path.
         updated = {**req, "slots": slots}
         return self._simple_advance(dataclasses.replace(msg, text=public), now, updated, {})
+
+    def _brain_turn(self, msg, now, req, slots, texts, attachments, revises, ctx):
+        """HASS-LLM-INTAKE-1: one model call for the owner's unread turns. Returns the updated slots (the ordinary rails then
+        validate, preview and wait for his exact yes), or a disposition after one plain reply (a question to the model, or an
+        answer it could not give: one specific question, never a loop). Nothing here drafts, approves or publishes."""
+        from hass import voice
+        conv = self.conv
+        read = len(slots["intake"].get("said") or [])
+        try:
+            image = intake_llm.photo_bytes((getattr(conv, "settings", None) or {}).get("mediaRoot"), slots)
+            answer = conv.intake_brain(intake_llm.payload(slots, req["question"] if req else None, ctx.content), image)
+        except Exception:  # noqa: BLE001 - a failed call is an unreadable answer, never a crash or a guess
+            answer = None
+        slots = {**slots, "intake": {**slots["intake"], "brain_read": read}}
+        if answer is not None and answer["intent"] in ("new_listing", "edit_listing"):
+            return intake_llm.apply(slots, answer)  # a question, shelf check or other turn changes nothing: answered below
+        state, code = (req["state"], req["draft_code"]) if req else ("open", None)
+        needed = next((k for k in ("name", "price") if not (slots.get(k) if k == "name" else slots["intake"].get(k))), None)
+        if answer is None:
+            text = intake_llm.NOT_READ + (" " + intake_llm.question_for(needed) if needed and state == "open" else "")
+        else:
+            text = answer["reply_text"] if not voice.check(answer["reply_text"], long_ok=True) else intake_llm.QUESTION_FALLBACK
+        asked = item_intake.PREFIX + needed if needed and state == "open" else (req["asked_slot"] if req else None)
+        conv.requests.put(self._owner(), msg.provider_id, now, request_id=req["request_id"] if req else None, state=state,
+                          skill="item.add", slots=slots, texts=texts, attachments=attachments, asked_slot=asked,
+                          question=req["question"] if req else None, draft_code=code or revises)
+        conv._reply(text, long_ok=True)
+        return "question"
 
     def _explicit_page(self, msg) -> bool:
         from hass.skills.backlog import explicit_page_request
@@ -1330,12 +1375,17 @@ class Dispatcher:
         how, req = conv.requests.bind_attachment(self._owner(), msg.provider_id, sha, now, self.registry)
         if self.simple_intake(req) or how == "opened" and self.simple_intake():
             slots = dict(req["slots"])
-            slots["intake"] = {**slots.get("intake", {}), **(intake_answers or {}), "simple": not bool(caption),
+            brain = intake_llm.active(conv)
+            slots["intake"] = {**slots.get("intake", {}), **(intake_answers or {}), "simple": not bool(caption) or brain,
                                "reading_photo": conv.labels is not None or photo_polish.enabled(conv.settings)}
+            if brain:  # HASS-LLM-INTAKE-1: the model reads the caption with the photo's label reading; texts keep public words
+                slots = intake_llm.remember(slots, caption)
+                caption = item_intake.without_unresolved_finance(item_intake.caption_answers(caption or "")[0])
+                msg = dataclasses.replace(msg, text=caption)
             conv.requests.put(self._owner(), msg.provider_id, now, request_id=req["request_id"], skill="item.add",
                               slots=slots, texts=req["texts"], attachments=req["attachments"])
             req = conv.requests.get(self._owner(), now)
-            if caption: return None
+            if caption and not brain: return None
             return self._simple_advance(msg, now, req, {})
         if intake_answers and (how == "opened" or req["skill"] == "item.add" and req["state"] == "open"):
             conv.requests.put(self._owner(), msg.provider_id, now, texts=req["texts"], request_id=req["request_id"],

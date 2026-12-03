@@ -17,7 +17,7 @@ from hass.content_model import REPO_ROOT, load_and_validate
 from hass.skills import item_add, item_picture as ip
 
 CAP = 64  # a scoped miniature MAX_BYTES; the real cap is exercised once below
-JAR = REPO_ROOT / "reports/hass/newitem-1/synthetic/jar-white-sheet.jpg"
+JAR = REPO_ROOT / "hass/tests/fixtures/skills-acceptance/photos/jar-white-sheet.jpg"
 CONTENT = load_and_validate(REPO_ROOT / "hass" / "content", REPO_ROOT / "storefront-mockup")
 LEMONS = "photo-product-017"
 

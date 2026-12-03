@@ -89,6 +89,8 @@ class CloverHostEngineTests(test_clover_client.NoNetwork, test_host.HostCase):
             with self.subTest(gIsOwner=is_owner):
                 live = self.build_clover_worker({**self.base, **self.gates, "writeMode": "live"}, g_is_owner=is_owner).till.engine
                 self.assertIs(type(live), chat.BundleEngine)
+                self.assertIsNotNone(live.session)      # C-FIX: the host's live engine writes only inside an attended session
+                self.assertIsNone(rehearsal.session)
                 self.assertNotEqual(rehearsal.journal.path, live.journal.path)
                 self.assertEqual(live.owners, {(MIKE, MIKE_CHAT)} | ({(G, G_CHAT)} if is_owner else set()))
                 self.write_loader.assert_not_called()

@@ -101,14 +101,20 @@ class MacRunbookTests(unittest.TestCase):
         names = lambda text: set(re.findall(r'"(\w+)"\s*:', text))
         self.assertEqual(names(blocks[0]), hass_forwarder.KEYS - {'gChat', 'ownerChats'})  # gChat and ownerChats are optional: documented in BRIDGE_WIRING.md
         sandbox_doc = (ROOT / 'docs/hass/SANDBOX.md').read_text(encoding='utf-8')
-        sandbox_keys = {'live', 'off', 'mode_gen'}  # optional per-target switch keys: documented in SANDBOX.md, absent from the first-install example
+        sandbox_keys = {'live', 'off', 'mode_gen', 'demoLock'}  # optional switch keys: documented in SANDBOX.md, absent from the first-install example
         for key in sandbox_keys:
             self.assertIn('\"' + key + '\"', sandbox_doc)
         self.assertEqual(names(blocks[1]) - {'url', 'model'}, host.KEYS - {'release', 'clover'} - sandbox_keys)
         tree = ast.parse(inspect.getsource(publish_live.release_config))
         release_keys = next(n.value for n in ast.walk(tree) if isinstance(n, ast.Assign)
                             and any(isinstance(t, ast.Name) and t.id == 'keys' for t in n.targets))
-        self.assertEqual(names(blocks[2]), set(ast.literal_eval(release_keys)))
+        # admitFile + launchIdentity + sessionEnd + fenceFile are optional (the attended session): documented in PUBLISHING.md, absent from the first-install example
+        doc = (ROOT / 'docs/hass/PUBLISHING.md').read_text(encoding='utf-8')
+        self.assertIn('`admitFile`', doc)
+        self.assertIn('`launchIdentity`', doc)
+        self.assertIn('`sessionEnd`', doc)
+        self.assertIn('`fenceFile`', doc)
+        self.assertEqual(names(blocks[2]), set(ast.literal_eval(release_keys)) - {'admitFile', 'launchIdentity', 'sessionEnd', 'fenceFile'})
         source = inspect.getsource(conversation.load_settings)
         for key in ['ownerSenders', 'ownerChat', 'approvalTtlSeconds', 'interpreterDailyCap', 'liveSite', 'approvalNeedsCode']:
             self.assertIn('"' + key + '"', source)

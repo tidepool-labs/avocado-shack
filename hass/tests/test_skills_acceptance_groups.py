@@ -14,7 +14,7 @@ from pathlib import Path
 from hass.content_model import REPO_ROOT
 from hass.skills import acceptance_run as A, load_skills
 
-TEMPLATE = REPO_ROOT / "reports" / "hass" / "SKILLS-ACCEPTANCE-TEMPLATE.md"
+TEMPLATE = REPO_ROOT / "hass" / "tests" / "fixtures" / "skills-acceptance" / "SKILLS-ACCEPTANCE-TEMPLATE.md"
 WANT = {"vague": 10, "typo": 8, "multi": 8, "refuse": 8, "turns": 6}
 IDS = [f"acc-{tag}-{n:02d}" for tag, count in WANT.items() for n in range(1, count + 1)]
 # Rows pinned to today's behaviour where the real code asks and the row says it should (acc-turns-04: a topic change never drafts the old ask).

@@ -28,7 +28,7 @@ class FakeLive:
     def prepare(self, ops):
         return editor.prepare({'ops': ops}, state=self.case.repo.state, now=self.case.now)
 
-    def baseline(self, books, cid):
+    def locked_baseline(self, books, cid):
         if self.unsettled: raise ValueError('baseline')
 
     def load(self): return {}, []
@@ -158,6 +158,60 @@ class StockCase(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), b'{')
         with self.queue().locked(): self.assertEqual(self.runq(), 'busy')
         self.assertEqual(self.path.read_bytes(), b'{'); self.assertFalse(self.live.calls)
+
+    def put(self, data): self.path.write_text(json.dumps(data, sort_keys=True))
+
+    def healthy(self):
+        # Contract: a private file that is whole loads. Bug it catches: the new checks refusing a real state.
+        data = json.loads(self.clean); pid = self.ids[0]
+        words = {pid: dict(till='T0', base='yes', target='no')}
+        data['sets']['stk-fixture'] = dict(hash=s.digest(words), words=words, approved_by=None, approved_at=None, state='open')
+        data['counts'][pid] = dict(till='T0', count='12.5')
+        data['inflight'] = dict(change_id='fixture-change', products={})
+        data['pending'][pid] = dict(target='no', base='yes', till='T0', crossing='c1', first=1.5, attempts=0, reason='', held=None, parked=None, new=False)
+        return data
+
+    def test_healthy_state_still_loads(self):
+        self.baseline(); self.clean = self.path.read_bytes(); data = self.healthy(); self.put(data)
+        self.assertEqual(self.queue().load(), data)
+        data['inflight'] = None; self.put(data); self.assertEqual(self.queue().load(), data)
+
+    def test_damaged_state_refused_with_fixed_value_error(self):
+        # Contract: a damaged private file is refused with its own fixed ValueError, never a crash or a value.
+        # Bug it catches: KeyError/AttributeError/TypeError/InvalidOperation tracebacks, or a half-read file accepted.
+        self.baseline(); self.clean = self.path.read_bytes(); pid = self.ids[0]
+        def setfield(key, value):
+            def edit(d):
+                st = self.healthy()['sets']['stk-fixture']
+                if value is KeyError: del st[key]
+                else: st[key] = value
+                d['sets']['stk-fixture'] = st
+            return edit
+        def hold(key, value): return lambda d: d.update({key: value})
+        def entry(**c):
+            def edit(d):
+                d['counts'][pid] = dict(till='T0', count='1'); d['counts'][pid].update(c)
+                for k in [k for k, v in c.items() if v is KeyError]: del d['counts'][pid][k]
+            return edit
+        def first(value): return lambda d: d['pending'].__setitem__(pid, dict(self.healthy()['pending'][pid], first=value))
+        cases = [('stock set', 'no hash', setfield('hash', KeyError)), ('stock set', 'hash null', setfield('hash', None)),
+                 ('stock set', 'hash number', setfield('hash', 7)), ('stock set', 'wrong hash', setfield('hash', '0' * 64)),
+                 ('stock inflight', 'text', hold('inflight', 'LEAK')), ('stock inflight', 'list', hold('inflight', [])),
+                 ('stock inflight', 'empty', hold('inflight', {})), ('stock inflight', 'no products', hold('inflight', dict(change_id='LEAK'))),
+                 ('stock inflight', 'no change', hold('inflight', dict(products={}))),
+                 ('stock count', 'text', lambda d: d['counts'].__setitem__(pid, 'LEAK')), ('stock count', 'null', lambda d: d['counts'].__setitem__(pid, None)),
+                 ('stock count', 'list', lambda d: d['counts'].__setitem__(pid, [])), ('stock count', 'no count', entry(count=KeyError)),
+                 ('stock count', 'no till', entry(till=KeyError)), ('stock count', 'till number', entry(till=5)),
+                 ('stock count', 'count null', entry(count=None)), ('stock count', 'count number', entry(count=3)),
+                 ('stock count', 'count text', entry(count='LEAK')), ('stock count', 'count nan', entry(count='NaN')),
+                 ('stock count', 'count infinite', entry(count='-Infinity')),
+                 ('stock pending', 'first true', first(True)), ('stock pending', 'first false', first(False))]
+        for message, name, edit in cases:
+            with self.subTest(f'{message}: {name}'):
+                data = self.healthy(); edit(data); self.put(data); before = self.path.read_bytes()
+                with self.assertRaises(ValueError) as caught: self.runq()
+                self.assertEqual(str(caught.exception), message)
+                self.assertNotIn('LEAK', str(caught.exception)); self.assertEqual(self.path.read_bytes(), before)
 
     def test_pause_is_not_bypassed(self):
         self.baseline(); self.pull(**{self.ids[0]: 0})
@@ -392,9 +446,22 @@ class StockCase(unittest.TestCase):
         release_journal.atomic(fixture.hostdir / 'publish.json', dict(anchor_site_commit=git(fixture.site, 'rev-parse', 'HEAD'),
             anchor_build_today=self.today(), anchor_seq=0, anchor_at=self.now.isoformat()))
         self.pull(); self.runq(); self.yes(); self.pull()
+        # DEMO-LOCK-1 readback race: the marker lands after the release settles live, before the stock readback.
+        site, inner, calls = fixture.site.resolve(), self.live.git_runner, []
+        self.live.git_runner = lambda cwd, *a: (calls.append(a) if Path(cwd).resolve() == site else None, inner(cwd, *a))[1]
+        marker, real_apply, real_reconcile, applied = fixture.hostdir / release_journal.DEMO_MARKER, self.live.apply, self.live.reconcile, []
+        def apply_then_settle(*a, **k): applied.append(1); return real_apply(*a, **k)
+        def settle_then_mark():  # the post-apply reconcile settles the release live, then `on` lands
+            real_reconcile()
+            if applied: marker.write_text('x'); calls.clear()
+        with patch.object(self.live, 'apply', side_effect=apply_then_settle) as apply, patch.object(self.live, 'reconcile', side_effect=settle_then_mark):
+            with self.assertRaisesRegex(ValueError, 'busy'): self.runq()
+        self.assertEqual((apply.call_count, calls, fixture.push_calls), (1, [], 1))
+        flight = self.data()['inflight']; self.assertEqual(self.live.entry_state(flight['change_id']), 'live')
+        marker.unlink(); self.pull()  # after `off` the kept in-flight record finishes: no second apply or push
         with patch.object(self.live, 'apply', wraps=self.live.apply) as apply:
-            self.assertEqual(self.runq(), 'live'); self.assertEqual(apply.call_count, 1)
-        self.assertEqual(fixture.push_calls, 1)
+            self.runq(); self.assertEqual(apply.call_count, 0)
+        self.assertIsNone(self.data()['inflight']); self.assertTrue(calls); self.assertEqual(fixture.push_calls, 1)
         self.live.baseline(self.live.load()[0], 'acceptance-readback')
         cid = self.data()['lastStockRelease']['change_id']
         self.assertEqual(self.data()['lastStockRelease']['actor'], 'stock-sync')
@@ -403,6 +470,12 @@ class StockCase(unittest.TestCase):
         with patch.object(self.live, 'prepare', return_value={'result': 'refused'}) as undo:
             self.live.revert_last()
             self.assertEqual(undo.call_args.args[0], [{'op': 'history.revert', 'args': {'changeId': cid}}])
+        # DEMO-LOCK-1: a job admitted before `demo-lock on` (marker written after its startup check) reads no site checkout.
+        marker.write_text('x'); calls.clear()
+        self.pull(**{self.ids[0]: 2})
+        self.assertEqual((self.runq(), calls, fixture.push_calls), ('publish-refused', [], 1))
+        marker.unlink()  # negative control: the same run reads the checkout again
+        self.pull(); self.runq(); self.assertTrue(calls)
 
 
 if __name__ == '__main__': unittest.main()

@@ -42,13 +42,16 @@ def _assignment(line, prefix):
 
 def _check(records, freshness, content):
     statuses = {p["id"]: p["status"] for p in content.products}
-    active = {product_id for product_id, status in statuses.items() if status == "active"}
+    absent_price = object()  # A present JSON null is not an absent price.
+    active_prices = {p["id"]: p.get("sellingPrice", absent_price)
+                     for p in content.products if p["status"] == "active"}
     print(f"records {len(records)}")
-    print(f"active {len(active)}")
+    print(f"active {len(active_prices)}")
 
     extra_fields = not_active = invalid_ids = 0
     ids = Counter()
     inactive_details = []
+    price_mismatches = set()
     for record in records:
         extra_fields += bool(record.keys() - PUBLIC_FIELDS)
         product_id = record.get("id")
@@ -62,8 +65,10 @@ def _check(records, freshness, content):
         if status != "active":
             not_active += 1
             inactive_details.append((product_id, status))
+        elif record.get("sellingPrice", absent_price) != active_prices[product_id]:
+            price_mismatches.add(product_id)
 
-    missing = active - ids.keys()
+    missing = active_prices.keys() - ids.keys()
     duplicates = sum(count > 1 for count in ids.values())
     for product_id, status in sorted(inactive_details):
         print(f"not-active {product_id} {status}")
@@ -75,7 +80,8 @@ def _check(records, freshness, content):
 
     failed = False
     for reason, count in (("catalog-extra-field", extra_fields), ("catalog-not-active", not_active),
-                          ("catalog-missing", len(missing)), ("catalog-duplicate", duplicates)):
+                          ("catalog-missing", len(missing)), ("catalog-duplicate", duplicates),
+                          ("catalog-price-mismatch", len(price_mismatches))):
         if count:
             print(f"FAIL {reason} {count}")
             failed = True

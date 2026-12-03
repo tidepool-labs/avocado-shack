@@ -21,11 +21,14 @@
           and readAt only. The attended Clover session's after-write proof (TESTITEM C0d, the real item's readbacks, cleanup proofs).
           --code CODE --draft DCODE [--count N]: BEFORE G's yes, DCODE must be a waiting count draft whose only till call is the count
           of exactly CODE's item (and, with --count, to N); then the same fresh read checks that item's id + SKU. Else refused, no read.
-  session open --minutes N | close | stop | status   the attended live till session (hass/clover/admission.py): open (only
-          behind the writer's FENCE, STOP absent) binds the write settings and an end <= 120 min ahead (no token opened or
-          printed) and lifts only the FENCE - refused `practice-only` until CL2a-2; close puts the FENCE back first; stop puts the
-          emergency STOP down (no command clears it); status shows STOP and FENCE as present/absent/unknown.
-
+  session run --minutes N | close | stop | status   the attended live till session (hass/clover/admission.py, sender.py):
+          run = the attended FOREGROUND supervisor: behind the writer's FENCE with STOP absent it forks the ONE sender (the
+          only process that can send), pins it with a pidfd, arms the session-end timer, then lets it open the session (an
+          end <= 120 min ahead, no token printed); the chat worker hands each `yes CODE` to it. Type `stop` or `close` (or
+          Ctrl-C = stop). stop / close (here or from another terminal): the supervisor SIGKILLs the sender first (no storage,
+          no lock), then stop puts the emergency STOP down (no command clears it), the death is verified, the FENCE goes back
+          and the closed row is read back; anything not proved = `closure-fault`. status shows STOP and FENCE as
+          present/absent/unknown.
 Exit 0 ok (sync: also "skipped" by the backoff), 1 Clover failed or an unexpected error (class name only), 2 not configured, config,
 state, cache or token refused. Output never holds a header, the token, a response body, an item name, a price, a path, or any customer
 or sales data. The live `check` and `sync` are run by the operator after review and merge (docs/hass/CLOVER.md, "Go live: read-only").
@@ -362,26 +365,63 @@ def link_suggest(args):
 
 
 def session_cmd(args, clock=time.time):
-    """CL2a-1: the attended till session (hass/clover/admission.py). open: only behind the writer's FENCE, with STOP absent,
-    binds the write settings and an end at most 120 minutes ahead, then lifts ONLY the FENCE (refused `practice-only` until
-    CL2a-2 is merged). close: FENCE at once, then the session closed and closure read back (exit 1 = fault). stop: the
-    emergency STOP, create-only - no command clears it. status: session state, STOP and FENCE (present/absent/unknown)."""
+    """CL2a-1/CL2a-2: the attended till session (hass/clover/admission.py, hass/clover/sender.py). run: the foreground
+    supervisor and its one sender (the only way a session opens). stop / close: the running supervisor kills its sender
+    first, then STOP (stop) or FENCE + closed row (close), read back; exit 1 = closure fault. status: session state, STOP
+    and FENCE (present/absent/unknown)."""
     from hass import host
-    from hass.clover import admission
+    from hass.clover import admission, sender
     from hass.clover.journal import Journal
     clover, state = _setup(args.host)
     journal = Journal(state, clover)
     journal.control_paths = admission.control_paths(host.load_host(args.host).get("release"))
     if args.action == "stop":
-        out = admission.assert_stop(journal)
+        asked = sender.remote(journal, "stop")          # the running supervisor kills its sender before anything else
+        out = admission.assert_stop(journal)            # and the persistent STOP, also when no supervisor answers
+        out["sender"] = "none" if asked is None else asked.get("sender", "unknown")
+        if asked is not None and asked.get("result") != "ok":
+            out["result"] = "closure-fault"
         return out, 0 if out["result"] == "ok" else 1
     if args.action == "close":
+        asked = sender.remote(journal, "close")
         out = admission.close_session(journal, clock)
+        out["sender"] = "none" if asked is None else asked.get("sender", "unknown")
+        if asked is not None and asked.get("result") != "ok":
+            out["result"] = "closure-fault"
         return out, 0 if out["result"] == "ok" else 1   # FENCE and the closed row read back, not assumed
-    if args.action == "open":
+    if args.action == "open":  # compatibility: the unarmed process always refuses
         out = admission.open_session(journal, clover, args.minutes, clock)
         return out, 0 if out["result"] == "ok" else 1 if out["result"] == "fault" else 2
+    if args.action == "run":
+        out = _run_sender(args, clover, state, journal, clock)
+        return out, 0 if out["result"] == "ok" else 2 if out["result"] == "refused" else 1
     return admission.status(journal, clock), 0
+
+
+def sender_engine(state, clover, factory, clock):
+    """#701 RETURN 2: the sender runs the SAME engine class as the production chat (hass/host.py -> BundleEngine), so a
+    linked count's website word is left out of the till read-back exactly as on the chat side and its normal undo stays.
+    BundleEngine has no website write: the website word still goes out only through the chat edge's site path."""
+    from hass.clover.chat import BundleEngine
+    return BundleEngine(state, clover, factory, mike=("", ""), clock=lambda: clock(), attended=True)
+
+
+def _run_sender(args, clover, state, journal, clock):
+    """CL2a-2: the attended foreground supervisor + its one sender (hass/clover/sender.py). Type `stop` or `close` (or
+    Ctrl-C = stop); `session stop|close` from another terminal and the session end do the same."""
+    from hass.clover import admission, dryrun, sender
+    if type(args.minutes) is not int or not 1 <= args.minutes <= admission.MAX_SESSION_MINUTES:
+        return {"result": "refused", "reason": "minutes"}
+
+    def child(report):
+        factory = dryrun.make_client_factory(clover, credential.load_token, dry_run=False)
+        engine = sender_engine(state, clover, factory, clock)
+        engine.journal.control_paths = journal.control_paths
+        return sender.serve(engine.journal, engine, clover, args.minutes, clock, report)
+
+    sup = sender.Supervisor(journal, args.minutes, child, clock, stdin=sys.stdin,
+                            on_event=lambda e: print(json.dumps(e, sort_keys=True), flush=True))
+    return sup.run()
 
 
 def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotonic, clock=_now):
@@ -409,7 +449,7 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
     p.add_argument("--draft")
     p.add_argument("--host", required=True)
     p = sub.add_parser("session")
-    p.add_argument("action", choices=("open", "close", "stop", "status"))
+    p.add_argument("action", choices=("run", "open", "close", "stop", "status"))
     p.add_argument("--minutes", type=int, default=60)
     p.add_argument("--host", required=True)
     args = ap.parse_args(argv)

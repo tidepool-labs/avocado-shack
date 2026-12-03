@@ -149,6 +149,22 @@ class LiveTill(OneItem):
 
 
 class LiveEngineOneItem(LiveTill):
+    def test_hidden_create_undo_never_hides_a_newer_show(self):
+        # The plain-create fallback can hide a showing item even after build_undo refuses it.
+        reply, create = self.draft("new hidden item: Lemon curd, 8.50, pantry")
+        self.assertIn("On the register: hidden", reply)
+        self.yes(create)
+        item = self.till.items["NEWITEM"]
+        self.assertIs(item["hidden"], True)
+        writes = self.writes()
+        self.assertEqual(self.say(f"undo {create}"), "till-undo")
+        self.assertIn("nothing to take off", self.replies()[0])
+        item["hidden"] = False  # a newer register change, not part of the original create
+        self.assertEqual(self.say(f"undo {create}"), "till-undo")
+        self.assertIn("changed again", self.replies()[0])
+        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(self.writes(), writes)
+
     def test_one_new_item_with_its_count_read_back_and_its_one_step_reverse(self):
         reply, create = self.draft("new item: Lemon curd, 8.50, pantry")
         sku = re.search(r"SKU: (\S+)", reply)[1]

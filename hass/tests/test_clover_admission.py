@@ -1,8 +1,8 @@
 """CL2a-1 (part of #679; carries C-FIX #691 and C-FIX-S #693): one owner yes = one admission = one till change, only inside
 an attended session that the writer's FENCE opened; the emergency STOP is never cleared by code.
 
-Synthetic till only (hass.tests.test_clover_apply.Till), fake token files in temp folders, sockets patched. The live opening
-is refused until CL2a-2 (admission.LIVE_SENDER_READY); these tests switch it on for the offline engine only.
+Synthetic till only (hass.tests.test_clover_apply.Till), fake token files in temp folders, sockets patched. The fixture
+simulates the released sender identity; real fork/stop proofs live in test_clover_sender.
 Run: python3 -B -m unittest hass.tests.test_clover_admission -v
 """
 import json
@@ -46,7 +46,7 @@ class Admitted(NoNetwork):
                          "writeTokenFile": str(self.token), "writes": True, "liveApproved": True, "writeMode": "live"}
         self.cfg = from_settings(self.settings)
         self.till, self.clock = NewItemTill(), Clock()
-        ready = patch.object(admission, "LIVE_SENDER_READY", True)
+        ready = patch.dict(admission._SENDER, pid=os.getpid(), supervisor=os.getppid())
         ready.start()
         self.addCleanup(ready.stop)
         self.engine = self.make()
@@ -972,6 +972,11 @@ class PreByteGuard(Admitted):
 class SessionCli(CliCase):
     """The attended commands: one JSON line each, never the token."""
 
+    def setUp(self):
+        super().setUp()
+        # These command/JSON tests have no supervisor. Real AF_UNIX stop is covered by test_clover_sender.
+        self.enterContext(patch("hass.clover.sender.remote", return_value=None))
+
     def live_host(self):
         write = self.secret_dir / "production-write.token"
         write.write_text(FAKE_TOKEN + "\n")
@@ -996,7 +1001,7 @@ class SessionCli(CliCase):
                  (("session", "status"), 0, {"open": False, "stop": "present"}),
                  (("session", "close"), 0, {"fence": "present", "stop": "present"}),
                  (("session", "open"), 2, {"reason": "stop-present"})]
-        with patch.object(admission, "LIVE_SENDER_READY", True):
+        with patch.dict(admission._SENDER, pid=os.getpid(), supervisor=os.getppid()):
             for argv, want_code, want in steps:
                 with self.subTest(argv=argv):
                     code, out, text = self.run_cli(*argv)

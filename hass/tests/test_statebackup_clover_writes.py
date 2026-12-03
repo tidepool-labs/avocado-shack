@@ -90,6 +90,27 @@ class TillWriteStateBackupTests(NoNetwork, BackupTestCase):
         self.assertEqual((code, out["result"]), (0, "ok"), out)
         self.assert_till_copy(drilled)
 
+    # Settled writer output must not block backups. In particular a restore must not drop an asserted STOP.
+    def test_c1_settled_gate_links_and_reports_round_trip(self):
+        self.make_till()
+        state = self.repo.state
+        extra = {"clover/gate/STOP", "clover/gate/FENCE", "clover/link-draft.json",
+                 "clover/reports/link-suggest.md", "clover/reports/pos-totals.json", "clover/reports/2026-11-02-pos.md",
+                 "clover/reports/2026-11-02-stock.md", "clover/reports/2026-11-02-mismatch.md"}
+        for folder in ("clover/gate", "clover/reports"):
+            (state / folder).mkdir(mode=0o700)
+        for rel in extra:
+            (state / rel).write_bytes(b"" if rel.startswith("clover/gate/") else b"synthetic")
+            (state / rel).chmod(0o600)
+        (state / "clover/other.lock").touch(mode=0o600)
+        backup = self.backup_at()
+        self.assertEqual({p for p in self.files(backup) if p.startswith("clover/")}, extra | set(TILL))
+        new = self.tmp / "restored"
+        self.assertEqual(self.cli("restore", backup, "--into", new, "--worktree", self.drill_wt)[0], 0)
+        for rel in extra:
+            self.assertEqual((new / rel).read_bytes(), (state / rel).read_bytes(), rel)
+            self.assertEqual((new / rel).stat().st_mode & 0o777, 0o600, rel)
+
     # Contract C1 (lock files are skipped): a state whose till has only started (lock files, no store yet) backs up as
     # if there were no clover folder. Bug caught: the lock files are copied or the scan refuses them as unknown.
     def test_c1_lock_files_alone_are_skipped(self):
@@ -181,7 +202,7 @@ class TillWriteStateBackupTests(NoNetwork, BackupTestCase):
             "clover/receipts/notes.txt", "clover/receipts/2026-11-02-0A1B2C3D.json", "clover/receipts/2026-11-02-0a1b2c3.json",
             "clover/receipts/2026-11-02-0a1b2c3d.json-journal", "clover/receipts/tmpab12cd34",
             "clover/receipts/2026-1-02-0a1b2c3d.json")]
-        cases += [("clover/reports", lambda p: p.mkdir(), "unknown entry"), ("clover/receipts/nested", lambda p: p.mkdir(), "unknown entry"),
+        cases += [("clover/unrecognized", lambda p: p.mkdir(), "unknown entry"), ("clover/receipts/nested", lambda p: p.mkdir(), "unknown entry"),
                   ("clover/other-link", link, "symlink"), ("clover/receipts/2026-11-03-aaaaaaaa.json", link, "symlink")]
         for rel, how, kind in cases:
             with self.subTest(rel=rel):
@@ -202,6 +223,18 @@ class TillWriteStateBackupTests(NoNetwork, BackupTestCase):
             self.assertEqual(statebackup.create(str(state), str(self.bk))["problems"], ["symlink: clover/receipts", "unknown entry: clover/receipts-real"])
             (state / "clover/receipts").unlink()
             (state / "clover/receipts-real").rename(state / "clover/receipts")
+        for folder in ("clover/gate", "clover/reports"):
+            (state / folder).mkdir(mode=0o700)
+            with self.subTest(folder=folder):
+                name = f"{folder}/unknown"
+                (state / name).touch()
+                self.assertEqual(statebackup.create(str(state), str(self.bk))["problems"], [f"unknown entry: {name}"])
+                (state / name).unlink()
+        stop = state / "clover/gate/STOP"
+        stop.touch(mode=0o644)
+        stop.chmod(0o644)
+        self.assertEqual(statebackup.create(str(state), str(self.bk))["problems"], ["unsafe gate marker: clover/gate/STOP"])
+        stop.unlink()
         self.assertEqual(os.listdir(self.bk), [])  # every refusal left nothing behind
         self.assertEqual(statebackup.create(str(state), str(self.bk))["result"], "ok")
 

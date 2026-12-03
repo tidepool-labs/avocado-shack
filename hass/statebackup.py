@@ -7,7 +7,7 @@
 create refuses a symlinked or odd config.json/writer.lock before anything opens it, takes the writer lock and copies a
 settled state dir (config.json, drafts, changes, screenshots, the audit log and consistent sqlite snapshots of inbox.sqlite3, then
 conversation.sqlite3, transcript.sqlite3 and the till's clover/cache.sqlite3, clover/journal.sqlite3 and clover/bundles.sqlite3
-if present, the latter two while holding their own flock; plus clover/links.json and clover/receipts/<day>-<code>.json copied whole;
+if present, the latter two while holding their own flock; plus Clover links, link drafts, receipts, reports and gate markers copied whole;
 never writer.lock, a till lock file, a journal, a symlink or an unknown entry) into a new private
 <out>/hass-state-<UTC stamp>/ (out: an existing 0700 user dir; built aside, renamed in) and writes MANIFEST.json last.
 verify re-checks every hash and mode, refuses extra entries and symlinks and runs the sqlite integrity check on each
@@ -45,6 +45,8 @@ JOURNAL, BUNDLES = "clover/journal.sqlite3", "clover/bundles.sqlite3"  # till wr
 LINKS = "clover/links.json"  # site product <-> Clover item link table; atomically replaced by its writer, so copied whole
 RECEIPT_DIR = "clover/receipts"  # private inventory receipts <YYYY-MM-DD>-<code>.json (hass/clover/inventory_receipt.py)
 RECEIPT = RECEIPT_DIR + r"/[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{8}\.json"
+GATE_DIR, REPORT_DIR = "clover/gate", "clover/reports"
+CLOVER_DIRS = (RECEIPT_DIR, GATE_DIR, REPORT_DIR)
 STORES = (DB, INBOX, TRANSCRIPT, CLOVER, JOURNAL, BUNDLES)  # sqlite stores: online snapshot, then integrity check on verify
 LOCKS = {JOURNAL: "clover/journal.lock", BUNDLES: "clover/bundles.lock"}  # each till store's own flock; skipped, never copied
 JOURNAL_SUFFIX = "-journal"  # sqlite's rollback journal beside a store, present only while a write is in flight (or after a crash)
@@ -57,7 +59,9 @@ MEDIA = (ORIG, NPP)
 FALLBACK_JPEG = r"screenshots/([0-9a-f]{64})\.jpg"  # frozen listing picture, named by its bytes; never arbitrary JPEGs
 FILE_RE = re.compile(r"config\.json|conversation\.sqlite3|inbox\.sqlite3|transcript\.sqlite3|clover/cache\.sqlite3|content\.bundle"
                      r"|clover/(?:journal|bundles)\.sqlite3|clover/links\.json"
-                     rf"|{RECEIPT}"
+                     rf"|{RECEIPT}|{GATE_DIR}/(?:STOP|FENCE)"
+                     r"|clover/link-draft\.json"
+                     rf"|{REPORT_DIR}/(?:link-suggest\.md|pos-totals\.json|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}-(?:stock|mismatch|pos)\.md)"
                      r"|(drafts|changes)/chg-[0-9A-Za-z_-]+\.json"
                      r"|screenshots/[0-9A-Za-z_-][0-9A-Za-z._-]*\.png"
                      rf"|{FALLBACK_JPEG}"
@@ -180,13 +184,22 @@ def _scan(sdir: Path):
                 rel = f"{entry.name}/{sub.name}"
                 if sub.is_symlink(): bad.append(f"symlink: {rel}")
                 elif sub.is_file(follow_symlinks=False) and FILE_RE.fullmatch(rel): files.append(rel)
-                elif sub.is_file(follow_symlinks=False) and rel in LOCKS.values(): continue  # a till store's flock file: never copied
-                elif rel == RECEIPT_DIR and sub.is_dir(follow_symlinks=False):
-                    for receipt in sorted(os.scandir(sub.path), key=lambda e: e.name):
-                        name = f"{rel}/{receipt.name}"
-                        if receipt.is_symlink(): bad.append(f"symlink: {name}")
-                        elif receipt.is_file(follow_symlinks=False) and FILE_RE.fullmatch(name): files.append(name)
-                        else: bad.append(f"unknown entry: {name}")
+                elif entry.name == "clover" and sub.is_file(follow_symlinks=False) and sub.name.endswith(".lock"):
+                    continue  # transient coordination, never backup content
+                elif rel in CLOVER_DIRS and sub.is_dir(follow_symlinks=False):
+                    if rel == GATE_DIR and ((st := sub.stat(follow_symlinks=False)).st_uid != os.getuid()
+                                            or stat.S_IMODE(st.st_mode) != 0o700):
+                        bad.append(f"unsafe gate directory: {rel}")
+                        continue
+                    for leaf in sorted(os.scandir(sub.path), key=lambda e: e.name):
+                        name = f"{rel}/{leaf.name}"
+                        if leaf.is_symlink(): bad.append(f"symlink: {name}")
+                        elif not (leaf.is_file(follow_symlinks=False) and FILE_RE.fullmatch(name)):
+                            bad.append(f"unknown entry: {name}")
+                        elif rel == GATE_DIR and ((st := leaf.stat(follow_symlinks=False)).st_uid != os.getuid()
+                                                  or st.st_mode & 0o077 or st.st_nlink != 1):
+                            bad.append(f"unsafe gate marker: {name}")
+                        else: files.append(name)
                 else: bad.append(f"unknown entry: {rel}")
         elif entry.is_file(follow_symlinks=False) and entry.name in (CONFIG, DB, INBOX, TRANSCRIPT): files.append(entry.name)
         elif not (entry.is_file(follow_symlinks=False) and entry.name == LOCK): bad.append(f"unknown entry: {entry.name}")
@@ -402,7 +415,7 @@ def verify(backup) -> dict:
     doc = _manifest(bdir)
     if doc is None: return {"result": "corrupt", "problems": [f"{MANIFEST} missing or invalid"]}
     files, seen, problems = doc["files"], set(), []
-    walkable = set(DIRS) | {"clover", RECEIPT_DIR} | ({"media", ORIG[:-1], NPP[:-1]} if "media" in doc else set())
+    walkable = set(DIRS) | {"clover", *CLOVER_DIRS} | ({"media", ORIG[:-1], NPP[:-1]} if "media" in doc else set())
     if stat.S_IMODE(bdir.stat().st_mode) != 0o700: problems.append("mode: backup dir")
     def walk(path: Path, prefix: str) -> None:
         for entry in sorted(os.scandir(path), key=lambda e: e.name):

@@ -333,6 +333,8 @@ class Previewer:
         if target.get("kind") == "unreadable":  # a damaged change record: no copy, no server
             return {"ok": False, "png": None, "checks": {}, "error": "preview target unreadable"}
         viewports = self.viewports if viewports is None else tuple(viewports)  # AV1922-01: call-local, never stored
+        if target.get("itemPage"):
+            viewports = ("phone",)
         if viewports not in (("phone",), VIEWPORTS):
             raise ValueError(f"unsupported viewports {viewports!r}"[:80])
         with tempfile.TemporaryDirectory(prefix="hass-preview-") as raw:

@@ -1,4 +1,5 @@
 """S8 DOM evidence is tied to the exact card image; S7 only exempts renderer chrome."""
+import struct
 import unittest
 from pathlib import Path
 
@@ -56,19 +57,26 @@ class TestBrowserEvidence(test_preview.BrowserCase):
         today = shop_today()
         browser = preview.Previewer(wt, dict(preview.Previewer(wt).env), viewports=('phone',))
 
-        def capture(amount):
+        def capture(amount, item_page):
             item.update(sellingPrice=amount, addedOn=today.isoformat())
             files = sitegen.render(content, wt / 'hass' / 'templates', today=today)
             target = preview.target_for({'collection': 'products', 'key': item['id'], 'after': item})
-            result = browser.capture(files, target | {'cardOnly': True}, self.repo.state / 'screenshots' / 'evidence.png')
+            result = browser.capture(files, target | {'cardOnly': True, **({'itemPage': True} if item_page else {})},
+                                     self.repo.state / 'screenshots' / 'evidence.png')
             assert result['ok'], result
-            return result['cardEvidence'], Path(result['png']).read_bytes()
+            png = Path(result['png']).read_bytes()
+            if item_page:
+                assert result['checks']['itemPage'] is True
+                assert struct.unpack('>I', png[16:20]) == (390,)
+            return result['cardEvidence'], png
 
-        first, first_png = capture('7.00 each')
-        _, later_png = capture('8.00 each')
-        nodes, index, _ = captured_dom(first, first_png, item['id'])
-        assert nodes is not None and index is not None
-        assert nodes[index] == {'text': '$7.00 each', 'role': None}
-        assert {'text': 'Link to this', 'role': ':scope > .card-link'} in nodes
-        assert {'text': 'New', 'role': '.food-badges > span'} in nodes
-        assert captured_dom(first, later_png, item['id']) == (None, None, None)
+        for item_page in (False, True):
+            with self.subTest(item_page=item_page):
+                first, first_png = capture('7.00 each', item_page)
+                _, later_png = capture('8.00 each', item_page)
+                nodes, index, _ = captured_dom(first, first_png, item['id'])
+                assert nodes is not None and index is not None
+                assert nodes[index] == {'text': '$7.00 each', 'role': None}
+                assert {'text': 'Link to this', 'role': ':scope > .card-link'} in nodes
+                assert {'text': 'New', 'role': '.food-badges > span'} in nodes
+                assert captured_dom(first, later_png, item['id']) == (None, None, None)

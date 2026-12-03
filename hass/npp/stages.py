@@ -361,7 +361,7 @@ class ProductionStages(Stages):
                                    makers=content.makers, live_site=self.c.settings.get('liveSite'), photo_sha=sha,
                                    frozen_sha=frozen.image_sha256, rendered_sha=hashlib.sha256(image).hexdigest(),
                                    picture_read=picture.read_text(image), label_words=label_words,
-                                   card_evidence=shot['cardEvidence'], card_png=png, added_on_now=added_on_now)
+                                   card_evidence=shot.get('cardEvidence'), card_png=png, added_on_now=added_on_now)
         if not verdict.ok:
             return None
         parts = {}

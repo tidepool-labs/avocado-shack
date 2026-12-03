@@ -68,6 +68,21 @@ def private_read(path):
         return stream.read(65537)
 
 
+def optional_private_read(path):
+    try:
+        return private_read(path)
+    except FileNotFoundError:
+        return None
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def private_write(path, data):
     """Atomic same-directory replace, including durable directory entry."""
     fd, tmp = tempfile.mkstemp(prefix=".release-", dir=path.parent)
@@ -77,11 +92,7 @@ def private_write(path, data):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp, path)
-        dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+        sync_directory(path.parent)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -127,6 +138,7 @@ class Release:
         self.git_dir = None
         self.target_ref = None  # ordinary forward releases land detached
         self.last_release = None
+        self.previous_last = None
         self.undo_preimage = None
         # Ordering evidence observed by this run (receipt "witness"): the backup this run
         # started, and the host pin and unit launches on ONE monotonic clock and boot.
@@ -385,6 +397,28 @@ class Release:
         if len(lines) != 5 or lines[-1] != "PASS install_pending_work" or set(lines[:-1]) != PENDING_WORK_ZERO:
             raise Refused("pending-work-incomplete")
 
+    def finish_markers(self, phase):
+        assert self.last_release is not None and self.pending is not None and self.run_dir is not None
+        own = (str(self.run_dir) + "\n").encode()
+        if private_read(self.pending) != own:
+            raise Refused("release-pending-changed")
+        last = optional_private_read(self.last_release)
+        if phase == "released":
+            if last != self.previous_last:
+                raise Refused("release-last-changed")
+            private_write(self.last_release, own)
+        elif last == own:
+            # Finalization can fail after replacing last but before clearing pending.
+            if self.previous_last is None:
+                self.last_release.unlink()
+                sync_directory(self.last_release.parent)
+            else:
+                private_write(self.last_release, self.previous_last)
+        elif last != self.previous_last:
+            raise Refused("release-last-changed")
+        self.pending.unlink()
+        self.mutating = False
+
     def record(self, phase):
         if self.run_dir:
             assert self.old_host is not None
@@ -394,6 +428,8 @@ class Release:
                 "state_root": str(self.a.state_root), "old_ref": self.a.expected_old_ref,
                 "target_ref": self.target_ref, "undo_from": self.a.undo_from,
                 "host_before_sha256": hashlib.sha256(self.old_host).hexdigest(),
+                "last_before_sha256": (None if self.previous_last is None else
+                                       hashlib.sha256(self.previous_last).hexdigest()),
                 "elapsed_seconds": round(time.monotonic() - self.start, 3),
                 "witness": self.witness,
             }, sort_keys=True) + "\n").encode())
@@ -401,9 +437,7 @@ class Release:
             if phase == "switching":
                 private_write(self.pending, (str(self.run_dir) + "\n").encode())
             elif phase in ("released", "rolled-back"):
-                if phase == "released":
-                    private_write(self.last_release, (str(self.run_dir) + "\n").encode())
-                self.pending.unlink()
+                self.finish_markers(phase)
         print("RELEASE " + phase, flush=True)
 
     def preflight(self):
@@ -422,7 +456,7 @@ class Release:
         origin = root / self.a.undo_from
         try:
             require_private_dir(origin)
-            if private_read(self.last_release) != (str(origin) + "\n").encode():
+            if self.previous_last != (str(origin) + "\n").encode():
                 raise Refused("undo-not-last-release")
             data = json.loads(private_read(origin / "receipt.json"))
             if (not isinstance(data, dict) or data.get("phase") != "released"
@@ -532,7 +566,6 @@ class Release:
         if private_read(self.a.host) != self.new_host:
             raise Refused("host-changed")
         self.record("released")
-        self.mutating = False
 
     def target_only_paths(self):
         """Paths tracked by target but not by expected_old (Git tree listing, not status)."""
@@ -636,7 +669,6 @@ class Release:
         if private_read(self.a.host) != self.old_host:
             raise Refused("rollback-host-changed")
         self.record("rolled-back")
-        self.mutating = False
 
     def run(self):
         if self.a.undo_from is not None and (not self.a.apply or self.a.expected_old_ref is not None
@@ -668,10 +700,13 @@ class Release:
             # Detect an interrupted earlier release rather than starting another one.
             if os.path.lexists(self.pending):
                 raise Refused("unfinished-release-operator-recovery-required")
+            self.previous_last = optional_private_read(self.last_release)
             if self.a.undo_from is not None:
                 self.load_undo(root)
             self.run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=root))
             try:
+                if self.previous_last is not None:
+                    private_write(self.run_dir / "last.before", self.previous_last)
                 self.apply()
                 return 0
             except (Exception, KeyboardInterrupt) as exc:

@@ -157,7 +157,12 @@ ref still points at the old SHA, without moving it. Restore the run's `host.befo
 with mode preserved, run the existing host check,
 then start the three units and run the live self-test. Preserve an externally
 edited host for manual reconciliation; never restore over it blindly. Remove the
-pending marker only after verified recovery. No automatic resume or retry exists.
+pending marker only after verified recovery. If rolling back after the pointer to
+the latest release was updated, restore `runtime-release.last` from this run's
+`last.before`, verifying its `last_before_sha256` from the receipt (a null hash
+records that there was no prior pointer). Automatic rollback preserves that
+pointer and refuses to overwrite an unrelated value. No automatic resume or
+retry exists.
 
 ## Evidence boundary
 

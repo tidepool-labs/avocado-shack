@@ -791,6 +791,58 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(release.private_read(self.host), forward_host)
         self.assertTrue(backward.active)
 
+    def test_failed_undo_finalization_preserves_prior_undo(self):
+        self.on_named_old()
+        forward, code = self.run_release()
+        self.assertEqual(code, 0)
+        prior = release.private_read(forward.last_release)
+        assert forward.pending is not None
+        self.undo_args(forward)
+        unlink = Path.unlink
+        injected = False
+
+        def fail_once(path, *args, **kwargs):
+            nonlocal injected
+            if not injected and path == forward.pending and release.private_read(forward.last_release) != prior:
+                injected = True
+                raise OSError("fixture: pending cleanup failed after updating the last marker")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", fail_once):
+            failed, code = self.run_release()
+        self.assertTrue(injected)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.phase(failed), "rolled-back")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
+        self.assertEqual(release.private_read(forward.last_release), prior)
+        self.assertFalse(forward.pending.exists())
+        _, code = self.run_release()
+        self.assertEqual(code, 0)
+        self.assert_old()
+
+    def test_failed_first_release_finalization_restores_absent_last_marker(self):
+        self.on_named_old()
+        pending = self.rt / ".git" / "runtime-release.pending"
+        last = self.rt / ".git" / "runtime-release.last"
+        unlink = Path.unlink
+        injected = False
+
+        def fail_once(path, *args, **kwargs):
+            nonlocal injected
+            if not injected and path == pending and last.is_file():
+                injected = True
+                raise OSError("fixture: pending cleanup failed after updating the last marker")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", fail_once):
+            failed, code = self.run_release()
+        self.assertTrue(injected)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.phase(failed), "rolled-back")
+        self.assert_old()
+        self.assertFalse(pending.exists())
+        self.assertFalse(last.exists())
+
     def test_undo_refuses_moved_branch_without_resetting_it(self):
         self.on_named_old()
         ref = self.args.expected_old_ref

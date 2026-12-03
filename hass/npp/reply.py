@@ -109,8 +109,7 @@ class Stages:
             if isinstance(plan, Plan) and plan.listing is not None:
                 # Version 1 consumed every text so far; the edit segment reads only what came after its parent.
                 plan = Plan(listing={**plan.listing, SEEN: len(work.request["texts"])}, patch=plan.patch,
-                            questions=plan.questions, retake=plan.retake, identified=plan.identified,
-                            packaging=plan.packaging)
+                            questions=plan.questions, retake=plan.retake, identified=plan.identified)
             return plan
         return self.edit(work)
 
@@ -138,7 +137,6 @@ class Stages:
             # He named the item himself ("call it ...", the correction the name-from-photo note offers): the card no
             # longer carries the photo's name, so the note goes with it.
             listing.pop(NAME_FROM_PHOTO, None)
-            listing.pop('researchedSize', None)  # lookup belonged to the prior product identity
         if not patch or all(parent.get(k) == v for k, v in patch.items() if k != "rewrite") and "rewrite" not in patch:
             return Plan(questions=(("ask_edit_unclear", self.replies["questions"]["ask_edit_unclear"]),), identified=True)
         return Plan(listing=listing, patch=patch, identified=True)

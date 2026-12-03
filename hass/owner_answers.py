@@ -87,8 +87,6 @@ def live_refused(reason) -> str | None:
 LIVE_UNKNOWN = "I sent that change to the website, but I can't tell whether it arrived. It may or may not show. Graham has been told, and no other change will go on the website until this is sorted."
 LIVE_UNCONFIRMED = "I sent that change to the website, but I can't see it there yet. Graham has been told."
 UNCHANGED = "The website is as it was before"
-REHEARSAL_NO_WRITE = "npp-rehearsal-no-write"
-REHEARSAL_SKIP_TEXT = "I skipped posting for this rehearsal. The website is unchanged. No action needed."
 ROUTE_UNSHOWN = "The route idea isn't shown on the website right now, so there was nothing to check."  # AV1222-06
 ROLLBACK_FAILED_WORDS = "it didn't finish, and some website files could not be put back - please hold off on more changes"  # RF1230-19
 
@@ -132,8 +130,6 @@ def did_it_work(change, install, now) -> str:
     if state == "approved": return UNDER_WAY  # an install entry never upgrades an unsaved approval to "Done"
     if state == "reverted": return "That change was undone."
     if state in ("rejected", "expired"): return "That change was cancelled, so nothing changed."
-    if state == "failed" and change.get("reason") == REHEARSAL_NO_WRITE:
-        return REHEARSAL_SKIP_TEXT
     if state not in SAVED:  # failed before it was saved: the website was never touched
         return "I couldn't save that, and the website is unchanged. Please send the change again."
     install = install if isinstance(install, dict) else {}

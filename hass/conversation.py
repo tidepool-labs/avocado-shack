@@ -545,9 +545,6 @@ def load_settings(sdir, photos=False) -> dict:
     till_summary = settings.get("tillSummary", False)  # routine steps 2-3: ask the count, till line on the card; default off
     if type(till_summary) is not bool or till_summary and npp is not True:
         problems.append("tillSummary must be true or false, and true needs npp")
-    product_lookup = settings.get("nppPackagingResearch", False)
-    if type(product_lookup) is not bool or product_lookup and npp is not True:
-        problems.append("nppPackagingResearch must be true or false, and true needs npp")
     lookup = settings.get("hikeLookup")  # HIKE-LOOKUP-2: {"contact": address} (or the flat key "hikeLookup.contact"); absent = no map lookup, the plain hike flow
     contact = settings.get("hikeLookup.contact") if lookup is None else lookup.get("contact") if isinstance(lookup, dict) else False
     if contact is not None and hike_lookup.valid_contact(contact) is None: problems.append("hikeLookup.contact must be an e-mail address or an https link")
@@ -560,7 +557,6 @@ def load_settings(sdir, photos=False) -> dict:
             **({"itemIntake": True} if intake is True else {}),  # HASS-INTAKE-2: only when on
             **({"npp": True} if npp is True else {}),
             **({"tillSummary": True} if till_summary is True else {}),
-            **({"nppPackagingResearch": True} if product_lookup is True else {}),
             **({k: settings[k] for k in ("liveSite", "approvalNeedsCode") if k in settings}),
             **({"gKeys": frozenset(g_keys), "gChat": g_chat, "gSenders": tuple(g_senders)} if g_keys and isinstance(g_chat, str) else {}),
             **({"gOwner": True} if g_owner is True else {}),
@@ -2798,18 +2794,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         result = out.get("result")
         if self.npp is not None and self.npp.outcome(row["row_id"], now, result in ("applied", "already-applied")):
             if result not in ("applied", "already-applied"):
-                # Keep the no-replay terminal state. Only the explicit result on a bound sandbox draft changes the wording.
-                if result == "rehearsal-skipped":
-                    draft = self.editor.show(row["change_id"]).get("draft") or {}
-                    if (editor_mod.bound_hash_valid(draft) and draft.get("draft_hash") == row["draft_hash"] and
-                            draft["environment"].get("env") == "sandbox"):
-                        self._move(row, "failed", reason=answers.REHEARSAL_NO_WRITE)
-                        self._audit("failed", row, "refused")
-                        self._reply(f"{q(row['summary'])}. {answers.REHEARSAL_SKIP_TEXT}")
-                        return
                 # Do not give a failed/stale NPP draft a legacy approval path or resend its old preview.
-                reason = _reason(out)
-                self._move(row, "failed", reason="refused" if reason == answers.REHEARSAL_NO_WRITE else reason)
+                self._move(row, "failed", reason=_reason(out))
                 self._audit("failed", row, "stale" if result == "stale" else "failed")
                 self._reply("I couldn't save that card. Nothing changed. Please send the photo again for a fresh card.")
                 return

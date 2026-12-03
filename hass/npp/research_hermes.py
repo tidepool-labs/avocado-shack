@@ -48,10 +48,8 @@ class Web:
     def __init__(self, *, get=None, sleep=time.sleep, clock=time.monotonic, today=date.today):
         self.get, self.sleep, self.clock, self.today = get, sleep, clock, today
 
-    def _html(self, url, seconds, *, discovery=False, budget=None, rules=None):
-        own_budget = budget is None
-        if own_budget:
-            budget = maker_site._Budget(self.clock, min(seconds, maker_site.DEADLINE))
+    def _html(self, url, seconds, *, discovery=False):
+        budget = maker_site._Budget(self.clock, min(seconds, maker_site.DEADLINE))
         final = url
 
         def get(target, headers, timeout, **options):
@@ -64,42 +62,11 @@ class Web:
 
         try:
             status, kind, body = maker_site._read(url, "text/html", get, self.get is None, self.sleep, self.clock,
-                                                 {} if rules is None else rules, robots=True, budget=budget)
+                                                 {}, robots=True, budget=budget)
             if (status != 200 or not body or kind.partition(";")[0].strip().lower() != "text/html"
-                    or len(body) >= maker_site.MAX_BYTES or not budget.bytes):
+                    or len(body) >= maker_site.MAX_BYTES):
                 raise maker_site.PageError("unreadable")
             return final, body.decode("utf-8", "replace")
-        finally:
-            if own_budget:
-                budget.release()
-
-    def product_pages(self, query, brand, retailers, seconds):
-        """Share one transport budget across discovery, robots and candidate pages."""
-        budget = maker_site._Budget(self.clock, min(seconds, maker_site.DEADLINE))
-        rules = {}
-        try:
-            _, markup = self._html(SEARCH + "?" + urlencode({"q": query}), seconds,
-                                   discovery=True, budget=budget, rules=rules)
-            links = _Links(12)
-            links.feed(markup)
-            links.close()
-            def slug(value):
-                return "".join(ch for ch in value.casefold() if ch.isalnum())
-            brand_slug = slug(brand)
-            def priority(url):
-                host = research._site(url)
-                # Host names only rank fetches; the research stage checks identity from the page.
-                return 0 if brand_slug in slug(host.split(".")[0]) else 1 if host in retailers else 2
-            pages = []
-            for url in sorted(links.urls, key=priority):
-                if budget.requests <= 0 or budget.left() <= 0 or not budget.bytes:
-                    break
-                try:
-                    final, text = self._html(url, seconds, budget=budget, rules=rules)
-                    pages.append(research.parse_page(final, self.today().isoformat(), text))
-                except (maker_site.PageError, OSError, ValueError):
-                    continue
-            return pages
         finally:
             budget.release()
 

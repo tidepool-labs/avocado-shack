@@ -40,7 +40,13 @@ class UnsafeState(Exception): """The state dir is missing, shared, foreign-owned
 def content_revision(root, *, previous=False) -> str:
     """previous=True: the revision as it was before a recorded template edit (hass.template_compat), or "" if none applies."""
     digest, used = hashlib.sha256(), False
-    for rel in REVISION_PATHS:
+    root = Path(root)
+    template_dir = root / "hass/templates"
+    paths = REVISION_PATHS
+    if sitegen.newsletter_sources(template_dir, root / sitegen.SITE_PREFIX):
+        newsletter = tuple(f"hass/templates/{rel}" for rel in sitegen.NEWSLETTER_TEMPLATES)
+        paths = tuple(sorted(paths + newsletter + (sitegen.SITE_PREFIX + sitegen.NEWSLETTER_CSS,)))
+    for rel in paths:
         data = (Path(root) / rel).read_bytes()
         if previous and (old := template_compat.previous_bytes(rel, data)) is not None: data, used = old, True
         digest.update(rel.encode() + b"\0" + str(len(data)).encode() + b"\0" + data)

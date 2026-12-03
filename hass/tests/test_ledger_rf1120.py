@@ -97,7 +97,8 @@ def av0222_problems(text, tests=REPO_ROOT / "hass" / "tests"):
         out += [f"{u}: no PR link"] * (not PR_LINK.search(body))
         if u in AV0222_REVIEW_ONLY:
             out += [f"{u}: no review steps"] * (not re.search(r"Review steps[^`\n]*: `git show -s [0-9a-f]{40}`", body))
-            out += [f"{u}: no source report"] * (not any((REPO_ROOT / p).is_file() for p in re.findall(r"`((?:reports)/[\w./-]+\.md)`", body)))
+            # The cited report lives in the private reports archive, not in Git: check the citation, not the file.
+            out += [f"{u}: no source report"] * (not re.search(r"`reports/[\w./-]+\.md`", body))
         else:
             out += [f"{u}: no test command"] * (not mods) + [f"{u}: missing {m}" for m in mods if not any(tests.glob(m))]
             out += [f"{u}: no result"] * (not re.search(r"\d+ tests, OK", body))
@@ -270,7 +271,7 @@ class LedgerRF1120Tests(unittest.TestCase):
                  "AV0222-14: limit wording?": LEDGER.replace("H25 stays a release step", "H25 is done"),
                  "AV0222-13: limit wording?": LEDGER.replace("no model-quality claim", "a model-quality claim"),
                  "AV0222-01: no review steps": LEDGER.replace("Review steps (source report only): `git show -s", "Review steps (source report only): `git log"),
-                 "AV0222-01: no source report": LEDGER.replace("`reports/held-cheese-recall-2026-11.md`", "`reports/nope.md`"),
+                 "AV0222-01: no source report": LEDGER.replace("`reports/held-cheese-recall-2026-11.md`", "the held cheese recall report"),
                  "AV0222-01: limit wording?": LEDGER.replace("Both products remain held", "Both products are released"),
                  "AV0222-02: private data": LEDGER.replace("(AV0222-02)", "(AV0222-02)\nmail owner@example.com"),
                  "AV0222-05: private data": LEDGER.replace("(AV0222-05)", "(AV0222-05)\nsaid quokka-canary-4242"),

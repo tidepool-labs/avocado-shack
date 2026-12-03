@@ -211,9 +211,27 @@ class CatalogFileCheckTests(unittest.TestCase):
     def test_c8_render_round_trip(self):
         # Handcrafted JS alone would not detect drift from the renderer's actual public output.
         active = product("test-active")
-        active.update(name="Synthetic Piñata Fruit", available="yes", available_on="2026-01-01")
-        self.write_content([active, product("test-held", "held")])
+        active.update(name="Synthetic Piñata Fruit", available="yes", available_on="2026-01-01",
+                      sellingPrice="3.25 each")
+        self.write_content([active, product("test-unpriced"), product("test-held", "held")])
         content = content_model.load_and_validate(self.content, None)
         files = sitegen.render(content, today=date(2026, 1, 1))
-        self.catalog.write_bytes(files["storefront-mockup/catalog-products.js"])
-        self.assert_run(self.check(), 0, "records 1", "active 1")
+        rendered = files["storefront-mockup/catalog-products.js"]
+        with self.subTest(copy="unchanged"):
+            self.catalog.write_bytes(rendered)
+            self.assert_run(self.check(), 0, "records 2", "active 2")
+
+        # The field allowlist alone admits another valid price, an omission, or an injection.
+        # Mutate only the price field of one active listing in each copy.
+        price = b', "sellingPrice": "3.25 each"'
+        unpriced = b'"id": "test-unpriced"'
+        for change, old, new in (
+            ("changed", price, b', "sellingPrice": "4.25 each"'),
+            ("removed", price, b""),
+            ("added", unpriced, unpriced + price),
+            ("added null", unpriced, unpriced + b', "sellingPrice": null'),
+        ):
+            with self.subTest(copy=change):
+                self.assertTrue(rendered.count(old) == 1, "expected one fixture edit point")
+                self.catalog.write_bytes(rendered.replace(old, new, 1))
+                self.assert_run(self.check(), 1, "records 2", "active 2", "FAIL catalog-price-mismatch 1")

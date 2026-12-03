@@ -23,7 +23,7 @@ from hass.skills import testkit
 from hass.tests.test_editor import git
 from hass.tests.test_skills_item_add import CONTENT, FULL
 
-PHOTO = "reports/hass/newitem-1/synthetic/jar-white-sheet.jpg"
+PHOTO = "hass/tests/fixtures/skills-acceptance/photos/jar-white-sheet.jpg"
 
 
 def products(records):

@@ -75,11 +75,18 @@ TEXT_TOKEN = re.compile(r"[A-Z0-9]{3,}")
 WORD_MIN = 0.35  # each label word on the edited picture must correlate this well with the same spot of Mike's photo
 WORD_SURE = 0.45  # ...and a 4+ letter word under this must also be among the words read on Mike's photo (if any read)
 KNOWN_RATIO = 0.6  # difflib similarity that counts as the same word read twice (OCR slips: HONE!/HONEY, ROAS/ROAST)
+SPOT_HEIGHT = 32  # a photo word the whole-edit read missed is read again at its own spot, enlarged to about this high
+SPOT_READS = 12  # at most this many spots are read again per edit; any further unvouched word counts as gone
 WORD_PX = 8  # a word under this many px high in Mike's photo is too small to judge
 WORD_HEIGHT = 24  # both word patches are compared at this height
 WORD_SEARCH = 0.6  # the search around the mapped spot, as a share of the word's size
 WORD_ZOOM = (0.85, 1.0, 1.15)  # word sizes tried around the mapped one
+WORD_ANCHORS = 2  # a shift shared by the whole word map is taken only from at least this many surely kept words
+WORD_AGREE = 0.25  # ...that all agree on it to within this share of the smallest one's height
 WORK = 200  # Mike's photo is searched on a copy this many px on its long side
+REGISTER_SPAN = 1.12  # the word map's height may differ from the coarse match by this factor (width: STRETCH range too)
+REGISTER_STEPS = 80  # at most this many one-px refinement steps for the word map, per climb
+REGISTER_WORK = 400  # ...and its last climb is on a copy this many px on its long side
 ALLOWED_STYLE = {"no photo background left inside the product (patterned cloth, planks)"}  # a white label panel on a
 # generated seamless background is not left-over photo background; every other house-style hard failure rejects
 
@@ -373,7 +380,7 @@ def gate(original, edited) -> dict:
         kept = kept_scores(original, made["jpeg"], mapping, read)
         m["kept"] = [(w, s) for w, s, _where in kept]
         m["text_changed"] = text_changed(m["words"], set(m["photo_words"]))
-        m["text_removed"] = text_removed(kept, found)
+        m["text_removed"] = text_removed(kept, found, reread=lambda where: spot_words(made["jpeg"], where))
     colour_off = (m["hue_shift"] is not None and m["hue_shift"] > HUE_SHIFT_MAX) or m["chroma"] > CHROMA_MAX
     code = ("match" if m["match"] < MATCH_MIN else "colour" if colour_off else "ocr" if m.get("ocr")
             else "text" if m["text_changed"] or m["text_removed"] else "ok")
@@ -474,20 +481,13 @@ def match(original, framed):
         return None
     photo, _alpha, _turned = newitem_render._upright(original)
     full = photo.size
+    upright = photo
     photo = photo.copy()
     photo.thumbnail((WORK, WORK), Image.Resampling.BOX)
     (w, h) = photo.size
-    chans, tchans = _channels(photo), _channels(rgb)
-    if ImageStat.Stat(tchans[1], mask).stddev[0] < 8:  # a colourless product: grey only
-        chans, tchans = chans[:1], tchans[:1]
-
-    def score(x, y, tms, tss):
-        return sum(_ncc(ImageChops, ImageStat, c.crop((x, y, x + tms[0][0].width, y + tms[0][0].height)), t, m, s)
-                   for c, (t, m), s in zip(chans, tms, tss)) / len(chans)
-
-    def templates(tw, th):
-        tms = [_template(Image, c, mask, tw, th) for c in tchans]
-        return tms, [ImageStat.Stat(t, m) for t, m in tms]
+    tchans = _channels(rgb)
+    grey_only = ImageStat.Stat(tchans[1], mask).stddev[0] < 8  # a colourless product: grey only
+    score, templates = _scorer(photo, rgb, mask, grey_only)
     best = (-2.0, None)
     # On a portrait/landscape phone frame the product can occupy most of the
     # long axis. Keep the same small candidates but search up to the full frame.
@@ -516,15 +516,93 @@ def match(original, framed):
             if s > best[0]:
                 best = (s, (x, y, tw, th, step))
     x, y, tw, th, _ = best[1]
+    aspect, coarse = rgb.width / rgb.height, (x, y, tw, th)
+    _fit, place = _register(score, templates, coarse, (w, h), coarse, aspect, best[0], spread=True)
+    fine = upright.copy()  # then once more on a larger copy, where one px is a smaller part of a label word
+    fine.thumbnail((REGISTER_WORK, REGISTER_WORK), Image.Resampling.BOX)
+    k = fine.width / w
+    fscore, ftemplates = _scorer(fine, rgb, mask, grey_only)
+    fit, place = _register(fscore, ftemplates, tuple(round(v * k) for v in place), fine.size,
+                           tuple(v * k for v in coarse), aspect)
+    fx, fy, fw_, fh_ = place
     m = tms[0][1]
     here, there = photo.crop((x, y, x + tw, y + th)), rgb.resize((tw, th), Image.Resampling.BOX)
     chroma = lambda c: (c[0] / max(1, sum(c)), c[1] / max(1, sum(c)))  # noqa: E731
     a, b = chroma(ImageStat.Stat(here, m).mean), chroma(ImageStat.Stat(there, m).mean)
     ha, hb = _hue(here, m), _hue(there, m)
     shift = round(min(abs(ha - hb), 360 - abs(ha - hb)), 1) if ha is not None and hb is not None else None
+    fw, fh = fine.size
     return {"match": round(best[0], 3), "hue_shift": shift, "chroma": round(max(abs(a[0] - b[0]), abs(a[1] - b[1])), 4),
             "where": [round(x / w, 3), round(y / h, 3), round(tw / w, 3), round(th / h, 3)],
-            "_map": (full, (x / w, y / h, tw / w, th / h), tuple(v * 2 for v in box))}  # framed 800 px -> photo px
+            "map_fit": round(fit, 3),  # the product's correlation at the refined word map (diagnostic only)
+            "_map": (full, (fx / fw, fy / fh, fw_ / fw, fh_ / fh), tuple(v * 2 for v in box))}  # framed 800 px -> photo px
+
+
+def _scorer(photo, rgb, mask, grey_only):
+    """(score(x, y, tms, tss), templates(tw, th)) for matching the product ``rgb``/``mask`` on the copy ``photo``."""
+    Image, ImageChops, ImageStat = _pil()
+    chans, tchans = _channels(photo), _channels(rgb)
+    if grey_only:
+        chans, tchans = chans[:1], tchans[:1]
+
+    def score(x, y, tms, tss):
+        return sum(_ncc(ImageChops, ImageStat, c.crop((x, y, x + tms[0][0].width, y + tms[0][0].height)), t, m, s)
+                   for c, (t, m), s in zip(chans, tms, tss)) / len(chans)
+
+    def templates(tw, th):
+        tms = [_template(Image, c, mask, tw, th) for c in tchans]
+        return tms, [ImageStat.Stat(t, m) for t, m in tms]
+    return score, templates
+
+
+def _register(score, templates, start, bounds, coarse, aspect, start_score=None, *, spread=False):
+    """(score, (x, y, tw, th)): the product's place in Mike's photo, refined for mapping label words only.
+
+    ``match`` searches size in 11 % steps and width in five stretches: plenty to find the product, too coarse to say
+    where each label word sits (a jar a size step too tall and a stretch too narrow puts a word at the label's left
+    end a word's width away from it, so an unchanged word looks erased). This climbs one px of width, height or
+    position at a time from ``start`` while the product's own correlation improves, and keeps the best fit. With
+    ``spread`` it also climbs from each STRETCH of the ``coarse`` height at the same centre (a ridge between width and
+    position can stop a single climb short of the true width). Height stays within REGISTER_SPAN of the coarse one,
+    width within the STRETCH range widened by it. It only moves the word map: the ``match`` score, colour and place
+    reported stay the coarse ones, and no word is looked at, so a changed or erased word cannot pull the map onto
+    itself."""
+    (w, h), (cx0, _cy0, ctw, cth) = bounds, coarse
+    base = cth * aspect  # the product's width at the coarse height, unstretched
+    lo_w, hi_w = base * STRETCH[0] / REGISTER_SPAN, base * STRETCH[-1] * REGISTER_SPAN
+    lo_h, hi_h = cth / REGISTER_SPAN, cth * REGISTER_SPAN
+    cache = {}
+
+    def at(cand):
+        cx, cy, cw, ch = cand
+        if not (0 <= cx and 0 <= cy and cx + cw <= w and cy + ch <= h and lo_w <= cw <= hi_w and lo_h <= ch <= hi_h
+                and cw >= 8 and ch >= 8):
+            return -2.0
+        if cand not in cache:
+            if (cw, ch) not in cache:
+                cache[(cw, ch)] = templates(cw, ch)
+            cache[cand] = score(cx, cy, *cache[(cw, ch)])
+        return cache[cand]
+    if start_score is not None:
+        cache[tuple(start)] = start_score
+    moves = [(dx, dy, 0, 0) for dx in (-1, 0, 1) for dy in (-1, 0, 1) if dx or dy]
+    moves += [(-d // 2, 0, d, 0) for d in (-2, -1, 1, 2)] + [(0, -d // 2, 0, d) for d in (-2, -1, 1, 2)]
+    moves += [(-d // 2, -d // 2, d, d) for d in (-2, 2)]
+    centre = cx0 + ctw / 2
+    starts = [tuple(start)]
+    if spread:
+        starts += [(round(centre - round(base * s) / 2), round(_cy0), round(base * s), round(cth)) for s in STRETCH]
+    found = (at(starts[0]), starts[0])
+    for here in starts:
+        best = at(here)
+        for _ in range(REGISTER_STEPS):
+            top = max(((here[0] + a, here[1] + b, here[2] + c, here[3] + d) for a, b, c, d in moves), key=at)
+            if at(top) <= best + 1e-6:
+                break
+            best, here = at(top), top
+        if best > found[0] + 1e-6:
+            found = (best, here)
+    return found
 
 
 def _hue(rgb, mask):
@@ -611,23 +689,58 @@ def kept_scores(original, framed, mapping, read):
     """The other way round: for each word read on Mike's photo, how well the same spot of the edited picture shows
     the same marks, or None when that cannot be judged (it is off the place ``match`` found the product, too small, or
     has no marks). A blanked or partly erased label does not look like the photo's words there any more. The search
-    reaches no further sideways than up and down: a wide one would let an erased word match the next word along."""
+    reaches no further sideways than up and down: a wide one would let an erased word match the next word along.
+    When at least WORD_ANCHORS words are surely kept and all sit off their mapped spots by the same few px
+    (``_shared_shift``), a word that did not look surely kept is searched for once more, the same distance around its
+    spot moved by that shift: the whole map was off, and a small word's search is only as wide as the word is high."""
     Image, _, _ = _pil()
     (fw, fh), (rx, ry, rw, rh), (bx0, by0, bx1, by1) = mapping
     photo = newitem_render._upright(original)[0].convert("L")
     grey = Image.open(io.BytesIO(framed)).convert("L")
     sx, sy = rw * fw / max(1, bx1 - bx0), rh * fh / max(1, by1 - by0)  # photo px per framed px
-    out = []
+    out, fits = [], []
     for word, (left, top, width, height) in read:
         mid_x, mid_y = left + width / 2, top + height / 2
         if not (rx * fw <= mid_x <= (rx + rw) * fw and ry * fh <= mid_y <= (ry + rh) * fh):
             out.append((word, None, None))
+            fits.append(None)
             continue
         at = (bx0 + (left - rx * fw) / sx, by0 + (top - ry * fh) / sy)  # the word's top-left on the edited picture
         where = (at[0], at[1], width / sx, height / sy)  # this occurrence's box on the edited picture
-        out.append((word, _spot(photo, (left, top, width, height), grey, at, (1 / sx, 1 / sy),
-                                slide=WORD_SEARCH * height / max(1, width)), where))
+        args = (photo, (left, top, width, height), grey, at, (1 / sx, 1 / sy))
+        fit = _spot_fit(*args, slide=WORD_SEARCH * height / max(1, width))
+        out.append((word, None if fit is None else fit[0], where))
+        fits.append((args, WORD_SEARCH * height / max(1, width), fit))
+    shift = _shared_shift([f[2] for f in fits if f and f[2] and f[2][0] >= WORD_SURE],
+                          [o[2][3] for o, f in zip(out, fits) if f and f[2] and f[2][0] >= WORD_SURE])
+    if shift is None:
+        return out
+    for i, (item, fit) in enumerate(zip(out, fits)):  # a small word a shared shift carried out of its own search
+        if fit is None or item[1] is None or item[1] >= WORD_SURE:
+            continue
+        (src, box, dst, at, step), slide, _ = fit
+        moved = (at[0] + shift[0], at[1] + shift[1])
+        again = _spot_fit(src, box, dst, moved, step, slide=slide)
+        if again is not None and again[0] > item[1]:
+            out[i] = (item[0], again[0], (moved[0], moved[1]) + tuple(item[2][2:]))
     return out
+
+
+def _shared_shift(fits, heights):
+    """(dx, dy) on the edited picture by which every surely kept word (at least WORD_ANCHORS of them, each found at or
+    over WORD_SURE) sits off its mapped spot, or None. The word map comes from the product's correlation and can be
+    a few px off as a whole; a big word's search covers that, a small word's (scaled to its own height) may not. The
+    shift is taken only when every such word agrees on it to within WORD_AGREE of the smallest one's height; it only
+    moves where a word is searched for, never how far or how well it must match."""
+    if len(fits) < WORD_ANCHORS:
+        return None
+    dxs, dys = sorted(f[1] for f in fits), sorted(f[2] for f in fits)
+    mid = lambda v: (v[(len(v) - 1) // 2] + v[len(v) // 2]) / 2  # noqa: E731
+    shift = (mid(dxs), mid(dys))
+    room = WORD_AGREE * min(heights)
+    if any(abs(f[1] - shift[0]) > room or abs(f[2] - shift[1]) > room for f in fits):
+        return None
+    return shift
 
 
 def _spot(src, box, dst, at, step, *, slide=WORD_SEARCH):
@@ -635,6 +748,12 @@ def _spot(src, box, dst, at, step, *, slide=WORD_SEARCH):
     search around ``at`` (the word's mapped top-left in ``dst`` px; ``step``: dst px per src px), both brought to a word
     WORD_HEIGHT px high; None when the word is under WORD_PX high on either picture or has no marks to compare. The
     search reaches WORD_SEARCH of the word's height up and down and ``slide`` of its width sideways."""
+    fit = _spot_fit(src, box, dst, at, step, slide=slide)
+    return None if fit is None else fit[0]
+
+
+def _spot_fit(src, box, dst, at, step, *, slide=WORD_SEARCH):
+    """``_spot`` as (score, dx, dy): also where in ``dst`` px, from ``at``, the best place was found."""
     Image, ImageChops, ImageStat = _pil()
     left, top, width, height = box
     (cx, cy), (sx, sy) = at, step
@@ -649,15 +768,17 @@ def _spot(src, box, dst, at, step, *, slide=WORD_SEARCH):
     area = (round(cx - pad_x), round(cy - pad_y), round(cx + width * sx + pad_x), round(cy + height * sy + pad_y))
     full = Image.new("L", tmpl.size, 255)
     ts = ImageStat.Stat(tmpl, full)
-    best = -1.0
+    best = (-1.0, 0.0, 0.0)
     for zoom in WORD_ZOOM:  # the mapping is only as exact as the match's size steps: try a little bigger and smaller
         region = dst.crop(area).resize((max(1, round((area[2] - area[0]) * k * zoom / sx)),
                                         max(1, round((area[3] - area[1]) * k * zoom / sy))), Image.Resampling.LANCZOS)
+        per_x, per_y = (area[2] - area[0]) / region.width, (area[3] - area[1]) / region.height  # dst px per region px
         for y in range(0, max(1, region.height - tmpl.height + 1)):
             for x in range(0, max(1, region.width - tmpl.width + 1), 2):
-                best = max(best, _ncc(ImageChops, ImageStat, region.crop((x, y, x + tmpl.width, y + tmpl.height)),
-                                      tmpl, full, ts))
-    return round(best, 3)
+                score = _ncc(ImageChops, ImageStat, region.crop((x, y, x + tmpl.width, y + tmpl.height)), tmpl, full, ts)
+                if score > best[0]:
+                    best = (score, area[0] + x * per_x - cx, area[1] + y * per_y - cy)
+    return (round(best[0], 3), best[1], best[2])
 
 
 def photo_words(original):
@@ -707,15 +828,69 @@ def _near(where, box) -> bool:
     return abs((t1 + h1 / 2) - (t2 + h2 / 2)) <= h1 and abs((l1 + w1 / 2) - (l2 + w2 / 2)) <= w1 / 2 + h1
 
 
-def text_removed(kept, edit_found) -> bool:
+def _same_spot(a, b) -> bool:
+    """Do two word boxes (left, top, width, height) on the edited picture cover the same printed word? Centres within
+    half the smaller height up or down and half the smaller width sideways."""
+    (l1, t1, w1, h1), (l2, t2, w2, h2) = a, b
+    return (abs((t1 + h1 / 2) - (t2 + h2 / 2)) <= min(h1, h2) / 2
+            and abs((l1 + w1 / 2) - (l2 + w2 / 2)) <= min(w1, w2) / 2)
+
+
+def _same_word(read, word) -> bool:
+    """Is ``read`` (a spot read again) the photo word ``word``? Stricter than ``_known``: the whole word, at most one
+    letter different for a word of five letters or more (an OCR slip), exactly for shorter ones; never a fragment."""
+    if abs(len(read) - len(word)) > 1:
+        return False
+    row = list(range(len(word) + 1))
+    for i, a in enumerate(read, 1):
+        prev, row[0] = row[0], i
+        for j, b in enumerate(word, 1):
+            prev, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, prev + (a != b))
+    return row[-1] <= (1 if len(word) >= 5 else 0)
+
+
+def spot_words(framed, where):
+    """[(word, (left, top, width, height))] tesseract reads on the edited picture around one photo word occurrence's
+    mapped spot ``where`` (same form): the spot padded by one word height on every side, enlarged so the word is about
+    SPOT_HEIGHT px high, read by ``words`` (same rules and confidence); boxes in the edited picture's own px. Small
+    label print the whole-picture read misses is legible here. None when it cannot be read (``words`` gives None, or
+    the spot is off the picture or has no size): never evidence that a word is kept."""
+    Image, _, _ = _pil()
+    left, top, width, height = where
+    if not (width > 0 and height > 0):
+        return None
+    im = Image.open(io.BytesIO(framed)).convert("L")
+    box = (max(0, math.floor(left - height)), max(0, math.floor(top - height)),
+           min(im.width, math.ceil(left + width + height)), min(im.height, math.ceil(top + 2 * height)))
+    if box[2] - box[0] < 2 or box[3] - box[1] < 2:
+        return None
+    buf = io.BytesIO()
+    im.crop(box).save(buf, "PNG")
+    found = words(buf.getvalue(), scale=max(2, min(8, math.ceil(SPOT_HEIGHT / height))))
+    if found is None:
+        return None
+    return [(w, (l + box[0], t + box[1], wd, ht)) for w, (l, t, wd, ht) in found]
+
+
+def text_removed(kept, edit_found, reread=None) -> bool:
     """True when a word occurrence Mike's photo shows is gone from the edit. Each occurrence is checked at its own
     spot (``kept``: (word, score, where) from ``kept_scores``; ``edit_found``: [(word, box)] read on the edit).
     A spot that is clearly blank (under WORD_MIN; flat paper there scores -1) is gone, whatever else the edit reads:
     the same word elsewhere on the label never vouches for it. Otherwise a 4+ letter word that only looks a little
     like its spot (under WORD_SURE) or cannot be judged there is kept only if the edit reads the same word at that
     occurrence's place (each edit word vouches for one occurrence); when that is not established it counts as gone
-    and the fallback is used (a word on the room behind the product costs only the polish)."""
+    and the fallback is used (a word on the room behind the product costs only the polish).
+    ``reread(where)`` ([(word, box)] or None, ``spot_words``): when the whole-edit read has no such word there, the
+    spot is read again on its own, enlarged (small print the whole read misses); the same whole word read there
+    (``_same_word``: one OCR slip at most, never a fragment), at
+    ``where`` and not on print that already belongs to another occurrence (one that vouched for it, or one already
+    kept by its likeness at its own spot), vouches for it. Spots are read
+    again only after every whole-read twin is assigned; more than SPOT_READS unvouched words, a spot off the product
+    or a failed read counts as gone."""
     unused = list(edit_found) if edit_found else []
+    used = []  # edit boxes that already vouched for an occurrence
+    pending = []  # occurrences the whole-edit read does not vouch for, in order
+    accepted = []  # spots of occurrences already kept by likeness (or too short to judge): their print is not for hire
     for item in kept:
         word, s = item[0], item[1]
         where = item[2] if len(item) > 2 else None
@@ -724,10 +899,26 @@ def text_removed(kept, edit_found) -> bool:
         if s is not None and s < WORD_MIN:
             return True
         if len(word) < 4 or (s is not None and s >= WORD_SURE):
+            if where is not None:
+                accepted.append(where)
             continue
         twin = next((i for i, (w, box) in enumerate(unused) if where is not None and _known(w, {word})
                      and _near(where, box)), None)
         if twin is None:
+            pending.append((word, where))
+        else:
+            used.append(unused.pop(twin)[1])
+    if not pending:
+        return False
+    if reread is None or len(pending) > SPOT_READS:
+        return True
+    for word, where in pending:  # only after every whole-read twin is spoken for: a reread never takes one
+        if where is None:
             return True
-        unused.pop(twin)
+        taken = used + accepted + [box for w, box in unused if _known(w, {word})]
+        hit = next((box for w, box in reread(where) or [] if _same_word(w, word) and _near(where, box)
+                    and not any(_same_spot(box, t) for t in taken)), None)
+        if hit is None:
+            return True
+        used.append(hit)
     return False

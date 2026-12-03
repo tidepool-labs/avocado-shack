@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "name": "Practice Shack",
+  "streetAddress": "1 Practice Lane",
+  "town": "Exampleville",
+  "hours": [
+    "Practice hours only"
+  ]
+}

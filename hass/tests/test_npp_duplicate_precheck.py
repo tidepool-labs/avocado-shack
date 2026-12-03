@@ -104,11 +104,17 @@ class DuplicatePrecheckTests(unittest.TestCase):
 
     def test_c2_2_unreadable_content(self):
         # Reject malformed wrappers and bad records before passing them to Hass.
+        # Last-value decoding of equivalent keys would hide the Fresh Quill match.
+        ambiguous_product = br'{"products":[{"name":"Fresh Quill","n\u0061me":"Sample Petal"}]}'
+        ambiguous_maker = (br'{"makers":{"sample":{"name":"Fresh Quill"},'
+                           br'"s\u0061mple":{"name":"Sample Petal"}}}')
         for key, bad_shapes in (("products", (b"{}", b'{"products":{}}', b'{"products":[null]}',
-                                             b'{"products":[{}]}', b'{"products":[{"name":false}]}')),
+                                             b'{"products":[{}]}', b'{"products":[{"name":false}]}',
+                                             ambiguous_product)),
                                 ("makers", (b"{}", b'{"makers":[]}', b'{"makers":{"fixture":null}}',
                                             b'{"makers":{"fixture":{}}}',
-                                            b'{"makers":{"fixture":{"name":false}}}'))):
+                                            b'{"makers":{"fixture":{"name":false}}}',
+                                            ambiguous_maker))):
             good = {"products": b'{"products":[]}', "makers": b'{"makers":{}}'}
             other = "makers" if key == "products" else "products"
             for i, raw in enumerate((None, "symlink", b"\xff", b"[", b"[]", *bad_shapes)):

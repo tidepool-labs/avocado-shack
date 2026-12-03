@@ -218,7 +218,7 @@ FRONT_PAGE = Skill(
     cases="hass/tests/fixtures/skills/front/front.page.jsonl", **_PAGE_COMMON)
 FRONT_FAQ = Skill(
     name="front.faq", label="add, edit or remove a question and answer",
-    summary="Add or update a question and answer on Questions; the first entry shows the page. Other edits and removals stay private.",
+    summary="Add or edit a question and answer on Questions, or remove a question; the first entry shows the page.",
     triggers=(Trigger("add an FAQ entry"), Trigger("add a frequently asked question"), Trigger("Questions: Is parking nearby? Ask us at the shop."),
               Trigger("remove the question about opening hours"), Trigger("change an answer on Questions", "vague"),
               Trigger("add a frequntly asked queston", "typo"), Trigger("add a question and its answer", "multi")),
@@ -227,5 +227,5 @@ FRONT_FAQ = Skill(
     rules=("twenty-questions", "question-mark", "no-price", "no-outside-links", "claim-in-his-words", "not-already-true"),
     plan=plan_faq, edits=_PAGE_EDITS, refuse=(("outside link", "Page words cannot contain a web address, email or handle."),
                                            ("full page", "Questions: at most 20 entries are allowed.")),
-    cases="hass/tests/fixtures/skills/front/front.faq.jsonl", **{**_PAGE_COMMON, "live_class": "chat-live", "sandbox": "full"})
+    cases="hass/tests/fixtures/skills/front/front.faq.jsonl", **_PAGE_COMMON)
 SKILLS = (FRONT_SECTIONS, FRONT_BANNER, FRONT_PAGE, FRONT_FAQ)

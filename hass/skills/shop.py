@@ -566,7 +566,7 @@ _CASES = "hass/tests/fixtures/skills/shop/{}.jsonl"
 _INDEX, _HIKE = "storefront-mockup/index.html", "storefront-mockup/hike/index.html"
 
 SHOP_HOURS = Skill(
-    pack='site', targets=('site',), approval_class='A1', sandbox='full', logs=('subjects', 'fields'), who='owner',
+    pack='site', targets=('site',), approval_class='A1', sandbox='preview', logs=('subjects', 'fields'), who='owner',
     name="shop.hours", label="change the store hours",
     summary="Change the opening hours. Days he did not name keep exactly what the site says now.",
     triggers=(
@@ -582,7 +582,7 @@ SHOP_HOURS = Skill(
     slots=(Slot("hours", "text_list", True, ask=HOURS_ASK, limit=("store", "hoursLine")),),
     rules=tuple(HOURS_CHECKS), plan=plan_hours,
     edits=(("hass/content/store.json", "hours"), (_INDEX, "the hours in the Visit block")),
-    side_effects=("none",), preview="home", approval="owner-yes", live_class="chat-live",
+    side_effects=("none",), preview="home", approval="owner-yes", live_class="private-only",
     undo=Undo("revert", "none"),
     refuse=(("the hours would be empty", NO_EMPTY_HOURS),
             ("a day he did not name would change", "Do you want Saturday to stay 9am–5pm?"),

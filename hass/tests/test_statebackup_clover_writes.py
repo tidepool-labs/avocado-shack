@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from hass import statebackup
-from hass.editor import UnsafeState
+
 from hass.tests.test_clover_client import NoNetwork
 from hass.tests.test_statebackup import STAMP, BackupTestCase, tree
 
@@ -56,7 +56,12 @@ class TillWriteStateBackupTests(NoNetwork, BackupTestCase):
             if rel in TABLES: self.assertEqual(self.rows(root / rel, TABLES[rel]), self.rows(source / rel, TABLES[rel]), rel)
             else: self.assertEqual((root / rel).read_bytes(), (source / rel).read_bytes(), rel)
         for folder in ("clover", "clover/receipts"): self.assertEqual((root / folder).stat().st_mode & 0o777, 0o700, folder)
-        for lock in LOCKS: self.assertFalse(os.path.lexists(root / lock), lock)
+        for lock in LOCKS:
+            if lock == LOCKS[0] and root.parent != self.bk:
+                self.assertEqual((root / lock).read_bytes(), b'')
+                self.assertEqual((root / lock).stat().st_mode & 0o777, 0o600)
+            else:
+                self.assertFalse(os.path.lexists(root / lock), lock)
 
     # Contract C1: create snapshots journal + bundles under each store's own flock and copies links.json and every
     # receipt, never a lock file, with 0700 folders and 0600 files. Bug caught: the stores are snapshotted without the
@@ -102,13 +107,20 @@ class TillWriteStateBackupTests(NoNetwork, BackupTestCase):
         for rel in extra:
             (state / rel).write_bytes(b"" if rel.startswith("clover/gate/") else b"synthetic")
             (state / rel).chmod(0o600)
-        (state / "clover/other.lock").touch(mode=0o600)
+        other = state / "clover/other.lock"
+        other.touch(mode=0o600)
+        self.assertEqual(statebackup.create(state, self.bk), {"result": "refused", "problems": ["unknown entry: clover/other.lock"]})
+        other.unlink()
+        (state / "till-approvals.lock").touch(mode=0o600)
+        (state / "clover/gate/STOP").write_bytes(b"do not archive")
         backup = self.backup_at()
         self.assertEqual({p for p in self.files(backup) if p.startswith("clover/")}, extra | set(TILL))
+        self.assertEqual((backup / "clover/gate/STOP").read_bytes(), b"")
+        self.assertNotIn("till-approvals.lock", self.files(backup))
         new = self.tmp / "restored"
         self.assertEqual(self.cli("restore", backup, "--into", new, "--worktree", self.drill_wt)[0], 0)
         for rel in extra:
-            self.assertEqual((new / rel).read_bytes(), (state / rel).read_bytes(), rel)
+            self.assertEqual((new / rel).read_bytes(), b"" if "/gate/" in rel else (state / rel).read_bytes(), rel)
             self.assertEqual((new / rel).stat().st_mode & 0o777, 0o600, rel)
 
     # Contract C1 (lock files are skipped): a state whose till has only started (lock files, no store yet) backs up as
@@ -186,7 +198,7 @@ class TillWriteStateBackupTests(NoNetwork, BackupTestCase):
     def test_c1_unsafe_lock_file_stops_the_backup(self):
         self.make_till()
         os.chmod(self.repo.state / LOCKS[0], 0o666)
-        with self.assertRaises(UnsafeState): statebackup.create(str(self.repo.state), str(self.bk))
+        self.assertEqual(statebackup.create(self.repo.state, self.bk), {"result": "refused", "problems": [f"unsafe lock: {LOCKS[0]}"]})
         self.assertEqual(os.listdir(self.bk), [])
 
     # Contract C2: everything else in clover/ and clover/receipts/ stays refused by name. Bug caught: the new names are
@@ -223,7 +235,7 @@ class TillWriteStateBackupTests(NoNetwork, BackupTestCase):
             self.assertEqual(statebackup.create(str(state), str(self.bk))["problems"], ["symlink: clover/receipts", "unknown entry: clover/receipts-real"])
             (state / "clover/receipts").unlink()
             (state / "clover/receipts-real").rename(state / "clover/receipts")
-        for folder in ("clover/gate", "clover/reports"):
+        for folder in ("clover/reports", "clover/gate"):
             (state / folder).mkdir(mode=0o700)
             with self.subTest(folder=folder):
                 name = f"{folder}/unknown"
@@ -235,6 +247,8 @@ class TillWriteStateBackupTests(NoNetwork, BackupTestCase):
         stop.chmod(0o644)
         self.assertEqual(statebackup.create(str(state), str(self.bk))["problems"], ["unsafe gate marker: clover/gate/STOP"])
         stop.unlink()
+        self.assertEqual(statebackup.create(state, self.bk)["problems"], ["open gate: clover/gate"])
+        stop.touch(mode=0o600)
         self.assertEqual(os.listdir(self.bk), [])  # every refusal left nothing behind
         self.assertEqual(statebackup.create(str(state), str(self.bk))["result"], "ok")
 
@@ -276,6 +290,33 @@ class TillWriteStateBackupTests(NoNetwork, BackupTestCase):
             (backup / LOCKS[0]).unlink()
         self.assertEqual(statebackup.verify(str(backup))["result"], "ok")
 
+    def test_receipt_only_restore_stays_fenced_and_refuses_other_names(self):
+        # A valid older receipt need not come with a journal or gate markers. Recovery isn't admission.
+        receipt = self.repo.state / RECEIPT
+        receipt.parent.mkdir(parents=True, mode=0o700)
+        receipt.touch(mode=0o600)
+        receipt.write_bytes(b'{"fixture":"offline"}\n')
+        archive = self.backup_at()
+        target = self.tmp / 'named-receipt'
+        self.assertEqual(statebackup.restore(archive, target, self.drill_wt)['result'], 'ok')
+        self.assertEqual((target / RECEIPT).read_bytes(), receipt.read_bytes())
+        for marker in ('STOP', 'FENCE'):
+            self.assertEqual((target / 'clover/gate' / marker).stat().st_mode & 0o777, 0o600)
+        # List the renamed payload WITH its correct digest: rejection must be the manifest path policy.
+        manifest = archive / statebackup.MANIFEST
+        original = json.loads(manifest.read_text())
+        for name in ('clover/receipts/2026-11-02-0A1B2C3D.json', 'clover/unrecognized.lock'):
+            with self.subTest(name=name):
+                files = dict(original['files'])
+                files[name] = files.pop(RECEIPT)
+                (archive / RECEIPT).rename(archive / name)
+                manifest.write_text(json.dumps({**original, 'files': files}))
+                refused = self.tmp / 'refused'
+                self.assertEqual(statebackup.restore(archive, refused, self.drill_wt),
+                                 {'result': 'corrupt', 'problems': ['MANIFEST.json missing or invalid']})
+                self.assertFalse(refused.exists())
+                (archive / name).rename(archive / RECEIPT)
+
     # Contract C4: restore and drill put the till files into a NEW dir with the same modes and never write into an
     # existing one; diff lists them like other files. Bug caught: restore skips the clover folder or the receipts
     # sub-folder (a restore loses the undo journal), gives them default modes, or writes into a dir that exists.
@@ -285,11 +326,12 @@ class TillWriteStateBackupTests(NoNetwork, BackupTestCase):
         new, drilled = self.tmp / "restored", self.tmp / "drilled"
         code, out = self.cli("restore", old, "--into", new, "--worktree", self.drill_wt)
         self.assertEqual((code, out["result"]), (0, "ok"), out)
-        self.assertEqual(sorted(p for p in tree(new) if p.startswith("clover")), sorted(["clover", "clover/receipts", *TILL]))
+        restored_tree = sorted(["clover", "clover/receipts", *TILL, LOCKS[0], "clover/gate", "clover/gate/STOP", "clover/gate/FENCE"])
+        self.assertEqual(sorted(p for p in tree(new) if p.startswith("clover")), restored_tree)
         self.assert_till_copy(new)
         code, out = self.cli("drill", old, "--into", drilled, "--worktree", self.drill_wt)
         self.assertEqual((code, out["result"]), (0, "ok"), out)
-        self.assertEqual(sorted(p for p in tree(drilled) if p.startswith("clover")), sorted(["clover", "clover/receipts", *TILL]))
+        self.assertEqual(sorted(p for p in tree(drilled) if p.startswith("clover")), restored_tree)
         self.assert_till_copy(drilled)
         for existing in (new, drilled):  # a dir that exists is never written into
             before = tree(existing)

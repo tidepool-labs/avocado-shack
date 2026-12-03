@@ -44,6 +44,7 @@ SITE_MOVED = ("The website word for that item changed after you were shown this 
 HELP = "Till (each needs your yes and its code): " + "; ".join(map(voice.quote, (
     "received 12 Sunshine olive oil", "set Sunshine olive oil to 7", "Sunshine olive oil is sold out", "new item: Sunshine olive oil, 12.50, pantry",
     "new hidden item: Sunshine olive oil, 12.50, pantry", "change price of Sunshine olive oil to 14.00",
+    "new counted till item: Sunshine olive oil, 12.50, stock 7",
     "hide Sunshine olive oil on the till", "show Sunshine olive oil on the till", "undo <code>"))) + "." \
        + " Website links (owner only): " + "; ".join(map(voice.quote, ("link all <code>", "link Sunshine olive oil to <SKU>", "unlink Sunshine olive oil",
                                                                        "stock yes <code>", "stock no <code>"))) + "."
@@ -175,6 +176,8 @@ class TillDesk:
         t = _clean(text)
         if not t or len(t) > 200 or len((text or "").strip().splitlines()) > 1:   # any line boundary (CR, VT, FF, NEL, U+2028...), not just LF
             return None
+        if t.startswith("new counted till item:"):
+            return ("till", "new_counted", text.strip().split(":", 1)[1].strip(), None) if self.engine is not None else ("write",)
         if self.engine is not None and (m := LINKS.fullmatch(t)) and (not m["sku"] or any(i.sku and i.sku.casefold() == m["sku"] for i in getattr(self._snapshot()[0], "items", ()))):
             # HASS-LINK: owners only (checked again in answer). `link X to Y` is claimed only when Y is exactly a till SKU: other talk of linking goes on as before
             return ("link", {"all": "all", "sku": "one", "u": "unlink", "c": m["w"]}[m.lastgroup], m["all"] or m["x"] or m["u"] or m["c"], m["sku"])
@@ -321,6 +324,14 @@ class TillDesk:
     def _draft(self, kind, query, value, worktree):
         """The drafts.py draft for one fixed sentence, from the till as it is now (a live read, never the cache)."""
         client, cfg = self.engine._client(), self.config
+        if kind == "new_counted":
+            fields = re.fullmatch(r"([^,]+),\s*\$?([0-9]+\.[0-9]{2}),\s*stock ([0-9]+)", query, re.I)
+            if not fields:
+                raise MapError("Use: new counted till item: item name, 12.50, stock 7.")
+            items = parse_items(client.list_items())[0]
+            draft = d.build_create_counted(fields[1].strip(), fields[2], None, fields[3], items, cfg)
+            return replace(draft, lines=(*draft.lines, "Nothing goes on the website.",
+                                         "Undo hides this item on the register; its count stays."))
         items = parse_items(client.list_items())[0]
         if kind == "new":
             parts = [p.strip() for p in query.split(",")]

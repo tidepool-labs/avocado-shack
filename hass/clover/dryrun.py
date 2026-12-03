@@ -120,9 +120,12 @@ class DryRunEngine(chat.BundleEngine):
                     (i.get(field) or "").casefold() == sku.casefold() for field in ("sku", "code"))
                    for i in client.list_items()):
                 raise drafts.DraftRefused("That SKU is now taken; ask for a fresh draft.")
+        created_id = None
         for request in draft.requests:
             path = request["path"]
+            if path == "/item_stocks/{newItemId}" and request["method"] == "PUT" and created_id:
+                path = f"/item_stocks/{created_id}"
             body = json.loads(json.dumps(request["json"]).replace("{newItemId}", item_id or "{newItemId}"))
             result = client.write(request["method"], path, body)
             if path == "/items":
-                item_id = result["id"]
+                created_id = item_id = result["id"]

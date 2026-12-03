@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from hass import host
-from hass.clover import apply, chat, config, credential, dryrun
+from hass.clover import apply, chat, config, credential, drafts, dryrun
 from hass.clover.client import CloverClient, CloverWriteClient
 from hass.tests import test_clover_client, test_host
 
@@ -100,6 +100,21 @@ class CloverHostEngineTests(test_clover_client.NoNetwork, test_host.HostCase):
                 self.write_loader.assert_called_once_with(live.config)
                 self.write_loader.reset_mock()
         self.read_loader.assert_not_called()
+
+    def test_counted_create_rehearsal_records_count_against_the_returned_id(self):
+        # A rehearsal used to stop at the unbound {newItemId} path after recording only the create.
+        engine = self.build_clover_worker({**self.base, "writeMode": "dry-run"}).till.engine
+        draft = drafts.build_create_counted("Lemon curd", "8.50", None, "12", [], engine.config)
+        owner = dict(sender=MIKE, chat=MIKE_CHAT)
+        with mock.patch.object(CloverClient, "list_items", return_value=[]):
+            code, _ = engine.offer(draft, **owner)
+            self.assertEqual(engine.handle("yes " + code, **owner), "dry-run")
+        with engine.journal.reading() as db:
+            row = db.execute("SELECT status, result FROM changes WHERE code=?", (code,)).fetchone()
+        create, count = json.loads(row["result"])
+        self.assertEqual((row["status"], create["method"], create["path"], create["json"]["price"]), ("dry-run", "POST", "/items", 850))
+        self.assertEqual(count, {"method": "PUT", "path": "/item_stocks/DRYRUN000001", "json": {"quantity": 12}})
+        self.write_loader.assert_not_called()
 
     def test_c3_check_reports_mode(self):
         # C3: emitting an off key breaks legacy check output; opening a token or skipping a live file check is unsafe.

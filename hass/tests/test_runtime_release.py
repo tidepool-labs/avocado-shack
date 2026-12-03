@@ -522,6 +522,48 @@ class TransactionTests(unittest.TestCase):
         self.assert_old()
         self.assertTrue(obj.active)
 
+    def failed_selftest_with_disconnected_output(self, *, pending):
+        obj = FixtureRelease(self.args)
+        disconnected = False
+
+        class ReleaseOutput(io.StringIO):
+            def write(self, data):
+                if disconnected:
+                    raise BrokenPipeError("fixture: output consumer disconnected")
+                return super().write(data)
+
+        def hook(label):
+            nonlocal disconnected
+            if label == "selftest" and obj.write_attempted and not obj.rollback_mode:
+                self.assertTrue(obj.active)
+                disconnected = True
+                if pending:
+                    obj.pending_output = obj.pending_output.replace("card_receipt_pending 0", "card_receipt_pending 1")
+                raise release.Refused("selftest")
+
+        obj.pending_hook = hook
+        with contextlib.redirect_stdout(ReleaseOutput()):
+            code = obj.run()
+        self.assertTrue(disconnected)
+        self.assertEqual(len(obj.pending_commands), 2)
+        return obj, code
+
+    def test_disconnected_output_does_not_prevent_rollback(self):
+        obj, code = self.failed_selftest_with_disconnected_output(pending=False)
+        self.assertEqual((code, self.phase(obj)), (1, "rolled-back"))
+        self.assert_old()
+        self.assertTrue(obj.active)
+        assert obj.pending is not None
+        self.assertFalse(obj.pending.exists())
+
+    def test_disconnected_output_cannot_skip_pending_work_stop(self):
+        obj, code = self.failed_selftest_with_disconnected_output(pending=True)
+        self.assertEqual((code, self.phase(obj)), (2, "rollback-failed"))
+        self.assertFalse(obj.active)
+        assert obj.pending is not None
+        self.assertTrue(obj.pending.exists())
+        self.assertEqual(obj.checkouts, [self.new])
+
     def add_target_with_new_files(self):
         """A target that also adds files (one nested), so a partial checkout can leave untracked files."""
         self.git("checkout", "-q", "--detach", self.new)

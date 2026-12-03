@@ -35,6 +35,13 @@ class Refused(Exception):
     pass
 
 
+def release_notice(message):
+    # Diagnostics must not interrupt recovery when the output consumer is gone.
+    # Receipt and marker writes are still checked and never suppressed here.
+    with contextlib.suppress(OSError):
+        print("RELEASE " + message, flush=True)
+
+
 def boot_id():
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
@@ -438,7 +445,7 @@ class Release:
                 private_write(self.pending, (str(self.run_dir) + "\n").encode())
             elif phase in ("released", "rolled-back"):
                 self.finish_markers(phase)
-        print("RELEASE " + phase, flush=True)
+        release_notice(phase)
 
     def preflight(self):
         self.clean_old_head()
@@ -711,7 +718,7 @@ class Release:
                 return 0
             except (Exception, KeyboardInterrupt) as exc:
                 cause = str(exc) if isinstance(exc, Refused) else "interrupted-or-error"
-                print("RELEASE refused " + cause, flush=True)
+                release_notice("refused " + cause)
                 if self.mutating:
                     try:
                         self.rollback()
@@ -764,7 +771,7 @@ def main(argv=None):
     try:
         return Release(arguments(argv)).run()
     except (Refused, OSError, ValueError):
-        print("RELEASE refused preflight", flush=True)
+        release_notice("refused preflight")
         return 1
 
 

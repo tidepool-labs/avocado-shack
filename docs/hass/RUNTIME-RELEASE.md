@@ -115,6 +115,9 @@ before recovery. The backup timer is left alone; no units are installed/reloaded
 - Exit **2**: `RELEASE rollback-failed`; an emergency stop was attempted, **not a
   promise that the stop succeeded**. The operator must inspect actual unit state.
 
+Progress output is best-effort; losing it does not interrupt the recovery checks.
+If the output disconnects, inspect the receipt and unit state before retrying.
+
 Private receipts: `~/.local/state/hass-releases/run-*/receipt.json` contain only
 phase, commit IDs, paths, checkout identities, undo source, a hash of `host.before`,
 elapsed seconds and a `witness`:

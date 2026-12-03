@@ -1,4 +1,5 @@
 """Production NPP composition. Workers build evidence; only Jobs may retain a draft."""
+from copy import deepcopy
 from datetime import date, datetime
 from decimal import Decimal
 import hashlib
@@ -11,7 +12,7 @@ from hass import claims, editor, live_policy, maker_site, media, photo_polish
 from hass.content_model import load_content
 from hass.npp import copy, edits, identify, missing, picture, private_numbers, research, research_hermes, validate
 from hass.npp.job import Card, Plan, owner_item
-from hass.npp.reply import Stages, compose
+from hass.npp.reply import NAME_FROM_PHOTO, Stages, compose
 from hass.ops import photos
 
 
@@ -58,21 +59,120 @@ def _finance(work, unit):
                                    frozenset(Decimal(n) for n in slot.get('private', ())))
 
 
+def _widest_claims(found):
+    """One printed claim read at several widths ('Immune', 'Immune support') is one claim: keep each phrase that is not
+    a contiguous run of words inside another read claim, in first-seen order (exact repeats once)."""
+    words = [tuple(re.findall(r'\w+', claim.casefold())) for claim in found]
+    kept, seen = [], set()
+    for claim, mine in zip(found, words):
+        inside = any(len(other) > len(mine) and any(other[i:i + len(mine)] == mine for i in range(len(other) - len(mine) + 1))
+                     for other in words)
+        if mine and not inside and mine not in seen:
+            seen.add(mine)
+            kept.append(claim)
+    return kept
+
+
 def _site_words(phrase, texts):
     """Only explicit, unambiguous owner wording; never infer a town or URL from S2/S4."""
     lines = '\n'.join(map(claims.fold, texts))
     towns = set()
     urls = set()
+    # Finance parsing normalizes comma-delimited clauses to semicolons. Require
+    # the town clause to immediately follow the exact owner-named maker.
+    maker_clause = re.compile(r'\s*made by\s+' + re.escape(phrase or '') + r'\s*', re.I)
     for text in texts:
-        for clause in re.split(r'[;\n]', text):
-            if found := re.fullmatch(r'\s*(?:based in|town:)\s+([\w .’\'-]+)\s*', clause, re.I):
+        follows_maker = False
+        for clause in re.split(r'[;,\n]', text):
+            explicit = re.fullmatch(r'\s*(?:based in|town:)\s+([\w .’\'-]+)\s*', clause, re.I)
+            attached = (re.fullmatch(r"\s*([\w ’'-]+?)(?:\.\s+.+|\s+(https://\S+)(?:\s.*)?)\s*", clause, re.I)
+                        if follows_maker else None)
+            if found := explicit or attached:
                 value = found[1].strip(' .')
-                if research._identity_field(value) and live_policy._owner_said(value, lines):
+                if (research._identity_field(value) and live_policy._owner_said(value, lines)
+                        and (explicit or all(word[0].isupper() for word in value.split()))):
                     towns.add(value)
-            if found := re.fullmatch(r'\s*(?:(?:website|site):?\s+)?(https://\S+)\s*', clause, re.I):
-                if research._url(found[1]) and live_policy._owner_said(found[1], lines):
-                    urls.add(found[1])
+            standalone = re.fullmatch(r'\s*(?:(?:website|site):?\s+)?(https://\S+)\s*', clause, re.I)
+            url = standalone[1] if standalone else attached[2] if attached else None
+            # The anchored forms above bind the literal URL. The prose matcher
+            # splits on ':' and '.' and cannot recognize an intact URL.
+            if url and research._url(url):
+                urls.add(url)
+            follows_maker = bool(phrase and maker_clause.fullmatch(clause))
     return (next(iter(towns)) if len(towns) == 1 and phrase else '', next(iter(urls)) if len(urls) == 1 else '')
+
+
+def card_note(replies, parts, label=None):
+    """The one bracket of the ready prompt for the parts render_listing collected (<= bracket_max_chars).
+
+    name_from_photo is last in drop_order, so the name-from-photo warning and its correction survive every other part,
+    including the contradictory-label fallback below.
+    """
+    note = compose(replies, parts)
+    if label and label not in note:
+        # Case 31b explicitly explains the omission. Keep the one-bracket
+        # cap and omit the optional picture annotation if both won't fit.
+        # The name-from-photo warning outranks every other part, so it is kept here too.
+        keep = {'name_from_photo': {}} if 'name_from_photo' in parts else {}
+        note = compose(replies, {'maker_left_off_label': {'brand': label}, **keep}) or note
+    return note
+
+
+class _Wording:
+    """The copy selector for ONE render of a job, and what that render shows of it.
+
+    The first wording outcome for an identical selector input (pins and public IDs) is kept for the whole job, so a later
+    version (a price-only edit, a retry, after a restart) shows the wording the owner already saw:
+    - a held choice is replayed without asking again; the hold is read from the job's durable rows (`held`, a snapshot),
+      and this object never writes it: a render only reports (`keep`) what its own card shows, and Jobs commits that
+      with the card, so a worker finishing after the segment cap cannot replace what the cap card showed;
+    - a render without remote time (the segment cap) shows the default wording, which is kept as "no choice";
+    - a reply is kept for what the Writer actually rendered from it: each field it applied, field by field. A reply
+      nothing of which was applied (wrong shape, an unknown field, IDs that were not offered, a handled selector error)
+      showed the default wording, which is kept as "no choice" like the cap's, so a later version never asks for another."""
+
+    def __init__(self, ask, held, remote):
+        self.ask, self.held, self.remote = ask, held, remote
+        self.digest, self.reply, self.asked = None, None, False
+
+    def __call__(self, step, prompt, schema, options):
+        self.digest = hashlib.sha256(json.dumps([step, prompt, schema, options], sort_keys=True).encode()).hexdigest()
+        if self.digest in self.held:
+            return deepcopy(self.held[self.digest])
+        if not self.remote:
+            return None
+        self.asked, self.reply = True, None
+        self.reply = self.ask(step, prompt, schema, options)
+        return deepcopy(self.reply)
+
+    def keep(self, rendered):
+        """{digest: choice or None} to hold for what `rendered` (the Writer's selections) shows, or {} when nothing is new.
+
+        None is the default wording: a render that had no remote time, or whose reply (wrong shape, an unknown field, an
+        unoffered ID, prose, empty, or no answer at all after a handled selector error) the Writer did not apply, so the
+        card shows the reviewed default and a later version shows that same default."""
+        if self.digest is None or self.digest in self.held:
+            return {}
+        reply = self.reply
+        if not self.asked or not isinstance(reply, dict) or reply.keys() - set(copy.FIELDS):
+            return {self.digest: None}  # the Writer ignores a reply with an unknown field altogether
+        applied = {key: deepcopy(choice) for key, choice in reply.items() if self._applied(key, choice, rendered.get(key))}
+        return {self.digest: applied or None}
+
+    @staticmethod
+    def _applied(key, choice, shown):
+        if choice is None:
+            return key == 'story'  # a declined story is an answer the Writer honours
+        if not isinstance(choice, dict) or not isinstance(shown, dict):
+            return False
+        if choice == shown:
+            return True
+        if key == 'name' and copy.brand_twin(choice) == shown:
+            return True  # the owner named the brand with the item: the Writer showed this choice's brand twin
+        # a copied description is re-rendered with other phrases of the same banks: same template, same IDs elsewhere
+        return (key == 'description' and choice.get('template_id') == shown.get('template_id')
+                and choice.get('fact_ids') == shown.get('fact_ids')
+                and len(choice.get('phrase_ids') or ()) == len(shown.get('phrase_ids') or ()))
 
 
 class ProductionStages(Stages):
@@ -85,7 +185,10 @@ class ProductionStages(Stages):
         self.missing = missing.MissingInfo(pinned)
         self.writer = copy.Writer(pinned)
         self.selector = copy.codex_selector()
-        self.sources = json.loads(pinned[1][research.ASSETS + 'sources.json'])
+
+    def _job_selector(self, work, *, remote):
+        """This render's copy selector (None when there is no selector): it replays the wording the job already showed."""
+        return None if self.selector is None else _Wording(self.selector, getattr(work, 'wording', None) or {}, remote)
 
     def catalog(self):
         return load_content(editor._load(str(self.c.sdir))[2] / 'hass' / 'content')
@@ -107,13 +210,11 @@ class ProductionStages(Stages):
     def _research(self, work, maker, town, owner_url, reading):
         if not (maker.research_allowed and town):
             return ()
-        allowed = {entry['domain'] for entry in self.sources['allowlist']
-                   if entry['maker'] == claims.fold(maker.phrase) and entry['added_by'] == 'G' and entry['reviewed_in']}
-        url = research._url(owner_url) if owner_url else research._url('https://' + next(iter(allowed)) + '/') if len(allowed) == 1 else None
+        url = research._url(owner_url) if owner_url else ''
         budget = self._remaining(work) - self.pinned[0]['steps']['copy_select']['timeout_s'] - 10
-        if not url or budget <= 0:
+        if url is None or budget <= 0:
             return ()
-        result = research_hermes.run(self.pinned, web=OfficialPage(url), owner_maker=maker.phrase,
+        result = research_hermes.run(self.pinned, web=OfficialPage(url) if url else research_hermes.Web(), owner_maker=maker.phrase,
                                      owner_town=town, owner_url=url, label_brand=reading.get('brand_on_label') or '',
                                      label_confidence=reading.get('confidence', {}).get('brand', 0), budget=budget)
         return result.story_facts
@@ -125,46 +226,93 @@ class ProductionStages(Stages):
         reading = {} if local else self.identifier.read(self._photo(s) for s in shas).evidence or {}
         slot = work.request['slots'].get('intake', {})
         amount = slot.get('price') if slot.get('price_span') else None
-        named_item = next((item for text in reversed(texts) if (item := owner_item(text))), None)
+        form, typed = missing.owner_typed_form(texts, owner_item)
         decision = self.missing.decide(reading, price=missing.OwnerPrice(amount, slot.get('sold_by')),
-                                       owner_item=named_item, owner_texts=texts, products=content.products, makers=content.makers,
+                                       owner_item=typed if form == 'it_is' else None,
+                                       owner_named=typed if form == 'made_by' else None,
+                                       owner_after_maker=missing.owner_after_maker(texts) if form is None else None,
+                                       owner_texts=texts, products=content.products, makers=content.makers,
                                        clover=self.clover(), ask_counts=work.ask_counts, answered=work.answered,
                                        duplicate_confirmed=work.answers.get('duplicate') is True,
-                                       near_maker_confirmed=work.answers.get('near_maker'))
+                                       near_maker_confirmed=work.answers.get('near_maker'),
+                                       count_known=bool(slot.get('qty_known')) if self.c.settings.get('tillSummary') is True
+                                       else None)
         if not decision.ready:
+            if decision.missing == ('identity',) and shas:
+                # He gave a price and only the item is unknown: when the photo itself cannot be used (screen or
+                # person in frame, or blurry), ask for the retake the raw picture step would send, not what it is.
+                try:
+                    retake = picture.unidentified_retake(self._photo(shas[0]), reading.get('has_person_or_screen'))
+                except (OSError, ValueError):
+                    retake = None
+                if retake is not None:
+                    return Plan(retake=retake.reason, identified=False)
             return Plan(questions=decision.questions, identified=decision.identified)
         maker = decision.maker
         town, url = _site_words(maker.phrase, texts)
         facts = self._research(work, maker, town, url, reading) if not local else ()
         private = _finance(work, '').private
+        label = reading.get('brand_on_label') if maker.state == 'contradictory' else None
+        if label and (validate._contact(label) or private_numbers.problem(label, private)):
+            label = None
         label_words = [word for word in reading.get('label_words', []) if not validate._contact(word)
                        and not private_numbers.problem(word, private)]
+        # Printed claims reach only the Writer's drop list and the owner's card note, never public text.
+        label_claims = _widest_claims([claim for claim in reading.get('visible_claims') or [] if isinstance(claim, str)
+                                       and not validate._contact(claim) and not private_numbers.problem(claim, private)])
+        supplier = self._owner_supplier(texts)
         # The durable listing is a narrow projection, not a caption, full model read, or research transcript.
         return Plan(listing={
             'name': decision.item, 'category': decision.category or 'general', 'kind': reading.get('kind') or 'non-food',
             'sellingPrice': decision.price.amount, 'priceUnit': 'lb' if decision.price.unit == 'pound' else 'each',
             'maker': maker.phrase if maker.state in ('known', 'new') else None,
+            'contradictoryLabel': label,
             'makerKey': maker.key, 'newMaker': maker.state == 'new', 'town': town, 'url': url,
             'facts': [{**{k: fact[k] for k in ('id', 'slot', 'value', 'url', 'quote')}, 'verdict': 'supports'} for fact in facts],
             'photo': shas[0], 'personOrScreen': reading.get('has_person_or_screen'),
-            'size': reading.get('size_text'), 'labelWords': label_words,
+            'size': reading.get('size_text'), 'labelWords': label_words, 'labelClaims': label_claims,
+            **({'supplier': supplier} if supplier else {}),
+            **({NAME_FROM_PHOTO: True} if decision.name_from_photo else {}),
         }, identified=True)
+
+    def _owner_supplier(self, texts):
+        """The source he typed as its own clause ("from Etto $3.50 a lb" keeps "from Etto" after the price is read),
+        read by the same deterministic S10 supplier form his later "from River Farm" edit uses: no mapper, no model, no
+        photo, S2 or S3 reading. Only a clause the reader turns into exactly one supplier patch counts; two different
+        sources, an unclear name or any other form give none (the card then says to ask in store, as before)."""
+        # The port's own pinned grammar (a stage port assembled without Stages.__init__ reads the same pinned file).
+        grammar = getattr(self, 'grammar', None) or edits.Grammar(self.pinned[1])
+        found = set()
+        for text in texts:
+            for clause in re.split(r'[;,\n]', text):
+                words = ' '.join(clause.split()).strip(' .!')
+                if not words:
+                    continue
+                edit = edits.read(grammar, words, {}, mapper=None)
+                if len(edit.patch) == 1 and edit.patch[0][0] == 'supplier':
+                    found.add(edit.patch[0][1])
+        return found.pop() if len(found) == 1 else None
 
     def _picture(self, work, listing, private, *, local):
         sha = work.request['attachments'][0]
         settings = self.c.settings
         source = picture.read_text(self._photo(sha))
+        source_text = ' '.join((source or '').split())
         words, person = listing['labelWords'], listing['personOrScreen']
         if sha != listing['photo']:
             current = {} if local else self.identifier.read(self._photo(s) for s in work.request['attachments']).evidence or {}
             words, person = current.get('label_words', ()), current.get('has_person_or_screen')
+        # A typed net size may equal private inventory. Bind that exact printed
+        # phrase independently to this source photo, not to the caption's count.
+        elif (size := listing.get('size')) and copy.SIZE.fullmatch(size) and private_numbers.literal_spans(source_text, [size]):
+            words = [*words, size]
         if not local and settings.get('houseRender') is True and photo_polish.enabled(settings):
             # Only the runner launches polish. Leave time for S5 and S8 before the cap.
             end = time.monotonic() + max(0, min(self._remaining(work) - 26, self.pinned[0]['steps']['picture']['hard_s']))
             while time.monotonic() < end and photo_polish.decision(settings['mediaRoot'], sha) is None:
                 time.sleep(min(0.2, max(0, end - time.monotonic())))
         frozen = picture.choose(settings, sha, has_person_or_screen=person, label_words=words,
-                                source_label_words=[word for word in words if private_numbers.literal_spans(source or '', [word])],
+                                source_label_words=[word for word in words if private_numbers.literal_spans(source_text, [word])],
                                 private_numbers_clear=lambda text, allowed: not private_numbers.picture_problem(text, source, allowed, private),
                                 ocr=picture.read_text)
         return frozen, sha, source, words
@@ -192,9 +340,9 @@ class ProductionStages(Stages):
         context = copy.Context(listing['kind'], listing['category'], frozen.variant, listing['name'], owner,
                                brand=brand, maker_name=name if fresh else '', town=town if fresh else '',
                                size_text=(listing['size'] or '') if sha == listing['photo'] else '', source_read=source or '',
-                               facts=facts, private=finance.private,
+                               facts=facts, private=finance.private, label_claims=tuple(listing.get('labelClaims') or ()),
                                other_descriptions=tuple(p['description'] for p in content.active_products() if p.get('description')))
-        selector = None if local or self._remaining(work) < 26 else self.selector
+        selector = self._job_selector(work, remote=not (local or self._remaining(work) < 26))
         draft, written, origin = self._candidate(context, listing, finance, content.makers, key, fresh, url, sha, selector)
         if draft is None or written is None or not frozen.matches_draft(draft):
             return None
@@ -213,7 +361,7 @@ class ProductionStages(Stages):
                                    makers=content.makers, live_site=self.c.settings.get('liveSite'), photo_sha=sha,
                                    frozen_sha=frozen.image_sha256, rendered_sha=hashlib.sha256(image).hexdigest(),
                                    picture_read=picture.read_text(image), label_words=label_words,
-                                   card_evidence=shot['cardEvidence'], card_png=png, added_on_now=added_on_now)
+                                   card_evidence=shot.get('cardEvidence'), card_png=png, added_on_now=added_on_now)
         if not verdict.ok:
             return None
         parts = {}
@@ -221,12 +369,19 @@ class ProductionStages(Stages):
             parts['picture_own_photo' if frozen.variant == 'raw' else 'picture_house'] = {}
         if written.basic:
             parts['basic_wording'] = {}
+        if written.dropped:
+            parts['claim_left_off'] = {'claim': ', '.join(written.dropped)}
         if fresh and 'story' not in written.text:
             parts['story_not_found'] = {}
+        if listing.get(NAME_FROM_PHOTO):
+            parts['name_from_photo'] = {}
+        label = None
         if not key and not brand:
-            parts['maker_left_off'] = {}
+            label = listing.get('contradictoryLabel')
+            parts['maker_left_off_label' if label else 'maker_left_off'] = {'brand': label} if label else {}
+        note = card_note(self.replies, parts, label)
         return Card(draft, png, frozen.variant, frozen.image_path, frozen.image_sha256,
-                    compose(self.replies, parts), candidate=True)
+                    note, candidate=True, wording=selector.keep(written.selections) if selector is not None else None)
 
     def _candidate(self, context, listing, finance, makers, key, fresh, url, sha, selector):
         written = self.writer.write(context, selector)

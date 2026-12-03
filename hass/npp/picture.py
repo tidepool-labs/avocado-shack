@@ -33,9 +33,12 @@ class FrozenPicture:
         """Text inside the job runner's single fallback bracket."""
         return _NOTES.get(self.variant, "")
 
-    def matches_draft(self, draft: dict) -> bool:
+    def matches_draft(self, draft: object) -> bool:
         """Use before S8 capture: a path alone does not identify the picture bytes."""
-        return draft.get("assets", {}).get(self.image_path) == "sha256:" + self.image_sha256
+        if not isinstance(draft, dict):
+            return False
+        assets = draft.get("assets")
+        return isinstance(assets, dict) and assets.get(self.image_path) == "sha256:" + self.image_sha256
 
 
 def read_text(data: bytes, *, timeout: float = 30) -> str | None:
@@ -87,6 +90,24 @@ def choose(settings, sha, *, has_person_or_screen, private_numbers_clear,
         if reason:
             return photos.Retake(photos.RETAKE[reason], (reason,))
     return FrozenPicture(selected.variant, selected.path, hashlib.sha256(selected.data).hexdigest())
+
+
+def unidentified_retake(data, has_person_or_screen) -> photos.Retake | None:
+    """The retake for a priced item S2 could not identify when the photo itself is the problem, else None.
+
+    The same raw conditions ``choose`` refuses: a person or screen in frame (S2 says exactly True) or a photo under
+    the sharpness floor. Anything else, or a photo that cannot be read, stays an identity question for the caller.
+    """
+    if has_person_or_screen is True:
+        return photos.Retake(photos.RETAKE["style"], ("style",))
+    try:
+        img, alpha, _ = newitem_render._upright(data)
+        sharp = photos._sharpness(img, alpha)
+    except (media.Refused, newitem_render.Refused, house_style.PillowMissing, OSError, MemoryError):
+        return None
+    if sharp is not None and sharp < photos.SHARP_MIN:
+        return photos.Retake(photos.RETAKE["blurry"], ("blurry",))
+    return None
 
 
 def _raw_problem(data, has_person_or_screen, private_numbers_clear, label_words, source_label_words, ocr):

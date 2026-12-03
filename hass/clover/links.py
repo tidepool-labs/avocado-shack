@@ -33,10 +33,11 @@ def _labels(products, items):
     return out
 
 
-def reserved(items, links):
-    """Till item ids that existing links already hold, resolved as mapper.match resolves them (stored cloverId first, else the one till item
-    with the link's SKU), so a recreated till item (new id, same SKU) stays held by its old link and is never offered or linked again."""
-    by_id, by_sku, held = {i.id for i in items}, {}, set()
+def holders(items, links):
+    """{product id: till item id} for every link that resolves to an item, resolved as mapper.match resolves them: products in id order,
+    the stored cloverId first, else the one till item with the link's SKU, and an item already held by an earlier link is never held
+    twice. A product whose link is missing from the result holds nothing (its item is gone, or another product's link got there first)."""
+    by_id, by_sku, held, out = {i.id for i in items}, {}, set(), {}
     for i in items:
         if i.sku:
             by_sku.setdefault(i.sku.casefold(), []).append(i.id)
@@ -46,19 +47,36 @@ def reserved(items, links):
             continue
         same = by_sku.get(str(v.get("sku", "")).casefold(), [])
         if v.get("cloverId") in by_id and v["cloverId"] not in held:
-            held.add(v["cloverId"])
+            held.add(v["cloverId"]); out[pid] = v["cloverId"]
         elif len(same) == 1 and same[0] not in held:
-            held.add(same[0])
-    return held
+            held.add(same[0]); out[pid] = same[0]
+    return out
+
+
+def reserved(items, links):
+    """Till item ids that existing links already hold (see holders), so a recreated till item (new id, same SKU) stays held by its old
+    link and is never offered or linked again."""
+    return set(holders(items, links).values())
+
+
+def _checked(content, links):
+    """Refuse a malformed catalog or link table by one fixed name, before anything is read further or written (no value is echoed)."""
+    products = content.get("products") if isinstance(content, dict) else None
+    if not isinstance(links, dict) or not isinstance(products, list) or not all(
+            isinstance(p, dict) and isinstance(p.get("id"), str) and isinstance(p.get("name"), str) for p in products):
+        raise ValueError("link inputs")
+    return products
 
 
 def suggest(snapshot, content, links):
     """(pairs {product id: link}, clashes, site_only, till_only): the last three list EVERY item left over, never linked. A name on both
     sides with more than one item on either side is a clash and lists all its site products and till items. A name shared by several
-    items carries a label unique in its whole group (see _labels); a name with one item stays plain."""
+    items carries a label unique in its whole group (see _labels); a name with one item stays plain. A malformed catalog or link table
+    raises ValueError("link inputs"), so draft() and apply() write nothing."""
+    products = _checked(content, links)
     taken = reserved(snapshot.items, links)
     site, till = {}, {}
-    for p in content["products"]:
+    for p in products:
         if p.get("status") == "active" and p["id"] not in links:
             site.setdefault(norm_name(p["name"]), []).append(p)
     for i in snapshot.items:

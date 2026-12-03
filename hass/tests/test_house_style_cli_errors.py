@@ -15,7 +15,7 @@ sys.path.insert(0, str(HASS))
 import house_style as hs  # noqa: E402
 
 FIXED = "house_style: image could not be checked\n"
-RENDERED = HASS.parent / "reports" / "hass" / "newitem-1" / "rendered"
+RENDERED = HASS / "tests" / "fixtures" / "newitem-rendered"
 
 
 def run_main(*argv):
@@ -70,8 +70,6 @@ class CheckImageRefusal(unittest.TestCase):
             self.skipTest("Pillow missing")
         for name, want in (("jar-white-sheet.jpg", 0), ("bag-red-cloth.jpg", 1)):
             p = RENDERED / name
-            if not p.exists():
-                self.skipTest("rendered fixture absent")
             api = hs.check_image(p.read_bytes())
             code, out, err = run_main("check-image", str(p))
             self.assertEqual((code, err), (want, ""))

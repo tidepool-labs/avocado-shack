@@ -83,3 +83,10 @@ dialog .close{position:sticky;top:0;right:auto;float:right;width:44px;height:44p
 @media(max-width:800px){.weekly-specials{margin:10px 0 0;padding:26px 6% 24px}.weekly-specials ul{grid-template-columns:1fr}}
 .catalog-only .filters.views{border-bottom:0;margin:15px 0 0;padding-bottom:8px}.catalog-only .filters.views+.filters{margin-top:0}
 .preview[hidden]{display:none}
+
+/* A shared item link features that product on a phone; browsing keeps compact cards. */
+@media(max-width:519px){
+ .catalog-only .products .item-deep-link .food-card-top{grid-template-columns:minmax(0,1fr);gap:12px}
+ .catalog-only .products .item-deep-link .product-image img{aspect-ratio:4/3}
+ .catalog-only .products .item-deep-link h3{font-size:clamp(26px,8vw,32px)}
+}

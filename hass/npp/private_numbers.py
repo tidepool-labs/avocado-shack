@@ -15,6 +15,26 @@ _NUMBER = re.compile(
 _MONEY = re.compile(r'[$¢€£¥]|\b(?:cents?|dollars?|bucks?|usd)\b|(?<!\d)\d+\.\d{2}(?!\d)', re.I)
 _UNCLEAR = re.compile(r'\b(?:or|maybe|about|around|roughly|approximately)\b', re.I)
 _UNPLACED = re.compile(r'\b(?:half|halves|quarters?|couple|hundred|thousand|million|billion|trillion|point|grand|score|gross|pair)\b', re.I)
+# A picture read is OCR of a printed label: its "Half & Half" ampersand also comes back as a guillemet (golden case 3
+# reads "Half » Half" on the polished card). Only picture_problem accepts these marks, and only as the one character
+# between the two halves; a slash, a math sign or a loose "half" still fails closed.
+_OCR_HALF_AND_HALF = re.compile(r'(?<!\w)half\s*[»«]\s*half(?!\w)', re.I)
+
+
+def _normalization_changes_numbers(text, normalized):
+    """NFKC can shift offsets (ligatures, "™" -> "TM"), so permits are never carried through it. It is harmless only when
+    it changes no number reading: no single character normalizes into a numeral (superscript, circled or fullwidth
+    digit) and the normalized text reads the same amounts, unplaced number words and hedges as the original. It is
+    read twice: as NFKC gives it, and with each expanded symbol set apart ("ﬁve™" is "five TM", not "fiveTM")."""
+    if any(c != (n := unicodedata.normalize('NFKC', c)) and any(d.isnumeric() for d in n) for c in text):
+        return True
+    spaced = ''.join(f' {n} ' if n != c and not unicodedata.category(c).startswith('L') else n
+                     for c in text for n in (unicodedata.normalize('NFKC', c),))
+
+    def reading(value):
+        return ([x.amounts for x in values(value)], [m[0].lower() for m in _UNPLACED.finditer(value)],
+                [m[0].lower() for m in _UNCLEAR.finditer(value)])
+    return reading(normalized) != reading(text) or reading(spaced) != reading(text)
 
 
 @dataclass(frozen=True)
@@ -25,8 +45,8 @@ class Number:
     digits: bool
 
 
-def values(text):
-    """Return numeric readings with offsets. `three fifty` has both money and count readings."""
+def values(text, *, finance_clause=False):
+    """Read numbers with offsets; outside a finance clause, also screen ambiguous component readings."""
     found = []
     for m in _NUMBER.finditer(text):
         amounts: set[int | Decimal]
@@ -43,21 +63,26 @@ def values(text):
             left, right = (intake._word_number(w) for w in re.split('[ -]+', token))
             amounts = set() if left is None or right is None else {left, right}
             if left is not None and right is not None and left < 10 and right >= 10:
+                if finance_clause:
+                    amounts.clear()  # a single shorthand money value, not independent quantities
                 amounts.update({left * 100 + right, Decimal(left) + Decimal(right) / 100})
         found.append(Number(*m.span(), frozenset(amounts), digits))
     return tuple(found)
 
 
-def problem(text, private=(), *, permitted=(), digits_allowed=False):
-    """Return a fixed reason, never the detected text or amount. Permits are exact character ranges."""
+def problem(text, private=(), *, permitted=(), digits_allowed=False, idioms=()):
+    """Return a fixed reason, never the detected text or amount. Permits and extra `idioms` are exact character ranges
+    of `text` (picture_problem passes its OCR spellings of "Half & Half" as idioms)."""
     normalized = unicodedata.normalize('NFKC', text)
     if _MONEY.search(normalized):
         return 'money'
-    # Do not transfer character offsets through normalization (ligatures etc.).
-    if normalized != text and any(c.isnumeric() for c in normalized):
+    # Do not transfer character offsets through normalization (ligatures etc.): it may only differ where it changes no
+    # number reading. "™" next to a printed digit is no longer refused; a superscript, fullwidth or ligature-hidden
+    # number still is.
+    if normalized != text and _normalization_changes_numbers(text, normalized):
         return 'number-unclear'
     numbers = values(text)
-    idioms = literal_spans(text, ['half-and-half', 'half and half'])
+    idioms = (*idioms, *(m.span() for m in intake.HALF_AND_HALF.finditer(text)))
     if ((numbers and _UNCLEAR.search(text)) or any(not n.amounts for n in numbers)
             or any(not any(a <= m.start() < b for a, b in (*idioms, *((n.start, n.end) for n in numbers)))
                    for m in _UNPLACED.finditer(text))
@@ -86,7 +111,8 @@ def picture_problem(read, source_read, label_words, private=()):
     read, source_read = (' '.join(text.split()) for text in (read, source_read))
     confirmed = [' '.join(word.split()) for word in label_words if isinstance(word, str)
                  and literal_spans(source_read, [' '.join(word.split())])]
-    return problem(read, private, permitted=literal_spans(read, confirmed), digits_allowed=True)
+    return problem(read, private, permitted=literal_spans(read, confirmed), digits_allowed=True,
+                   idioms=tuple(m.span() for m in _OCR_HALF_AND_HALF.finditer(read)))
 
 
 @dataclass(frozen=True)
@@ -97,11 +123,61 @@ class Finance:
     private: frozenset = field(default=frozenset(), repr=False)
     has_cost: bool = False
     has_qty: bool = False
+    # The owner's one unambiguous typed cost and count, labelled (has_cost/has_qty without a value = mentioned but not established), for his private intake record only (never public text).
+    cost: str | None = field(default=None, repr=False)
+    qty: int | None = field(default=None, repr=False)
 
 
-# Preserve offsets while applying the real intake parser to the caption and its independent clauses.
-_CLAUSE_BREAK = re.compile(r'[;\n]+|(?<!\d),|,(?!\d)|\s+(?:and\s+(?=(?:sell(?:ing)?|bought|paid|\d)\b)|/\s*(?=sell(?:ing)?\b))', re.I)
-_BASIS = re.compile(r'(?:/\s*|\s+(?:(?:per|a)\s+)?)(each|items?|lb|lbs|pounds?|baskets?)$', re.I)
+_BASIS = re.compile(r'(?:(?:/\s*|\s+(?:per|a)\s+)([a-z]+)|\s+(each|apiece|items?|lbs?|pounds?|baskets?))$', re.I)
+_COST_CUE = re.compile(r'\b(?:bought|purchased|paid|costs?|wholesale)\b', re.I)
+_SPOKEN_MONEY = re.compile(r'(costs?|sell(?:ing)?)\s+([a-z -]+?)(?:\s+(each|per (?:lb|pound)))?', re.I)
+
+
+_QTY_CUE = re.compile(r'\b(?:bought|got|have|purchased|qty|quantity|stock)\b', re.I)
+_MONEY_AMOUNT = re.compile(
+    rf'[$¢€£¥]\s*\d[\d,.]*|\d[\d,.]*\s*(?:cents?|dollars?|bucks?|usd)\b|'
+    rf'\b(?:{_WORD}[ -]+)?{_WORD}\s+(?:cents?|dollars?|bucks?)\b', re.I)
+
+
+_PAID_CUE = re.compile(r'\b(?:paid|costs?|wholesale)\b', re.I)
+_FOR_AMOUNT = re.compile(r'(?:\b(?:for|at)\b|@)(.*)', re.I)
+
+
+def _names_cost(part):
+    """The clause talks about what the owner paid, with an amount or a word, whether or not it can be read.
+
+    paid/cost/wholesale plus any number name a cost. "bought"/"purchased" also name how many, so on their own
+    ("bought 5") they are a count only; they name a cost only beside money or an amount after "for"/"at".
+    """
+    if not _COST_CUE.search(part):
+        return False
+    if _PAID_CUE.search(part):
+        return bool(_MONEY_AMOUNT.search(part) or _MONEY.search(part) or values(part))
+    return bool(_MONEY_AMOUNT.search(part) or _MONEY.search(part)
+                or ((after := _FOR_AMOUNT.search(part)) and values(after[1])))
+
+
+def _names_qty(part):
+    """The clause talks about how many he has, whether or not the count can be read (money amounts are not counts)."""
+    rest = _MONEY_AMOUNT.sub(' ', part)
+    return bool(_QTY_CUE.search(rest) or re.search(r'\bin\s+stock\b', rest, re.I)) and bool(values(rest))
+
+
+_COUNT_TAIL = re.compile(r'\s+(?:in stock|of them|of these|on hand)$', re.I)
+
+
+def count_answer(text):
+    """A whole-turn reply to the count question ("12", "twelve", "12 jars", "12 in stock") as a Finance holding only
+    that private count and no public words; None when the turn is anything else (it then goes the ordinary way)."""
+    if _MONEY.search(text) or _UNCLEAR.search(text):
+        return None
+    core = _COUNT_TAIL.sub('', text.strip().rstrip('.!').strip())
+    if '.' not in core and intake._parse_count(core) == 0:  # an explicit "0" / "zero (jars)": none in stock
+        return Finance('', has_qty=True, qty=0)  # 0 is not a distinctive number to screen out of public text
+    got = intake._parse_qty(core)
+    if not got or type(got[0]) is not int or not 0 < got[0] <= 100000:
+        return None
+    return Finance('', private=frozenset({got[0]}), has_qty=True, qty=got[0])
 
 
 def finance(caption, *, answer_unit=None, local_answers=None):
@@ -114,46 +190,69 @@ def finance(caption, *, answer_unit=None, local_answers=None):
     extra = intake.commerce_answers(local_answers)
     costs = {a['cost'] for a in (parsed, extra) if 'cost' in a}
     counts = {a['qty'] for a in (parsed, extra) if 'qty' in a}
+    # Owner-typed evidence only: the reader's `extra` values guard against leaks (they join `private`) but never label.
+    typed_costs = {parsed['cost']} if 'cost' in parsed else set()
+    typed_counts = {parsed['qty']} if 'qty' in parsed else set()
     prices, public_parts = [], []
-    start = 0
-    for cut in (*_CLAUSE_BREAK.finditer(caption), None):
-        end = cut.start() if cut else len(caption)
-        part = caption[start:end].strip().rstrip('.!').strip()
-        if cut and cut[0].strip() == '/' and part.startswith('$'):
-            part = 'cost ' + part  # existing intake's shorthand "$3 / sell $5 each"
+    cost_said = qty_said = False  # a clause named the field, whether or not it could be read
+    cost_unclear = qty_unclear = False  # a clause named the field but gave no one value for it
+    for start, end, clause in intake.caption_spans(caption):
+        part = clause.strip().rstrip('.!').strip()
         remainder, atoms = intake.caption_answers(part)
+        if not atoms and (spoken := _SPOKEN_MONEY.fullmatch(part)):
+            # Whole spoken dollars only, and only after a typed finance cue.
+            # Add the currency locally for the same complete-value parser.
+            cue, words, explicit_unit = spoken.groups()
+            cost = cue.lower().startswith('cost')
+            if (cost or explicit_unit) and (amount := intake._parse_money(words + ' dollars')):
+                atoms['cost' if cost else 'price'] = amount
+                remainder = ''
         if quantity := re.fullmatch(r'(?:got|have|qty|quantity|stock)\s*:?\s+(.+)', part, re.I):
             count = intake._parse_qty(quantity[1])
             if count and type(count[0]) is int and 0 <= count[0] <= 100000:
                 atoms['qty'], remainder = count[0], ''
+        names_cost, names_qty = _names_cost(part), _names_qty(part)
+        cost_said, qty_said = cost_said or names_cost or 'cost' in atoms, qty_said or names_qty or 'qty' in atoms
+        cost_unclear = cost_unclear or (names_cost and 'cost' not in atoms)
+        qty_unclear = qty_unclear or (names_qty and 'qty' not in atoms)
         if 'cost' in atoms:
             costs.add(atoms['cost'])
+            typed_costs.add(atoms['cost'])
         if 'qty' in atoms:
             counts.add(atoms['qty'])
-        basis = _BASIS.search(part)
-        unit = ('each' if basis[1].lower() in {'each', 'item', 'items'} else
-                'per lb' if basis[1].lower() in {'lb', 'lbs', 'pound', 'pounds'} else None) if basis else answer_unit
+            typed_counts.add(atoms['qty'])
+        priced = re.sub(r'\s+retail$', '', part, flags=re.I) if part.startswith('$') else part
+        basis = _BASIS.search(priced)
+        unit = answer_unit
+        if basis:
+            stated = (basis[1] or basis[2]).lower()
+            unit = 'each' if stated == 'apiece' else {'item': 'each', 'pound': 'per lb'}.get(intake._parse_sold_by(stated) or '')
         amount = atoms.get('price')
-        if cut is None and start == 0 and answer_unit and not ({'price', 'cost'} & atoms.keys()):
+        if start == 0 and end == len(caption) and answer_unit and not ({'price', 'cost'} & atoms.keys()):
             direct = part[:basis.start()].strip() if basis else part
             if found := intake._parse_money(direct):
                 amount, remainder = found, ''
                 if 'qty' not in extra:
                     counts.clear()  # the entire turn is a direct answer to the price question
+                    typed_counts.clear()
         if amount and unit in {'each', 'per lb'} and 'cost' not in atoms and not intake.unresolved_finance(remainder):
             prices.append((f'{amount} {unit}', (start, end)))
         if remainder:
             public_parts.append(remainder)
-        if cut:
-            start = cut.end()
+
     private = {n for cost in costs for n in (Decimal(cost), Decimal(cost) * 100)} | counts
     public = '; '.join(public_parts)
     unresolved = intake.unresolved_finance(public)
     if unresolved:
         # Unparsed finance is never a public span, even on reader failure.
-        private.update(n for v in values(public) for n in v.amounts)
+        private.update(n for part in public_parts if intake.unresolved_finance(part)
+                       for v in values(part, finance_clause=bool(_COST_CUE.search(part))) for n in v.amounts)
     price, span = prices[0] if len(prices) == 1 and not unresolved else (None, None)
     if price is None or not valid_selling_price(price) or (parsed.get('price') is not None and not price.startswith(parsed['price'] + ' ')):
         price, span = None, None
+    # Labelled only when the owner's own words give exactly one value, no other clause of his leaves that field
+    # unresolved, and no reader value disagrees with it.
+    cost = next(iter(typed_costs)) if len(typed_costs) == 1 and costs == typed_costs and not cost_unclear else None
+    qty = next(iter(typed_counts)) if len(typed_counts) == 1 and counts == typed_counts and not qty_unclear else None
     return Finance(intake.without_unresolved_finance(public), price, span, frozenset(private),
-                   bool(costs), bool(counts))
+                   bool(costs) or cost_said, bool(counts) or qty_said, cost=cost, qty=qty)

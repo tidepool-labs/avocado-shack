@@ -6,7 +6,9 @@ reads at most BODY_LIMIT bytes. It never logs. The build card wires it; this car
 
 ReplayTransport answers from recorded fixtures (hand-written from Clover's public docs, fake merchant id) and keeps the requests it saw.
 """
+import http.client
 import json
+import ssl
 import urllib.error
 import urllib.request
 from urllib.parse import parse_qsl, urlsplit
@@ -23,15 +25,37 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class UrllibTransport:
-    def __init__(self, timeout=TIMEOUT_SECONDS):
-        self._timeout = timeout
+    def __init__(self, timeout=TIMEOUT_SECONDS, connection=http.client.HTTPSConnection):
+        self._timeout, self._connection = timeout, connection
         # HASS-CLOVER-2: no environment proxy (the Authorization header goes to Clover's host and nowhere else) and no redirect
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
-    def __call__(self, request):
-        parts = urlsplit(request.url)
+    @staticmethod
+    def _allowed(parts):
         if parts.scheme != "https" or parts.netloc not in ALLOWED_NETLOCS or parts.username or parts.password:
             raise ValueError("host not allowed")  # the client turns any transport exception into a fixed "could not be reached"
+
+    def send_checked(self, request, before):
+        """A write of an admitted change: DNS, TCP and TLS first (connect), then `before()` - STOP, the admission and its
+        deadline - with no request byte handed over yet (it raises SessionEnded and the socket closes unused), then the one
+        request on that same connection. No proxy, no redirect (http.client follows none), certificate and host checked."""
+        parts = urlsplit(request.url)
+        self._allowed(parts)
+        conn = self._connection(parts.hostname, parts.port or 443, timeout=self._timeout, context=ssl.create_default_context())
+        try:
+            conn.connect()
+            before()
+            conn.request(request.method, parts.path + (f"?{parts.query}" if parts.query else ""), body=request.body,
+                         headers=dict(request.headers))
+            reply = conn.getresponse()
+            body = reply.read(BODY_LIMIT + 1) if 200 <= reply.status < 300 else b""
+            return Response(reply.status, _lower(reply.headers), body)
+        finally:
+            conn.close()
+
+    def __call__(self, request):
+        parts = urlsplit(request.url)
+        self._allowed(parts)
         req = urllib.request.Request(request.url, data=request.body, method=request.method, headers=dict(request.headers))
         try:
             with self._opener.open(req, timeout=self._timeout) as reply:

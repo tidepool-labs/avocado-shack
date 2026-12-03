@@ -17,6 +17,16 @@ from unittest.mock import patch
 
 from hass import runtime_release as release
 
+CHILDREN: list[subprocess.Popen] = []  # fixture "service" processes, reaped per test
+REAL_BOOT = release.boot_id()
+
+
+def reap_children():
+    while CHILDREN:
+        child = CHILDREN.pop()
+        child.kill()
+        child.wait()
+
 
 class FixtureRelease(release.Release):
     """Keep actual Git/file operations; simulate ONLY external service/test tools."""
@@ -28,8 +38,53 @@ class FixtureRelease(release.Release):
         self.restarts = "0"
         self.health_state = "inactive"
         self.pending_hook: Callable[[str], None] | None = None
+        self.pending_output = ("outbox_unsent 0\nrelay_unacked 0\ncard_receipt_pending 0\n"
+                               "inbound_pending 0\nPASS install_pending_work")
+        self.pending_commands = []
+        self.checkouts = []
+        # Backup unit model: runs are (invocation, exec start us, exec exit us, job id) on
+        # the real monotonic clock; the journal is rendered from them.
+        self.backup_idle = "inactive"
+        self.backup_prior = "9" * 32
+        self.backup_invocation = "b" * 32
+        self.backup_runs = [(self.backup_prior, 1, 2, 7)]  # an earlier run, before this one asked
+        self.backup_extra = 0  # further complete runs inside this run's start call
+        self.journal_lag = 0  # reads before the done record is visible
+        self.journal_extra: list[dict] = []
+        # Service model: a REAL child process forked at "start" is each unit's main PID,
+        # so the kernel start time is real. launch_pid overrides it (e.g. a pre-pin fork).
+        self.main_pid = 0
+        self.launch_pid: int | None = None
+        self.exec_pid: str | None = None
+        self.unit_invocation = "a" * 32
+        self.launch_reads = 0
+        self.launch_hook: Callable[[int], None] | None = None
 
-    def command(self, label, argv, cwd=None, timeout=60, codes=(0,)):
+    def fork(self):
+        child = subprocess.Popen(["sleep", "600"], stdin=subprocess.DEVNULL)
+        CHILDREN.append(child)
+        return child.pid
+
+    def backup_run(self, invocation):
+        start = release.monotonic_us()
+        while release.monotonic_us() < start + 3:
+            pass
+        self.backup_runs.append((invocation, start + 1, start + 2, 40 + len(self.backup_runs)))
+
+    def journal(self):
+        boot = REAL_BOOT.replace("-", "")
+        lines = []
+        for n, (inv, start, end, job) in enumerate(self.backup_runs):
+            base = {"_BOOT_ID": boot, "USER_UNIT": release.BACKUP, "JOB_TYPE": "start", "JOB_ID": str(job),
+                    "USER_INVOCATION_ID": inv}
+            lines.append(dict(base, __MONOTONIC_TIMESTAMP=str(start)))
+            lines.append({"_BOOT_ID": boot, "_SYSTEMD_INVOCATION_ID": inv, "__MONOTONIC_TIMESTAMP": str(end)})
+            if n < len(self.backup_runs) - 1 or self.journal_lag <= 0:
+                lines.append(dict(base, JOB_RESULT="done", __MONOTONIC_TIMESTAMP=str(end + 1)))
+        self.journal_lag -= 1
+        return "\n".join(json.dumps(line) for line in lines + self.journal_extra)
+
+    def command(self, label, argv, cwd=None, timeout=60, codes=(0,), *, strip=True):
         self.calls.append(label)
         if self.pending_hook:
             self.pending_hook(label)
@@ -39,11 +94,18 @@ class FixtureRelease(release.Release):
                 self.active = False  # partial stop still requires rollback
             raise release.Refused(label)
         if str(argv[0]) == "git":
-            return super().command(label, argv, cwd=cwd, timeout=timeout, codes=codes)
+            if argv[3:5] == ["checkout", "--detach"]:
+                self.checkouts.append(argv[-1])
+            return super().command(label, argv, cwd=cwd, timeout=timeout, codes=codes, strip=strip)
         if label == "stop":
             self.active = False
         elif label == "start":
             self.active = True
+            pin = self.witness.get("pinned_boottime_ns")
+            if self.write_attempted and pin is not None:  # a real start forks well after the pin
+                while time.clock_gettime_ns(time.CLOCK_BOOTTIME) < pin + 2 * release.TICK_NS:
+                    pass
+            self.main_pid = self.fork()
         elif label == "unit-state":
             return "active" if self.active else "inactive"
         elif label == "restart-count":
@@ -52,12 +114,35 @@ class FixtureRelease(release.Release):
             return self.health_state
         elif label in ("backup-timer",):
             return "active"
+        elif label == "backup-before":
+            return f"ActiveState={self.backup_idle}\nInvocationID={self.backup_prior}"
+        elif label == "backup":
+            self.backup_run(self.backup_invocation)
+            for n in range(self.backup_extra):
+                self.backup_run(f"{n + 1:x}" * 32)
         elif label == "backup-result":
-            return "success"
+            inv, start, end, _ = self.backup_runs[-1]
+            return (f"Result=success\nActiveState=inactive\nExecMainStatus=0\nInvocationID={inv}\n"
+                    f"ExecMainStartTimestampMonotonic={start}\nExecMainExitTimestampMonotonic={end}")
+        elif label == "backup-journal":
+            return self.journal()
+        elif label == "unit-launch":
+            self.launch_reads += 1
+            if self.launch_hook:
+                self.launch_hook(self.launch_reads)
+            pid = self.launch_pid if self.launch_pid is not None else self.main_pid
+            return (f"ActiveState={'active' if self.active else 'inactive'}\nInvocationID={self.unit_invocation}\n"
+                    f"MainPID={pid}\nExecMainPID={self.exec_pid if self.exec_pid is not None else pid}\n"
+                    f"NRestarts={self.restarts}")
         elif label == "selftest":
             return "HASS-SELFTEST fixture pass=10 warn=0 fail=0 skip=1"
         elif label == "inbox":
             return '{"pending": 0}'
+        elif label == "pending-work":
+            if self.active or self.health_state != "inactive":
+                raise AssertionError("pending work read before quiescence")
+            self.pending_commands.append(argv)
+            return self.pending_output.strip() if strip else self.pending_output
         elif label == "host-check":
             if json.loads(release.private_read(self.a.host))["runtimeCommit"] != self.git("rev-parse", "HEAD"):
                 raise release.Refused("host-check")
@@ -84,14 +169,19 @@ class TransactionTests(unittest.TestCase):
         self.git("update-ref", "refs/remotes/origin/main", self.new)
         self.git("checkout", "-q", "--detach", self.old)
         self.host = self.root / "host.json"
+        self.state = self.root / "state" / "state"
+        self.state.mkdir(parents=True)
+        for path in (self.state / "inbox.sqlite3", self.state / "conversation.sqlite3", self.root / "relay.sqlite3"):
+            release.private_write(path, b"fixture store")
         self.before = (json.dumps({"runtimeCommit": self.old, "approvals": "hold", "secretFile": "NEVER-OPEN",
-                                   "interpreter": {"model": "fixture"}}) + "\n").encode()
+                                   "state": str(self.state), "interpreter": {"model": "fixture"}}) + "\n").encode()
         release.private_write(self.host, self.before)
         self.args = release.arguments(["--runtime", str(self.rt), "--host", str(self.host),
             "--state-root", str(self.root / "state"), "--receipts", str(self.root / "receipts"),
             "--python", sys.executable, "--target", self.new, "--expected-old", self.old, "--apply", "--attended"])
         self.out = io.StringIO()
         self.addCleanup(patch.stopall)
+        self.addCleanup(reap_children)
         patch("sys.stdin.isatty", return_value=True).start()
         patch("hass.runtime_release.time.sleep").start()
 
@@ -125,9 +215,141 @@ class TransactionTests(unittest.TestCase):
         self.assertFalse(obj.stage.exists())
         self.assertLess(obj.calls.index("tests"), obj.calls.index("stop"))
         self.assertLess(obj.calls.index("backup-result"), obj.calls.index("stop"))
+        # Clean release must use the actual host/store roles, not a copied relay
+        # beside the editor state. Fixture command rejects any active reader.
+        command, = obj.pending_commands
+        self.assertEqual(Path(command[2]).name, "install_pending_work.py")
+        self.assertEqual(command[3:], ["--complete", "--inbox", self.state / "inbox.sqlite3",
+                         "--conversation", self.state / "conversation.sqlite3",
+                         "--relay", self.host.parent / "relay.sqlite3"])
+        self.assertLess(obj.calls.index("health-idle"), obj.calls.index("pending-work"))
+        self.assertEqual(obj.checkouts, [self.new])
         self.assertEqual((obj.run_dir / "host.before").stat().st_mode & 0o777, 0o600)
         self.assertNotIn("NEVER-OPEN", self.out.getvalue())
         self.assertNotIn("NEVER-OPEN", (obj.run_dir / "receipt.json").read_text())
+
+    def test_receipt_witness_orders_pin_before_launch_on_one_clock(self):
+        obj, code = self.run_release()
+        self.assertEqual(code, 0)
+        witness = json.loads(release.private_read(obj.run_dir / "receipt.json"))["witness"]
+        self.assertEqual((witness["backup_invocation"], witness["backup_job"]), ("b" * 32, 41))
+        self.assertEqual(witness["boot_id"], release.boot_id())
+        for unit in release.UNITS[:2]:
+            self.assertEqual(witness["units"][unit]["invocation"], "a" * 32)
+            self.assertGreater(witness["units"][unit]["launch_boottime_min_ns"], witness["pinned_boottime_ns"])
+        self.assertLess(obj.calls.index("backup-journal"), obj.calls.index("stop"))
+
+    def rolls_back(self, obj, *, wall=None):
+        with contextlib.ExitStack() as stack:
+            if wall is not None:
+                stack.enter_context(patch("hass.runtime_release.time.time", return_value=wall))
+            stack.enter_context(contextlib.redirect_stdout(self.out))
+            self.assertEqual(obj.run(), 1)
+        self.assertEqual(self.phase(obj), "rolled-back")
+        self.assert_old()
+
+    def test_pre_pin_fork_rolls_back_whatever_systemd_or_wall_clock_say(self):
+        # A REAL process forked before the pin (e.g. a start that raced the switch) is
+        # the unit's main PID; the fixture reports nothing else that could order it.
+        # The kernel's own fork time decides, even with the wall clock far ahead.
+        obj = FixtureRelease(self.args)
+        def hook(label):
+            if label == "stop" and obj.launch_pid is None:
+                obj.launch_pid = obj.fork()
+        obj.pending_hook = hook
+        self.rolls_back(obj, wall=4e9)
+        self.assertIn("unit-launch", obj.calls)
+        # The test process itself is the oldest possible fork.
+        obj = FixtureRelease(self.args)
+        obj.launch_pid = os.getpid()
+        self.rolls_back(obj)
+
+    def test_unstable_or_unproven_main_process_rolls_back(self):
+        def swap_pid(obj):
+            def hook(reads):
+                if reads == 2:
+                    obj.launch_pid = obj.fork()  # main PID changed between the two snapshots
+            return hook
+        for case in ("boot", "invocation", "zero-invocation", "pid-zero", "exec-pid", "gone", "swap"):
+            with self.subTest(case=case):
+                obj = FixtureRelease(self.args)
+                with contextlib.ExitStack() as stack:
+                    if case == "boot":
+                        boots = iter([REAL_BOOT, REAL_BOOT])
+                        stack.enter_context(patch("hass.runtime_release.boot_id",
+                                                  side_effect=lambda: next(boots, "other-boot")))
+                    elif case == "invocation":
+                        obj.unit_invocation = "n/a"
+                    elif case == "zero-invocation":
+                        obj.unit_invocation = "0" * 32
+                    elif case == "pid-zero":
+                        obj.launch_pid = 0
+                    elif case == "exec-pid":
+                        obj.exec_pid = "1"
+                    elif case == "gone":
+                        child = subprocess.Popen(["true"])
+                        child.wait()
+                        obj.launch_pid = child.pid  # exited: no kernel start time to read
+                    else:
+                        obj.launch_hook = swap_pid(obj)
+                    self.rolls_back(obj)
+                self.assertEqual("unit-launch" in obj.calls, case != "boot")
+
+    def test_backup_not_proven_this_runs_refuses_before_stop(self):
+        def later_run(obj):
+            def hook(label):
+                if label == "backup-result":
+                    obj.backup_run("c" * 32)  # timer/manual run after this run's start returned
+            return hook
+        cases = {"null-id": dict(backup_invocation="0" * 32), "bad-id": dict(backup_invocation="B" * 32),
+                 "same-as-before": dict(backup_invocation="9" * 32), "busy": dict(backup_idle="activating"),
+                 "second-run-inside": dict(backup_extra=1), "journal-never": dict(journal_lag=99),
+                 "journal-other-run": dict(journal_extra=[{"_BOOT_ID": release.boot_id().replace("-", ""),
+                                                           "_SYSTEMD_INVOCATION_ID": "d" * 32,
+                                                           "__MONOTONIC_TIMESTAMP": str(2 ** 62)}]),
+                 "swapped-after-result": "hook"}
+        for case, settings in cases.items():
+            with self.subTest(case=case):
+                obj = FixtureRelease(self.args)
+                if settings == "hook":
+                    obj.pending_hook = later_run(obj)
+                else:
+                    for key, value in settings.items():
+                        setattr(obj, key, value)
+                with contextlib.redirect_stdout(self.out):
+                    self.assertEqual(obj.run(), 1)
+                self.assertNotIn("stop", obj.calls)
+                self.assertNotIn("backup_invocation", obj.witness)
+                self.assert_old()
+
+    def test_backup_journal_lag_is_waited_for(self):
+        obj = FixtureRelease(self.args)
+        obj.journal_lag = 3
+        with contextlib.redirect_stdout(self.out):
+            self.assertEqual(obj.run(), 0)
+        self.assertEqual(obj.calls.count("backup-journal"), 4)
+        self.assertEqual(obj.witness["backup_invocation"], "b" * 32)
+
+    def test_backup_job_joined_by_another_requester_is_recorded_as_shared(self):
+        # A timer/manual start queued after the idle read but before this run's request
+        # reaches systemd: systemd merges both into ONE start job and ONE run inside this
+        # run's window. That is still the fresh backup this run waited for, so it releases,
+        # but the receipt must not claim sole ownership.
+        obj = FixtureRelease(self.args)
+        joined = []
+        def timer_queues_first(label):
+            if label == "backup":
+                joined.append("timer")  # merged: no second job, no second run
+        obj.pending_hook = timer_queues_first
+        with contextlib.redirect_stdout(self.out):
+            self.assertEqual(obj.run(), 0)
+        self.assertEqual(joined, ["timer"])
+        witness = json.loads(release.private_read(obj.run_dir / "receipt.json"))["witness"]
+        self.assertEqual((witness["backup_invocation"], witness["backup_job"]), ("b" * 32, 41))
+        self.assertEqual(witness["backup_scope"], "requested-and-waited; start job may be shared")
+        self.assertNotIn("owner", json.dumps(witness))
+        # A run that starts its OWN job after this run's start returned still refuses
+        # before any stop: see "swapped-after-result" in the test above.
 
     def test_default_plan_opens_no_private_files_or_services(self):
         self.args.apply = False
@@ -152,7 +374,8 @@ class TransactionTests(unittest.TestCase):
         self.assert_old()
 
     def test_pre_stop_failures_never_switch_or_stop(self):
-        for label in ("selftest", "host-check", "inbox", "acceptance", "tests", "backup", "backup-result"):
+        for label in ("selftest", "host-check", "inbox", "acceptance", "tests", "backup-before", "backup",
+                      "backup-result", "backup-journal"):
             with self.subTest(label=label):
                 obj, code = self.run_release([label])
                 self.assertEqual(code, 1)
@@ -165,13 +388,238 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(self.phase(obj), "rolled-back")
         self.assert_old()
         self.assertTrue(obj.active)
+        self.assertEqual(obj.checkouts, [])
+
+    def test_late_pending_refuses_without_writes_and_recovers_original_services(self):
+        # The active inbox baseline is empty. A late relay/outbox refusal must
+        # not switch, or rewrite already-correct host bytes as "rollback".
+        for scenario in ("checker-exit", "partial", "decorated-pass", "missing-counter", "repeated-counter", "pending-receipt"):
+            with self.subTest(scenario=scenario):
+                obj = FixtureRelease(self.args, ["pending-work"] if scenario == "checker-exit" else [])
+                if scenario == "partial":
+                    obj.pending_output = obj.pending_output.replace("PASS", "PARTIAL PASS")
+                elif scenario == "decorated-pass":
+                    obj.pending_output += " \n"
+                elif scenario == "missing-counter":
+                    obj.pending_output = obj.pending_output.replace("relay_unacked 0\n", "")
+                elif scenario == "repeated-counter":
+                    obj.pending_output = obj.pending_output.replace("relay_unacked 0", "outbox_unsent 0")
+                elif scenario == "pending-receipt":
+                    obj.pending_output = obj.pending_output.replace("card_receipt_pending 0", "card_receipt_pending 1")
+                write = release.private_write
+                def deny_host_replacement(path, data):
+                    if path == self.host:
+                        self.fail("a refusal attempted to replace the host file")
+                    write(path, data)
+                identity = self.host.stat().st_ino
+                with patch.object(release, "private_write", side_effect=deny_host_replacement) as writes, \
+                        contextlib.redirect_stdout(self.out):
+                    self.assertEqual(obj.run(), 1)
+                self.assertNotIn(self.host, [call.args[0] for call in writes.call_args_list])
+                self.assertEqual(obj.checkouts, [])
+                self.assertEqual(self.phase(obj), "rolled-back")
+                self.assertEqual(self.host.stat().st_ino, identity)
+                self.assert_old()
+                self.assertTrue(obj.active)
+                assert obj.pending is not None
+                self.assertFalse(obj.pending.exists())
+
+    def test_inbox_baseline_cannot_use_a_different_state_root(self):
+        self.args.state_root = self.root / "stale"
+        obj, code = self.run_release()
+        self.assertEqual(code, 1)
+        self.assertNotIn("inbox", obj.calls)
+        self.assertNotIn("stop", obj.calls)
+        self.assert_old()
+
+    def test_wrong_or_aliased_store_refuses_before_checker_open(self):
+        # A clean stale relay with the same basename is not the effective one.
+        relay = self.host.parent / "relay.sqlite3"
+        relay.rename(self.state / relay.name)
+        obj, code = self.run_release()
+        self.assertEqual((code, obj.pending_commands, obj.checkouts), (1, [], []))
+        self.assertTrue(obj.active)
+        os.link(self.state / "inbox.sqlite3", relay)
+        obj, code = self.run_release()
+        self.assertEqual((code, obj.pending_commands, obj.checkouts), (1, [], []))
+        self.assert_old()
+        self.assertTrue(obj.active)
+
+    def test_prewrite_recovery_that_cannot_restart_retains_marker(self):
+        obj, code = self.run_release(["pending-work", "start"])
+        self.assertEqual(code, 2)
+        self.assertEqual(self.phase(obj), "rollback-failed")
+        self.assertEqual(obj.checkouts, [])
+        self.assertFalse(obj.active)
+        assert obj.pending is not None
+        self.assertTrue(obj.pending.exists())
+        self.assert_old()
+
+    def test_drift_during_stopped_checker_is_not_overwritten_or_restarted(self):
+        obj = FixtureRelease(self.args)
+        drift = self.before.replace(b'"hold"', b'"private"')
+        def hook(label):
+            if label == "pending-work":
+                release.private_write(self.host, drift)
+        obj.pending_hook = hook
+        with contextlib.redirect_stdout(self.out):
+            self.assertEqual(obj.run(), 2)
+        self.assertEqual(obj.checkouts, [])
+        self.assertEqual(release.private_read(self.host), drift)
+        self.assertNotIn("start", obj.calls)
+        self.assertFalse(obj.active)
+        self.assertEqual(self.phase(obj), "rollback-failed")
 
     def test_start_failure_restores_bytes_head_and_services(self):
         obj, code = self.run_release(["start"])
         self.assertEqual(code, 1)
         self.assertEqual(self.phase(obj), "rolled-back")
+        self.assertEqual(obj.checkouts, [self.new, self.old])
         self.assert_old()
         self.assertTrue(obj.active)
+
+    def add_target_with_new_files(self):
+        """A target that also adds files (one nested), so a partial checkout can leave untracked files."""
+        self.git("checkout", "-q", "--detach", self.new)
+        (self.rt / "added.txt").write_text("added\n")
+        (self.rt / "pkg" / "deep").mkdir(parents=True)
+        (self.rt / "pkg" / "deep" / "mod.py").write_text("x = 1\n")
+        self.git("add", "added.txt", "pkg/deep/mod.py")
+        self.git("commit", "-q", "-s", "-m", "newer")
+        target = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/main", target)
+        self.git("checkout", "-q", "--detach", self.old)
+        self.args.target = target
+        return target
+
+    def interrupted_checkout(self, foreign=None, target=None, partial=None):
+        """Checkout child killed part-way: some target bytes written, HEAD still old, index lock left."""
+        target = target or self.add_target_with_new_files()
+        test = self
+
+        def default_partial():
+            (test.rt / "version.txt").write_text("new\n")
+            (test.rt / "pkg" / "deep").mkdir(parents=True)
+            (test.rt / "pkg" / "deep" / "mod.py").write_text("x =")
+
+        class Interrupted(FixtureRelease):
+            def command(self, label, argv, cwd=None, timeout=60, codes=(0,), *, strip=True):
+                if str(argv[0]) == "git" and argv[3:] == ["checkout", "--detach", target]:
+                    self.checkouts.append(target)
+                    (partial or default_partial)()
+                    (Path(test.git("rev-parse", "--absolute-git-dir")) / "index.lock").write_bytes(b"")
+                    if foreign:
+                        (test.rt / foreign).write_text("operator file\n")
+                    raise KeyboardInterrupt
+                return super().command(label, argv, cwd=cwd, timeout=timeout, codes=codes, strip=strip)
+
+        obj = Interrupted(self.args)
+        with contextlib.redirect_stdout(self.out):
+            code = obj.run()
+        return obj, code, target
+
+    def ignored_target_file(self):
+        """Old ignores build/; target force-tracks build/gen.txt. Re-pins old/host to the ignoring commit."""
+        (self.rt / ".gitignore").write_text("build/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-q", "-s", "-m", "ignore build")
+        self.old = self.git("rev-parse", "HEAD")
+        (self.rt / "build").mkdir()
+        (self.rt / "build" / "gen.txt").write_text("generated\n")
+        self.git("add", "-f", "build/gen.txt")
+        self.git("commit", "-q", "-s", "-m", "track generated file")
+        target = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/main", target)
+        self.git("checkout", "-q", "--detach", self.old)
+        self.assertFalse((self.rt / "build").exists())
+        self.before = self.before.replace(json.loads(self.before)["runtimeCommit"].encode(), self.old.encode())
+        release.private_write(self.host, self.before)
+        self.args.expected_old, self.args.target = self.old, target
+        return target
+
+    def test_interrupted_checkout_removes_ignored_target_only_file(self):
+        target = self.ignored_target_file()
+        def partial():
+            (self.rt / "build").mkdir()
+            (self.rt / "build" / "gen.txt").write_text("gene")
+        obj, code, _ = self.interrupted_checkout(target=target, partial=partial)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.phase(obj), "rolled-back")
+        self.assertEqual(obj.checkouts, [target, self.old])
+        self.assert_old()
+        self.assertFalse((self.rt / "build").exists())
+        self.assertEqual(self.git("status", "--porcelain", "--ignored", "--untracked-files=all"), "")
+        self.assertTrue(obj.active)
+
+    def test_preexisting_ignored_file_at_target_path_refuses_before_checkout(self):
+        self.ignored_target_file()
+        (self.rt / "build").mkdir()
+        (self.rt / "build" / "gen.txt").write_text("operator build output\n")
+        obj, code = self.run_release()
+        self.assertEqual(code, 1)
+        self.assertEqual(obj.checkouts, [])
+        self.assertEqual(self.phase(obj), "rolled-back")
+        self.assertEqual((self.rt / "build" / "gen.txt").read_text(), "operator build output\n")
+        self.assert_old()
+        self.assertTrue(obj.active)
+
+    def test_preexisting_index_lock_refuses_before_checkout_and_is_kept(self):
+        lock = Path(self.git("rev-parse", "--absolute-git-dir")) / "index.lock"
+        obj = FixtureRelease(self.args)
+        def hook(label):
+            if label == "pending-work":
+                obj.pending_hook = None
+                lock.write_bytes(b"")  # another Git process appears while services are stopped
+        obj.pending_hook = hook
+        with contextlib.redirect_stdout(self.out):
+            self.assertEqual(obj.run(), 1)
+        self.assertEqual(obj.checkouts, [])
+        self.assertTrue(lock.exists())
+        self.assertEqual(self.phase(obj), "rolled-back")
+        self.assert_old()
+
+    def test_interrupted_checkout_recovers_old_head_and_files(self):
+        obj, code, target = self.interrupted_checkout()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.phase(obj), "rolled-back")
+        self.assertEqual(obj.checkouts, [target, self.old])
+        self.assert_old()
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), "")
+        self.assertFalse((self.rt / "added.txt").exists())
+        self.assertFalse((self.rt / "pkg").exists())
+        self.assertFalse((Path(self.git("rev-parse", "--absolute-git-dir")) / "index.lock").exists())
+        self.assertTrue(obj.active)
+        assert obj.pending is not None
+        self.assertFalse(obj.pending.exists())
+
+    def test_interrupted_checkout_with_foreign_change_is_left_stopped(self):
+        obj, code, _ = self.interrupted_checkout(foreign="operator-notes.txt")
+        self.assertEqual(code, 2)
+        self.assertEqual(self.phase(obj), "rollback-failed")
+        self.assertEqual((self.rt / "operator-notes.txt").read_text(), "operator file\n")
+        # Refused before any recovery checkout: partial bytes stay for the operator.
+        self.assertEqual((self.rt / "version.txt").read_text(), "new\n")
+        self.assertEqual(release.private_read(self.host), self.before)
+        self.assertFalse(obj.active)
+        assert obj.pending is not None
+        self.assertTrue(obj.pending.exists())
+
+    def test_completed_checkout_with_owned_edit_still_recovers(self):
+        target = self.add_target_with_new_files()
+        obj = FixtureRelease(self.args)
+        def hook(label):
+            if label == "start":
+                obj.pending_hook = None
+                (self.rt / "pkg" / "deep" / "mod.py").write_text("half-written\n")
+                raise release.Refused("start")
+        obj.pending_hook = hook
+        with contextlib.redirect_stdout(self.out):
+            self.assertEqual(obj.run(), 1)
+        self.assertEqual(obj.checkouts, [target, self.old])
+        self.assertEqual(self.phase(obj), "rolled-back")
+        self.assert_old()
+        self.assertFalse((self.rt / "pkg").exists())
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), "")
 
     def test_post_switch_validation_failure_restores(self):
         for failure in ("selftest", "host-check"):
@@ -285,8 +733,7 @@ class TransactionTests(unittest.TestCase):
                 command = obj.command
                 def with_report(label, argv, **kwargs):
                     return report if label == "inbox" else command(label, argv, **kwargs)
-                obj.command = with_report
-                with contextlib.redirect_stdout(self.out):
+                with patch.object(obj, "command", side_effect=with_report), contextlib.redirect_stdout(self.out):
                     self.assertEqual(obj.run(), 1)
                 self.assertNotIn("stop", obj.calls)
                 self.assert_old()
@@ -299,8 +746,7 @@ class TransactionTests(unittest.TestCase):
                 command = obj.command
                 def with_output(label, argv, **kwargs):
                     return output if label == "selftest" else command(label, argv, **kwargs)
-                obj.command = with_output
-                with contextlib.redirect_stdout(self.out):
+                with patch.object(obj, "command", side_effect=with_output), contextlib.redirect_stdout(self.out):
                     self.assertEqual(obj.run(), 1)
                 self.assertNotIn("stop", obj.calls)
                 self.assert_old()
@@ -360,17 +806,17 @@ class TransactionTests(unittest.TestCase):
                 return StageChild(acceptance if argv[-1] == "hass/acceptance.py" else tests)
             return real_popen(argv, **kwargs)
 
-        def command(label, argv, cwd=None, timeout=60, codes=(0,)):
+        def command(label, argv, cwd=None, timeout=60, codes=(0,), *, strip=True):
             if label in ("acceptance", "tests"):
                 obj.calls.append(label)
-                return release.Release.command(obj, label, argv, cwd=cwd, timeout=timeout, codes=codes)
+                return release.Release.command(obj, label, argv, cwd=cwd, timeout=timeout, codes=codes, strip=strip)
             if label == "backup-result":
                 clock[0] += work_seconds
             if label == "start" and fail_start and not obj.rollback_mode:
                 raise release.Refused("start")
             if label == "stop" and obj.rollback_mode:
                 recovery.append(obj.deadline - clock[0])
-            return fixture_command(label, argv, cwd=cwd, timeout=timeout, codes=codes)
+            return fixture_command(label, argv, cwd=cwd, timeout=timeout, codes=codes, strip=strip)
 
         obj.command = command
         with patch("hass.runtime_release.time.monotonic", side_effect=lambda: clock[0]), \
@@ -381,23 +827,95 @@ class TransactionTests(unittest.TestCase):
         return obj, code, budgets, recovery, killpg
 
     def test_1000_second_staging_has_own_shared_budget(self):
+        budget = release.STAGING_BUDGET_SECONDS
         obj, code, budgets, _, killpg = self.timed_staging(130, 870)
         self.assertEqual(code, 0)
-        self.assertEqual(budgets, [1800, 1670])
+        self.assertEqual(budgets, [budget, budget - 130])
+        self.assertEqual(self.phase(obj), "released")
+        killpg.assert_not_called()
+
+    def test_measured_host_staging_fits_shared_budget(self):
+        # H74: on this host acceptance.py took 971 s and run_parallel.py 1944 s, 2915 s in total
+        # (corrected runner, service venv, Node 22, six shards). The old 1800 s cap refused before backup.
+        self.assertEqual(release.STAGING_BUDGET_SECONDS, 5400)
+        acceptance, tests = 971, 1944
+        self.assertGreaterEqual(release.STAGING_BUDGET_SECONDS, int(1.5 * (acceptance + tests)))
+        obj, code, budgets, _, killpg = self.timed_staging(acceptance, tests)
+        self.assertEqual(code, 0)
+        self.assertEqual(budgets, [release.STAGING_BUDGET_SECONDS, release.STAGING_BUDGET_SECONDS - acceptance])
         self.assertEqual(self.phase(obj), "released")
         killpg.assert_not_called()
 
     def test_staging_timeout_refuses_before_downtime(self):
-        for acceptance, tests in ((1801, 0), (130, 1671)):
+        budget = release.STAGING_BUDGET_SECONDS
+        for acceptance, tests in ((budget + 1, 0), (130, budget - 129), (1049, budget - 1048)):
             with self.subTest(acceptance=acceptance, tests=tests):
                 obj, code, budgets, _, killpg = self.timed_staging(acceptance, tests)
-                self.assertEqual(budgets[0], 1800)
+                self.assertEqual(budgets[0], budget)
                 self.assertEqual(code, 1)
                 self.assertNotIn("stop", obj.calls)
                 self.assertNotIn("backup", obj.calls)
                 self.assertTrue(obj.active)
                 self.assert_old()
                 killpg.assert_called_once_with(123456789, release.signal.SIGKILL)
+
+    def test_staging_timeout_removes_the_children_scratch(self):
+        # Real processes: run_parallel's shard writes a fixture into its TMPDIR, then the
+        # staging budget expires and the whole process group is SIGKILLed, so neither the
+        # test's nor run_parallel's own cleanup runs. The release process removes the tree.
+        files = {
+            "hass/__init__.py": "",
+            "hass/tests/__init__.py": "",
+            "hass/acceptance.py": "",
+            "hass/tests/run_parallel.py": Path(release.__file__).with_name("tests").joinpath(
+                "run_parallel.py").read_text(),
+            "hass/tests/test_slow.py": (
+                "import os, tempfile, time, unittest\n"
+                "class Slow(unittest.TestCase):\n"
+                "    def test_leaves_scratch(self):\n"
+                "        fd, path = tempfile.mkstemp(prefix='fixture-')\n"
+                "        with open(os.environ['HASS_FIXTURE_MARK'], 'w') as mark:\n"
+                "            mark.write(path)\n"
+                "        time.sleep(120)\n"
+            ),
+        }
+        for name, text in files.items():
+            (self.rt / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.rt / name).write_text(text)
+        self.git("checkout", "-q", "--detach", self.new)
+        self.git("add", "hass")
+        self.git("commit", "-q", "-s", "-m", "slow staging")
+        target = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/main", target)
+        self.git("checkout", "-q", "--detach", self.old)
+        self.args.target = target
+        outer = self.root / "outer-tmp"
+        outer.mkdir()
+        mark = self.root / "mark"
+        obj = FixtureRelease(self.args)
+        fixture_command = obj.command
+
+        def command(label, argv, cwd=None, timeout=60, codes=(0,), *, strip=True):
+            if label in ("acceptance", "tests"):
+                obj.calls.append(label)
+                return release.Release.command(obj, label, argv, cwd=cwd, timeout=timeout, codes=codes, strip=strip)
+            return fixture_command(label, argv, cwd=cwd, timeout=timeout, codes=codes, strip=strip)
+
+        obj.command = command
+        with patch.dict(os.environ, {"TMPDIR": str(outer), "HASS_FIXTURE_MARK": str(mark)}), \
+                patch.object(tempfile, "tempdir", None), \
+                patch.object(release, "STAGING_BUDGET_SECONDS", 8), \
+                contextlib.redirect_stdout(self.out):
+            code = obj.run()
+        self.assertEqual(code, 1)
+        self.assertIn("RELEASE refused tests-timeout", self.out.getvalue())
+        self.assertNotIn("stop", obj.calls)
+        self.assert_old()
+        fixture = Path(mark.read_text())  # the shard really wrote its scratch before the kill
+        self.assertTrue(fixture.is_relative_to(outer), fixture)
+        self.assertFalse(fixture.exists())
+        self.assertEqual(os.listdir(outer), [])
+        self.assertIsNone(obj.stage_tmp)
 
     def test_staging_does_not_enlarge_switch_or_recovery_budget(self):
         obj, code, _, _, _ = self.timed_staging(130, 870, work_seconds=721)

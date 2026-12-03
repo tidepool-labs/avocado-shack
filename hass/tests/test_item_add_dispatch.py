@@ -28,7 +28,7 @@ try:
 except ImportError:  # the dispatcher (SKILLS-FW-3) is not on this branch yet
     dispatch, HOOKS = None, False
 
-SYN = "reports/hass/newitem-1/synthetic/"
+SYN = "hass/tests/fixtures/skills-acceptance/photos/"
 JAR, BAG, TILTED = SYN + "jar-white-sheet.jpg", SYN + "bag-red-cloth.jpg", SYN + "bottle-grey-wall-tilted.jpg"
 
 

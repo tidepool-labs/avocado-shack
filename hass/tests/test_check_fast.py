@@ -159,6 +159,14 @@ class TestedTree(unittest.TestCase):
         output, _ = self.check(1, during_checks=lambda: Path('README.md').write_text('during checks\n'))
         self.assertIn('working tree changed during checks', output)
 
+    def test_staged_edit_during_checks_cannot_certify_original_head(self):
+        base = self.head
+        Path('README.md').write_text('committed change\n')
+        self.git('commit', '-qam', 'change')
+        self.head = self.git('rev-parse', 'HEAD')
+        output, _ = self.check(1, base=base, during_checks=lambda: self.stage_then_restore(PUBLISHER))
+        self.assertIn('staged tree changed during checks', output)
+
     def test_bad_base_does_not_fall_back_to_running_probes(self):
         output, _ = self.check(4, base='--unknown-base')
         self.assertIn('RESULT REFUSE-GIT exit=4', output)

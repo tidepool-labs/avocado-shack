@@ -185,9 +185,11 @@ def main(argv=None):
     except (OSError, SystemExit, KeyboardInterrupt) as exc:
         return result('FAIL', 1, str(exc) or 'interrupted')
     try:
-        with snapshot(head, head_tree) as (rechecked, _, _):
+        with snapshot(head, head_tree) as (rechecked, rechecked_index, _):
             if rechecked != tested:
                 return result('FAIL', 1, 'working tree changed during checks; rerun without concurrent edits')
+            if rechecked_index != index:
+                return result('FAIL', 1, 'staged tree changed during checks; rerun without concurrent edits')
     except (OSError, subprocess.CalledProcessError, UnsupportedSnapshot) as exc:
         return result('REFUSE-GIT', 4, f'cannot recheck tested tree ({exc})')
     return result('PASS', 0, 'ruff, focused checks, selected probes and attended invariants passed')

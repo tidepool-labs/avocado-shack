@@ -116,7 +116,9 @@ before recovery. The backup timer is left alone; no units are installed/reloaded
   promise that the stop succeeded**. The operator must inspect actual unit state.
 
 Progress output is best-effort; losing it does not interrupt the recovery checks.
-If the output disconnects, inspect the receipt and unit state before retrying.
+Losing the terminal (SIGHUP) does not cancel a move that passed the attended TTY
+check. Ctrl-C and SIGTERM still request cancellation and recovery. If the terminal
+or output disconnects, inspect the receipt and unit state before retrying.
 
 Private receipts: `~/.local/state/hass-releases/run-*/receipt.json` contain only
 phase, commit IDs, paths, checkout identities, undo source, a hash of `host.before`,

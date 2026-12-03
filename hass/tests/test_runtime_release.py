@@ -564,6 +564,54 @@ class TransactionTests(unittest.TestCase):
         self.assertTrue(obj.pending.exists())
         self.assertEqual(obj.checkouts, [self.new])
 
+    def hangup_during_failed_release(self, *, pending):
+        obj = FixtureRelease(self.args)
+        signal = release.signal
+        hup, term = signal.SIGHUP, signal.SIGTERM
+        old_hup, old_term = signal.getsignal(hup), signal.getsignal(term)
+        hung_up = False
+
+        def hook(label):
+            nonlocal hung_up
+            if label == "selftest" and obj.write_attempted and not obj.rollback_mode:
+                self.assertTrue(obj.active)
+                # Do not deliver a fatal signal to the test runner on a regression.
+                self.assertEqual(signal.getsignal(hup), signal.SIG_IGN)
+                signal.raise_signal(hup)
+                hung_up = True
+                if pending:
+                    obj.pending_output = obj.pending_output.replace("card_receipt_pending 0", "card_receipt_pending 1")
+                raise release.Refused("selftest")
+
+        obj.pending_hook = hook
+        try:
+            signal.signal(hup, signal.SIG_DFL)
+            with patch.object(release, "arguments", return_value=self.args), \
+                    patch.object(release, "Release", return_value=obj), contextlib.redirect_stdout(self.out):
+                code = release.main([])
+        finally:
+            signal.signal(hup, old_hup)
+            signal.signal(term, old_term)
+        self.assertTrue(hung_up, "release did not survive terminal hangup")
+        self.assertEqual(len(obj.pending_commands), 2)
+        return obj, code
+
+    def test_terminal_hangup_does_not_prevent_rollback(self):
+        obj, code = self.hangup_during_failed_release(pending=False)
+        self.assertEqual((code, self.phase(obj)), (1, "rolled-back"))
+        self.assert_old()
+        self.assertTrue(obj.active)
+        assert obj.pending is not None
+        self.assertFalse(obj.pending.exists())
+
+    def test_terminal_hangup_does_not_skip_pending_work_stop(self):
+        obj, code = self.hangup_during_failed_release(pending=True)
+        self.assertEqual((code, self.phase(obj)), (2, "rollback-failed"))
+        self.assertFalse(obj.active)
+        assert obj.pending is not None
+        self.assertTrue(obj.pending.exists())
+        self.assertEqual(obj.checkouts, [self.new])
+
     def add_target_with_new_files(self):
         """A target that also adds files (one nested), so a partial checkout can leave untracked files."""
         self.git("checkout", "-q", "--detach", self.new)

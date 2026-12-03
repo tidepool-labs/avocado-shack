@@ -768,6 +768,9 @@ def main(argv=None):
     def interrupt(signum, frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupt)
+    # Losing the attended terminal must not kill an authorized move mid-switch.
+    # The TTY check still gates apply; Ctrl-C and SIGTERM still request rollback.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
         return Release(arguments(argv)).run()
     except (Refused, OSError, ValueError):

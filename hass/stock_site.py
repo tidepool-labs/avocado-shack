@@ -21,6 +21,10 @@ from hass.clover import cache, reports
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
+def finite(text):
+    try: return isinstance(text, str) and Decimal(text).is_finite()
+    except ArithmeticError: return False
+
 def private(path):
     for parent in (path.parent, *path.parent.parents):
         if parent.is_symlink(): raise ValueError('unsafe stock path')
@@ -70,15 +74,15 @@ class StockSite:
         if not isinstance(data, dict) or not all(isinstance(data.get(k), dict) for k in ('counts', 'pending', 'sets')):
             raise ValueError('stock state')
         for p in data['pending'].values():
-            if not isinstance(p, dict) or not {'target', 'base', 'till', 'crossing', 'first', 'attempts', 'reason', 'held', 'parked', 'new'} <= p.keys() or p['target'] not in ('yes', 'no', 'limited') or p['base'] not in (None, 'yes', 'no', 'limited') or type(p['attempts']) is not int or not isinstance(p['first'], (int, float)):
+            if not isinstance(p, dict) or not {'target', 'base', 'till', 'crossing', 'first', 'attempts', 'reason', 'held', 'parked', 'new'} <= p.keys() or p['target'] not in ('yes', 'no', 'limited') or p['base'] not in (None, 'yes', 'no', 'limited') or type(p['attempts']) is not int or not isinstance(p['first'], (int, float)) or isinstance(p['first'], bool):
                 raise ValueError('stock pending')
         if not {'inflight', 'asOf', 'itemCount'} <= data.keys(): raise ValueError('stock state')
         if not isinstance(data['asOf'], str) or type(data['itemCount']) is not int or data['itemCount'] < 0: raise ValueError('stock state')
         for c in data['counts'].values():
-            if not isinstance(c, dict) or not isinstance(c.get('till'), str) or not Decimal(c['count']).is_finite(): raise ValueError('stock count')
+            if not isinstance(c, dict) or not isinstance(c.get('till'), str) or not finite(c.get('count')): raise ValueError('stock count')
         for code, st in data['sets'].items():
-            if not isinstance(st, dict) or not {'state', 'words', 'approved_by', 'approved_at'} <= st.keys() or st['hash'] != digest(st['words']): raise ValueError('stock set')
-        if data['inflight'] is not None and not {'change_id', 'products'} <= data['inflight'].keys(): raise ValueError('stock inflight')
+            if not isinstance(st, dict) or not {'state', 'words', 'approved_by', 'approved_at'} <= st.keys() or not isinstance(st.get('hash'), str) or st['hash'] != digest(st['words']): raise ValueError('stock set')
+        if data['inflight'] is not None and (not isinstance(data['inflight'], dict) or not {'change_id', 'products'} <= data['inflight'].keys()): raise ValueError('stock inflight')
         if any(p['held'] and (p['held'] not in data['sets'] or pid not in data['sets'][p['held']]['words']) for pid, p in data['pending'].items()): raise ValueError('stock binding')
         return data
 
@@ -170,7 +174,7 @@ class StockSite:
             self.data.update(asOf=meta['asOf'], itemCount=len(items)); self.save()
             self.live.reconcile()
             books, _ = self.live.load()
-            try: self.live.baseline(books, 'stock-check')
+            try: self.live.locked_baseline(books, 'stock-check')
             except (ValueError, OSError): return self.wait('publish-refused', list(pending))
             inflight = self.data['inflight']
             if inflight:
@@ -230,7 +234,7 @@ class StockSite:
             self.live.reconcile()
             content, _ = reports.read_inputs(self.state, self.live.wt)
             if self.live.entry_state(d['change_id']) == 'live':
-                self.live.baseline(self.live.load()[0], 'stock-readback')
+                self.live.locked_baseline(self.live.load()[0], 'stock-readback')  # refused: raises, the job stops, inflight kept
                 if not self.finish(self.data['inflight'], {p['id']: p for p in content['products']}): return self.wait('publish-refused', batch)
                 self.data['inflight'] = None
                 self.save(); self.totals(); return 'live'
@@ -283,19 +287,22 @@ def decision(state, code, owner, yes):
 def approve(state, code, owner): return decision(state, code, owner, True)
 def decline(state, code, owner): return decision(state, code, owner, False)
 
-def main():
-    from hass import host, publish_live, sandbox
+def main(argv=None):
+    from hass import host, publish_live, release_journal, sandbox
     from hass.clover.config import from_settings
     from hass.sandbox_editor import SiteEditor
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('command', choices=['run']); ap.add_argument('--host', required=True)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     try:
         cfg = host.load_host(args.host)
         clover = from_settings(cfg['clover'])
         if clover.site_stock == 'off': return 0
         mode = sandbox.policy(cfg)
         if mode['hold'] or 'site' not in mode['live']: return 0
+        # DEMO-LOCK-1: nothing below may run while the demo lock is on (or half switched): the release engine is never built,
+        # so no reconcile, baseline or apply reads or changes the release site checkout.
+        if mode['lock'] or release_journal.demo_marked(cfg['hostDir']): return 0
         live = publish_live.LiveEditor(cfg['state'], cfg['release'], Path(args.host).resolve().parent)
         site = SiteEditor(cfg['state'], host.site_gate(cfg), lambda: live)
         live.environment_guard = site.check_environment

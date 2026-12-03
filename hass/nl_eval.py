@@ -78,9 +78,7 @@ def load_corpus(path=CORPUS) -> list:
         if any(len(e.get("ops", ())) > interpret_check.MAX_OPS for e in expects): raise bad(f"more than {interpret_check.MAX_OPS} expected ops")
         if row["ask"] is not ("question" in row["expect"]) or row["refuse"] is not ("unsupported" in row["expect"]): raise bad("ask/refuse disagree with expect")
         if "notes" in row and not ie._notes_ok(row["notes"]): raise bad("bad notes")
-        if "aliases" in row and not (isinstance(row["aliases"], list) and all(isinstance(a, dict) and set(a) == {"name", "kind", "id"}
-                                                                               and all(isinstance(v, str) for v in a.values()) for a in row["aliases"])):
-            raise bad("bad aliases")
+        if "aliases" in row and not ie._aliases_ok(row["aliases"]): raise bad("bad aliases")
         if "recent" in row and not (isinstance(row["recent"], dict) and set(row["recent"]) <= {"question", "earlier"} and isinstance(row["recent"].get("question"), str)
                                     and _strs(row["recent"].get("earlier", ["x"]))): raise bad("bad recent")  # HASS-HIKE-FLOW-1: earlier = the owner's texts of the same request
         if "mustContain" in row and not _strs(row["mustContain"]): raise bad("bad mustContain")

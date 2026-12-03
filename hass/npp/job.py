@@ -13,8 +13,10 @@ from decimal import Decimal
 import hashlib
 import json
 import re
+import sqlite3
 
-from hass import photo_polish
+from hass import photo_polish, transcript, voice
+from hass.clover import mapper
 from hass.npp.receipt import Artifacts, confirmation, instant, read_artifact
 from hass.skills import openreq
 
@@ -48,12 +50,20 @@ CREATE TABLE IF NOT EXISTS npp_approvals(
  approval_id INTEGER PRIMARY KEY, job_id TEXT NOT NULL, n INTEGER NOT NULL, outbox_id INTEGER NOT NULL,
  transport_message_id TEXT, UNIQUE(job_id,n));
 CREATE TABLE IF NOT EXISTS npp_polishes(photo_sha TEXT PRIMARY KEY, started_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS npp_wording(
+ job_id TEXT NOT NULL, digest TEXT NOT NULL, choice_json TEXT NOT NULL, PRIMARY KEY(job_id,digest));
 """
 ACTIVE = "'working','asking','card_out','editing','retake'"
 YES = re.compile(r"yes ([0-9a-f]{4,12})(?:-([1-9][0-9]{0,8}))?", re.I)
 NO = re.compile(r"(?:no|cancel)(?: ([0-9a-f]{4,12})(?:-[1-9][0-9]{0,8})?)?", re.I)
 EXPIRED = "That question expired. Please send the photo again to start over."
+# Owner-only line under the ready prompt (host setting tillSummary). The till is written only by its own coded yes.
+TILL_LINE = "Till: {name}, {price}, {count} (this yes does not change the till yet)."
 ITEM_IDENTITY = re.compile(r"\s*(?:it(?: is|[’']s)|(?:the )?(?:item|product)(?: is|:))\s+([^;\n]+)", re.I)
+
+
+class CardSendFailed(Exception):
+    """A tracked adapter send failed; don't mark the card sent or block later text."""
 
 
 def owner_item(text):
@@ -108,6 +118,7 @@ class Card:
     image_sha256: str
     note: str = ""  # text inside the single bounded fallback bracket
     candidate: bool = False  # older injected fixture stages supply a draft they already prepared
+    wording: dict | None = None  # {selector input digest: copy choice or None} this card shows; kept with the card, only IDs
 
 
 @dataclass(frozen=True)
@@ -119,6 +130,7 @@ class Work:
     answers: dict[str, bool] = field(default_factory=dict)
     ask_counts: dict[str, int] = field(default_factory=dict)
     answered: tuple[str, ...] = ()
+    wording: dict = field(default_factory=dict)  # wording already shown in this job (npp_wording), a snapshot read by the pump
 
 
 class Jobs:
@@ -139,6 +151,16 @@ class Jobs:
     def version(self, job, n):
         return self.one("SELECT * FROM npp_versions WHERE job_id=? AND n=?", job, n)
 
+    def wording(self, job):
+        """{selector input digest: choice or None} already shown in this job, read fresh each pump so it survives a restart."""
+        held = {}
+        for digest, text in self.db.execute("SELECT digest,choice_json FROM npp_wording WHERE job_id=?", (job,)).fetchall():
+            try:
+                held[digest] = json.loads(text)
+            except ValueError:
+                pass  # an unreadable row holds nothing: that input is asked again
+        return held
+
     def active(self, chat, sender):
         return self.one(f"SELECT * FROM npp_jobs WHERE chat=? AND sender=? AND state IN ({ACTIVE})", chat, sender)
 
@@ -154,9 +176,11 @@ class Jobs:
         self.db.execute("INSERT INTO npp_turns VALUES (?,?,?,?,?,NULL,?,?)",
                         (msg.provider_id, job, kind, accepted.isoformat(), segment, refs, msg.received_at))
 
-    def reply(self, job, text, pid, attachments=()):
+    def reply(self, job, text, pid, attachments=(), link=None):
+        # HRM-21: the transcript row names this reply's card (`<job>-<n>`) or else its listing (`<job>`).
         reply = self.one("SELECT reply_clock FROM npp_turns WHERE provider_id=?", pid)
-        row = self.c.outbox.add(job["chat"], text, attachments, reply[0], ids_ok=bool(attachments))
+        with transcript.linked(self.c.outbox, link or job["job_id"]):
+            row = self.c.outbox.add(job["chat"], text, attachments, reply[0], ids_ok=bool(attachments))
         self.db.execute("UPDATE npp_turns SET reply_outbox_id=? WHERE provider_id=?", (row, pid))
         self.dirty.add(job["job_id"])
         return row
@@ -172,6 +196,7 @@ class Jobs:
                         (now.isoformat(), state, jid))
         self.db.execute("UPDATE npp_questions SET state='expired' WHERE job_id=? AND state='open'", (jid,))
         self.db.execute("UPDATE npp_versions SET state='superseded' WHERE job_id=? AND state IN ('building','queued','delivered')", (jid,))
+        self.db.execute("DELETE FROM npp_wording WHERE job_id=?", (jid,))  # held wording ends with its job
         if self.request(job, now):
             self.c.requests.mark(job["open_request_id"], "closed", now)
         self.dirty.add(jid)
@@ -208,6 +233,8 @@ class Jobs:
             "has_cost": bool(old.get("has_cost") or finance.has_cost),
             "has_qty": bool(old.get("has_qty") or finance.has_qty),
         }
+        if self.c.settings.get("tillSummary") is True:  # only that a count is settled; the number waits in private state
+            private["qty_known"] = finance.qty is not None if finance.has_qty else bool(old.get("qty_known"))
         req_id = self.c.requests.put(msg.chat, msg.provider_id, accepted, skill="npp", request_id=req["request_id"],
                                      texts=[*req["texts"], finance.public_words], slots={"intake": private}, turns=8,
                                      attachments=photos or req["attachments"])
@@ -313,10 +340,17 @@ class Jobs:
                 text = self.replies["prompts"]["ready"].format(code=jid, n=version["n"])
                 if result.note and len(result.note) + 2 <= self.replies["caps"]["bracket_max_chars"]:
                     text += f" ({result.note})"
-                row = self.reply(job, text, pid, [str(card_path)])
+                if self.c.settings.get("tillSummary") is True and (till := self._till_line(jid, draft)) \
+                        and not voice.check(f"{text}\n{till}", ids_ok=True):
+                    text += "\n" + till  # a name that breaks a voice rule drops only this line, never the prompt
+                row = self.reply(job, text, pid, [str(card_path)], link=f"{jid}-{version['n']}")
                 self.db.execute("UPDATE npp_versions SET image_variant=?,image_path=?,image_sha256=?,change_id=?,draft_hash=?,base=?,"
                                 "card_png_sha=?,outbox_id=?,queued_at=?,state='queued' WHERE job_id=? AND n=?",
                                 (*picture, draft["change_id"], draft["draft_hash"], draft["base"], card_sha, row, now.isoformat(), jid, version["n"]))
+                # The wording this card shows is held with the card, in the same transaction, so a later version (after a
+                # restart too) shows it again. First outcome wins; a result the pump never consumes (a late worker) holds nothing.
+                for digest, choice in (result.wording or {}).items():
+                    self.db.execute("INSERT OR IGNORE INTO npp_wording VALUES (?,?,?)", (jid, digest, dump(choice)))
                 self.end(seg, now, "card")
                 self.answer_questions(jid, pid, now, ())
                 return
@@ -340,6 +374,25 @@ class Jobs:
             self.db.execute("UPDATE npp_versions SET state='superseded' WHERE job_id=? AND n=?", (jid, version["n"]))
         self.db.execute("UPDATE npp_jobs SET state=? WHERE job_id=?", (state, jid))
         self.end(seg, now, outcome)
+
+    def _till_line(self, jid, draft):
+        """The owner-only till summary under the ready prompt: the card's own product name and selling price and his
+        private count (the job's waiting intake record, never the card or site). None when the draft adds no single product."""
+        added = [r.get("after") or {} for r in draft.get("records") or () if r.get("collection") == "products" and not r.get("before")]
+        if len(added) != 1 or not added[0].get("name") or not added[0].get("sellingPrice"):
+            return None
+        try:
+            row = self.db.execute("SELECT record_json FROM intake_pending WHERE code=?", ("npp:" + jid,)).fetchone()
+            qty = json.loads(row[0]).get("answers", {}).get("qty") if row else None
+        except (sqlite3.Error, ValueError, TypeError, AttributeError):
+            qty = None
+        try:  # the price and basis exactly as the till mapping reads the card's price (bare = each)
+            cents, unit = mapper.parse_selling_price(added[0]["sellingPrice"])
+        except mapper.MapError:
+            return None
+        count = f"{qty} in stock" if type(qty) is int else "count not given"
+        price = f"{mapper.format_money(cents)} {'per lb' if unit == 'lb' else 'each'}"
+        return TILL_LINE.format(name=added[0]["name"], price=price, count=count)
 
     def answer_questions(self, jid, pid, now, still_open):
         for row in self.db.execute("SELECT DISTINCT qid FROM npp_questions WHERE job_id=? AND state='open'", (jid,)).fetchall():
@@ -399,7 +452,7 @@ class Jobs:
             for qid, _ in questions:
                 counts[qid] = counts.get(qid, 0) + 1
             work = Work(jid, req, dict(parent) if parent else None, instant(seg["deadline_at"]), answers,
-                        counts, tuple(qid for qid, state in questions if state == 'answered'))
+                        counts, tuple(qid for qid, state in questions if state == 'answered'), self.wording(jid))
             listing = json.loads(version["listing_json"]) if version else None
             ticket = seg["segment_id"], seg["revision"], version["n"] if version else None
             if now >= work.deadline:
@@ -452,7 +505,10 @@ class Jobs:
             read_artifact(path)
         except (OSError, ValueError):
             return False
-        send(row["id"], v["chat"], text, str(path), v["card_png_sha"])
+        try:
+            send(row["id"], v["chat"], text, str(path), v["card_png_sha"])
+        except Exception as error:
+            raise CardSendFailed() from error
         return True
 
     def refresh_receipts(self):
@@ -486,7 +542,7 @@ class Jobs:
         sent = instant(msg.received_at)
         if self.receipt_for is None or job["state"] != "card_out" or not self.request(job, now) or not before:
             return "not_ready", None
-        ref = getattr(msg, "reply_to", None)
+        ref = msg.reply_to
         if ref not in (None, ""):
             # A reply to a message names its card exactly: the delivered receipt whose transport id it is, never a guess.
             hit = next((v for v in before if isinstance(ref, str) and ref and v["transport_message_id"] == ref), None)

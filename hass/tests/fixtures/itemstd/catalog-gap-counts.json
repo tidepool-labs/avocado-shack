@@ -1,0 +1,14 @@
+{
+  "about": "Counts-only projection of the catalog gap report built from source_commit; item-level rows stay private.",
+  "source_commit": "56c907093b6ba62c2e5a6188d5363961b560b00b",
+  "summary": {
+    "products_active": 170,
+    "products_held": 2,
+    "makers": 26,
+    "products_with_an_information_gap": 80,
+    "missing_by_field_products": {
+      "producer_town": 80,
+      "producer": 64
+    }
+  }
+}

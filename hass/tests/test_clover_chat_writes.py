@@ -19,6 +19,7 @@ from hass.content_model import shop_today
 from hass.tests.test_clover_apply import Till
 from hass.tests.test_clover_chat import BLOCK, seed
 from hass.tests.test_clover_client import FAKE_TOKEN, NoNetwork
+from hass.tests.test_clover_one_item import NewItemTill
 from hass.tests.test_conversation import CHAT, OWNER, STRANGER, ConversationTestCase
 
 CAP = ("I have already made 20 changes to the till today, which is my daily limit. Nothing was changed. "
@@ -105,6 +106,31 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
                 self.assertTrue(applied())
                 self.assertEqual(self.journal()[-1]["status"], "applied")
         self.assertEqual((self.calls, self.drafts(), self.runner.called), ([], [], False))   # no interpreter, runner or site draft
+
+    def test_counted_create_is_till_only_and_its_own_undo_hides_the_returned_item(self):
+        # Plain creates omit the opening count. This card must not authorize a site change.
+        self.till = NewItemTill()
+        reply, code = self.draft("new counted till item: Lemon curd, $8.50, stock 12")
+        self.assertIn("  Price: $8.50 each", reply.splitlines())
+        self.assertIn("  Count: 12", reply.splitlines())
+        self.assertIn("Nothing goes on the website.", reply)
+        self.assertNotIn("NEWITEM", self.till.items)
+        self.assertEqual(self.desk.bundle(code, OWNER, CHAT), ((), None))
+
+        self.assertIn("read the till back", self.yes(code)[0])
+        row = self.item("NEWITEM")
+        self.assertEqual((row["name"], row["price"], row["itemStock"]["quantity"], row["hidden"]), ("Lemon curd", 850, 12, False))
+        self.yes(code)
+        self.assertEqual([request.method for request in self.till.seen if request.method != "GET"], ["POST", "PUT"])
+        self.assertEqual(self.say(f"undo {code}"), "till-undo")
+        undo = self.replies()[0]
+        self.assertFalse(self.item("NEWITEM")["hidden"])
+        reverse = re.search(r"Reply yes ([0-9a-f]{8})", undo)
+        assert reverse is not None, undo
+        self.assertIn("read the till back", self.yes(reverse[1])[0])
+        self.assertEqual((self.item("NEWITEM")["hidden"], self.item("NEWITEM")["itemStock"]["quantity"]), (True, 12))
+        self.assertEqual([entry["status"] for entry in self.journal()], ["applied", "applied"])
+        self.assertEqual((self.calls, self.drafts()), ([], []))
 
     def test_a_price_message_never_reaches_the_interpreter_or_the_runner_and_the_transcript_keeps_his_words(self):
         reply, code = self.draft("change price of Sunshine olive oil to 14.00")

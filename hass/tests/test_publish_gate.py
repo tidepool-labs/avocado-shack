@@ -2,6 +2,7 @@
 import hashlib
 import json
 import shutil
+from datetime import timedelta
 
 import unittest
 from pathlib import Path
@@ -182,6 +183,30 @@ class PublishGate(unittest.TestCase):
         self.assertEqual(chat.store.receipt_for(card['outbox_id'])['state'], 'confirmed')
         with self.assertRaises(self.ReachedLiveExecutor):
             chat.say('yes ' + code)
+
+    def test_live_preview_queued_yes_is_not_retargeted_after_ack(self):
+        from hass.conversation import Inbound
+        chat = self.live_preview_chat(mac=None)
+        self.fixture_item_view(chat)
+        chat.say(LIVE_GLUE_CAPTION, base.JAR)
+        code = chat.live()['draft_code']
+        chat.now += timedelta(seconds=2)
+        chat.mac = 'sent'
+        chat.conv.flush(chat.out)
+        ack = chat.now
+        tick = timedelta(microseconds=1)
+        chat.now += timedelta(seconds=2)  # the worker processes the queued reply after the ACK
+        for i, (sent, accepted) in enumerate(((ack-tick, ack+tick), (ack+tick, ack-tick),
+                                              (ack, ack+tick), (ack+tick, ack), (None, ack+tick))):
+            with self.subTest(i=i):
+                msg = Inbound(f'queued-{i}', testkit.CHAT, testkit.OWNER, 'yes '+code,
+                              received_at=sent.isoformat() if sent else '')
+                self.assertEqual(chat.conv.handle(msg, forwarded_at=accepted), 'no-target')
+                self.assert_not_applied(chat)
+        # A fresh reply to the very same card is still usable. No resend or re-render needed.
+        fresh = Inbound('after-ack', testkit.CHAT, testkit.OWNER, 'yes '+code, received_at=(ack+tick).isoformat())
+        with self.assertRaises(self.ReachedLiveExecutor):
+            chat.conv.handle(fresh, forwarded_at=ack+tick)
 
     def test_live_preview_yes_requires_exact_delivery(self):
         # Stale draft hash, wrong code, wrong chat, no attachment and STOP never apply the draft.

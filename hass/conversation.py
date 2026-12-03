@@ -26,7 +26,7 @@ from hass.skills import dispatch as dispatch_mod, intake_llm, intake_simple, ite
 from hass.clover import approvals as till_approvals  # noqa: E402
 from hass import npp as npp_package  # noqa: E402
 from hass.npp import job as listing_jobs, reply as npp_reply  # noqa: E402
-from hass.npp.receipt import instant as npp_instant  # noqa: E402
+from hass.npp.receipt import confirmation as card_confirmation, instant as npp_instant  # noqa: E402
 # AVB-12: the pack commands (hass/chat/*_pack.py) and the words they share moved to hass/chat/; every moved name is
 # imported back here, so hass.conversation.<name> still works for every caller and test.
 from hass.chat.shared import (  # noqa: E402,F401
@@ -1099,14 +1099,14 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             return None
         return self._card_marker(out["id"]) or ""
 
-    def _listing_preview_sent(self, row):
+    def _listing_preview_sent(self, row, *, reply=None):
         """Only this chat's current draft hash and its sent, attached approval preview count. A preview that went as a
         tracked card (P1C) counts only once the relay confirms delivery of that exact PNG; a queued card is not sent."""
         if not self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'listing_preview' AND type = 'table'").fetchone():
             return False
         live = self._live_listing(row)
         shown = self.db.execute(
-            "SELECT p.outbox_id, o.text FROM listing_preview p JOIN outbox o ON o.id = p.outbox_id "
+            "SELECT p.outbox_id, o.text, o.created_at FROM listing_preview p JOIN outbox o ON o.id = p.outbox_id "
             "WHERE p.row_id = ? AND p.draft_hash = ? AND o.chat = ? AND o.sent_at IS NOT NULL AND o.attachments != '[]'",
             (row["row_id"], row["draft_hash"], self._chat())).fetchone()
         if not shown:
@@ -1119,9 +1119,21 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         receipts = getattr(self, "_card_receipts", None)
         if receipts is None:
             return False  # not known since this start: wait for the next flush, never guess
-        try: receipt = receipts(shown[0])
-        except Exception: return False  # noqa: BLE001
-        return receipt.get("state") == "confirmed" and receipt.get("png_sha256") == card
+        queued, now = npp_instant(shown[2]), self._now()
+        if queued is None:
+            return False
+        try:
+            confirmed = card_confirmation(receipts, shown[0], card, queued, now)
+        except Exception:  # noqa: BLE001  an unavailable adapter cannot confirm delivery
+            return False
+        if confirmed is None or reply is None or not live:
+            return confirmed is not None
+        # A yes can wait in the inbox while the card ACK arrives. Use the phone and
+        # inbox times, not the later instant when the worker processes the reply.
+        sent = npp_instant(reply.received_at)
+        accepted = now if self._forwarded is None else npp_instant(self._forwarded)
+        at = confirmed[0]
+        return sent is not None and accepted is not None and at < sent <= now and at < accepted <= now
 
     def _listing_card(self, row):
         """(path, sha256) when this outbox row is a listing approval preview with exactly one PNG, else None."""
@@ -1662,14 +1674,14 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             shown = self.db.execute("SELECT p.outbox_id, o.attachments FROM listing_preview p LEFT JOIN outbox o"
                                     " ON p.outbox_id = o.id WHERE p.row_id = ?", (target["row_id"],)).fetchone()
             live_listing = self._live_listing(target)
-            preview_missing = (shown is not None or live_listing) and not self._listing_preview_sent(target)
+            preview_missing = (shown is not None or live_listing) and not self._listing_preview_sent(target, reply=msg)
         except sqlite3.Error:
             live_listing, shown, preview_missing = True, None, True
         if preview_missing:
             if live_listing and (shown is None or shown["attachments"] in (None, "[]")):
                 self._reply(FRESH_PREVIEW_LINE)  # no record (older draft, removed) or an unsent card: never a silent publish
             else:
-                self._reply("I haven't sent the picture for this version yet. Please wait for the picture before confirming.")
+                self._reply("I couldn't confirm the picture reached you before that yes. Once you see it, please reply again.")
             self._record(msg, "no-target")
             return "no-target", None
         self.db.execute(

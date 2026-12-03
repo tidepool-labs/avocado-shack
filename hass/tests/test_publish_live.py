@@ -2109,6 +2109,20 @@ class PureTests(unittest.TestCase):
         for value in ('-----BEGIN', 'AKIA' + 'A'*16, 'sk-' + 'a'*20, 'xoxb-abc', '/home/fixture/data', '127.0.0.1', 'x.sqlite3', 'iMessage;fixture'):
             self.assertTrue(p.privacy({'new': value.encode()}, {}, ''))
 
+    def test_privacy_finds_owner_contact_variants_in_files_and_commit_message(self):
+        # Exact-string matching alone would miss reformatted numbers and chat addresses.
+        # An unchanged public file still has to pass the owner check.
+        forbidden = ('+1 202 555 0147', 'iMessage;-;owner@shop.example', '')
+        contacts = ('202-555-0147', '(202) 555 0147', '+1.202.555.0147', '2025550147',
+                    '12025550147', 'OWNER@Shop.Example', 'iMessage;-;owner@shop.example')
+        controls = ('202-555-0148', 'shop.example', '202 555')
+        for value in (*contacts, *controls):
+            expected = value in contacts
+            with self.subTest(value=value):
+                page = {'index.html': value.encode()}
+                self.assertEqual('owner' in p.privacy(page, page, '', forbidden), expected)
+                self.assertEqual('owner' in p.privacy({}, {}, 'Publish: ' + value, forbidden), expected)
+
     def test_privacy_ignores_only_reserved_example_addresses(self):
         # HASS-BASELINE-FIX-1: the live form placeholder you@example.com cannot be personal; nothing else is relaxed.
         ignored = ['you@example.com', 'You@Mail.Example.COM', 'a@EXAMPLE.ORG', 'a@x.y.example.net', 'a@example.net',

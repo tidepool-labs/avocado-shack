@@ -1,11 +1,11 @@
 """FAV-02 (H10): score LabelReader on a label-photo case set. `score --cases C --replies R` prints one JSON summary of
 right / wrong / none per field (name, brand, category), case ids only, never a label value or photo name. Each reply is
 the model's JSON object (or {} for a failed read), put through label_reader.keep with the catalog categories. Exit 0
-when every case was scored; 2 for an unreadable file, malformed line, duplicate id, a reply for no case, a case with no
-reply, U+2028/2029 in a value, or an expected value that is neither string nor null. `--live --url U --model M --photos
-DIR --out FILE` is OPERATOR ONLY, never run in CI or tests (they inject a fake transport): it asks the loopback vision
-model once per photo and stores the RAW reply ({"id", "reply"} lines) in a new 0600 FILE outside the repo. No label
-photo is committed; cases name a file only."""
+when every case was scored; 2 for an empty case set, an unreadable file, malformed line, duplicate id, a reply for no
+case, a case with no reply, U+2028/2029 in a value, or an expected value that is neither string nor null.
+`--live --url U --model M --photos DIR --out FILE` is OPERATOR ONLY, never run in CI or tests (they inject a fake
+transport): it asks the loopback vision model once per photo and stores the RAW reply ({"id", "reply"} lines) in a new
+0600 FILE outside the repo. No label photo is committed; cases name a file only."""
 import argparse, contextlib, json, os, stat, sys, tempfile  # noqa: E401
 from pathlib import Path
 
@@ -151,6 +151,7 @@ def main(argv=None, transport=None) -> int:
         parser.error("use: score --cases C --replies R, or --live --url U --model M --photos DIR --out FILE --cases C")
     try:
         cases = load_cases(args.cases or CASES)
+        if not cases: raise EvalError("cases: no records")  # here, not in load_cases: coverage reports an empty set itself
         summary = (live(cases, args.url, args.model, args.photos, args.out, transport=transport, api=args.api or "ollama") if args.live
                    else score(cases, load_replies(args.replies, cases), catalog_categories()))
     except EvalError as exc:

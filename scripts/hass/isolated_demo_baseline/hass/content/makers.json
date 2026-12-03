@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "makers": {
+    "Practice Kitchen": {
+      "name": "Practice Kitchen",
+      "place": "Exampleville"
+    }
+  }
+}

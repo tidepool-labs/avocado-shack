@@ -158,7 +158,10 @@ class ApplyTests(NoNetwork):
             self.engine.recover()
             self.assertEqual(len(self.writes()), before)
             with self.engine.journal.locked() as db:
-                self.assertEqual(db.execute('SELECT status FROM changes WHERE code=?', (code,)).fetchone()[0], 'applied')
+                # #691 RETURN 2 item 1: a crashed create can't be proved new at start-up (no pre-write listing), so it stays
+                # uncertain for the attended check by hand; a crashed existing-item change still reads back to applied.
+                self.assertEqual(db.execute('SELECT status FROM changes WHERE code=?', (code,)).fetchone()[0],
+                                 'uncertain' if create else 'applied')
             with self.assertRaises(d.DraftRefused):
                 self.yes(code)
 

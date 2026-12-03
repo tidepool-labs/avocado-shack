@@ -267,6 +267,48 @@ class HostConfigTests(unittest.TestCase):
         self.assertFalse(ok({k: v for k, v in BLOCK_OK.items() if k != "fallback"}))
         self.assertFalse(ok({**LOCAL, "fallback": {"url": "http://127.0.0.1:11434", "model": "q", "api": "ollama"}}))  # loopback rules unchanged
 
+    def test_general_skill_prompt_accepts_public_hours_without_exporting_private_context(self):
+        # The host used to omit the skills schema and mix general hints into the cloud request, then
+        # reject a valid skill reply before Conversation could validate it. Exercise the real builder/guard.
+        from hass.content_model import Content
+        hours = ["Monday–Friday 9am–6pm", "Closed Saturday–Sunday"]
+        content = Content([], {}, {}, {"hours": hours, "story": "private-story-marker"})
+        skill = {"skill": "shop.hours", "slots": {"hours": hours}}
+        runner = FakeRunner({**OK, "text": json.dumps(skill)})
+        local = mock.Mock(return_value=chat_reply(OK["text"]))
+        with mock.patch.object(host, "load_content", return_value=content), \
+                mock.patch.object(host.conversation, "load_settings", return_value={"skillsMode": "both"}), \
+                mock.patch.object(cloud_codex, "Runner", return_value=runner), \
+                mock.patch.object(interpreter_local, "urllib_transport", local):
+            made = host.interpreter_builder({"state": "unused", "interpreter": BLOCK_OK}, "/nonexistent")()
+        text = "Please update Friday shop hours to 9am–7pm."
+        self.assertEqual(made.interpret(text, []), skill)
+        self.assertFalse(made.last_fallback)
+        req, = runner.requests
+        self.assertIn('"skill": "<name>"', req["instructions"])
+        self.assertIn("shop.hours", req["instructions"])
+        self.assertEqual(json.loads(req["text"])["public_hours"], hours)
+        self.assertEqual(json.loads(req["text"])["message"], text)
+        self.assertNotIn("private-story-marker", req["instructions"])
+        for words, pending, extra in [
+            ("we're open till 7 on fridays now", [], {}),
+            ("Our honey costs $8 now", [], {}), ("We have nine jars left", [], {}),
+            ("Change our phone to 805-555-0100", [], {}),
+            (text, [{"summary": "pending confidential words"}], {}),
+            (text, [], {"notes": ["private preference"]}),
+            (text, [], {"aliases": [{"name": "private alias"}]}),
+            (text, [], {"recent": {"question": "Which day?", "earlier": ["prior private message"]}}),
+        ]:
+            with self.subTest(context=extra.keys()):
+                made.interpret(words, pending, **extra)
+                self.assertTrue(made.last_fallback)
+                self.assertEqual(made.last_primary_error, "codex-local")
+        self.assertEqual(len(runner.requests), 1)
+        self.assertEqual(local.call_count, 8)
+        full = json.loads(local.call_args.args[1])["messages"]
+        self.assertIn('"skill": "<name>"', full[0]["content"])
+        self.assertEqual(json.loads(full[1]["content"])["recent"]["earlier"], ["prior private message"])
+
     def test_builder_makes_codex_with_the_local_block_as_fallback(self):
         with mock.patch.object(host, "load_registry"), mock.patch.object(host, "load_content"), \
                 mock.patch.object(host.interpreter_prompt, "build", return_value="p"):

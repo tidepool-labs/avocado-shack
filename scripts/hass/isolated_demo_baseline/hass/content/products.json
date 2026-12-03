@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "products": [
+    {
+      "name": "Practice plum jam",
+      "brand": "Practice Kitchen",
+      "category": "pantry",
+      "id": "practice-neighbour",
+      "image": "assets/products/practice-neighbour.png",
+      "description": "A made-up jar that lives only in the practice shop, next to whatever the demo adds.",
+      "producerKey": null,
+      "displayBrand": "Practice Kitchen",
+      "status": "active"
+    }
+  ]
+}

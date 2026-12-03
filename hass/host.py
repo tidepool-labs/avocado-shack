@@ -9,6 +9,11 @@
                `clover` block and its token file by stat only ("clover": "not configured" | "ok" | one problem word).
   mode         MODE: HASS-LIVE-PLAN-1, the one-line switch: rewrites `approvals` (hold | private | live) in host.json, keeping it 0600,
                and refuses (changing nothing) if the result would not load. Then `systemctl --user restart hass-worker`.
+  demo-lock    on --id ID | off: DEMO-LOCK-1, the private-demo lock on this one instance (no unit swap). While on, every new draft
+               goes to the private writer, only this lock's own private drafts can be undone, and nothing fetches, resets or pushes
+               the release site checkout. `on` refuses unless every release journal is settled, no private change is half-applied
+               and Clover writes are off; `off` refuses until the writer tree is back to the tree recorded at `on`. Both hold the
+               release interlock; while the `demo-lock` marker beside host.json exists no release step is admitted.
 Exit 0 ok, 2 config / secret / start point / runtime refused (one JSON line, field names only), 1 any other error.
 Nothing prints message text, a sender, a chat id, a URL, a secret or a path.
 """
@@ -21,15 +26,15 @@ if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().pa
 
 from hass import answer_reader, bridge, cloud_codex, conversation, editor as editor_mod, inbox as inbox_mod, interpreter_local, interpreter_prompt  # noqa: E402
 from hass import label_reader, nl_prep, preview, receiver, relay, relay_photos, sandbox, stagelog  # noqa: E402
-from hass.content_model import load_content  # noqa: E402
+from hass.content_model import Content, load_content  # noqa: E402
 from hass.ops import load_registry  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 LOG = logging.getLogger("hass.host")
 MAX_HOST_JSON, MAX_BODY, ROUTES = 64 * 1024, 64 * 1024, ("/v1/inbound", "/v1/relay", "/v1/photo")
 METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"})  # a logged method is one of these, never client text
-KEYS = {"state", "secretFile", "listen", "allowedPeers", "approvals", "interpreter", "previewer", "runtimeCommit", "pictures", "photos", "release", "clover", "live", "off", "mode_gen", "looks"}
-OPTIONAL = {"previewer", "pictures", "photos", "release", "clover", "live", "off", "mode_gen", "looks"}  # HASS-CLOVER-2: `clover` absent = Clover not configured; nothing else changes
+KEYS = {"state", "secretFile", "listen", "allowedPeers", "approvals", "interpreter", "previewer", "runtimeCommit", "pictures", "photos", "release", "clover", "live", "off", "mode_gen", "looks", "demoLock"}
+OPTIONAL = {"previewer", "pictures", "photos", "release", "clover", "live", "off", "mode_gen", "looks", "demoLock"}  # HASS-CLOVER-2: `clover` absent = Clover not configured; nothing else changes
 PHOTO_BODY, PHOTOS_PER_MIN = 12 * 1024 * 1024, 8
 PICTURES_PER_MIN = 10  # HASS-ATTACH-1: more picture requests in a minute get `gone` with no data
 TAILSCALE = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
@@ -390,22 +395,58 @@ def is_busy(exc) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and any(w in str(exc).lower() for w in ("locked", "busy"))
 
 
+class _PublicSkillTransport(cloud_codex.CodexTransport):
+    """Only standalone requests get the public prompt; never drop private context and guess without it."""
+    def __call__(self, url, body, headers, timeout):
+        fields = json.loads(json.loads(body)["messages"][-1]["content"])
+        if fields.get("pending") != [] or fields.keys() - {"message", "pending", "today", "weekday", "public_hours"}:
+            self.started = time.monotonic()
+            raise interpreter_local._Failed("codex-local")
+        return super().__call__(url, body, headers, timeout)  # unchanged finance and number checks, including the original text
+
+
 def interpreter_builder(cfg, worktree):
     def build():
+        from hass.skills import dispatch, load_skills, router
+        from hass.sitegen import parse_hours
+
         content = load_content(Path(worktree) / "hass" / "content")
-        prompt = interpreter_prompt.build(load_registry(), content)
+        ops = load_registry()
+        mode = (conversation.load_settings(cfg["state"], bool(cfg.get("photos")))["skillsMode"]
+                if "state" in cfg else dispatch.DEFAULT_MODE)
+        skills = load_skills() if mode != dispatch.DEFAULT_MODE else None
+        prompt = interpreter_prompt.build(ops, content)
         itp, hinter = cfg["interpreter"], nl_prep.make_hinter(content)  # HASS-NL-1
+        hours = content.store.get("hours") if skills is not None else None
+        hours = hours if parse_hours(hours)["days"] is not None else None
+        public = Content([], {}, {}, {})  # no editable catalog, hidden records, contact info or owner prose in system instructions
+
+        def skill_prompt(fields, cloud=False):
+            earlier = fields.get("recent", {}).get("earlier", [])
+            text = " ".join([*earlier, fields["message"]])
+            ranked = router.candidates(text, hints=fields.get("hints"), skills=skills)
+            if cloud and hours and any(name == "shop.hours" for name, _ in ranked):
+                fields["public_hours"] = hours  # strict weekday/clock grammar; also checked by the cloud transport
+            preface = ("Use the Skills reply shapes below for registered skills. Legacy operation rules apply only if no "
+                       "registered skill handles the request. Never invent missing context. For shop.hours, use public_hours "
+                       "(when supplied) or the Store hours, preserving every unaffected day.\n\n")
+            return preface + interpreter_prompt.build(ops, public if cloud else content, skills, ranked)
 
         def one(c, api):
-            if api == "codex": return interpreter_local.LocalInterpreter(None, c["model"], prompt, timeout=c.get("timeout", 12), hinter=hinter,
-                                                                         api=api, transport=cloud_codex.CodexTransport(c.get("effort", "low")))
+            if api == "codex":
+                transport = (_PublicSkillTransport if skills is not None else cloud_codex.CodexTransport)(c.get("effort", "low"))
+                # Unlike the local path, the public path never creates hints from the editable corpus.
+                return interpreter_local.LocalInterpreter(None, c["model"], prompt if skills is None else "Public skill reader",
+                    timeout=c.get("timeout", 12), hinter=hinter if skills is None else None, api=api, transport=transport,
+                    prompt_for=None if skills is None else lambda fields: skill_prompt(fields, cloud=True))
             return interpreter_local.LocalInterpreter(c["url"], c["model"], prompt, timeout=c.get("timeout", 30),
-                                                      think=c.get("think"), hinter=hinter, api=api)
+                think=c.get("think"), hinter=hinter, api=api, prompt_for=None if skills is None else skill_prompt)
         main = one(itp, itp.get("api", "ollama"))
         if "fallback" not in itp: return main  # HASS-INTERP-OPENAI-1: no fallback block, no second call
         fb = one(itp["fallback"], itp["fallback"].get("api", "ollama"))
         if main.api == "codex": cloud_codex.budget(main.transport, fb)  # HASS-CLOUD-CODEX-1: cloud + local inside the 30 s deadline
-        return interpreter_local.FallbackInterpreter(main, fb, lambda r: conversation._checked(r) is r)
+        return interpreter_local.FallbackInterpreter(main, fb,
+            lambda r: conversation._checked(r) is r or (skills is not None and dispatch.checked(r) is not None))
     return build
 
 
@@ -473,6 +514,8 @@ def make_worker(cfg, store, *, editor=None, build=None, clock=_now, stage=stagel
         try: conv.answer_reader = (cloud_codex.reader(answer_reader.AnswerReader, itp, think=itp["fallback"].get("think")) if itp.get("api") == "codex" else
                                    answer_reader.AnswerReader(itp["url"], itp["model"], timeout=itp.get("timeout", 30), api=itp.get("api", "ollama"), think=itp.get("think")))
         except (KeyError, ValueError): conv.answer_reader = None  # none set up: an odd answer is asked again, never guessed
+        from hass.skills import intake_llm  # HASS-LLM-INTAKE-1: the listing brain on the same Codex model (HASS_LLM_INTAKE=0: off)
+        conv.intake_brain = intake_llm.brain_for(cfg["interpreter"])
     if (settings := cfg.get("clover")) is not None:
         from hass.clover.chat import TillDesk
         engine = None
@@ -494,7 +537,10 @@ def make_worker(cfg, store, *, editor=None, build=None, clock=_now, stage=stagel
                 # A waiting rehearsal code must never become a live approval after a mode switch.
                 engine.journal.path = engine.journal.path.with_name("rehearsal.sqlite3")
             else:
-                engine = BundleEngine(cfg["state"], clover, factory, mike=mike, clock=engine_clock)
+                # C-FIX: live writes only inside the attended session (`hass/clover/cli.py session open`), one admission per yes
+                engine = BundleEngine(cfg["state"], clover, factory, mike=mike, clock=engine_clock, attended=True)
+                from hass.clover import admission   # CL2a-1: the site's STOP/FENCE/admission never share the till's gate folder
+                engine.journal.control_paths = admission.control_paths(cfg.get("release"))
             engine.owners.update((key, chat_id) for key in mike_keys)
             if owner.get("gOwner") is True:  # validated gIsOwner in conversation settings
                 engine.owners.update((key, owner["gChat"]) for key in owner["gKeys"])
@@ -538,6 +584,12 @@ def _set_mode(path, mode, target) -> dict:
     elif mode != 'hold': live.discard(target)
     approvals = 'hold' if mode == 'hold' else ('live' if 'site' in live else 'private')
     updated = {**raw, 'approvals': approvals, 'live': sorted(live), 'mode_gen': current['mode_gen'] + 1}
+    _replace_host(path, updated)
+    return {"result": "ok", "approvals": approvals, "next": "systemctl --user restart hass-worker"}
+
+
+def _replace_host(path, updated):
+    """Write host.json atomically (same folder, 0600, replaced in one step); the new file must load or the old one stays."""
     target = Path(path)
     tmp = target.with_name(target.name + ".mode.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -548,11 +600,98 @@ def _set_mode(path, mode, target) -> dict:
     except BaseException:
         with contextlib.suppress(OSError): os.unlink(tmp)
         raise
-    return {"result": "ok", "approvals": approvals, "next": "systemctl --user restart hass-worker"}
+
+
+def set_demo_lock(path, on, lock_id=None) -> dict:
+    """DEMO-LOCK-1 (see the module docstring). Holds the host lock, the private writer's lock and the release interlock
+    (publish.lock), so no private apply and no release step runs meanwhile. Release steps take that same interlock and are
+    refused while the marker file beside host.json exists, so a step admitted before `on` has finished before the switch.
+    Refusals change nothing and name one fixed reason."""
+    from hass import release_journal
+    _private_json(path)
+    with editor_mod._writer_lock(Path(path).resolve().parent) as held:
+        if not held: return {'result': 'busy'}
+        cfg = load_host(path)
+        sdir, _ecfg, wt = editor_mod._load(cfg['state'], create=False)
+        with editor_mod._writer_lock(sdir) as writer, release_journal.publish_lock(cfg['hostDir']) as release:
+            return _set_demo_lock(path, cfg, sdir, wt, on, lock_id) if writer and release else {'result': 'busy'}
+
+
+def _journal_state(directory, *, files_only):
+    """'absent' | 'empty' | 'entries' | 'unreadable'. Only a confirmed missing path is absent; a path that is not a plain
+    directory, cannot be listed, or (files_only) holds anything but plain files is unreadable."""
+    try: st = os.lstat(directory)
+    except FileNotFoundError: return 'absent'
+    except OSError: return 'unreadable'
+    if not stat.S_ISDIR(st.st_mode): return 'unreadable'
+    try:
+        with os.scandir(directory) as it: entries = list(it)
+        if files_only and not all(e.is_file(follow_symlinks=False) for e in entries): return 'unreadable'
+    except OSError: return 'unreadable'
+    return 'entries' if entries else 'empty'
+
+
+def _writer_tree(wt):
+    """The private writer's committed tree, only when its worktree is clean (else None)."""
+    def git(*args): return subprocess.run(["git", "-C", str(wt), *args], capture_output=True, text=True)
+    status, tree = git("status", "--porcelain", "--untracked-files=all"), git("rev-parse", "HEAD^{tree}")
+    return tree.stdout.strip() if status.returncode == 0 and not status.stdout and tree.returncode == 0 else None
+
+
+def _set_demo_lock(path, cfg, sdir, wt, on, lock_id):
+    from hass import release_journal
+    raw = _private_json(path)  # re-read under all three locks
+    lock, hdir = raw.get('demoLock'), Path(cfg['hostDir'])
+    marker = hdir / release_journal.DEMO_MARKER
+    refuse = lambda reason: Refuse({'result': 'refused', 'reason': reason})  # noqa: E731
+    private = _journal_state(sdir / 'journal', files_only=True)  # a settled private apply leaves no journal file at all
+    if private == 'unreadable': raise refuse('private-journal')
+    if private == 'entries': raise refuse('private-change-unsettled')
+    tree = _writer_tree(wt)
+    if tree is None: raise refuse('writer-tree')
+    if not on:
+        if lock is None:
+            if not release_journal.demo_marked(hdir): raise refuse('already-off')
+            marker.unlink()  # an `off` interrupted after host.json was written: finish it
+            return {"result": "ok", "demoLock": "off", "next": "systemctl --user restart hass-worker"}
+        if tree != lock['tree']: raise refuse('demo-change-present')
+        updated = {k: v for k, v in raw.items() if k != 'demoLock'}
+        updated['mode_gen'] = sandbox.policy(raw)['mode_gen'] + 1
+        _replace_host(path, updated)  # routing back first; the release interlock opens only after that
+        marker.unlink(missing_ok=True)
+        return {"result": "ok", "demoLock": "off", "next": "systemctl --user restart hass-worker"}
+    if lock is not None: raise refuse('already-on')
+    if release_journal.demo_marked(hdir): raise refuse('demo-marker')
+    if not isinstance(lock_id, str) or not sandbox.LOCK.fullmatch(lock_id): raise refuse('lock-id')
+    if (cfg.get('clover') or {}).get('writeMode') is not None: raise refuse('clover-writes')
+    releases = _journal_state(hdir / 'releases', files_only=False)
+    if releases == 'unreadable': raise refuse('release-books')
+    if releases != 'absent':
+        try: entries = release_journal.Books(hdir).journals()
+        except (release_journal.BooksError, OSError, ValueError): raise refuse('release-books') from None
+        if any(j['state'] not in release_journal.CLOSED for j in entries): raise refuse('release-unsettled')
+    activation = secrets.token_hex(16)  # this activation only: a later `on` with the same id is a different lock
+    updated = {**raw, 'demoLock': {'id': lock_id, 'tree': tree, 'activation': activation},
+               'mode_gen': sandbox.policy(raw)['mode_gen'] + 1}  # every waiting draft must be prepared again
+    fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)  # interlock first, then routing
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(activation + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace_host(path, updated)
+    except BaseException:
+        # Reopen the interlock only when host.json is confirmed back without a demo lock; an `on` interrupted after the
+        # replace (or an unreadable host.json) keeps the marker, and `off` finishes the switch.
+        with contextlib.suppress(Exception):
+            if 'demoLock' not in _private_json(path): marker.unlink()
+        raise
+    return {"result": "ok", "demoLock": "on", "next": "systemctl --user restart hass-worker"}
 
 
 def _run(args, root, clock):
     if args.cmd == "mode": return set_mode(args.host, args.value, args.target)
+    if args.cmd == "demo-lock": return set_demo_lock(args.host, args.value == "on", args.id)
     if args.cmd == "start-point":
         cfg = load_host(args.host)
         _worktree(cfg)
@@ -588,11 +727,14 @@ def _run(args, root, clock):
 def main(argv=None, *, root=ROOT, clock=_now) -> int:
     ap = argparse.ArgumentParser(prog="hass/host.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("serve", "work", "check", "start-point", "mode"):
+    for name in ("serve", "work", "check", "start-point", "mode", "demo-lock"):
         p = sub.add_parser(name)
         if name == "mode":
             p.add_argument("value", choices=("hold", "private", "sandbox", "live"))
             p.add_argument("--target", choices=("site", "till"), default="site")
+        if name == "demo-lock":
+            p.add_argument("value", choices=("on", "off"))
+            p.add_argument("--id")
         p.add_argument("--host", required=True)
         if name == "start-point": p.add_argument("--at", required=True)
     args = ap.parse_args(argv)

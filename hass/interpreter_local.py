@@ -118,7 +118,7 @@ class LocalInterpreter:
     (url, body_bytes, headers, timeout) -> (status, body_bytes); the default never uses a proxy or follows a redirect."""
 
     def __init__(self, base_url, model, system_prompt, timeout=30, transport=None, clock=None, think=None,
-                 hinter=None, api="ollama"):
+                 hinter=None, api="ollama", prompt_for=None):
         if api not in APIS: raise ValueError("api must be ollama, openai or codex")  # HASS-INTERP-OPENAI-1
         if api == "codex" and not callable(transport): raise ValueError("codex needs its transport")  # never a URL
         self.url = "codex:" if api == "codex" else check_url(base_url) + (OPENAI_PATH if api == "openai" else CHAT_PATH)
@@ -135,6 +135,7 @@ class LocalInterpreter:
         self.transport = transport or urllib_transport
         self.clock = clock if clock is not None else (lambda: datetime.now(timezone.utc))
         self.hinter = hinter  # HASS-NL-1: hinter(text, date, aliases) -> dict of facts worked out from the owner's words
+        self.prompt_for = prompt_for  # optional per-request builder, including the bounded skill schema
         self.last_error = None
         self.last_backend, self.last_fallback, self.last_primary_error, self.last_seconds, self.last_model = None, False, None, None, None
 
@@ -170,8 +171,9 @@ class LocalInterpreter:
             if hints: fields["hints"] = hints  # HASS-NL-1: facts, never claims
             if isinstance(recent, dict) and isinstance(recent.get("question"), str) and recent["question"]:
                 fields["recent"] = {"question": recent["question"], **({"earlier": earlier} if earlier else {})}  # HASS-NL-1: Hass's last question, which this text answers; HASS-HIKE-FLOW-1: + the owner's texts of that request, oldest first
+            system = self.prompt_for(fields) if self.prompt_for is not None else self.system_prompt
             user = json.dumps(fields, ensure_ascii=False)
-            messages = [{"role": "system", "content": self.system_prompt}, {"role": "user", "content": user}]
+            messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
             if self.api != "ollama": return self._openai_body(messages)
             body = {"model": self.model, "messages": messages, "stream": False, "format": "json", "options": {"temperature": 0}}
             if self.think is False: body["think"] = False  # HASS-INTERP-TIMEOUT-1: sent only when the operator set it false

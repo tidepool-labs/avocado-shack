@@ -49,6 +49,9 @@ from hass.notice import BANNER_JS, banner_link, NOTICE_JS, slots as notice_slots
 TEMPLATE_DIR = REPO_ROOT / "hass" / "templates"
 SITE_PREFIX = "storefront-mockup/"
 TEMPLATES = ("index.html", "hike/index.html")
+NEWSLETTER_PAGE = "newsletter/index.html"
+NEWSLETTER_CSS = "newsletter.css"
+NEWSLETTER_TEMPLATES = (NEWSLETTER_PAGE, "home/newsletter-nav.html", "home/newsletter-footer.html")
 SLOT_RE = re.compile(r"\{\{([a-zA-Z.]+)\}\}")
 # SHOP-1: freshness words come only from Michael's recorded check (store.selection_checked_on), never from the clock.
 # The generation date is used only to decide whether that stored date is more than STALE_AFTER_DAYS old.
@@ -159,12 +162,13 @@ def checked_line(store: dict, today) -> str | None:
 
 
 def checked_note(store: dict, today) -> str:
-    """The whole freshness paragraph for the index template, or '' when there is no check yet."""
+    """The whole freshness paragraph for the index template, or '' when there is no check yet or its day is still to come."""
     line = checked_line(store, today)
-    if line is None:
+    day = checked_on(store)
+    if line is None or (day is not None and day > today):  # AV1124C-05: a future check is never a fresh check (as availability_label)
         return ""
     # AV1622-04: shop.js re-ages this paragraph in the browser from its own stored date (and phone); this text is the no-JS fallback.
-    day, phone = checked_on(store), store.get("phone")
+    phone = store.get("phone")
     attrs = f' data-checked-on="{day.isoformat() if day else ""}"' + (f' data-phone="{phone}"' if phone else "")
     return f'<p class="catalog-note selection-checked"{attrs}>{html.escape(line, quote=False)}</p>'
 
@@ -308,7 +312,7 @@ def front_parts(store, template_dir, rel):
     sections = store.get("homeSections", default_sections())
     shown = {r["id"] for r in sections if r["shown"]}
     read = lambda name: (home / (name + ".html")).read_bytes().decode("utf-8")  # noqa: E731
-    prefix = "" if rel == "index.html" else "hike-"
+    prefix = "" if rel == "index.html" else "newsletter-" if rel == NEWSLETTER_PAGE else "hike-"
 
     def links(name):
         return re.sub(r'<a href="/?#([^"\s]+)"[^>]*>.*?</a>', lambda m: m[0] if m[1] in shown else "", read(prefix + name))
@@ -499,14 +503,41 @@ def _mark_no_club_service(rel: str, page: bytes) -> bytes:
     return text.replace(anchor, anchor + NO_CLUB_SERVICE_MARKER).encode("utf-8")
 
 
+def newsletter_sources(template_dir, site):
+    """The existing writer owns this optional page; a partial set is not a legacy writer."""
+    sources = [(Path(template_dir), rel) for rel in NEWSLETTER_TEMPLATES] + [(Path(site), NEWSLETTER_CSS)]
+    if not any(_linked(root, rel) or os.path.lexists(root / rel) for root, rel in sources):
+        return False
+    for root, rel in sources:
+        if _linked(root, rel) or not (root / rel).is_file():
+            raise OSError(errno.ENOENT, f"newsletter source missing or a symlink: {rel}")
+    return True
+
+
+def _newsletter_page(content, template_dir, today):
+    text = (template_dir / NEWSLETTER_PAGE).read_bytes().decode("utf-8")
+    parts = front_parts(content.store, template_dir, NEWSLETTER_PAGE)
+    signup = (template_dir / "home/newsletter.html").read_bytes().decode("utf-8")
+    parts["newsletter.signupHtml"] = signup.replace('id="newsletter"', 'id="subscribe"', 1)
+    for key, value in parts.items():
+        text = text.replace("{{" + key + "}}", value)
+    slots = {**store_slots(content.store, today), **front_banner(content.store, template_dir, NEWSLETTER_PAGE, today)}
+    return _mark_no_club_service(NEWSLETTER_PAGE, info_footer(content.store, render_template(text, slots)).encode("utf-8"))
+
+
 def publish_files(content: Content, repo: Path, template_dir: Path | None = None, today=None) -> dict[str, bytes]:
     """{site-relative path: bytes} for the publishable static site: generated pages and scripts, the allowlisted
     static files, a public community.json, and only the assets the pages and the active catalog use (the home
     photo, when store.homeImage is set, is one of them: it is rendered into index.html)."""
     repo = Path(repo)
     site = repo / SITE_PREFIX
-    rendered = render(content, template_dir or repo / "hass" / "templates", today=today)
+    template_dir = Path(template_dir or repo / "hass" / "templates")
+    today = today or shop_today()
+    rendered = render(content, template_dir, today=today)
     files = {rel: rendered[SITE_PREFIX + rel] for rel in PUBLISH_GENERATED}
+    if newsletter_sources(template_dir, site):
+        files[NEWSLETTER_PAGE] = _newsletter_page(content, template_dir, today)
+        files[NEWSLETTER_CSS] = (site / NEWSLETTER_CSS).read_bytes()
     for path, (key, _) in INFO_PAGES.items():
         if content.store.get(key, {}).get("shown"):
             files[path + "/index.html"] = rendered[SITE_PREFIX + path + "/index.html"]

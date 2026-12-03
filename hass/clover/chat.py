@@ -16,7 +16,7 @@ from decimal import Decimal
 
 from hass import voice
 from hass.clover import cache, drafts as d, links as linkmod, reads, reports
-from hass.clover.apply import ApplyEngine
+from hass.clover.apply import ApplyEngine, _stored
 from hass.clover.config import from_settings
 from hass.clover.mapper import (CATEGORIES, MapError, cents_from_text, format_money, norm_name, parse_item, parse_items,
                                 parse_site_product, resolve_exact)
@@ -27,7 +27,7 @@ TILL_WRITES = (("received", re.compile(r"(?:we )?received (?P<n>\d+(?:\.\d+)?) (
                ("price", re.compile(r"change (?:the )?price (?:of|for) (?P<q>.+?) to (?P<n>\$?[\d,]+(?:\.\d+)?)", re.I)),
                ("set", re.compile(r"set (?!(?:the )?price\b)(?:the count of )?(?P<q>.+?) to (?P<n>\d+(?:\.\d+)?)", re.I)),
                ("sold_out", re.compile(r"(?P<q>.+?) (?:is |are )?(?:now )?sold out", re.I)),
-               ("new", re.compile(r"new (?:till )?item ?: ?(?P<q>.+)", re.I)),
+               ("new", re.compile(r"new (?:(?P<v>hidden) )?(?:till )?item ?: ?(?P<q>.+)", re.I)),
                ("hide", re.compile(r"(?P<v>hide|show) (?P<q>.+?) on the till", re.I)))
 CODED, SITE_OPS = re.compile(r"(yes|no|undo) ([0-9a-f]{8})"), frozenset({"product.set_availability", "product.clear_availability"})
 HOW = "I change the till only with a few fixed sentences, like " + voice.quote("set Sunshine olive oil to 7") + ". Say help to see them all."
@@ -36,11 +36,15 @@ TILL_DOWN, SITE_UNKNOWN = "I can't reach the till, so nothing was changed.", "I 
 NOT_DONE = {"failed": "I sent that to the till, but when I read it back it did not show the change. I stopped there; nothing else was changed.",
             "uncertain": "I couldn't tell whether the till took that change. I won't send it again; please check that item on the till."}
 SITE_NOT_YET = "The till is updated; the website is not yet. Tell me again if the website still needs it."
+# writeMode dry-run (DryRunEngine): the yes is recorded with the exact calls it would send; nothing reaches the till or the website.
+PRACTICE = ("Practice only: nothing was sent to the till and the website was not changed. I recorded the {n} till call{s} "
+            "this would make for {label}.")
 SITE_MOVED = ("The website word for that item changed after you were shown this change, so I changed nothing on the till or the website and "
               "kept the newer word. Send the change again if it is still needed.")
 HELP = "Till (each needs your yes and its code): " + "; ".join(map(voice.quote, (
     "received 12 Sunshine olive oil", "set Sunshine olive oil to 7", "Sunshine olive oil is sold out", "new item: Sunshine olive oil, 12.50, pantry",
-    "change price of Sunshine olive oil to 14.00", "hide Sunshine olive oil on the till", "show Sunshine olive oil on the till", "undo <code>"))) + "." \
+    "new hidden item: Sunshine olive oil, 12.50, pantry", "change price of Sunshine olive oil to 14.00",
+    "hide Sunshine olive oil on the till", "show Sunshine olive oil on the till", "undo <code>"))) + "." \
        + " Website links (owner only): " + "; ".join(map(voice.quote, ("link all <code>", "link Sunshine olive oil to <SKU>", "unlink Sunshine olive oil",
                                                                        "stock yes <code>", "stock no <code>"))) + "."
 LINKS = re.compile(r"(?:link all (?P<all>\S+)|link (?P<x>.+) to (?P<sku>\S+)|unlink (?P<u>.+)|stock (?P<w>yes|no) (?P<c>\S+))")
@@ -52,16 +56,16 @@ STOCK_NO = "That stock code is not waiting for you, so nothing was changed."
 class BundleEngine(ApplyEngine):
     """HASS-CLOVER-4: CLOVER-3's engine plus a website word riding on a count (to 0, or up from 0): never a till field, never read back."""
 
-    def offer(self, draft, *, sender, chat):
+    def offer(self, draft, *, sender, chat, image_sha256=None):
         if (sender, chat) not in self.owners or ";+;" in chat or any(o.get("op") not in SITE_OPS for o in draft.site_ops):
             raise d.DraftRefused(NOT_OWNER)
         if draft.kind == "set_hidden":   # wording only (not hashed): drafts.build_set_hidden states the 'before' backwards
             w = ("showing", "hidden")
             draft = replace(draft, lines=(draft.lines[0], f"  On the till: {w[draft.before['hidden']]} -> {w[draft.after['hidden']]}", *draft.lines[2:]))
         with self.journal.locked() as db:
-            self._gate(db, draft.undo_of)
+            sess = self._gate(db, draft.undo_of)
             code = secrets.token_hex(4)
-            db.execute("INSERT INTO changes VALUES(?,?,?,?,?,'draft',NULL,NULL)", (code, json.dumps(draft.to_dict()), sender, chat, self.clock() + 600))
+            db.execute("INSERT INTO changes VALUES(?,?,?,?,?,'draft',NULL,NULL)", (code, _stored(draft, image_sha256, sess), sender, chat, self.clock() + 600))
         return code, draft.render(code)
 
     _matches = staticmethod(lambda entry, raw: ApplyEngine._matches({**entry, "after": {k: v for k, v in entry["after"].items() if k != "site"}}, raw))
@@ -72,8 +76,36 @@ class BundleEngine(ApplyEngine):
             if not row:
                 raise d.DraftRefused("That code is not a till change I made, so there is nothing to undo.")
             e = json.loads(row[0])
-            draft = d.build_undo(e, parse_item(self._client().get_item(e["result_item_id"])), self.config, site_product=site(e["result_item_id"]))
+            current = parse_item(self._client().get_item(e["result_item_id"]))
+            try:
+                draft = d.build_undo(e, current, self.config, site_product=site(e["result_item_id"]))
+            except d.DraftRefused as exc:
+                if e["kind"] == "set_stock" and e["before"].get("stock") is None and (made := db.execute(
+                        "SELECT code FROM changes WHERE status='applied' AND sender=? AND chat=? AND json_extract(result,'$.kind')='create_item'"
+                        " AND json_extract(result,'$.result_item_id')=?", (sender, chat, e["result_item_id"])).fetchone()):
+                    raise d.DraftRefused(f"{exc} To take this new item off the register, say undo {made[0]}.") from None
+                if e["kind"] != "create_item":
+                    raise
+                draft = self._take_off(e, current)
         return self.offer(draft, sender=sender, chat=chat)
+
+    def _take_off(self, entry, current):
+        """The one-step reverse of a new item whose count (or name) changed after it was created: hide exactly the item this create
+        journalled (its result_item_id AND its SKU, read live just now), never an item found by name. It is an undo (undo_of), so the
+        daily cap never blocks it, and it still needs its own fresh coded yes; the yes re-reads the item and refuses if it moved again.
+        The count stays and nothing is deleted. Anything that is not that exact, still-showing item is refused unchanged."""
+        if current is None or current.id != entry.get("result_item_id") or not current.sku or current.sku != entry["after"].get("sku"):
+            raise d.DraftRefused("I can't find the item that change added in the till any more, so I changed nothing. Check the till.")
+        if entry["after"].get("hidden") is True:
+            if current.hidden:
+                raise d.DraftRefused(f"{current.name} was added hidden, so it is not on the register and there is nothing to take off. "
+                                     "Nothing is deleted and its count stays.")
+            raise d.DraftRefused(f"{current.name} was changed again after that, so I will not undo over the newer value.")
+        if current.hidden:
+            raise d.DraftRefused(f"{current.name} is already hidden on the till. Nothing to change.")
+        hide = d.build_set_hidden(current, True, self.config, undo_of=entry["change_id"])
+        return replace(hide, lines=(f"Undo: take {d._label(current)} off the register?", *hide.lines[1:2],
+                                    "  Its count stays as it is; nothing is deleted. Only this item, by its SKU."))
 
 
 NEVER_READ = "I haven't been able to read the till yet, so I don't have a count to give you. Ask me again in a little while."
@@ -97,7 +129,7 @@ PRICE_WRITE = re.compile(r"\b(?:change|set|update|raise|lower|increase|decrease|
                          r"|\bprices? (?:of|for|on) .+? (?:to|=) ?\$?\d|\bnew prices?\b")
 TILL_WRITE = re.compile(r"\b(?:add|put|create|change|update|set|edit|rename|remove|delete|hide|unhide|mark|enter|ring up)\b.*"
                         r"\b(?:the till|clover|cash register|pos|point of sale)\b")
-STOCK_WRITE = re.compile(r"^(?:we )?received \d|^new (?:till )?item ?:|\bgive .+ an? sku\b"
+STOCK_WRITE = re.compile(r"^(?:we )?received \d|^new (?:hidden )?(?:till )?item ?:|\bgive .+ an? sku\b"
                          r"|\b(?:set|change|update|fix|adjust) (?:the )?(?:count|stock count|stock level|quantity|inventory)\b"
                          r"|\b(?:count|quantity|inventory) (?:of|for) .+ to \d")
 SITE_WORDS = re.compile(r"\b(?:description|headline|website|web site|site|page|photo|picture|hikes?|makers?|notice|banner|specials?|post)\b")
@@ -169,7 +201,7 @@ class TillDesk:
                 q = _query(m["q"].lower()) if kind != "new" else m["q"].strip()
                 if kind == "sold_out" and not ((snap := self._snapshot()[0]) is not None and reads.exact(q, snap)):
                     return None
-                return ("till", kind, q, m["v"].lower() if kind == "hide" else m.groupdict().get("n"))
+                return ("till", kind, q, m["v"].lower() if kind == "hide" else (m["v"] or "").lower() or None if kind == "new" else m.groupdict().get("n"))
 
     def _claim(self, text, kind, query):
         if not query:
@@ -295,7 +327,7 @@ class TillDesk:
             category = parts.pop().lower() if len(parts) > 2 and parts[-1].lower() in CATEGORIES else None
             if len(parts) < 2: raise MapError("Send a new item like this: new item: Sunshine olive oil, 12.50, pantry")  # noqa: E701
             cents, cats = cents_from_text(parts.pop(), cfg.max_price_cents), [(c.get("id"), c.get("name")) for c in client.list_categories()]
-            return d.build_create_item(", ".join(parts), cents, category, items, cfg, categories=cats)
+            return d.build_create_item(", ".join(parts), cents, category, items, cfg, categories=cats, hidden=value == "hidden")
         hidden = [i for i in items if i.hidden and norm_name(i.name) == norm_name(query)]
         item = hidden[0] if value == "show" and len(hidden) == 1 else resolve_exact(query, items)
         if kind in ("price", "hide"):
@@ -343,6 +375,10 @@ class TillDesk:
             return voice.till(str(exc)), ()
         except Exception:  # noqa: BLE001 - no token, no till: nothing was sent
             return TILL_DOWN, ()
+        if status == "dry-run":   # the rehearsal journal row (draft + recorded calls) is the receipt; no website word, nothing to undo
+            with self.engine.journal.locked() as db: row = db.execute("SELECT draft, result FROM changes WHERE code=?", (code,)).fetchone()  # noqa: E701
+            n = len(json.loads(row["result"]))
+            return voice.till(PRACTICE.format(n=n, s="" if n == 1 else "s", label=json.loads(row["draft"])["label"])), ()
         if status != "applied":
             return NOT_DONE[status], ()
         with self.engine.journal.locked() as db: e = json.loads(db.execute("SELECT result FROM changes WHERE code=?", (code,)).fetchone()[0])  # noqa: E701

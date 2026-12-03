@@ -6,7 +6,9 @@
 
 create refuses a symlinked or odd config.json/writer.lock before anything opens it, takes the writer lock and copies a
 settled state dir (config.json, drafts, changes, screenshots, the audit log and consistent sqlite snapshots of inbox.sqlite3, then
-conversation.sqlite3, transcript.sqlite3 and clover/cache.sqlite3 if present; never writer.lock, a journal, a symlink or an unknown entry) into a new private
+conversation.sqlite3, transcript.sqlite3 and the till's clover/cache.sqlite3, clover/journal.sqlite3 and clover/bundles.sqlite3
+if present, the latter two while holding their own flock; plus Clover links, link drafts, receipts and reports. Till write state travels fenced, with fresh empty markers;
+never writer.lock, a till lock file, a journal, a symlink or an unknown entry) into a new private
 <out>/hass-state-<UTC stamp>/ (out: an existing 0700 user dir; built aside, renamed in) and writes MANIFEST.json last.
 verify re-checks every hash and mode, refuses extra entries and symlinks and runs the sqlite integrity check on each
 store, and that config.json is an object naming the manifest's exact worktree; listed photo originals and sidecars must pair one-to-one
@@ -22,7 +24,7 @@ With a contentCommit, create also writes content.bundle (a full `git bundle` of 
 photos), listed and hashed like any file; verify requires its head to be contentCommit. Without --content-into DIR
 restore skips it; with it, restore/drill clone it into a NEW dir at contentCommit and run its sitegen --check (FAV-08).
 """
-import argparse, contextlib, ctypes, errno, hashlib, json, os, re, shutil, sqlite3, stat, subprocess, sys  # noqa: E401
+import argparse, contextlib, ctypes, errno, fcntl, hashlib, json, os, re, shutil, sqlite3, stat, subprocess, sys, time  # noqa: E401
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,6 +41,19 @@ MANIFEST, CONFIG, DB, LOCK = "MANIFEST.json", "config.json", "conversation.sqlit
 INBOX = "inbox.sqlite3"  # H16 inbound queue; snapshotted like DB
 TRANSCRIPT = "transcript.sqlite3"  # Private append-only conversation history; online snapshot like DB.
 CLOVER = "clover/cache.sqlite3"  # till cache (hass/clover/cache.py); snapshotted; the item link table will join it
+JOURNAL, BUNDLES = "clover/journal.sqlite3", "clover/bundles.sqlite3"  # till write state (HCI-16): undo journal, change bundles
+LINKS = "clover/links.json"  # site product <-> Clover item link table; atomically replaced by its writer, so copied whole
+RECEIPT_DIR = "clover/receipts"  # private inventory receipts <YYYY-MM-DD>-<code>.json (hass/clover/inventory_receipt.py)
+RECEIPT = RECEIPT_DIR + r"/[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{8}\.json"
+GATE_DIR, REPORT_DIR = "clover/gate", "clover/reports"
+CLOVER_DIRS = (RECEIPT_DIR, GATE_DIR, REPORT_DIR)
+REHEARSAL, SITE = "clover/rehearsal.sqlite3", "clover/site-stock.json"
+SITE_REPORT = re.compile(r"clover/reports/(?:site-stock-totals\.json|stock-reconcile-[0-9]{4}-[0-9]{2}-[0-9]{2}-(?:gaps|stk-[0-9a-f]{12})\.md)")
+STORES = (DB, INBOX, TRANSCRIPT, CLOVER, JOURNAL, BUNDLES, REHEARSAL)
+LOCKS = {JOURNAL: "clover/journal.lock", BUNDLES: "clover/bundles.lock", REHEARSAL: "clover/rehearsal.lock"}
+SITE_LOCK = "clover/site-stock.lock"
+JOURNAL_SUFFIX = "-journal"  # sqlite's rollback journal beside a store, present only while a write is in flight (or after a crash)
+LOCK_WAIT = 5.0  # seconds create waits for a till store's flock (a write in flight) before answering `busy`
 BUNDLE = "content.bundle"  # FAV-07: git bundle of the writer worktree's HEAD == contentCommit
 DIRS = ("drafts", "changes", "screenshots", "audit")  # AVB-10: audit/ is the one audit log (ids only), kept with the state
 ORIG = "media/originals/"  # H10 photo originals <aa>/<sha>.<ext> + <aa>/<sha>.json, aa == sha[:2] (hass/media.py)
@@ -46,6 +61,11 @@ NPP = "media/npp/"  # private listing receipts and immutable, content-addressed 
 MEDIA = (ORIG, NPP)
 FALLBACK_JPEG = r"screenshots/([0-9a-f]{64})\.jpg"  # frozen listing picture, named by its bytes; never arbitrary JPEGs
 FILE_RE = re.compile(r"config\.json|conversation\.sqlite3|inbox\.sqlite3|transcript\.sqlite3|clover/cache\.sqlite3|content\.bundle"
+                     r"|clover/(?:journal|bundles)\.sqlite3|clover/links\.json"
+                     rf"|{RECEIPT}|{GATE_DIR}/(?:STOP|FENCE)"
+                     rf"|{re.escape(REHEARSAL)}|{re.escape(SITE)}|{SITE_REPORT.pattern}"
+                     r"|clover/link-draft\.json"
+                     rf"|{REPORT_DIR}/(?:link-suggest\.md|pos-totals\.json|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}-(?:stock|mismatch|pos)\.md)"
                      r"|(drafts|changes)/chg-[0-9A-Za-z_-]+\.json"
                      r"|screenshots/[0-9A-Za-z_-][0-9A-Za-z._-]*\.png"
                      rf"|{FALLBACK_JPEG}"
@@ -114,6 +134,31 @@ def _snapshot(src: Path, dst: Path) -> None:  # a consistent copy via the sqlite
         source.backup(target)
     os.chmod(dst, 0o600)
 
+class _StoreBusy(Exception):
+    """A till store's flock is held by a write in flight and stayed held for LOCK_WAIT seconds."""
+
+@contextlib.contextmanager
+def _store_lock(sdir: Path, rel: str):
+    """Hold the till store's own flock (the one its writer takes: clover/journal.lock, clover/bundles.lock) around the
+    snapshot. The lock file is opened without following a symlink, created 0600 if its writer has not yet, and must be
+    a private regular file of ours (as the writer requires); it is never copied. Waits LOCK_WAIT s, then _StoreBusy."""
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    lock = SITE_LOCK if rel == SITE else LOCKS[rel]
+    try: fd = os.open(sdir / lock, flags, 0o600)
+    except OSError as exc: raise UnsafeState(f"unsafe till lock: {lock} ({exc.strerror})") from None
+    with os.fdopen(fd, "r+b"):
+        if not _private_lock(os.fstat(fd)):
+            raise UnsafeState(f"unsafe till lock: {lock}")
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline: raise _StoreBusy(rel) from None
+                time.sleep(0.05)
+        yield
+
 def _inside(path: Path, roots) -> bool:
     return any(path == root or root in path.parents for root in roots)
 
@@ -132,6 +177,10 @@ def _private_out(raw, roots) -> Path:
         raise UnsafeState("backup dir must lie outside the state dir, the repository and the writer worktree")
     return path
 
+def _private_lock(st):
+    return stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) == 0o600 and st.st_nlink == 1
+
+
 def _scan(sdir: Path):
     """(files to copy, problems) for the known layout; symlinks and unknown entries are named, never followed."""
     files, bad = [], []
@@ -144,10 +193,49 @@ def _scan(sdir: Path):
                 rel = f"{entry.name}/{sub.name}"
                 if sub.is_symlink(): bad.append(f"symlink: {rel}")
                 elif sub.is_file(follow_symlinks=False) and FILE_RE.fullmatch(rel): files.append(rel)
+                elif rel in LOCKS.values() or rel == SITE_LOCK:
+                    if not _private_lock(sub.stat(follow_symlinks=False)): bad.append(f"unsafe lock: {rel}")
+                elif rel in CLOVER_DIRS and sub.is_dir(follow_symlinks=False):
+                    if rel == GATE_DIR and ((st := sub.stat(follow_symlinks=False)).st_uid != os.getuid()
+                                            or stat.S_IMODE(st.st_mode) != 0o700):
+                        bad.append(f"unsafe gate directory: {rel}")
+                        continue
+                    leaves = sorted(os.scandir(sub.path), key=lambda e: e.name)
+                    if rel == GATE_DIR and not leaves: bad.append(f"open gate: {rel}")
+                    for leaf in leaves:
+                        name = f"{rel}/{leaf.name}"
+                        if leaf.is_symlink(): bad.append(f"symlink: {name}")
+                        elif not (leaf.is_file(follow_symlinks=False) and FILE_RE.fullmatch(name)):
+                            bad.append(f"unknown entry: {name}")
+                        elif rel == GATE_DIR and ((st := leaf.stat(follow_symlinks=False)).st_uid != os.getuid()
+                                                  or st.st_mode & 0o077 or st.st_nlink != 1):
+                            bad.append(f"unsafe gate marker: {name}")
+                        else: files.append(name)
+                    if rel == GATE_DIR and not bad:
+                        from types import SimpleNamespace
+                        from hass.clover import admission
+                        guard = SimpleNamespace(path=sdir / JOURNAL, control_paths=())
+                        marks = [admission.marker(guard, name) for name in admission.MARKERS]
+                        if None in marks or "present" not in marks: bad.append(f"open or unsafe gate: {rel}")
                 else: bad.append(f"unknown entry: {rel}")
+        elif entry.name == "till-approvals.lock":
+            if not _private_lock(entry.stat(follow_symlinks=False)): bad.append(f"unsafe lock: {entry.name}")
         elif entry.is_file(follow_symlinks=False) and entry.name in (CONFIG, DB, INBOX, TRANSCRIPT): files.append(entry.name)
         elif not (entry.is_file(follow_symlinks=False) and entry.name == LOCK): bad.append(f"unknown entry: {entry.name}")
     return files, bad
+
+def _settle_sidecars(sdir: Path, files, bad) -> list:
+    """`bad` without the till stores' rollback-journal names that a writer is only using right now. The writer holds
+    the store's flock for its whole transaction, so the sidecar is judged under that flock (waiting LOCK_WAIT, then
+    _StoreBusy): gone once the lock is ours means the write finished; still there with the lock free means nobody is
+    writing and it is a stray (a hot journal from a crash), which stays refused. A sidecar of a store that is not there,
+    a link or a folder never reaches this: only a name `_scan` called unknown, beside a store it is carrying."""
+    for rel in LOCKS:
+        name = f"unknown entry: {rel + JOURNAL_SUFFIX}"
+        if rel in files and name in bad:
+            with _store_lock(sdir, rel):
+                if not os.path.lexists(sdir / (rel + JOURNAL_SUFFIX)): bad = [p for p in bad if p != name]
+    return bad
 
 def _media_root(raw, roots) -> Path:  # create --media: the H10 photo store (hass/media.py)
     if os.path.islink(raw) or not os.path.isdir(raw): raise UnsafeState("media dir must be an existing dir, no symlink")
@@ -193,6 +281,45 @@ def _scan_npp(mroot):
                 else: bad.append(f"unknown entry: {rel}")
     return sorted(artifacts), sorted(bad)
 
+def _expire_rehearsal_copy(path):
+    """Retire expired *unanswered* offers in the private snapshot only. Never revive them on clock rollback."""
+    try:
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
+            db.execute('PRAGMA trusted_schema=OFF')
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','view')").fetchone(): return False
+            db.execute("UPDATE changes SET status='expired' WHERE status='draft' AND day IS NULL AND result IS NULL "
+                       "AND typeof(expires) IN ('integer','real') AND expires > 0 AND expires <= ?", (time.time(),))
+        return True
+    except sqlite3.DatabaseError:
+        return False
+
+
+def _terminal_set(code, s):
+    from hass.stock_site import digest
+    words, at = s['words'], s['at']
+    allowed = ('yes', 'no', 'limited')
+    return (s['state'] in ('done', 'stale', 'dropped') and isinstance(at, str)
+            and datetime.fromisoformat(at).utcoffset() is not None and isinstance(s['summary'], str)
+            and isinstance(words, dict) and bool(words) and code == 'stk-' + digest([words, at])[:12]
+            and all(isinstance(row, dict) and isinstance(row['till'], str) and row['target'] in allowed
+                    and row['base'] in (None, *allowed) for row in words.values()))
+
+
+def _settled(root, rel):
+    """These two stores can carry actionable requests. Keep the complete settled state or refuse it."""
+    try:
+        if rel == REHEARSAL:
+            with _connect_ro(root / rel) as db:
+                return not db.execute("SELECT 1 FROM changes WHERE status IS NULL OR status NOT IN "
+                                      "('dry-run','dropped','failed','expired') LIMIT 1").fetchone()
+        from hass.stock_site import StockSite
+        data = StockSite(root, None, None).load()
+        return not data['pending'] and data['inflight'] is None and all(
+            _terminal_set(code, s) for code, s in data['sets'].items())
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError, RecursionError, sqlite3.DatabaseError):
+        return False
+
+
 def create(state, out, now=None, media=None) -> dict:
     if not state or not Path(state).is_dir(): raise UnsafeState("state dir must already exist")  # open_state creates
     top = [p for p in _scan(editor.open_state(state))[1] if p.split(": ", 1)[1] in (CONFIG, LOCK)]
@@ -203,11 +330,27 @@ def create(state, out, now=None, media=None) -> dict:
     configured = settings.get("mediaRoot") if settings.get("npp") is True else None
     mroot = None if media is None else _media_root(media, _roots(wt) + [sdir, dest_root])
     nroot = _media_root(configured, _roots(wt) + [sdir, dest_root]) if configured and os.path.lexists(configured) else None
-    with editor._writer_lock(sdir) as held, contextlib.ExitStack() as undo:
+    with editor._writer_lock(sdir) as held, contextlib.ExitStack() as guards, contextlib.ExitStack() as undo:
         if not held: return {"result": "busy"}
         if (journal := sdir / "journal").is_dir() and not journal.is_symlink() and any(journal.iterdir()):
             return {"result": "unsettled", "problems": ["an interrupted write is pending; run editor.py recover first"]}
+        # StockSite holds this lock across the queue and its reports. Acquire before listing either;
+        # never follow an unsafe parent or infer settlement from an empty-looking totals report.
+        till = sdir / 'clover'
+        site_locked = False
+        if not till.is_symlink() and till.is_dir() and os.path.lexists(sdir / SITE_LOCK):
+            try: guards.enter_context(_store_lock(sdir, SITE))
+            except _StoreBusy: return {'result': 'busy', 'problems': ['website stock in use']}
+            except UnsafeState: return {'result': 'refused', 'problems': [f'unsafe lock: {SITE_LOCK}']}
+            site_locked = True
         files, bad = _scan(sdir)
+        if any(rel == SITE or SITE_REPORT.fullmatch(rel) for rel in files):
+            if not site_locked or SITE not in files: bad.append('incomplete website stock state')
+            elif not _settled(sdir, SITE): return {'result': 'unsettled', 'problems': ['website stock is not settled']}
+        closed_gate = any(rel.startswith(GATE_DIR + "/") for rel in files)
+        files = [rel for rel in files if not rel.startswith(GATE_DIR + "/")]
+        try: bad = _settle_sidecars(sdir, files, bad)
+        except _StoreBusy as busy: return {"result": "busy", "problems": [f"till store in use: {busy.args[0]}"]}  # a write is in flight; retry
         mfiles, mbad, unsettled = _scan_media(mroot) if mroot else ([], [], [])
         if nroot and nroot != mroot:
             # The configured NPP root's jobs and the originals they name travel together; an explicit originals root can
@@ -245,9 +388,25 @@ def create(state, out, now=None, media=None) -> dict:
                 _write_new(dest / rel, data)
                 hashes[rel] = fallback[1]
                 continue
-            (_snapshot if rel in (DB, INBOX, TRANSCRIPT, CLOVER) else _copy)(src, dest / rel)
+            try:
+                with _store_lock(sdir, rel) if rel in LOCKS else contextlib.nullcontext():
+                    if rel in LOCKS and os.path.lexists(sdir / (rel + JOURNAL_SUFFIX)):  # appeared after the scan, no writer holds the lock
+                        return {"result": "refused", "problems": [f"unknown entry: {rel + JOURNAL_SUFFIX}"]}
+                    (_snapshot if rel in STORES else _copy)(src, dest / rel)
+                    if rel == REHEARSAL and not _expire_rehearsal_copy(dest / rel):
+                        return {'result': 'unsettled', 'problems': ['invalid rehearsal snapshot']}
+                    if rel in (REHEARSAL, SITE) and not _settled(dest, rel):
+                        return {'result': 'unsettled', 'problems': [f'not settled: {rel}']}
+            except _StoreBusy: return {"result": "busy", "problems": [f"till store in use: {rel}"]}  # a write is in flight; retry
             hashes[rel] = hashlib.sha256(_read(dest / rel)).hexdigest()
         doc = {"schemaVersion": 1, "createdAt": now.isoformat(), "worktree": cfg["worktree"], "files": hashes}
+        if closed_gate or any(rel.startswith("clover/") and rel != CLOVER for rel in files):
+            # Older readers only restore manifest files, not flags. Never copy source marker bytes.
+            _private_dirs(dest / GATE_DIR)
+            for marker in ("STOP", "FENCE"):
+                rel = f"{GATE_DIR}/{marker}"
+                _write_new(dest / rel, b"")
+                hashes[rel] = hashlib.sha256(b"").hexdigest()
         commit = _head(Path(cfg["worktree"]))  # inside the writer lock; read-only
         if commit:  # FAV-07: the content itself, made inside the same lock; read-only git
             doc["contentCommit"] = commit
@@ -339,7 +498,7 @@ def verify(backup) -> dict:
     doc = _manifest(bdir)
     if doc is None: return {"result": "corrupt", "problems": [f"{MANIFEST} missing or invalid"]}
     files, seen, problems = doc["files"], set(), []
-    walkable = set(DIRS) | {"clover"} | ({"media", ORIG[:-1], NPP[:-1]} if "media" in doc else set())
+    walkable = set(DIRS) | {"clover", *CLOVER_DIRS} | ({"media", ORIG[:-1], NPP[:-1]} if "media" in doc else set())
     if stat.S_IMODE(bdir.stat().st_mode) != 0o700: problems.append("mode: backup dir")
     def walk(path: Path, prefix: str) -> None:
         for entry in sorted(os.scandir(path), key=lambda e: e.name):
@@ -367,7 +526,9 @@ def verify(backup) -> dict:
             except (OSError, ValueError): problems.append(f"invalid fallback picture: {rel}")
             if fallback[1] != digest: problems.append(f"hash mismatch: {rel}")
         elif hashlib.sha256(_read(bdir / rel)).hexdigest() != digest: problems.append(f"hash mismatch: {rel}")
-        elif rel in (DB, INBOX, TRANSCRIPT, CLOVER) and not _intact(bdir / rel): problems.append(f"integrity check failed: {rel}")
+        elif rel in STORES and not _intact(bdir / rel): problems.append(f"integrity check failed: {rel}")
+        elif rel in (REHEARSAL, SITE) and not _settled(bdir, rel): problems.append(f'not settled: {rel}')
+        elif SITE_REPORT.fullmatch(rel) and SITE not in files: problems.append('incomplete website stock state')
         elif rel == CONFIG and (cfg_wt := _config_worktree(bdir / rel)) is None:
             problems.append("config: not a JSON object with a worktree")
         elif rel == CONFIG and cfg_wt != doc["worktree"]: problems.append("config: worktree does not match manifest")
@@ -481,6 +642,17 @@ def restore(backup, into, worktree, paused=False, now=None, media_into=None, con
             ctmp.mkdir(mode=0o700)
             made.append(ctmp)
             _clone_content(bdir / BUNDLE, ctmp, doc["contentCommit"])
+        files = doc["files"]
+        if doc.get("cloverGate") is True or any(rel.startswith("clover/") and rel != CLOVER for rel in files):
+            # A restore is not a writer admission. Preserve archived markers; fill any absence before rename.
+            _private_dirs(tmp / GATE_DIR)
+            for name in ("STOP", "FENCE"):
+                marker = f"{GATE_DIR}/{name}"
+                if marker not in files:
+                    _write_new(tmp / marker, b"")
+        for store in (JOURNAL, REHEARSAL):
+            if store in files: _write_new(tmp / LOCKS[store], b'')  # enable receipt reads without a writer
+        if SITE in files: _write_new(tmp / SITE_LOCK, b'')
         extra = {"paused": True, "pausedSince": _pause(tmp / DB, now)} if paused else {}
         if os.path.lexists(target): raise FileExistsError(f"restore dir appeared during restore: {target}")
         _rename_noreplace(tmp, target)  # atomic: a dir that appeared since (even empty) is refused, never replaced

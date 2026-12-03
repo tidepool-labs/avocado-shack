@@ -16,7 +16,7 @@ ANCHOR = {'anchor_site_commit', 'anchor_build_today', 'anchor_seq', 'anchor_at'}
 REQUIRED = {'change_id', 'code', 'kind', 'orig', 'draft_hash', 'writer_before', 'site_before', 'today',
             'seq', 'push_attempts', 'state', 'notified', 'at'}
 OPTIONAL = {'writer_after', 'manifest', 'site_commit', 'step', 'reason', 'observed_before', 'checked_at',
-            'pushed_at', 'next_check', 'unchecked', 'alerted', 'summary', 'chat'}
+            'pushed_at', 'next_check', 'unchecked', 'alerted', 'summary', 'chat', 'removed'}
 SHA = re.compile(r'[0-9a-f]{40}')
 CID = re.compile(r'chg-[0-9a-f]{12}')
 MAX_BYTES = 1048576  # one ceiling: the reader refuses more, so the writer must never install more
@@ -128,6 +128,10 @@ def validate(j):
             for path, digest in j['manifest'].items():
                 if not path or path.startswith('/') or any(p in ('..', '.', '.git') for p in path.split('/')): raise ValueError
                 if not re.fullmatch(r'[0-9a-f]{64}', digest): raise ValueError
+        if 'removed' in j:  # site files the release deletes (an undo's unreferenced photo), never also in the manifest
+            if not isinstance(j['removed'], list) or set(j['removed']) & set(j.get('manifest', ())): raise ValueError
+            for path in j['removed']:
+                if not isinstance(path, str) or not path or path.startswith('/') or any(p in ('..', '.', '.git') for p in path.split('/')): raise ValueError
         return j
     except (ValueError, TypeError, KeyError, AttributeError): raise BooksError('release-books') from None
 
@@ -176,6 +180,31 @@ def decide(state, facts):
     return state, None
 
 
+DEMO_MARKER = 'demo-lock'  # DEMO-LOCK-1: written and removed only by `host.py demo-lock`, under publish_lock
+
+
+@contextlib.contextmanager
+def publish_lock(root):
+    """The bare release interlock (non-blocking). Books.lock adds the demo marker check; host.py demo-lock uses this one."""
+    fd = os.open(Path(root) / 'publish.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode): raise BooksError('release-books')
+        try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally: os.close(fd)
+
+
+def demo_marked(root):
+    """True unless the demo marker is confirmed absent: any lookup error counts as present."""
+    try: os.lstat(Path(root) / DEMO_MARKER)
+    except FileNotFoundError: return False
+    except OSError: return True
+    return True
+
+
 class Books:
     def __init__(self, root):
         self.root = Path(root)
@@ -183,15 +212,10 @@ class Books:
 
     @contextlib.contextmanager
     def lock(self):
-        fd = os.open(self.root / 'publish.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode): raise BooksError('release-books')
-            try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                yield False
-                return
-            yield True
-        finally: os.close(fd)
+        """Every release step (apply, reconcile, operator commands) runs under this lock. While the demo lock marker is
+        present (or its absence cannot be confirmed) the lock is never granted, so no release work touches the site checkout."""
+        with publish_lock(self.root) as held:
+            yield held and not demo_marked(self.root)
 
     def journals(self):
         result = []

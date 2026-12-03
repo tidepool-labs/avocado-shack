@@ -354,6 +354,88 @@ class LiveRoutingTests(pl.ReleaseCase):
         self.assertEqual(result['undid'], draft['change_id'])
         self.assertEqual(self.push_calls, pushes + 1)
 
+    def test_cli_admit_then_gs_real_chat_reply_with_the_challenge_publishes_exactly_that_change_once(self):
+        # The operator arms the change, guarded pickup hands the private card to a fixture transport, and
+        # G's reply `yes <code> <challenge>` goes through the real Conversation's yes handler and the SiteEditor to LiveEditor,
+        # whose launch reaches the fixed endpoint through the recording SSH fixture.
+        from pathlib import Path
+        from hass import conversation
+        from hass.fixture_chat import FixtureAdapter
+        from hass.tests.test_conversation import CHAT, OWNER, _ops
+        pl.SealedLaunch.seal(self)
+        launches = lambda: len(pl.SealedLaunch.ssh_calls(self))  # noqa: E731
+        mode = {'approvals': 'live', 'live': ['site']}
+        ids = {('site', 'sandbox'): str(self.repo.wt), ('site', 'live'): 'fixture-remote-main'}
+        self.cfg['admitFile'] = str(self.hostdir / 'admit.json')
+        self.cfg['sessionEnd'] = (self.now + timedelta(hours=2)).isoformat()
+        self.cfg['fenceFile'] = str(self.hostdir / 'hass-fence' / 'FENCE')  # a locator: admit makes `hass-fence`
+        ns = Path(self.cfg['fenceFile']).parent
+        held = patch.object(pl.p, 'HELD_CARD_READY', True)  # test-only transport; production remains disabled
+        held.start()
+        self.addCleanup(held.stop)
+        marker = lambda kind: ns / f"{kind}.{json.loads(Path(self.cfg['admitFile']).read_text())['generation']}"  # noqa: E731
+        stop = Path(self.cfg['stopFile'])
+        ed = self.adapter(mode)
+        interp = conversation.FixtureInterpreter({'hours': _ops((HOURS, {'hours': NEW_HOURS})),
+                                                  'other': _ops((HOURS, {'hours': ['Fixture other hours']}))})
+        conv = conversation.Conversation(str(self.repo.state), ed, interp, lambda: self.now)
+        ed.conv, n = conv, iter(range(1, 100))
+        say = lambda text: conv.handle(conversation.Inbound(f'm{next(n)}', CHAT, OWNER, text, False, 'new', self.now.isoformat()))  # noqa: E731
+        code_of = lambda: conv.db.execute('SELECT code FROM drafts ORDER BY row_id DESC LIMIT 1').fetchone()[0]  # noqa: E731
+        self.assertEqual(say('hours'), 'proposed')
+        listing = code_of()
+        self.assertEqual(say('other'), 'proposed')
+        other = code_of()
+        conv.flush(FixtureAdapter())
+        self.now += timedelta(seconds=5)
+        self.assertEqual(self.cli_run(mode, ids, 'admit', ed.prepare([{'op': HOURS, 'args': {'hours': NEW_HOURS}}])['draft']['change_id'])[1],
+                         {'result': 'refused', 'reason': 'bare-id'})
+        code, result = self.cli_run(mode, ids, 'admit', listing, '--minutes', '2')
+        self.assertEqual((code, result['result'], result['code']), (0, 'ok', listing))
+        cap = self.cli_run(mode, ids, 'capability')[1]
+        armed = cap['admission']
+        self.assertEqual((cap['fence'], cap['stopped'], marker('ARMED').exists()), ('armed', False, True))  # ARMED only
+        self.assertFalse((ns / 'FENCE').exists())  # the locator's leaf is never a file
+        self.assertEqual((armed['state'], armed['cardQueued'], armed['opened']), ('armed', False, None))  # R6: nothing disclosed yet
+        self.assertEqual(conv.flush(FixtureAdapter()), 0)  # no card to deliver before the window opens
+        cutoff = (self.now + timedelta(minutes=1)).isoformat()
+        self.assertEqual(self.cli_run(mode, ids, 'open', '--cutoff', cutoff)[0], 0)  # creates OPEN, then queues the one card
+        self.assertEqual((marker('ARMED').exists(), marker('OPEN').exists(), stop.exists()), (True, True, False))
+        armed = self.cli_run(mode, ids, 'capability')[1]['admission']
+        self.assertEqual((armed['state'], armed['cardQueued'], armed['opened'] is not None), ('armed', True, True))
+        self.assertEqual(conv.flush(FixtureAdapter()), 0)  # the challenge never goes through the ordinary outbox
+        from hass import held_challenge
+        fact = json.loads(Path(self.cfg['admitFile']).read_text())
+        binding = held_challenge.Binding(*(fact[k] for k in held_challenge.Binding._fields))
+        transport = FixtureAdapter()
+        self.assertEqual(self.live.pickup_held(binding.generation, lambda chat, text: transport.send(chat, text, [])),
+                         {'result': 'handed-off'})
+        card, = transport.sent
+        challenge = card['text'].rsplit(' ', 1)[1]
+        self.assertEqual(card['chat'], CHAT)
+        self.assertTrue(card['text'].endswith(f'yes {listing} {challenge}'))
+        with self.live._admit_lock():
+            self.assertIsNone(held_challenge.delivered(conv.db, fact['card'], binding))
+            self.assertTrue(held_challenge.record_delivery(conv.db, fact['card'], binding, self.now))  # fixture ack only
+        self.now += timedelta(seconds=5)
+        say(f'yes {other} {challenge}')  # G's genuine reply with the challenge, but naming a change that was not armed
+        self.assertEqual(launches(), 0)
+        self.assertEqual(say(f'Yes {listing} {challenge}'), 'approved')
+        self.assertEqual(launches(), 1)
+        self.assertEqual(git(self.bare, 'rev-parse', 'main'), git(self.site, 'rev-parse', 'HEAD'))
+        row = conv.db.execute('SELECT named, sent_at, proof FROM approvals ORDER BY id DESC LIMIT 1').fetchone()
+        self.assertEqual(tuple(row), (listing, conversation._iso(self.now), pl.p.sha(challenge.encode())))  # only the hash is kept
+        state = Path(self.repo.state)
+        for path in [f for f in state.rglob('*') if f.is_file() and not f.name.startswith('conversation.sqlite3')]:
+            self.assertNotIn(challenge.encode(), path.read_bytes(), path.name)  # no transcript or log holds the challenge
+        self.assertEqual(self.cli_run(mode, ids, 'capability')[1]['admission']['state'], 'spent')
+        self.assertEqual(self.cli_run(mode, ids, 'admit', listing, '--minutes', '60')[1], {'result': 'refused', 'reason': 'minutes'})
+        self.assertEqual(self.cli_run(mode, ids, 'unadmit'), (0, {'result': 'ok'}))
+        self.assertTrue(marker('CLOSED').exists())  # unadmit closed the generation; nothing was removed
+        self.assertTrue(marker('OPEN').exists() and marker('ARMED').exists())
+        self.assertEqual(self.cli_run(mode, ids, 'capability')[1]['fence'], 'closed')  # STOP was never written by the writer
+        self.assertFalse(stop.exists())
+
     def cli_retry(self, mode, ids, cid):
         from hass import publish_live
         cfg = {**mode, 'state': str(self.repo.state), 'release': self.cfg}

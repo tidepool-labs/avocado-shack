@@ -7,7 +7,7 @@ Run: python3 -m unittest hass.tests.test_claims_nested -v
 
 import unittest
 
-from hass import claims, conversation
+from hass import claims, conversation, editor
 from hass.tests.test_claims import MAKERS
 from hass.tests.test_conversation import ConversationTestCase, _ops
 
@@ -75,7 +75,9 @@ class NestedScanTests(unittest.TestCase):
         self.assertEqual(self.hits({}, notice("ORGÁNIC honey"), "organic"), [])
         self.assertEqual(self.hits({}, notice("Pesticide free plums"), "x"), [("store store notice.text", "pesticide-free")])
         self.assertEqual(self.hits({}, notice("Pesticide\u2011free plums"), "pesticide free"), [])
-        self.assertEqual(self.hits({}, notice("Organically grown"), "x"), [])  # whole words only
+        self.assertEqual(self.hits({}, notice("Organics grown"), "x"), [])  # whole words only
+        self.assertEqual(self.hits({}, notice("Organically grown"), "x"), [("store store notice.text", "organically")])  # AV1124A-08 variant term, nested too
+        self.assertEqual(self.hits({}, notice("Organically grown"), "we are organic"), [])  # owner's "organic" backs it
         twice = notice("Organic here, organic there")
         self.assertEqual(self.hits(notice("Organic here"), twice, "x"), [("store store notice.text", "organic")])
         self.assertEqual(self.hits(notice("Organic here"), twice, "we are organic"), [])
@@ -100,6 +102,11 @@ class NestedConversationTests(ConversationTestCase):
     def setUp(self):
         super().setUp()
         self.editor = conversation.Editor(self.repo.state)
+        # The dated notice is checked against the same synthetic shop day as the conversation, not the wall clock.
+        self.editor.prepare = lambda ops: editor.prepare({"ops": ops}, state=self.editor.state,
+                                                         registry=self.editor.registry, now=self.now)
+        self.editor.apply = lambda change_id, draft_hash: editor.apply(change_id, draft_hash, state=self.editor.state,
+                                                                       registry=self.editor.registry, now=self.now)
         self.conv = self.open()
         self.base = self.count()
 

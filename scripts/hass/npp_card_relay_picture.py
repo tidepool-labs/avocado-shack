@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Check a frozen NPP card PNG can be read by the relay that sends it.
 
-The card is written under the media store, while the relay reads pictures only
-from its screenshots folder. This offline probe sends one card from each place
-through a real local relay store and reports whether the picture travelled and
-the receipt was confirmed. Run as `python3 -B scripts/hass/npp_card_relay_picture.py`.
+This offline probe sends one card from the media store and one from the relay's
+screenshots folder through a real local relay store. The screenshots card is
+the control; the probe reports whether each picture travelled and its receipt
+was confirmed. Run as `python3 -B scripts/hass/npp_card_relay_picture.py`.
 """
 
 import argparse

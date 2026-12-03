@@ -61,7 +61,7 @@ class TestitemTests(NoNetwork):
     def add(self, kind, *, item=ITEM, status="applied", hidden=True, requests=()):
         self.serial += 1
         draft = {"kind": kind, "item_id": None if kind == "create_item" else item,
-                 "requests": requests, "after": {"hidden": hidden, "stock": "8877"}}
+                 "requests": requests, "after": {"hidden": hidden if kind != "create_item" else False, "stock": "8877"}}   # G08: a plain create journals hidden False
         with self.journal.locked() as db:
             db.execute("INSERT INTO changes VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (
                 str(self.serial), json.dumps(draft), OWNER["sender"], OWNER["chat"], 0, status, "2032-03-04",

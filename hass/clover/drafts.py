@@ -145,8 +145,10 @@ def _number(q):
 
 
 # ---------------------------------------------------------------------------------------------------------- the five builders
-def build_create_item(name, price_cents, category, items, config, *, categories=(), writes_today=0):
-    """'new item: Sunshine olive oil, 12.50, pantry' -> a draft to add a till item with a fresh SKU. `categories` is [(clover_id, name)]."""
+def build_create_item(name, price_cents, category, items, config, *, categories=(), writes_today=0, hidden=False):
+    """'new item: Sunshine olive oil, 12.50, pantry' -> a draft to add a till item with a fresh SKU. `categories` is [(clover_id, name)].
+    `hidden=True` ('new hidden item: ...', G08): the item is added hidden from the register - nobody sees it until the owner says
+    `show <name> on the till`; the draft's undo then has nothing to take off (nothing is ever deleted)."""
     _gate(config, writes_today)
     name = clean_name(name)
     if category is not None and category not in CATEGORIES:
@@ -164,11 +166,12 @@ def build_create_item(name, price_cents, category, items, config, *, categories=
     warnings = []
     if category and cat_id is None:
         warnings.append(f"the till has no category called {wanted or category}, so the item is added with no category")
-    payload = create_payload(name, price_cents, sku)
+    payload = create_payload(name, price_cents, sku, hidden)
     requests = [{"method": "POST", "path": "/items", "json": payload}]
     if cat_id:
         requests.append({"method": "POST", "path": "/category_items",
                          "json": {"elements": [{"category": {"id": cat_id}, "item": {"id": "{newItemId}"}}]}})
+    register = (f"  On the register: hidden (nobody sees it until you say show {name} on the till; its SKU still names it)",) if hidden else ()
     lines = ("Did you mean to add this to the till?",
              f"  Item: {name}",
              f"  SKU: {sku} (made up by me, the next free number)",
@@ -176,8 +179,9 @@ def build_create_item(name, price_cents, category, items, config, *, categories=
              f"  Category: {wanted if cat_id else 'none'}",
              "  Count: not counted yet (say 'received 12 " + name + "' to start counting)",
              "  Tax: your till's usual setting; I set none",
+             *register,
              "Nothing goes on the website.")
-    return Draft("create_item", None, name, lines, {}, {"name": name, "sku": sku, "price": price_cents, "hidden": False},
+    return Draft("create_item", None, name, lines, {}, {"name": name, "sku": sku, "price": price_cents, "hidden": hidden is True},
                  tuple(requests), {}, warnings=tuple(warnings))
 
 
@@ -337,8 +341,15 @@ def build_undo(entry, current, config, *, site_product=None):
     if current is None:
         raise DraftRefused("I can't find that item in the till any more, so I can't undo the change.")
     moved = DraftRefused(f"{current.name} was changed again after that, so I will not undo over the newer value. Tell me the value you want.")
-    if kind == "create_item":
-        if current.id != entry.get("result_item_id") or current.hidden:
+    if kind == "create_item":   # bound to the create's receipt: its item id AND its SKU, both read live just now
+        if current.id != entry.get("result_item_id") or not current.sku or current.sku != entry["after"].get("sku"):
+            raise moved
+        if entry["after"].get("hidden") is True:   # G08: added hidden - there is nothing to take off the register
+            if current.hidden:
+                raise DraftRefused(f"{current.name} was added hidden, so it is not on the register and there is nothing to take off. "
+                                   "Nothing is deleted and its count stays.")
+            raise moved   # shown since the create: a newer value, never overwritten
+        if current.hidden:
             raise moved
         return build_set_hidden(current, True, config, undo_of=cid)
     if kind == "set_price":
@@ -350,7 +361,7 @@ def build_undo(entry, current, config, *, site_product=None):
             raise moved
         if entry["before"]["stock"] is None:
             raise DraftRefused("That change started the count for this item, and I never delete a count. "
-                               f"Tell me the number you want: set {current.name} to <number>.")
+                               f"To change it, say set {current.name} to and the number you want.")
         return _stock_draft(current, Decimal(entry["before"]["stock"]), config, headline=f"Undo: put the count of {_label(current)} back?",
                             extra=[], site_product=site_product, undo_of=cid, site_word=_site_restore(entry, site_product))
     if kind == "set_sku":

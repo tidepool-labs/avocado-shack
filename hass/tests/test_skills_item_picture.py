@@ -25,7 +25,7 @@ from hass.skills import dispatch, item_add, item_picture as ip, load_skills, ski
 from hass.skills.model import Registry, lint_plan_output
 
 CONTENT = load_and_validate(REPO_ROOT / "hass" / "content", REPO_ROOT / "storefront-mockup")
-SYN = "reports/hass/newitem-1/synthetic/"
+SYN = "hass/tests/fixtures/skills-acceptance/photos/"
 JAR, PNG, BUSY, SMALL = SYN + "jar-white-sheet.jpg", SYN + "bottle-bench-png.png", SYN + "bag-red-cloth.jpg", SYN + "bag-bench-small.jpg"
 SHA = {f: hashlib.sha256((REPO_ROOT / f).read_bytes()).hexdigest() for f in (JAR, PNG, BUSY, SMALL)}
 LEMONS, HELD, GUAC = "photo-product-017", "photo-product-040", "photo-product-031"

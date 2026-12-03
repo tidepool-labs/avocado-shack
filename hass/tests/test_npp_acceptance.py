@@ -147,6 +147,18 @@ class ResearchDecisionTests(unittest.TestCase):
         failures, _ = run_npp.run_research(view)
         self.assertTrue(any(f.startswith("kept_facts") for f in failures), failures)
 
+    def test_private_digit_check_reads_owner_text_not_the_photo_count(self):
+        # Contract (case 13, design 1.9): a one-photo identify request is not a leak of a $1 cost,
+        # but the same digit in owner text handed to a cloud mapper still fails the case.
+        expect = {"cloud_bodies_lack_digits_from": ["1", "50"]}
+        state, calls = {}, run_npp.Counter()
+        clean = [run_npp.identify_body((b"photo",)), run_npp.identify_body((b"a", b"b"))]
+        self.assertEqual(run_npp.check_conversation(expect, [], state, calls, clean, {}), [])
+        leaked = clean + [run_npp.stub_body("edit_map", "bought 50 for 1", ["sellingPrice"])]
+        self.assertEqual(run_npp.check_conversation(expect, [], state, calls, leaked, {}),
+                         ["no_private_values: digit 1 reached a cloud request body",
+                          "no_private_values: digit 50 reached a cloud request body"])
+
 
 class AuditTests(unittest.TestCase):
     """The audit is the offline enforcement of the decision; each rule is shown to catch a planted violation."""
@@ -254,7 +266,7 @@ class RunnerTests(unittest.TestCase):
     def test_the_owner_seed_is_only_his_own_words(self):
         # Contract (G 11-18): maker, town and an address come from the owner's words, nothing is inferred.
         self.assertEqual(run_npp.owner_seed(view_of(30)),
-                         {"maker": "Miners", "town": "Paso Robles", "url": "https://minersfigs.example/about"})
+                         {"maker": "Miners", "town": "Paso Robles", "url": "https://minersfigs.com/about"})
         self.assertEqual(run_npp.owner_seed(view_of(13)), {"maker": "", "town": "", "url": ""})
 
     def test_the_production_seed_passes_and_third_party_facts_are_refused(self):
@@ -537,6 +549,184 @@ class MetricsTests(unittest.TestCase):
             (folder / "receipt.json").write_text(json.dumps({"job_id": "abcd1234", "versions": [], "segments": []}))
             (folder / "card-x.png").write_bytes(b"x")
             self.assertEqual([r["job_id"] for r in metrics.load_receipts(tmp)], ["abcd1234"])
+
+
+class GenericObserverTests(unittest.TestCase):
+    """H1: listing, public text and edit pairs are observed for every case; unknown keys stay a gap."""
+
+    def test_generic_listing_observer_reads_the_product_a_person_sees(self):
+        makers = {"Taco Works": {"name": "Taco Works", "place": "San Luis Obispo, California", "url": "https://t.example/"}}
+        product = {"name": "Montaña de Oro Sea Salt chips", "brand": "Taco Works", "category": "vegetables",
+                   "sellingPrice": "6.00 each", "producerKey": "Taco Works",
+                   "description": "Chips with sea salt. Open the bag when the guacamole is ready."}
+        want = {"name_close_to": "Montaña de Oro Sea Salt tortilla chips", "name_tolerance_words": 1, "brand": "Taco Works",
+                "origin": "Based in San Luis Obispo, California", "category": "vegetables", "price": "$6.00",
+                "maker_panel": True, "description_sentences": [2, 3], "description_max_chars": 200,
+                "maker_name": "Taco Works", "maker_url": "https://t.example/", "note": "documentation only"}
+        self.assertEqual(run_npp.listing_findings(want, product, makers), ([], set()))
+        unknown_maker = {**product, "producerKey": None, "brand": "Producer not identified", "sellingPrice": "4.50 per lb"}
+        bad, unknown = run_npp.listing_findings(
+            {"brand": "From the market", "maker_panel": False, "price": "$4.50 per lb",
+             "origin": "Ask us about the source in store.", "label_size_kept": "2 fl oz"}, unknown_maker, makers)
+        self.assertEqual((bad, unknown), ([], {"label_size_kept"}))
+        bad, _ = run_npp.listing_findings({**want, "price": "$7.00", "name_tolerance_words": 0, "maker_panel": False,
+                                           "description_sentences": [3, 3]}, product, makers)
+        self.assertEqual([b.split(":")[0] for b in bad],
+                         ["listing.name", "listing.price", "listing.maker_panel", "listing.description_sentences"])
+
+    def test_public_text_is_the_listing_and_card_not_the_owner_note(self):
+        # Contract: public_lacks inspects what a visitor reads. Bug it catches: scanning the owner's
+        # 'Post this? ... (left off: immune support)' message, which case 15 requires, as a public leak.
+        records = [{"collection": "products", "key": "immune-support", "op": "add", "before": None,
+                    "after": {"name": "Elderberry syrup", "description": "A dark berry syrup."}}]
+        owner_card = "Post this? Reply yes ABCD-1, or tell me what to change. (left off: immune support)"
+        public = run_npp.public_text(records, ["Elderberry syrup A dark berry syrup."])
+        self.assertNotIn(owner_card, public)
+        for term in ("immune", "support", "Reply yes"):
+            self.assertFalse(run_npp.public_holds(public, term), term)
+        leaked = run_npp.public_text([{**records[0], "after": {"description": "Boosts immune health."}}])
+        self.assertTrue(run_npp.public_holds(leaked, "immune"))
+        self.assertTrue(run_npp.public_holds(run_npp.public_text([], ["supports immunity"]), "support"))
+
+    def test_public_text_ignores_internal_fields_and_metadata(self):
+        # Contract: only fields a visitor sees count. Bug it catches: serializing every field name and value, so a
+        # nonpublic id 'immune-syrup' (or an internal hold/ownerSource note) failed a clean listing.
+        product = {"id": "immune-syrup", "name": "Elderberry syrup", "brand": "Hillside", "category": "pantry",
+                   "image": "assets/support-photo.jpg", "description": "A dark berry syrup.", "producerKey": "hillside",
+                   "status": "held", "hold": {"reason": "immune support claim"}, "ownerSource": "immune support",
+                   "labelSource": "support", "addedOn": "2026-11-01", "sellingPrice": "6.00"}
+        records = [{"collection": "products", "key": "immune-syrup", "op": "add", "before": {"name": "immune"},
+                    "after": product}]
+        makers = {"hillside": {"name": "Hillside Farm", "place": "Ojai, California", "story": "Berries since 1990."}}
+        public = run_npp.public_text(records, (), makers)
+        for term in ("immune", "support", "held", "claim", "2026", "collection", "add"):
+            self.assertFalse(run_npp.public_holds(public, term), term)
+        for seen in ("Elderberry syrup", "A dark berry syrup.", "Pantry", "$6.00", "Hillside Farm", "Ojai, California"):
+            self.assertIn(seen, public)
+
+    def test_public_text_includes_the_resolved_maker_panel(self):
+        # Contract: a listing's visible maker panel is public text. Bug it catches: reading only the product record, so
+        # an immune claim in an existing maker's story (referenced, not newly written) was never seen.
+        product = {"name": "Elderberry syrup", "description": "A dark berry syrup.", "producerKey": "hillside"}
+        records = [{"collection": "products", "key": "p1", "op": "add", "before": None, "after": product}]
+        catalog = {"hillside": {"name": "Hillside Farm", "place": "Ojai, California",
+                                "story": "Our elderberries boost immune health."}}
+        self.assertFalse(run_npp.public_holds(run_npp.public_text(records), "immune"))  # no maker resolved
+        self.assertTrue(run_npp.public_holds(run_npp.public_text(records, (), catalog), "immune"))
+        # A maker this change writes wins over the catalog, and a hidden maker is not shown.
+        written = records + [{"collection": "makers", "key": "hillside", "op": "edit", "before": None,
+                              "after": {"name": "Hillside Farm", "place": "Ojai, California", "story": "Berries."}}]
+        self.assertFalse(run_npp.public_holds(run_npp.public_text(written, (), catalog), "immune"))
+        hidden = {"hillside": {**catalog["hillside"], "hidden": True}}
+        self.assertFalse(run_npp.public_holds(run_npp.public_text(records, (), hidden), "immune"))
+
+    def test_public_terms_match_at_a_word_start_only(self):
+        self.assertTrue(run_npp.public_holds("Good for eating", "eat"))
+        self.assertFalse(run_npp.public_holds("A great glue for heat", "eat"))
+        self.assertTrue(run_npp.public_holds("Pack of 50 tubes", "50 "))
+        self.assertFalse(run_npp.public_holds("Reply yes <code>-2", "50 "))
+        self.assertTrue(run_npp.public_holds("cost $1.00", "$1.00"))
+        self.assertEqual(run_npp.word_distance("Wood glue", "wood glue"), 0)
+        self.assertEqual(run_npp.word_distance("Super Grip wood glue", "wood glue"), 2)
+        self.assertEqual(run_npp.word_distance("Alle-Pia Calabrese salamini", "Calabrese salamini"), 1)
+
+
+class PrivateIntakeObserverTests(unittest.TestCase):
+    """H1 part 2: private_intake_saved is observed from turn zero; absence is a failure, never a gap or a pass."""
+
+    WANT = {"cost": "1.00", "quantity": "50"}
+
+    def store(self):
+        import sqlite3
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE open_requests(request_id INTEGER PRIMARY KEY, state TEXT, slots_json TEXT)")
+        db.execute("CREATE TABLE intake_pending(code TEXT PRIMARY KEY, record_json TEXT, created_at TEXT)")
+        holder = tempfile.TemporaryDirectory(prefix="npp-intake-")
+        self.addCleanup(holder.cleanup)
+        sdir = Path(holder.name)
+        return db, sdir
+
+    def view(self, db, sdir):
+        return run_npp.private_intake_snapshot(db, sdir)
+
+    def test_the_npp_unlabelled_screen_alone_is_not_a_saved_record(self):
+        # Contract: cost and quantity are kept as labelled private answers. Bug it catches: the NPP job keeps only an
+        # unlabelled set of private digits ("1", "100", "50") in the open request, which closes and is deleted.
+        db, sdir = self.store()
+        db.execute("INSERT INTO open_requests VALUES (1, 'open', ?)", (json.dumps(
+            {"intake": {"private": ["1", "100", "50"], "has_cost": True, "has_qty": True}}),))
+        zero = self.view(db, sdir)
+        self.assertEqual(zero["slot"], {"state": "open", "labelled": {}, "unlabelled": 3})
+        db.execute("DELETE FROM open_requests")
+        found = run_npp.private_intake_findings(self.WANT, [zero], self.view(db, sdir), "published")
+        self.assertEqual(len(found), 1)
+        self.assertIn("labelled none, unlabelled private values 3", found[0])
+        self.assertIn("applied rows 0", found[0])
+
+    def test_an_applied_labelled_record_passes_and_every_near_miss_fails(self):
+        db, sdir = self.store()
+        zero = self.view(db, sdir)
+
+        def applied(*rows):
+            (sdir / "item-intake.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            return self.view(db, sdir)
+
+        good = {"draft": "ABCD", "status": "saved", "answers": {"cost": "1.00", "qty": 50}}
+        self.assertEqual(run_npp.private_intake_findings(self.WANT, [zero], applied(good), "published"), [])
+        for label, rows in [
+                ("wrong cost", [{**good, "answers": {"cost": "2.00", "qty": 50}}]),
+                ("wrong quantity", [{**good, "answers": {"cost": "1.00", "qty": 5}}]),
+                ("quantity missing", [{**good, "answers": {"cost": "1.00"}}]),
+                ("boolean is not a number", [{**good, "answers": {"cost": "1.00", "qty": True}}]),
+                ("undone afterwards", [good, {"draft": "ABCD", "status": "undone"}]),
+                ("not saved", [{**good, "status": "draft"}])]:
+            with self.subTest(label):
+                self.assertEqual(len(run_npp.private_intake_findings(self.WANT, [zero], applied(*rows), "published")), 1)
+
+    def test_a_waiting_record_counts_only_before_publication(self):
+        db, sdir = self.store()
+        db.execute("INSERT INTO intake_pending VALUES ('ABCD', ?, 't')",
+                   (json.dumps({"answers": {"cost": "1", "qty": 50}}),))
+        zero = self.view(db, sdir)
+        self.assertEqual(run_npp.private_intake_findings(self.WANT, [zero], zero, "previewed"), [])
+        found = run_npp.private_intake_findings(self.WANT, [zero], zero, "published")
+        self.assertIn("matching waiting records 2", found[0])
+
+    def test_an_unobserved_store_or_a_malformed_expectation_fails(self):
+        db, sdir = self.store()
+        final = self.view(db, sdir)
+        for snapshots, last in [([], final), ([None], final), ([final], None)]:
+            self.assertIn("not observed", run_npp.private_intake_findings(self.WANT, snapshots, last, "published")[0])
+        for want in ({"cost": "1.00"}, {"cost": "one", "quantity": "50"}, {**self.WANT, "price": "3"}):
+            self.assertIn("must name", run_npp.private_intake_findings(want, [final], final, "published")[0])
+
+    def test_a_non_object_or_non_finite_expectation_is_a_case_failure_not_a_crash_or_a_pass(self):
+        # Contract: a malformed private_intake_saved fixture is reported as a case finding. Bugs it catches: a
+        # null/list/string expectation raising AttributeError and aborting the replay, and "Infinity" parsing as a
+        # Decimal that equals a saved row holding the same non-finite value, so a bad fixture passes.
+        db, sdir = self.store()
+        (sdir / "item-intake.jsonl").write_text(json.dumps(
+            {"draft": "ABCD", "status": "saved", "answers": {"cost": "Infinity", "qty": "NaN"}}) + "\n")
+        final = self.view(db, sdir)
+        for want in (None, [], ["cost", "quantity"], "cost", 5, True, {},
+                     {"cost": "Infinity", "quantity": "NaN"}, {"cost": "Infinity", "quantity": "50"},
+                     {"cost": "-Infinity", "quantity": "50"}, {"cost": "1.00", "quantity": "NaN"},
+                     {"cost": float("inf"), "quantity": 50}, {"cost": [1], "quantity": {"a": 1}}):
+            with self.subTest(want=want):
+                found = run_npp.private_intake_findings(want, [final], final, "published")
+                self.assertEqual(len(found), 1)
+                self.assertIn("must name", found[0])
+
+    def test_the_store_reader_ignores_a_symlinked_file_and_bad_json(self):
+        db, sdir = self.store()
+        db.execute("INSERT INTO intake_pending VALUES ('X', 'not json', 't')")
+        target = sdir / "elsewhere.jsonl"
+        target.write_text(json.dumps({"draft": "X", "status": "saved", "answers": {"cost": "1.00", "qty": 50}}) + "\n")
+        (sdir / "item-intake.jsonl").symlink_to(target)
+        seen = self.view(db, sdir)
+        self.assertEqual((seen["pending"], seen["saved"]), ([{"draft": "X", "answers": {}}], []))
+        self.assertEqual(seen["slot"], None)
 
 
 if __name__ == "__main__":

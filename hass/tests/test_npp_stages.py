@@ -268,6 +268,33 @@ class StageTests(unittest.TestCase):
         self.run_research.assert_not_called()
         self.case.assert_unpublished()
 
+    def test_name_and_maker_conflict_asks_what_it_is_before_any_card(self):
+        # #634 R5 -> checkpoint 2 option A (t_3eb38fab): a made-by name the confident photo disagrees with, and a
+        # confident label that contradicts his maker. No card or draft; the identity question is the reply, in its
+        # conflict form, which tells him to reply "it is ..." (R6 -> checkpoint 3 option A, t_d61dc2c1). A plain reply
+        # is not read as the item: the same question, naming the form again, comes back (the second of two asks). His
+        # "it is ..." answer names it and the card carries the case-31b label explanation, so nothing is silent.
+        question = self.conv.npp.replies['questions']['ask_identity_conflict']
+        self.assertIn('Reply "it is …"', question)
+        self.reading.update(brand_on_label='Quarry Lane', confidence=dict(item=1, category=1, brand=1))
+        self.case.say('made by Miners, Miners Brussels sprouts, $8 each', photos=1)
+        self.case.work()
+        self.assertEqual(self.case.transport.texts, [question])
+        self.no_draft()
+        self.case.say('Brussels sprouts')
+        self.case.work()
+        self.assertEqual(self.case.transport.texts, [question, question])
+        self.no_draft()
+        self.case.say('it is Brussels sprouts')
+        self.case.work()
+        [(text, _, _)] = self.case.transport.cards.values()
+        self.assertIn('maker left off: label says Quarry Lane', text)
+        self.assertNotIn('name from photo', text)
+        self.assertEqual(self.saved[0]['ops'][-1]['args']['name'], 'Brussels Sprouts')
+        self.assertEqual(self.saved[0]['ops'][0]['args']['brand'], stages.claims.PLACEHOLDER)
+        self.run_research.assert_not_called()
+        self.case.assert_unpublished()
+
     def test_spoken_price_equal_to_cost_still_drafts(self):
         # Case 32b: the exact sale clause is sufficient, not the matching cost or count.
         self.start_render('wild plum jam, cost fourteen, selling fourteen each, got twelve jars')
@@ -277,6 +304,44 @@ class StageTests(unittest.TestCase):
         args = draft['ops'][-1]['args']
         self.assertEqual(args['sellingPrice'], '14.00 each')
         self.assertNotRegex(args['description'], r'14|12|fourteen|twelve')
+        self.case.assert_unpublished()
+
+    def test_private_cost_and_quantity_never_reach_a_cloud_request_body(self):
+        # Case 13 (section 1.9): cost and count stay private. Run the production
+        # S2 identifier and S7 copy selector request builders into recording
+        # sinks (no provider call) with synthetic marker numbers that no pinned
+        # prompt holds, then prove the ordinary selling price still drafts.
+        sent = []
+        # The pinned, schema-valid glue read (case 13's photo); the reply is parsed by the real normaliser.
+        reading = next(row['output'] for row in json.loads(assets()[1]['hass-product-identify/examples.json'])['examples']
+                       if row['photo'] == 'chaos/glue.jpg')
+
+        def runner(request):
+            sent.append(('identify', request))
+            return {'ok': True, 'text': json.dumps(reading)}
+
+        def selector_transport(_url, body, _headers, _timeout):
+            sent.append(('copy_select', json.loads(body)))
+            return 503, b''
+
+        identifier = self.port.identifier
+        identifier.runner = runner
+        identifier.read = type(identifier).read.__get__(identifier)
+        self.port.selector = stages.copy.codex_selector(transport=selector_transport)
+        self.start_render('Just bought 8642 of these for $7391. I will sell at $9')
+        self.case.work()
+        self.assertEqual(sorted({kind for kind, _ in sent}), ['copy_select', 'identify'])
+        for kind, request in sent:
+            if kind == 'identify':
+                self.assertTrue(request['images'] and all(uri.startswith('data:image/') for uri in request['images']))
+                request = {**request, 'images': len(request['images'])}  # photo bytes, not owner text
+            body = json.dumps(request)
+            self.assertNotRegex(body, r'8642|7391', kind)
+            self.assertNotIn('Just bought', body, kind)
+        [draft] = self.saved
+        args = draft['ops'][-1]['args']
+        self.assertEqual(args['sellingPrice'], '9.00 each')
+        self.assertNotRegex(json.dumps(args), r'8642|7391')
         self.case.assert_unpublished()
 
     def test_picture_retake_never_becomes_a_candidate(self):

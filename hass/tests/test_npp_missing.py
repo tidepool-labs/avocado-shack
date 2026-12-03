@@ -44,6 +44,33 @@ class MissingTests(unittest.TestCase):
                     self.assertFalse(decision.maker.research_allowed)
                 self.assertNotIn("Post this?", str(decision.questions))
 
+    def test_non_food_keeps_a_confident_flowers_shelf_and_nothing_else(self):
+        # Golden 12: a bouquet is non-food but belongs on Flowers. A non-food item never lands on a food
+        # shelf, and a weak or missing category read still falls back to the kind default.
+        base = dict(EXAMPLES[0], item="dried flower bouquet", kind="non-food", visible_claims=[], label_words=[])
+        rows = (
+            ("flowers", 0.99, "flowers"),
+            ("general", 0.99, "general"),
+            ("pantry", 0.99, "general"),
+            ("meat", 0.99, "general"),
+            ("flowers", 0.1, "general"),
+            (None, 0.99, "general"),
+        )
+        for guess, confidence, want in rows:
+            with self.subTest(guess=guess, confidence=confidence):
+                raw = dict(base, category_guess=guess, confidence=dict(base["confidence"], category=confidence))
+                reading = Identifier(PINNED, runner=lambda _: runner_output(raw)).read((b"fixture",)).evidence
+                decision = self.rules.decide(reading, price=OwnerPrice("10.00", "item"), owner_texts=("bouquet",))
+                self.assertEqual((decision.item, decision.category, decision.ready), ("Dried Flower Bouquet", want, True))
+        # Food readings are unchanged: a confident guess is kept, a weak one falls back to the kind default.
+        for confidence, want in ((0.99, "flowers"), (0.1, "pantry")):
+            with self.subTest(kind="food", confidence=confidence):
+                raw = dict(base, item="candied violets", kind="food", category_guess="flowers",
+                           confidence=dict(base["confidence"], category=confidence))
+                reading = Identifier(PINNED, runner=lambda _: runner_output(raw)).read((b"fixture",)).evidence
+                decision = self.rules.decide(reading, price=OwnerPrice("10.00", "item"), owner_texts=("violets",))
+                self.assertEqual(decision.category, want)
+
     def test_no_photo_or_ambiguous_owner_price_can_satisfy_essentials(self):
         # Do not treat an old/ambiguous price or basket unit as publishable.
         cases = ((OwnerPrice(), "selling_price", "ask_price_unit"),
@@ -104,6 +131,24 @@ class MissingTests(unittest.TestCase):
         self.assertFalse(contradiction.maker.research_allowed)
         self.assertEqual(contradiction.note, "maker left off: label says Hillside Kitchen")
         self.assertTrue(contradiction.ready)
+
+    def test_made_by_outranks_a_possessive_read_of_the_same_maker(self):
+        # Golden cases 4/5 (live recording): "made by Brian's, Brian's sourdough bread" was read as the possessive
+        # "Brian" (near, so a needless "Is that the Brian's already on the website?") instead of the typed "Brian's".
+        makers = {"Brian's": {"name": "Brian's"}, "acme": {"name": "Acme"}}
+        price = OwnerPrice("8.00", "item")
+        jam = dict(EXAMPLES[1], brand_on_label=None)
+        for words in (("made by Brian's, Brian's Raspberry jam, $8 each",), ("Brian's Raspberry jam, made by Brian's",),
+                      ("made by Brian's", "Brian's Raspberry jam")):
+            with self.subTest(words=words):
+                result = self.rules.decide(jam, price=price, makers=makers, owner_texts=words)
+                self.assertEqual((result.maker.state, result.maker.key), ("known", "Brian's"))
+                self.assertEqual(result.questions, ())
+        # Possessive alone still strips the suffix, and a hedged "made by" still names no maker.
+        alone = self.rules.decide(jam, price=price, makers=makers, owner_texts=("Acme’s Raspberry jam",))
+        self.assertEqual((alone.maker.state, alone.maker.key), ("known", "acme"))
+        hedged = self.rules.decide(jam, price=price, makers=makers, owner_texts=("made by Acme maybe, Acme’s Raspberry jam",))
+        self.assertEqual(hedged.maker.state, "absent")
 
     def test_duplicate_exact_local_name_prompts_once_and_never_waives_confirmation(self):
         # Same-name catalog/maker/till rows are one bounded question; private cached values are not read back.

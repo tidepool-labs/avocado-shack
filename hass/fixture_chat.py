@@ -18,6 +18,7 @@ Exit codes: 0 done, 2 unsafe state dir, missing settings or unreadable input.
 import argparse, json, sys  # noqa: E401
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NoReturn
 
 if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -30,17 +31,23 @@ from hass.preview import Previewer  # noqa: E402
 
 
 def _row(n, line, photos=None, names=None) -> Inbound:  # every check names line n and the field, never the value
-    def bad(what): raise ValueError(f"fixture line {n}: {what}")
+    def bad(what) -> NoReturn: raise ValueError(f"fixture line {n}: {what}")
+
+    def check_utf8(field, value):  # JSON escapes can decode to lone surrogates; reject before replay, without rewriting text
+        try: value.encode("utf-8")
+        except UnicodeEncodeError: bad(f"{field} must be UTF-8 text")
+
     try: r = json.loads(line)
     except (ValueError, RecursionError): bad("not JSON")
     if not isinstance(r, dict): bad("row must be a JSON object")
     if type(r.get("id")) not in (int, str) or r.get("id") == "": bad("id must be a non-empty string or an integer")
-    try: str(r["id"]).encode("utf-8")  # RF0330-11: a lone surrogate id would only fail later, in SQLite, after earlier rows ran
-    except UnicodeEncodeError: bad("id must be UTF-8 text")
+    check_utf8("id", str(r["id"]))
     for field in ("chat", "sender", "text"):
         if not isinstance(r.get(field), str): bad(f"{field} must be a string")
     if not isinstance(r.get("fromMe", False), bool): bad("fromMe must be true or false")
     if not (isinstance(kind := r.get("kind", "new"), str) and kind): bad("kind must be a non-empty string")
+    for field, value in (("chat", r["chat"]), ("sender", r["sender"]), ("text", r["text"]), ("kind", kind)):
+        check_utf8(field, value)
     try: at = datetime.fromisoformat(r.get("at"))
     except (TypeError, ValueError): at = None
     if at is None or at.utcoffset() is None: bad("at must be an ISO time with a UTC offset")

@@ -22,7 +22,7 @@ from hass.social_message import classify_social  # noqa: E402
 from hass import audit as audit_mod, corrlog, hike_chat, hike_lookup, live_policy, nl_prep, voice  # noqa: E402
 from hass import capabilities, photo_polish, stagelog, transcript  # noqa: E402
 from hass.stagelog import short as _short  # noqa: E402
-from hass.skills import dispatch as dispatch_mod, intake_simple, item_intake, openreq  # noqa: E402
+from hass.skills import dispatch as dispatch_mod, intake_llm, intake_simple, item_intake, openreq  # noqa: E402
 from hass.clover import approvals as till_approvals  # noqa: E402
 from hass import npp as npp_package  # noqa: E402
 from hass.npp import job as listing_jobs, reply as npp_reply  # noqa: E402
@@ -51,6 +51,7 @@ from hass.chat.reports_pack import (  # noqa: E402,F401
 
 PRIVATE_PREFIXES = ("alias.", "cost.", "design.")  # AV1222-10: memory keys the interpreter never sees
 PAUSED_LINE = "Changes are paused, so nothing will be saved yet. Say " + q("resume changes") + " first, then yes."
+NPP_PRIVATE = "npp:"  # intake_pending key prefix: a listing job's labelled private cost/count before its approved draft exists
 ATTACHMENT_REPLY = ("I can't read photos, voice notes or files yet, so nothing changed. "
                     "Could you type the change instead?")
 NOT_READ_REPLY = ("I only notice new messages, so I missed that tap or edit and nothing changed. "
@@ -163,7 +164,7 @@ CREATE TABLE IF NOT EXISTS drafts(row_id INTEGER PRIMARY KEY, change_id TEXT, co
   screenshot TEXT, checked_at TEXT, proposed_at TEXT, missing_json TEXT);
 CREATE TABLE IF NOT EXISTS approvals(id INTEGER PRIMARY KEY, sender TEXT NOT NULL, chat TEXT NOT NULL,
   provider_id TEXT NOT NULL, change_id TEXT NOT NULL, draft_hash TEXT NOT NULL, base TEXT NOT NULL,
-  expires_at TEXT NOT NULL, approved_at TEXT NOT NULL);
+  expires_at TEXT NOT NULL, approved_at TEXT NOT NULL, sent_at TEXT, named TEXT, proof TEXT);
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, chat TEXT NOT NULL, text TEXT NOT NULL,
   attachments TEXT NOT NULL, created_at TEXT NOT NULL, sent_at TEXT, reply_to TEXT);
 """
@@ -350,6 +351,25 @@ def _missing_ids(missing_json) -> list:  # AV0007-03: stored argument ids of a q
     return out
 
 
+def _sent_at(msg, now: datetime) -> str | None:
+    """MP-C: when the owner sent this message, as recorded on an approval row (audit data only since R4; the live writer's
+    authority is the challenge in approvals.proof); None when empty, naive, bad or after now."""
+    try: sent = datetime.fromisoformat(msg.received_at or "")
+    except (TypeError, ValueError): return None
+    return _iso(sent) if sent.tzinfo is not None and sent <= now else None
+
+
+ARMED_YES = re.compile(r"\s*yes\s+(\S+)\s+([0-9a-f]{32})\s*", re.I)  # a phone may capitalise the Yes
+
+
+def armed_reply(msg):
+    """DESIGN 687-R4: (sha256 of the challenge, the message as plain `yes <card>`) for an attended-session reply
+    `yes <card> <challenge>` (the card publish_live's admit sent); (None, msg) for anything else. Only the hash is kept."""
+    found = ARMED_YES.fullmatch(msg.text or "") if msg.attachments <= 0 else None
+    if found is None: return None, msg
+    return hashlib.sha256(found[2].lower().encode()).hexdigest(), replace(msg, text=f"yes {found[1]}")
+
+
 def _answered_at(msg, now: datetime) -> datetime:
     """AV0022-06 (H16): when the owner sent the reply (received_at); empty, naive, bad or future -> now."""
     try: sent = datetime.fromisoformat(msg.received_at or "")
@@ -473,6 +493,9 @@ def load_settings(sdir, photos=False) -> dict:
     npp = settings.get("npp", False)
     if type(npp) is not bool or npp and not (isinstance(root, str) and root.strip()):
         problems.append("npp must be true or false, and true needs mediaRoot")
+    till_summary = settings.get("tillSummary", False)  # routine steps 2-3: ask the count, till line on the card; default off
+    if type(till_summary) is not bool or till_summary and npp is not True:
+        problems.append("tillSummary must be true or false, and true needs npp")
     lookup = settings.get("hikeLookup")  # HIKE-LOOKUP-2: {"contact": address} (or the flat key "hikeLookup.contact"); absent = no map lookup, the plain hike flow
     contact = settings.get("hikeLookup.contact") if lookup is None else lookup.get("contact") if isinstance(lookup, dict) else False
     if contact is not None and hike_lookup.valid_contact(contact) is None: problems.append("hikeLookup.contact must be an e-mail address or an https link")
@@ -484,6 +507,7 @@ def load_settings(sdir, photos=False) -> dict:
             **({"hikeLookupContact": contact} if contact is not None else {}),  # HIKE-LOOKUP-2: only when set
             **({"itemIntake": True} if intake is True else {}),  # HASS-INTAKE-2: only when on
             **({"npp": True} if npp is True else {}),
+            **({"tillSummary": True} if till_summary is True else {}),
             **({k: settings[k] for k in ("liveSite", "approvalNeedsCode") if k in settings}),
             **({"gKeys": frozenset(g_keys), "gChat": g_chat, "gSenders": tuple(g_senders)} if g_keys and isinstance(g_chat, str) else {}),
             **({"gOwner": True} if g_owner is True else {}),
@@ -536,6 +560,9 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             if column not in columns: self.db.execute(f"ALTER TABLE drafts ADD COLUMN {column} TEXT")
         if "reply_to" not in {r["name"] for r in self.db.execute("PRAGMA table_info(outbox)")}:  # AV0022-10 (H16)
             self.db.execute("ALTER TABLE outbox ADD COLUMN reply_to TEXT")
+        columns = {r["name"] for r in self.db.execute("PRAGMA table_info(approvals)")}
+        for column in ("sent_at", "named", "proof"):  # MP-C / R4: send time (audit only), the code it named, the challenge hash
+            if column not in columns: self.db.execute(f"ALTER TABLE approvals ADD COLUMN {column} TEXT")
         # AVB-03 (H05): an open draft from before proposed_at has no recoverable proposal instant (a filled question
         # keeps its question's created_at), so it counts as proposed when this store is opened: a yes sent earlier is
         # refused and the owner re-sends it; it is never judged from created_at or from the current ttl.
@@ -800,6 +827,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         finally: self._to = before
 
     _lookup_prefix = None  # AV1104-06: text put before the next reply only (set and restored by _lookup)
+    intake_brain = None  # HASS-LLM-INTAKE-1: set by the host (hass.skills.intake_llm.Brain); None keeps the word-rule intake
     _lapsed = ()  # AV1104-06: lapsed drafts whose move to `expired` waits for the interpreter's answer (a lookup never moves them)
     _said = None  # SKILLS-FW-3: the text of the newest reply queued while handling a message (a question kept on the open request)
     _last_draft_code = None  # SKILLS-FW-3: the code of the draft row the last _draft call proposed or asked about
@@ -1085,6 +1113,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
     _forwarded = None  # HASS-SEC-2 (L5): when the message reached the inbox (inbox.Inbox.forwarded_at); None when not known
 
     def handle(self, msg: Inbound, last_try=False, apply=True, forwarded_at=None) -> str:
+        self._proof, msg = armed_reply(msg)  # R4: an attended-session reply's challenge is kept only as its hash, never logged
         self._answering, self._forwarded = msg.received_at, forwarded_at
         self._to = msg.chat if self._is_owner(msg) else None
         self._asker = sender_key(msg.sender)
@@ -1095,8 +1124,9 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 return record.result
         finally:
             self._answering, self._forwarded, self._to, self._asker, self.outbox.msg_id, self.outbox.emoji_ok = None, None, None, None, None, False
-            self._pages = {}
+            self._pages, self._proof = {}, None
 
+    _proof = None  # R4: sha256 of the challenge in the reply being handled (`yes <card> <challenge>`), for its approvals row
     _pages: dict = {}  # HASS-SEC-3 (M2): the maker websites read for the message being handled, BEFORE its write transaction
     early_flush = None  # HASS-INTAKE-2: fn() that sends the queued replies now (host.Worker sets it); None = they go out after the message
     answer_reader = None  # HASS-INTAKE-2: an answer_reader.AnswerReader for an intake answer fixed code cannot read; None = ask again
@@ -1474,9 +1504,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             self._record(msg, "no-target")
             return "no-target", None
         self.db.execute(
-            "INSERT INTO approvals(sender, chat, provider_id, change_id, draft_hash, base, expires_at, approved_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (msg.sender, msg.chat, msg.provider_id, target["change_id"],
-                                                 target["draft_hash"], target["base"], target["expires_at"], _iso(now)))
+            "INSERT INTO approvals(sender, chat, provider_id, change_id, draft_hash, base, expires_at, approved_at, sent_at, named, proof)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (msg.sender, msg.chat, msg.provider_id, target["change_id"],
+                                                 target["draft_hash"], target["base"], target["expires_at"], _iso(now),
+                                                 _sent_at(msg, now), code, self._proof))
         self._move(target, "approved")
         self._audit("approved", target, approval="A1", approved_by=self._audit_role(msg.chat))  # AVB-10: msg is the yes
         self.requests.close_drafted(self._chat(), now)  # SKILLS-FW-3: the request that made this draft is finished
@@ -1558,7 +1589,12 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             answering_price = jobs.one("SELECT 1 FROM npp_questions WHERE job_id=? AND state='open' AND qid='selling_price'",
                                        active["job_id"]) is not None
             finance, replace_price = self._npp_words(text, basis, answering_price)
+            if jobs.one("SELECT 1 FROM npp_questions WHERE job_id=? AND state='open' AND qid='stock_qty'", active["job_id"]) is not None:
+                from hass.npp import private_numbers
+                if (count := private_numbers.count_answer(text)) is not None:
+                    finance, replace_price = count, False  # his bare count: private only, no public words
             disposition = jobs.input(msg, self._asker, accepted or now, now, finance, replace_price=replace_price)
+            self._npp_keep_private(jobs, msg, finance, now)
         if disposition is not None:
             self._record(msg, disposition)
             return disposition, None
@@ -1629,10 +1665,13 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 failure = "not_ready"
             else:
                 row = self._propose(draft, msg.sender, now)
+                self._npp_bind_private(job, row, draft, now)
                 cur = self.db.execute(
-                    "INSERT INTO approvals(sender,chat,provider_id,change_id,draft_hash,base,expires_at,approved_at) VALUES (?,?,?,?,?,?,?,?)",
+                    "INSERT INTO approvals(sender,chat,provider_id,change_id,draft_hash,base,expires_at,approved_at,sent_at,named,proof)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (msg.sender, msg.chat, msg.provider_id, version["change_id"], version["draft_hash"], version["base"],
-                     _iso(expires), _iso(now)))
+                     _iso(expires), _iso(now), _sent_at(msg, now), f"{job['job_id']}-{n}" if n == version["n"] else None,
+                     self._proof))
                 jobs.approve(job, version, cur.lastrowid, row["row_id"], now)
                 self._move(row, "approved")
                 self._audit("approved", row, approval="A1", approved_by=self._audit_role(msg.chat))
@@ -2389,7 +2428,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         if self.skills_mode != dispatch_mod.DEFAULT_MODE and self.dispatch.photo_skills():  # SKILLS-FW-3 (spec 2.7): the photo joins the open request
             prior = self.db.execute("SELECT COALESCE(MAX(id), 0) FROM outbox").fetchone()[0]
             intake_answers = None
-            if self.settings.get("itemIntake") is True:
+            if self.settings.get("itemIntake") is True and not intake_llm.active(self):  # HASS-LLM-INTAKE-1: the model reads it
                 caption, intake_answers = item_intake.caption_answers(caption, self._intake_fields)
             as_text = Inbound(**{**vars(msg), "text": caption})
             done = self.dispatch.photo(as_text, now, sha, caption, intake_answers=intake_answers)
@@ -2418,7 +2457,52 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             return self._reply(jobs.replies["guards"]["render_failed"]) or "npp-unavailable"
         finance, replace_price = self._npp_words(msg.text.replace("\ufffc", ""), photo=True)
         accepted = npp_instant(self._forwarded) or now
-        return jobs.input(msg, self._asker, min(accepted, now), now, finance, shas, replace_price=replace_price)
+        result = jobs.input(msg, self._asker, min(accepted, now), now, finance, shas, replace_price=replace_price)
+        self._npp_keep_private(jobs, msg, finance, now)
+        return result
+
+    def _npp_keep_private(self, jobs, msg, finance, now):
+        """HASS-INTAKE-2 for listing jobs: the owner's labelled cost and count wait in the conversation's private state
+        beside the job (never in its texts, slots or card), and become his private intake record only when the approved
+        draft is applied. A turn naming neither keeps the earlier values; a turn naming one replaces only that one, and a named value that
+        is ambiguous (conflicting, or only a reader inference) clears that one rather than leaving the earlier value."""
+        named = {k: v for k, v, said in (("cost", finance.cost, finance.has_cost), ("qty", finance.qty, finance.has_qty)) if said}
+        job = jobs.active(msg.chat, self._asker) if named else None
+        if job is None:
+            return
+        key = NPP_PRIVATE + job["job_id"]
+        try:
+            self.db.execute(item_intake.PENDING)
+            found = self.db.execute("SELECT record_json FROM intake_pending WHERE code = ?", (key,)).fetchone()
+            rec = json.loads(found[0]) if found else {"schema": 1, "kind": "item.intake", "status": "saved", "draft": None,
+                                                      "product": None, "answers": {}, "skipped": []}
+            answers = {k: v for k, v in rec.get("answers", {}).items() if k not in named}  # a named field is replaced or cleared
+            answers.update({k: v for k, v in named.items() if v is not None})
+            if not answers:  # everything he named was ambiguous and nothing else waits: no record at all
+                self.db.execute("DELETE FROM intake_pending WHERE code = ?", (key,))
+                return
+            rec["answers"] = answers
+            rec["drafted_at"] = now.isoformat()
+            item_intake.keep_pending(self.db, key, rec, now)
+        except (sqlite3.Error, ValueError, TypeError, AttributeError):
+            return  # best effort, as for the item interview: never a reason to lose the listing
+
+    def _npp_bind_private(self, job, row, draft, now):
+        """The approved draft row now exists: the job's waiting private record moves to that row's code, so the ordinary
+        apply step saves it (and an applied undo marks it undone). Best effort."""
+        key = NPP_PRIVATE + job["job_id"]
+        try:
+            self.db.execute(item_intake.PENDING)
+            found = self.db.execute("SELECT record_json FROM intake_pending WHERE code = ?", (key,)).fetchone()
+            if found is None:
+                return
+            rec = json.loads(found[0])
+            products = [r.get("key") for r in draft.get("records") or [] if r.get("collection") == "products"]
+            rec.update(draft=row["code"], product=products[0] if len(products) == 1 else None)
+            item_intake.keep_pending(self.db, row["code"], rec, now)
+            self.db.execute("DELETE FROM intake_pending WHERE code = ?", (key,))
+        except (sqlite3.Error, ValueError, TypeError, AttributeError):
+            return
 
     def _photo_question(self, code, sha):
         self._reply(PHOTO_QUESTION)
@@ -2549,13 +2633,16 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         if result in ("applied", "already-applied"):
             self._move(row, "applied", commit=out.get("commit"))
             self._audit("undone" if _is_undo(row) else "applied", row, commit=out.get("commit"))  # AVB-10
-            if self.dispatch is not None and not _is_undo(row): self.dispatch.intake_applied(row["code"], now)  # HASS-INTAKE-2: his private intake record is saved now, not before his yes
+            if not _is_undo(row):  # HASS-INTAKE-2: his private intake record is saved now, not before his yes
+                if self.dispatch is not None: self.dispatch.intake_applied(row["code"], now)
+                elif self.npp is not None: item_intake.save_applied(self.db, self.sdir, row["code"], now)  # listing jobs run without skills
             for call in json.loads(row["ops_json"]):  # an applied undo closes the draft it reverted
                 if call.get("op") == "history.revert":
                     for orig in self._drafts("change_id = ? AND state IN ('applied', 'verified')",
                                              call["args"].get("changeId")):
                         self._move(orig, "reverted", reason=f"undone by {row['code']}")
                         if self.dispatch is not None: self.dispatch.intake_undone(orig["code"], now)  # HASS-INTAKE-2
+                        elif self.npp is not None: item_intake.mark_undone(self.sdir, orig["code"], now)
             if self.previewer is None or self._row_live_site(row):
                 self._reply(self._with_question(answers.applied_text(row["code"], row["summary"], live_site=self._row_live_site(row))))
             # with a previewer the reply waits for verify(): nothing says it worked before it is checked

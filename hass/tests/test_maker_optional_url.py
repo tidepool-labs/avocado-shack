@@ -143,13 +143,16 @@ NODE_CHECK = r"""
 const fs=require('fs');const src=fs.readFileSync(process.argv[2],'utf8');
 const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const start=src.indexOf('function makerStory(p){'),end=src.indexOf('\n}\n',src.indexOf('function card(p){'))+3;
+let linkedItem='';
 const makerCounts=new Map([['A',3],['B',1]]);
 const producers={A:{name:'Fiction <Farm>',place:'Nowhere',story:'Beans & more.',url:'https://example.com/a?x=1&y="2"'},
  B:{name:'No Site Farm',place:'Elsewhere',story:'No website here.'}};
 const mk=eval('(function(){const maker=p=>producers[p.producerKey],origin=p=>"Based in "+maker(p).place,photo=p=>"",badges=p=>"",'
  +'brand=p=>p.brand;'+src.slice(start,end)+';return card})()');
 const prod=k=>({id:'x',category:'c',name:'n',brand:'b',description:'d',producerKey:k});
-console.log(JSON.stringify({A:mk(prod('A')),B:mk(prod('B'))}));
+const A=mk(prod('A')),B=mk(prod('B'));
+linkedItem='x';
+console.log(JSON.stringify({A,B,linked:mk(prod('B')),other:mk({...prod('B'),id:'y'})}));
 """
 
 
@@ -177,6 +180,9 @@ class CardTests(unittest.TestCase):
         self.assertIn('<details class="maker-story">', without)
         # the single-product maker has no filter button; a multi-product one keeps it with or without a url
         self.assertNotIn("data-from", without)
+        self.assertNotIn('item-deep-link', without)
+        self.assertIn('<article class="item-deep-link" data-product-id="x"', cards["linked"])
+        self.assertNotIn('item-deep-link', cards["other"])
 
 
 if __name__ == "__main__":

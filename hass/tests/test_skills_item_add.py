@@ -18,7 +18,7 @@ from hass.skills import testkit
 from hass.skills.model import lint_plan_output
 
 CONTENT = load_and_validate(REPO_ROOT / "hass" / "content", REPO_ROOT / "storefront-mockup")
-SYN = REPO_ROOT / "reports" / "hass" / "newitem-1" / "synthetic"
+SYN = REPO_ROOT / "hass" / "tests" / "fixtures" / "skills-acceptance" / "photos"
 SHA = "2cec1911a59002428a1c22e1a9dd1f9226243e49829bfed452aafd7773446bf3"  # jar-white-sheet.jpg
 FULL = {"name": "Wildflower honey", "form": "packaged", "maker": "Bee Happy Farm", "place": "Atascadero, California",
         "shelf": "pantry", "description": "Wildflower honey from Bee Happy Farm in Atascadero. Spoon a little onto buttered toast.",
@@ -54,7 +54,7 @@ class Declaration(unittest.TestCase):
     def test_live_class_matches_the_live_boundary(self):
         """chat-live (HASS-LIVE-ADD-1): a new product with its brand and maker is in the live table, so live_policy lets this plan through
         (the brand fields are guarded inside product.add; the owner-words rule is the conversation's, see test_live_add)."""
-        scratch = testkit.Scratch({}, {"item.add": ia.ITEM_ADD}, photos=["reports/hass/newitem-1/synthetic/jar-white-sheet.jpg"])
+        scratch = testkit.Scratch({}, {"item.add": ia.ITEM_ADD}, photos=["hass/tests/fixtures/skills-acceptance/photos/jar-white-sheet.jpg"])
         try:
             plan = ia.plan_add({"name": "Cal Poly honey", "maker": "Cal Poly", "availability": "yes", "photo": SHA}, scratch._ctx())
             out = scratch.editor.prepare(plan)
@@ -153,6 +153,20 @@ class Questions(unittest.TestCase):
         content = copy.deepcopy(CONTENT)
         content.products = [p for p in content.products if not p["id"].startswith("photo-product-")]
         self.assertEqual(refusal({**FULL, "maker": "same"}, content=content).reply, ia.NO_LAST_FARM)
+
+    def test_latest_product_without_a_visible_maker_does_not_reuse_an_older_farm(self):
+        slots = {**FULL, "maker": None}
+        for fields in ({"brand": ia.UNKNOWN_BRAND}, {"brand": "Etto", "producerKey": "Etto"}):
+            with self.subTest(fields=fields):
+                content = with_last("Fair Hills Farm")
+                content.makers["Etto"]["hidden"] = True
+                content.products.insert(0, {"id": "photo-product-176", "name": "Test plums", "category": "fruit",
+                                            "status": "active", **fields})
+                said = ctx("same farm as last time, Fair Hills Farm", content=content)
+                with self.assertRaises(ia.Refusal) as caught:
+                    ia.plan_add({**slots, "maker": "same farm as last time"}, said)
+                self.assertEqual((caught.exception.kind, caught.exception.reply), ("question", ia.NO_LAST_FARM))
+                self.assertEqual(ia.question("maker", slots, said), "Who makes this wildflower honey?")
 
 
 class Plan(unittest.TestCase):
@@ -381,7 +395,7 @@ class PreviewShowsTheNewProduct(unittest.TestCase):
     """The proposal screenshot is of the new product card (with its picture and neighbours), also beside a new maker (finding 3)."""
 
     def draft(self, slots):
-        scratch = testkit.Scratch({}, {"item.add": ia.ITEM_ADD}, photos=["reports/hass/newitem-1/synthetic/jar-white-sheet.jpg"])
+        scratch = testkit.Scratch({}, {"item.add": ia.ITEM_ADD}, photos=["hass/tests/fixtures/skills-acceptance/photos/jar-white-sheet.jpg"])
         try:
             plan = ia.plan_add(slots, SimpleNamespace(today="2026-11-08", next_product_id="photo-product-175", content=CONTENT,
                                                 texts=["new honey", "skip"]))

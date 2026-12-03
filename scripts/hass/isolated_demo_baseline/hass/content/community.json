@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "club": {
+    "clubName": "Practice Walking Club",
+    "organizer": "Practice Owner",
+    "intendedSender": "owner@example.invalid",
+    "emailConnected": false
+  },
+  "events": [],
+  "routeIdeas": []
+}

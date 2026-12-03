@@ -501,6 +501,56 @@ def card_image_findings(alt_lacks, versions, delivered, shots, alts):
     return bad, missing
 
 
+def identify_body(photos):
+    """What the caption can put into an S2 identify request: nothing. ``Identifier.read`` takes photo bytes only and the
+    prompt is pinned (hass/tests/test_npp_stages.py proves both with a recording sink). The photo count is not owner
+    text: serialising it as a bare ``1`` made case 13 report its private cost of $1 as a cloud leak."""
+    return json.dumps({'stage': 'identify', 'photos': ['<photo>'] * len(photos)})
+
+
+def selector_digest(step, prompt, schema, options):
+    """Tape key for one copy-selector call: its pinned step, prompt, schema and eligible public IDs."""
+    return sha256(json.dumps([step, prompt, schema, options], sort_keys=True).encode())
+
+
+def stub_body(stage, *payload):
+    """The owner-variable input a taped edit-map stub received (his finance-free remainder and the card fields), scanned
+    like any cloud body. The copy selector's input is pinned template/phrase IDs only, so it has no owner part."""
+    return json.dumps({'stage': stage, 'input': payload}, default=str)
+
+
+def golden_listing_absent(wt, view, git):
+    """A golden case replays the owner's first listing of a product that is live today, so its sandbox catalog must be
+    the catalog from before that listing: the golden's own row (its ``photo-product-NNN`` id) is removed from
+    products.json and from the sandbox's frozen migration baseline, and committed before the conversation starts.
+    Without this the real duplicate guard rightly asks 'add another?' whenever the owner names the product exactly
+    as it is listed (case 7). Only that one row goes; every other product, maker, the golden expectations and all
+    production code are unchanged. Returns the removed id, or None for a case without a golden."""
+    golden = view.get('golden')
+    if not golden:
+        return None
+    pid = Path(golden).stem
+    path = Path(wt) / 'hass' / 'content' / 'products.json'
+    data = json.loads(path.read_text('utf-8'))
+    kept = [p for p in data['products'] if p.get('id') != pid]
+    if len(kept) != len(data['products']) - 1:
+        raise ValueError(f'golden {golden}: expected exactly one catalog row with id {pid}')
+    path.write_text(json.dumps({**data, 'products': kept}, indent=2, ensure_ascii=False) + '\n', 'utf-8')
+    base_path = Path(wt) / 'hass' / 'content' / 'migration-baseline.json'
+    base = json.loads(base_path.read_text('utf-8'))
+    ids = [i for i in base['listings']['ids'] if i != pid]
+    base['listings'] = {**base['listings'], 'ids': ids, 'count': len(ids)}
+    base_path.write_text(json.dumps(base, indent=2, ensure_ascii=False) + '\n', 'utf-8')
+    from hass import sitegen
+    from hass.content_model import load_and_validate
+    content = load_and_validate(Path(wt) / 'hass' / 'content', Path(wt) / 'storefront-mockup')
+    stale = sitegen.stale_paths(content, Path(wt))  # the generated site files follow the catalog, as the editor's do
+    sitegen.write_files(sitegen.render(content, Path(wt) / 'hass' / 'templates'), Path(wt), only=stale)
+    git(wt, 'add', '--', 'hass/content/products.json', 'hass/content/migration-baseline.json', *stale)
+    git(wt, 'commit', '-q', '-s', '-m', f'npp fixture: catalog before golden {pid} was listed')
+    return pid
+
+
 def run_conversation(view, tapes, pinned=None, *, preview=False, recorder=None):
     """Real stages, Conversation and writer, with fixture-only I/O in replay."""
     from unittest.mock import patch
@@ -515,8 +565,10 @@ def run_conversation(view, tapes, pinned=None, *, preview=False, recorder=None):
 
     pinned = pinned or npp.assets()
     asset = pinned[0]['assets']['hass-product-identify/SKILL.md']
+    copy_asset = pinned[0]['assets']['hass-listing-copy/SKILL.md']
     calls, ordinals = Counter(), Counter()
     failures, missing, observed, bodies = [], [], [], []
+    reads = []  # every S2 identify call: (virtual seconds, original photo shas in the order the stage sent them)
     live_images = {}  # out png path -> card_observer.cjs observation of the live browser
     inputs = view.get('inputs', {})
     stubs, polish = inputs.get('stubs', {}), inputs.get('polish', {})
@@ -547,11 +599,21 @@ def run_conversation(view, tapes, pinned=None, *, preview=False, recorder=None):
         photos = tuple(photos)
         digest = sha256(photos[0]) if len(photos) == 1 else sha256(b''.join(hashlib.sha256(p).digest() for p in photos))
         calls['identify'] += 1
-        bodies.append(json.dumps({'images': len(photos)}))
+        reads.append((clock.monotonic(), [sha256(p) for p in photos]))
+        bodies.append(identify_body(photos))
         if 'identify' in stubs:
             return SimpleNamespace(evidence=stubs['identify'])
         create = (lambda: recorder.identify(pinned, photos)) if recorder else None
         return SimpleNamespace(evidence=replay('s2', asset, digest, create, optional=True))
+
+    def select(step, prompt, schema, options):
+        # The production copy selector's whole input is pins and public IDs (no owner words), so it is the tape
+        # key. Record mode calls the real adapter through the capped recorder; replay returns the recorded choice
+        # (including a recorded None). An input the recording does not hold is unobserved, never a guess.
+        digest = selector_digest(step, prompt, schema, options)
+        calls['copy'] += 1
+        create = (lambda: recorder.select(step, prompt, schema, options)) if recorder else None
+        return replay('copy', copy_asset, digest, create, optional=True)
 
     def research_fixture(*_args, **kwargs):
         try:
@@ -578,6 +640,7 @@ def run_conversation(view, tapes, pinned=None, *, preview=False, recorder=None):
         if preview or recorder:
             BrowserCase.make_previewer(SimpleNamespace(repo=fx.repo, env=None))
             browser = renderer.Previewer(fx.repo.wt, viewports=('phone',))
+        golden_listing_absent(fx.repo.wt, view, git)
         fx.base = fx.repo.head()
         gate = sandbox.Gate(lambda: {'approvals': 'private'}, lambda: {('site', 'sandbox'): str(fx.repo.wt)})
         render_asset = sha256((REPO / 'hass' / 'screenshot.cjs').read_bytes())
@@ -631,8 +694,20 @@ def run_conversation(view, tapes, pinned=None, *, preview=False, recorder=None):
                 raise TapeMiss('the production stages are not composed')
             fx.conv.npp.stages = port
             port.identifier.read = identify
-            port.selector = (lambda *_a, **_k: stubs['copy']) if 'copy' in stubs else None
-            port.mapper = (lambda *_a, **_k: stubs['edit_map']) if 'edit_map' in stubs else deny
+            if 'copy' in stubs:
+                port.selector = lambda *_a, **_k: stubs['copy']
+            elif recorder is not None or 'copy' in tapes.sources:
+                port.selector = select
+            else:
+                # A recording made before the selector was taped holds no choice to replay: the Writer's
+                # local default wording, exactly as before (never an inferred or synthetic selection).
+                port.selector = None
+
+            def mapped(_prompt, _schema, text, fields):
+                bodies.append(stub_body('edit_map', text, fields))
+                return stubs['edit_map']
+
+            port.mapper = mapped if 'edit_map' in stubs else deny
 
         def launch(root, sha, *, log=None, **_kwargs):
             calls['image_edit'] += 1
@@ -829,6 +904,9 @@ def run_conversation(view, tapes, pinned=None, *, preview=False, recorder=None):
                 posted = fx.conv.npp_posted(version['change_id']) if outcome == 'approved' and version and version['change_id'] else None
                 observed.append(dict(turn=index, result=outcome, before=before, posted=posted, polish_ready=polish_ready,
                                      snapshot=snapshot))
+                if 'private_intake_saved' in view['expect']:
+                    # Turn-zero truth: the open request (and its slot) is gone once the job closes.
+                    observed[-1]['private'] = private_intake_snapshot(fx.conv.db, fx.conv.sdir)
 
             clock.at(spec['at_s'], 0, play)
             # Pump between turns, including while polish is in flight. A restart invalidates queued work.
@@ -850,11 +928,13 @@ def run_conversation(view, tapes, pinned=None, *, preview=False, recorder=None):
         state = {
             'state': row['state'] if row else None,
             'draft_rows': db.execute('SELECT count(*) FROM drafts').fetchone()[0],
-            'version_rows': sum(v['state'] != 'building' for v in versions),
+            'version_rows': frozen_version_rows(versions),
             'approvals': db.execute('SELECT count(*) FROM approvals').fetchone()[0],
             'commits': int(git(fx.repo.wt, 'rev-list', '--count', f'{fx.base}..HEAD')),
             'cards': len(fx.transport.cards),
         }
+        if 'private_intake_saved' in view['expect']:
+            state['private_intake'] = private_intake_snapshot(db, fx.conv.sdir)
         card_rows = list(fx.transport.cards.items())
         turn_by_reply = {r['reply_outbox_id']: r['provider_id'] for r in db.execute(
             'SELECT reply_outbox_id, provider_id FROM npp_turns WHERE reply_outbox_id IS NOT NULL')}
@@ -892,10 +972,24 @@ def run_conversation(view, tapes, pinned=None, *, preview=False, recorder=None):
                 failures.append('polish did not settle before the price answer')
             decision = photo_polish.decision(fx.root, row['photo_sha']) if row and row['photo_sha'] else None
             failures += check_card(view, fx, state, versions, decision, gaps, attempts, late, observed, captures,
-                                   delivered, missing)
+                                   delivered, missing, reads=reads)
         return failures, {'observed': observed, 'state': state, 'calls': dict(calls), 'missing': sorted(set(missing)), 'gaps': gaps}
     finally:
         fx.doCleanups()
+
+
+UNQUEUED = ('card_png_sha', 'outbox_id', 'queued_at', 'delivered_at')
+
+
+def frozen_version_rows(versions):
+    """Count the npp_versions rows that became a draft card for the owner.
+
+    A row still `building` is not one. Jobs.finish also marks a building row `superseded` when the stage answers with
+    a question, a retake or a render failure instead of a card; such a row was never queued (no card PNG, chat row,
+    queued or delivered time) and never reached the owner. A superseded row that was queued or delivered still counts.
+    """
+    return sum(not (v['state'] == 'building' or (v['state'] == 'superseded' and all(v[k] is None for k in UNQUEUED)))
+               for v in versions)
 
 
 def reply_kind(text, replies):
@@ -903,7 +997,7 @@ def reply_kind(text, replies):
     from hass.ops.photos import RETAKE
     if text == job.EXPIRED:
         return "expired"
-    if text == RETAKE:
+    if text in RETAKE.values():  # RETAKE maps each defect code to its sentence; any of them is the retake reply
         return "retake"
     if text.startswith("Posted"):
         return "posted"
@@ -973,11 +1067,193 @@ def check_conversation(expect, observed, state, calls, bodies, replies):
     return bad
 
 
+LISTING_DOC_KEYS = {'note'}
+
+
+def word_distance(a, b):
+    """Word-level edit distance (casefolded) for name_close_to / name_tolerance_words."""
+    x, y = re.findall(r"[^\W_]+(?:['’-][^\W_]+)*", a.casefold()), re.findall(r"[^\W_]+(?:['’-][^\W_]+)*", b.casefold())
+    row = list(range(len(y) + 1))
+    for i, word in enumerate(x, 1):
+        prev, row[0] = row[0], i
+        for j, other in enumerate(y, 1):
+            prev, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, prev + (word != other))
+    return row[-1]
+
+
+def public_holds(text, term):
+    """A public_lacks term is found at a word start (casefold): 'eat' finds 'eating', not 'great' or 'heat'."""
+    term = term.strip().casefold()
+    return bool(term) and re.search(r'(?<!\w)' + re.escape(term), text.casefold()) is not None
+
+
+def description_lacks_findings(texts, terms):
+    """Case 14's `description_lacks`: no listed word starts a word in any of `texts` (label -> description).
+
+    Same word-start match as public_lacks ('eat' finds 'eating', not 'great'). A missing or empty description is a
+    finding, never a pass: an absent field cannot prove the candle was not described as food."""
+    found = []
+    for label, text in texts.items():
+        if not isinstance(text, str) or not text.strip():
+            found.append(f'description_lacks: {label} description is missing')
+            continue
+        found.extend(f'description_lacks: {label} description holds {term!r}' for term in terms if public_holds(text, term))
+    return found
+
+
+def public_text(records, card_dom=(), makers=None):
+    """What a visitor can read: the product's visible fields, its resolved maker panel, and the card's DOM text.
+
+    Only the fields the storefront shows count: PRODUCT_PUBLIC_FIELDS / PRODUCT_OPTIONAL_PUBLIC minus ids, picture
+    path, producerKey and dates, plus the shelf label and '$' price; and MAKER_FIELDS of a visible maker. Internal
+    fields (PRODUCT_INTERNAL_FIELDS such as hold/ownerSource), record metadata (collection, key, op, before) and the
+    owner's transport message ('Post this? Reply yes ...' and its '(left off: ...)' bracket) are never public.
+    A product's maker is resolved from ``makers`` (producerKey -> record: catalog plus draft) and the records, so an
+    existing maker's story counts even when this change did not write it. A hidden maker is not shown."""
+    from hass import content_model as cm
+    written = {r.get('key'): r.get('after') or {} for r in records if r.get('collection') == 'makers'}
+    known = {**(makers or {}), **written}
+    parts = []
+
+    def maker_panel(maker):
+        if maker and not maker.get('hidden'):
+            parts.extend(str(maker[f]) for f in cm.MAKER_FIELDS if maker.get(f))
+
+    for r in records:
+        after = r.get('after') or {}
+        if r.get('collection') == 'products':
+            parts.extend(str(after[f]) for f in ('name', 'brand', 'displayBrand', 'description', 'imageAlt', 'supplier')
+                         if after.get(f))
+            if after.get('category') in cm.SHELF_LABELS:
+                parts.append(cm.SHELF_LABELS[after['category']])
+            if after.get('sellingPrice'):
+                parts.append('$' + str(after['sellingPrice']))
+            if after.get('producerKey') and after['producerKey'] not in written:
+                maker_panel(known.get(after['producerKey']))
+        elif r.get('collection') == 'makers':
+            maker_panel(after)
+    return '\n'.join([*parts, *card_dom])
+
+
+def listing_findings(want, product, makers):
+    """Compare expect.listing with the product a person would see (committed if approved, else the delivered draft).
+
+    Returns (failures, unobserved keys). ``makers`` maps producerKey -> maker record (catalog plus draft)."""
+    from hass import claims
+    from hass.npp import validate
+    bad, unknown = [], set()
+    maker = (makers.get(product.get('producerKey')) or {}) if product.get('producerKey') else {}
+    description = product.get('description') or ''
+    brand = product.get('brand')
+    shown_brand = product.get('displayBrand') or ('From the market' if brand == claims.PLACEHOLDER else brand)
+    supplier, place = product.get('supplier'), maker.get('place')
+    origin = f'From {supplier}' if supplier else f'Based in {place}' if place else validate.ORIGIN_UNKNOWN
+
+    def same(key, actual, expected):
+        if actual != expected:
+            bad.append(f'listing.{key}: want {expected!r}, got {actual!r}')
+
+    for key, value in want.items():
+        if key == 'price':
+            match = re.fullmatch(r'\$(\d+\.\d\d)( per lb)?', value)
+            if match is None:
+                unknown.add(key)
+                continue
+            amount, lb = match.groups()
+            same(key, product.get('sellingPrice'), f"{amount} {'per lb' if lb else 'each'}")
+        elif key == 'category':
+            same(key, product.get('category'), value)
+        elif key == 'brand':
+            same(key, shown_brand, value)
+        elif key == 'origin':
+            same(key, origin, value)
+        elif key == 'maker_panel':
+            same(key, bool(product.get('producerKey')), value)
+        elif key in ('maker_name', 'maker_place', 'maker_url'):
+            same(key, maker.get(key.removeprefix('maker_')), value)
+        elif key == 'name_close_to':
+            tolerance = want.get('name_tolerance_words', 0)
+            distance = word_distance(product.get('name') or '', value)
+            if distance > tolerance:
+                bad.append(f'listing.name: {product.get("name")!r} is {distance} words from {value!r} (tolerance {tolerance})')
+        elif key == 'name_tolerance_words':
+            continue  # read with name_close_to
+        elif key == 'name_has':
+            same(key, value.casefold() in (product.get('name') or '').casefold(), True)
+        elif key == 'description_sentences':
+            low, high = value
+            count = len(re.findall(r'[.!?](?=\s|$)', description.strip()))
+            if not low <= count <= high:
+                bad.append(f'listing.description_sentences: want {low}-{high}, got {count}')
+        elif key == 'description_max_chars':
+            if len(description) > value:
+                bad.append(f'listing.description_max_chars: want <= {value}, got {len(description)}')
+        elif key not in LISTING_DOC_KEYS:
+            unknown.add(key)
+    return bad, unknown
+
+
+def photo_role_findings(want, versions, job_photos, reads, ref_sha, product_keys):
+    """Observe what each owner photo became: the picture, the label reading, and how many listings were shown.
+
+    ``versions`` are npp_versions rows (dicts); only a version with ``delivered_at`` counts, because the owner saw it.
+    ``job_photos`` maps each job id to its stored picture photo sha, ``reads`` lists the S2 identify calls as
+    (seconds, [photo shas]) and
+    ``product_keys`` maps (job id, version n) -> the product record keys of its frozen draft or committed change.
+    ``ref_sha`` turns a fixture photo reference into its original sha.
+
+    * picture_source: the stored picture photo of each delivered version's own job, and that version's frozen listing
+      photo, are the named photo (a later job with no delivered version is not consulted).
+    * label_words_from: every identify reading read exactly the named photos in order, and one of them happened at or
+      before the first delivered version.
+    * listings: the number of distinct product records across delivered versions.
+
+    Returns (failures, covered keys). A key whose event never happened (no delivered version, no reading) is not
+    covered, so the run reports a gap instead of a pass."""
+    bad, covered = [], set()
+    shown = sorted((v for v in versions if v.get('delivered_at')), key=lambda v: v['n'])
+    if 'picture_source' in want and shown:
+        expected = ref_sha(want['picture_source'])
+        for job_id in sorted({v.get('job_id') for v in shown}, key=str):
+            if job_photos.get(job_id) != expected:
+                bad.append(f"picture_source: job {job_id} photo is not {want['picture_source']}")
+        for v in shown:
+            photo = json.loads(v.get('listing_json') or '{}').get('photo')
+            if photo != expected:
+                bad.append(f"picture_source: v{v['n']} pictures {'another photo' if photo else 'no photo'}, "
+                           f"not {want['picture_source']}")
+        covered.add('picture_source')
+    if 'label_words_from' in want and shown and reads:
+        expected = [ref_sha(ref) for ref in want['label_words_from']]
+        for seconds, photos in reads:
+            if list(photos) != expected:
+                bad.append(f'label_words_from: a reading at {seconds:g}s read {len(photos)} photo(s), not the named '
+                           f'{len(expected)} in order')
+        first = min(datetime.fromisoformat(v['delivered_at']) for v in shown)
+        if not any(_T0() + timedelta(seconds=seconds) <= first for seconds, _ in reads):
+            bad.append('label_words_from: no reading before the first delivered card')
+        covered.add('label_words_from')
+    if 'listings' in want and shown:
+        keys = {key for v in shown for key in product_keys.get((v.get('job_id'), v['n']), ())}
+        if any(not product_keys.get((v.get('job_id'), v['n'])) for v in shown):
+            bad.append('listings: a delivered version has no product record')
+        if len(keys) != want['listings']:
+            bad.append(f"listings: want {want['listings']}, got {len(keys)}")
+        covered.add('listings')
+    return bad, covered
+
+
+def _T0():
+    from hass.tests.test_conversation import T0
+    return T0
+
+
 def check_card(view, fx, state, versions, decision, gaps, attempts, late, observed, captures, delivered=None,
-               missing=None):
+               missing=None, reads=None):
     """Bind delivery and publish claims to stored versions and actual committed bytes."""
     want, bad = view['expect'], []
     db = fx.conv.db
+    rows = [dict(v) for v in versions]
     versions = {v['n']: v for v in versions}
     latest = versions[max(versions)] if versions else {}
     approved = [v for v in versions.values() if v['state'] == 'approved']
@@ -1066,7 +1342,11 @@ def check_card(view, fx, state, versions, decision, gaps, attempts, late, observ
         pid = next((r['key'] for r in record.get('records', []) if r['collection'] == 'products'), None)
         return fx.repo.product(pid) if pid else {}
 
-    if follows_edit and 'edit_keeps' in want and not bad:
+    def product_record(version):
+        return next((r['after'] for r in version_record(version).get('records', []) if r['collection'] == 'products'), {})
+
+    edit_pair = 'edit_keeps' in want and not follows_edit and all(product_record(versions.get(n, {})) for n in (1, 2))
+    if 'edit_keeps' in want and (follows_edit and not bad or edit_pair):
         drafts = [version_record(versions.get(n, {})) for n in (1, 2)]
         def frozen_fields(draft, version):
             records = draft.get('records', [])
@@ -1106,6 +1386,10 @@ def check_card(view, fx, state, versions, decision, gaps, attempts, late, observ
             same('conflicting maker is absent from public fields and card', term.casefold() in public.casefold(), False)
 
     newly_covered = set()
+    if 'private_intake_saved' in want:
+        bad.extend(private_intake_findings(want['private_intake_saved'], [o.get('private') for o in observed],
+                                           state.get('private_intake'), view['terminal']))
+        newly_covered.add('private_intake_saved')
     if 'polish_late_logged' in want:
         same('polish late logged', late.get('logged'), want['polish_late_logged'])
         same('late polish left the write-once decision unchanged', late.get('dropped'), True)
@@ -1183,6 +1467,56 @@ def check_card(view, fx, state, versions, decision, gaps, attempts, late, observ
                 same(f'fabricated claim in public listing or card: {term}', term.casefold() in public.casefold(), False)
             newly_covered.update({'description_equals', 'preview_description_equals_applied', 'public_lacks'})
 
+    # Generic observers for every case: the listing a person would see (the committed product once approved,
+    # otherwise the latest delivered draft), its public text and maker story. A key with no observer stays a gap.
+    shown = approved[0] if len(approved) == 1 else next(
+        (versions[n] for n in sorted(versions, reverse=True) if versions[n].get('delivered_at')), None)
+    record = version_record(shown) if shown is not None else {}
+    seen = (committed_product(shown) if len(approved) == 1 else product_record(shown)) if shown is not None else {}
+    if seen:
+        catalog = json.loads((fx.repo.wt / 'hass' / 'content' / 'makers.json').read_text()).get('makers', {})
+        makers = {**catalog, **{r['key']: r['after'] for r in record.get('records', []) if r['collection'] == 'makers'}}
+        story = (makers.get(seen.get('producerKey')) or {}).get('story') if seen.get('producerKey') else None
+        if 'listing' in want and not (contradiction or view['id'] == 32):
+            found, unknown = listing_findings(want['listing'], seen, makers)
+            bad.extend(found)
+            if not unknown:
+                newly_covered.add('listing')
+        if 'public_lacks' in want and 'public_lacks' not in newly_covered and not contradiction:
+            card_dom = [m['text'] for v in versions.values() for m in captures.get(v.get('card_png_sha'), [])
+                        if m.get('text')]
+            public = public_text(record.get('records', []), card_dom, makers)
+            for term in want['public_lacks']:
+                if public_holds(public, term):
+                    bad.append(f'public listing or card holds {term!r}')
+            newly_covered.add('public_lacks')
+        if 'story' in want and want['story'] is None:
+            same('story', story, None)
+            newly_covered.add('story')
+        if 'story_equals' in want:
+            same('story_equals', story, want['story_equals'])
+            newly_covered.add('story_equals')
+        if 'description_lacks' in want:
+            # The shown listing and every delivered version's description: a word the owner could have approved counts.
+            texts = {'shown': seen.get('description')}
+            texts.update({f'v{n}': product_record(v).get('description')
+                          for n, v in sorted(versions.items()) if v.get('delivered_at')})
+            bad.extend(description_lacks_findings(texts, want['description_lacks']))
+            newly_covered.add('description_lacks')
+        if 'description_equals' in want and 'description_equals' not in newly_covered:
+            same('description_equals', seen.get('description'), want['description_equals'])
+            newly_covered.add('description_equals')
+
+    # What each owner photo became (case 17's front picture and back label), bound to delivered versions only.
+    if want.keys() & {'picture_source', 'label_words_from', 'listings'}:
+        job_photos = {r[0]: r[1] for r in db.execute('SELECT job_id, photo_sha FROM npp_jobs')}
+        keys = {(v.get('job_id'), v['n']): [r['key'] for r in version_record(v).get('records', [])
+                                            if r.get('collection') == 'products' and r.get('key')] for v in rows}
+        found, observed_keys = photo_role_findings(want, rows, job_photos, reads or [],
+                                                   lambda ref: sha256(photo_bytes(ref)), keys)
+        bad.extend(found)
+        newly_covered.update(observed_keys)
+
     # Never report a fixture green when its declared contract has no observer.
     covered = {'state', 'replies', 'total_replies', 'draft_rows', 'approval_rows', 'commits', 'calls',
                'checks', 'cards_sent', 'variant', 'versions', 'undo', 'polish_decision', 'approved_version',
@@ -1192,7 +1526,7 @@ def check_card(view, fx, state, versions, decision, gaps, attempts, late, observ
     covered.update(newly_covered)
     if 'segment2_started_at_s' in want and want.get('segment_cap_measured_from') == 'answer':
         covered.update({'polish_settled_before_answer', 'segment2_started_at_s', 'segment_cap_measured_from'})
-    if follows_edit:
+    if follows_edit or edit_pair:
         covered.add('edit_keeps')
     if view['id'] == 32 and len(approved) == 1:
         covered.update({'listing', 'private_in_public', 'same_result_for_spoken_and_digit_forms'})
@@ -1201,6 +1535,90 @@ def check_card(view, fx, state, versions, decision, gaps, attempts, late, observ
     if unsupported := want.keys() - covered:
         gaps.append('unobserved expectations: ' + ', '.join(sorted(unsupported)))
     return bad
+
+
+# ---------------------------------------------------------------- private intake observer
+
+
+def private_intake_snapshot(db, sdir):
+    """Read-only view of the owner's private intake store at one instant (H1 part 2).
+
+    Three places can hold it: the open request's intake slot (deleted after the request closes, so it is taken after
+    each turn, starting at turn zero), the waiting record beside a draft (``intake_pending``) and the applied store
+    (``item-intake.jsonl`` in the state folder). Only labelled answers count as saved; an unlabelled private-number
+    screen is reported by size so its absence of labels is visible, never mistaken for a record."""
+    def has(name):
+        return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+    def loads(text):
+        try:
+            value = json.loads(text)
+        except (TypeError, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    slot = None
+    if has('open_requests'):
+        row = db.execute('SELECT state, slots_json FROM open_requests ORDER BY request_id DESC LIMIT 1').fetchone()
+        if row is not None:
+            intake = (loads(row[1]) or {}).get('intake')
+            intake = intake if isinstance(intake, dict) else {}
+            slot = {'state': row[0], 'labelled': {k: intake[k] for k in ('cost', 'qty') if intake.get(k) is not None},
+                    'unlabelled': len(intake.get('private') or ())}
+    pending = []
+    if has('intake_pending'):
+        for code, text in db.execute('SELECT code, record_json FROM intake_pending ORDER BY created_at, code'):
+            record = loads(text) or {}
+            pending.append({'draft': code, 'answers': record.get('answers') if isinstance(record.get('answers'), dict) else {}})
+    saved = []
+    path = Path(sdir) / 'item-intake.jsonl' if sdir else None
+    if path is not None and path.is_file() and not path.is_symlink():
+        for line in path.read_text(encoding='utf-8').splitlines():
+            record = loads(line) if line.strip() else None
+            if record is not None:
+                saved.append({'draft': record.get('draft'), 'status': record.get('status'),
+                              'answers': record.get('answers') if isinstance(record.get('answers'), dict) else {}})
+    return {'slot': slot, 'pending': pending, 'saved': saved}
+
+
+def private_intake_findings(want, snapshots, final, terminal):
+    """``private_intake_saved`` passes only when a labelled private record holds exactly the expected cost and
+    quantity: for a published case the applied store row (status saved, not undone), otherwise a waiting record or an
+    applied row. ``snapshots`` are the per-turn views (turn zero first); a missing or unreadable view is not a pass."""
+    from decimal import Decimal, InvalidOperation
+
+    def number(value):
+        try:
+            parsed = Decimal(str(value)) if value is not None and not isinstance(value, bool) else None
+        except InvalidOperation:
+            return None
+        return parsed if parsed is not None and parsed.is_finite() else None
+
+    if not isinstance(want, dict) or set(want) != {'cost', 'quantity'}:
+        return ['private_intake_saved: the fixture must name exactly a numeric cost and quantity']
+    expected = {'cost': number(want['cost']), 'qty': number(want['quantity'])}
+    if None in expected.values():
+        return ['private_intake_saved: the fixture must name exactly a numeric cost and quantity']
+    if not isinstance(final, dict) or not snapshots or not isinstance(snapshots[0], dict):
+        return ['private_intake_saved: the private intake store was not observed (turn zero or final view missing)']
+
+    def holds(answers):
+        return all(number(answers.get(key)) == value for key, value in expected.items())
+
+    undone = {row['draft'] for row in final['saved'] if row.get('status') == 'undone'}
+    applied = [row for row in final['saved'] if row.get('status') == 'saved' and row.get('draft') not in undone
+               and holds(row['answers'])]
+    waiting = [row for view in [*snapshots, final] if isinstance(view, dict) for row in view['pending']
+               if holds(row['answers'])]
+    if applied or (terminal != 'published' and waiting):
+        return []
+    zero = snapshots[0]['slot']
+    shape = ('no open request' if zero is None else
+             f"open request {zero['state']}, labelled {sorted(zero['labelled']) or 'none'}, "
+             f"unlabelled private values {zero['unlabelled']}")
+    return [f"private_intake_saved: no {'applied' if terminal == 'published' else 'waiting or applied'} private record "
+            f"holds cost {want['cost']} and quantity {want['quantity']} (turn 0: {shape}; matching waiting records "
+            f"{len(waiting)}; applied rows {sum(r.get('status') == 'saved' for r in final['saved'])})"]
 
 
 # ---------------------------------------------------------------- case driver
@@ -1313,11 +1731,23 @@ class RecordCaps:
 class Recorder:
     """Only the attended CLI attaches paid ports; count calls before dispatch."""
 
-    def __init__(self, caps, *, codex=None, images=None):
+    def __init__(self, caps, *, codex=None, images=None, selector_transport=None):
         from hass import cloud_codex, photo_polish
         self.caps, self.entries = caps, {}
         self.codex = codex if codex is not None else cloud_codex.Runner()
         self.images = images if images is not None else photo_polish.HermesTransport()
+        self.selector_transport = selector_transport
+
+    def select(self, step, prompt, schema, options):
+        """The production copy selector (copy.codex_selector), each transport call counted against the Codex cap."""
+        from hass.npp import copy as npp_copy
+
+        def counted(url, body, headers, timeout):
+            self.caps.take('codex')
+            send = self.selector_transport or npp_copy.CodexTransport(step['effort'])
+            return send(url, body, headers, timeout)
+
+        return npp_copy.codex_selector(transport=counted)(step, prompt, schema, options)
 
     def identify(self, pinned, photos):
         from hass.npp.identify import Identifier
@@ -1425,6 +1855,8 @@ def main(argv=None, environ=None):
             recorder.save(args.record_to)
         if args.recorded:
             fingerprint['recorded_sha256'] = sha256(args.recorded.read_bytes())
+            # Report, never score: a recording without selector tapes replays the Writer's local default wording.
+            fingerprint['copy_selector'] = 'taped' if 'copy' in read_json(args.recorded) else 'not taped: local default wording'
     except (ManifestMismatch, ValueError, OSError, RuntimeError) as error:
         print(json.dumps({"error": str(error)}))
         return 2

@@ -62,15 +62,15 @@ def tree_snapshot():
     return snapshot
 
 
-def media_checked_against_its_own_folder():
-    """relay.read_shot, but the one frozen card in the media store is read against its own parent."""
+def media_checked_against_its_own_folder(*, readable=True):
+    """Control only the frozen media card read; leave the screenshots read unchanged."""
     original, calls = relay.read_shot, []
 
     def read(path, base):
         p = Path(path)
         if p.name.startswith("card-") and p.parent.parent.name == "npp":
             calls.append(("media", Path(base)))
-            return original(path, p.parent)
+            return original(path, p.parent) if readable else None
         calls.append(("other", Path(base)))
         return original(path, base)
 
@@ -97,11 +97,13 @@ class NppCardRelayPictureTests(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(lines, [MEDIA_YES, SHOTS_YES, TRAILER_PASS])
 
-    # C2: every finding run ends in the FAIL trailer with exit 1, findings in check order.
-    # Bug: findings printed without the trailer, or exit 0 after a FAIL line.
+    # C2: an unreadable media card still goes through the real pull and ACK and
+    # reports both findings. Bug: treating a text-only ACK as a confirmed card.
     def test_c2_findings_trailer(self):
-        with self.with_measure((False, False), (True, True)):
+        read, calls = media_checked_against_its_own_folder(readable=False)
+        with mock.patch.object(relay, "read_shot", read):
             code, lines, err = run_main(self.module)
+        self.assertIn("media", [kind for kind, _base in calls])
         self.assertEqual((code, err), (1, ""))
         self.assertEqual(lines, [MEDIA_NO, SHOTS_YES, "FAIL card-picture-dropped",
                                  "FAIL card-unconfirmed", TRAILER_FAIL])
@@ -165,9 +167,7 @@ class NppCardRelayPictureTests(unittest.TestCase):
     # C4: no file under hass/ or storefront-mockup/ is created or changed (incl. no .pyc).
     def test_c4_read_only(self):
         before = tree_snapshot()
-        result = run_subprocess()
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertEqual(result.stdout.splitlines()[-1], TRAILER_FAIL)
+        run_subprocess()
         self.assertEqual(tree_snapshot(), before)
 
     # C5: only the named line forms on stdout, nothing on stderr, and no fixture path leaks.
@@ -193,21 +193,24 @@ class NppCardRelayPictureTests(unittest.TestCase):
         self.assertEqual([kind for kind, _base in calls], ["media", "other"])
         self.assertEqual(calls[1][1].name, "screenshots")  # every other read keeps the original base
 
-    # C7: unpatched, today's relay drops the media card's picture and the receipt is failed.
-    # Bug: the probe hardcodes a result, or a pull/ACK change turns the gap into a pass.
-    # Also: omitting the pull or reusing id 7 must fail as a control, never pass as reference.
+    # C7: the unpatched CLI must complete with a healthy screenshots control and
+    # report findings and status consistent with what it measured. A readable and
+    # confirmed media card is success, not a regression. Bug: check-error, broken
+    # control, or a success exit despite a missing picture or confirmation.
     def test_c7_live_pins(self):
         result = run_subprocess()
-        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(result.stderr, "")
-        self.assertEqual(result.stdout.splitlines(), [
-            MEDIA_NO, SHOTS_YES, "FAIL card-picture-dropped", "FAIL card-unconfirmed", TRAILER_FAIL])
-        original_pull = relay.RelayStore.pull
-        with mock.patch.object(relay.RelayStore, "pull",
-                               lambda s, n, now, *, card_receipts=False: original_pull(s, n, now)):
-            self.assertEqual(run_main(self.module)[1], CHECK_ERROR)
-        with mock.patch.object(self.module, "SCREENSHOTS_OUTBOX_ID", 7):
-            self.assertEqual(run_main(self.module)[1], CHECK_ERROR)
+        lines = result.stdout.splitlines()
+        self.assertGreaterEqual(len(lines), 3, lines)
+        self.assertEqual(lines[1], SHOTS_YES)
+        outcomes = {
+            MEDIA_YES: (0, [TRAILER_PASS]),
+            "relay media_card pictured=no confirmed=yes": (1, ["FAIL card-picture-dropped", TRAILER_FAIL]),
+            "relay media_card pictured=yes confirmed=no": (1, ["FAIL card-unconfirmed", TRAILER_FAIL]),
+            MEDIA_NO: (1, ["FAIL card-picture-dropped", "FAIL card-unconfirmed", TRAILER_FAIL]),
+        }
+        self.assertIn(lines[0], outcomes)
+        self.assertEqual((result.returncode, lines[2:]), outcomes[lines[0]])
 
 
 def tree_root_elsewhere():

@@ -55,7 +55,7 @@ def _check_created(entry, current, counted, count_known):
     after = entry.get("after") or {}
     same = [current.price_cents == after["price"] if "price" in after and current.price_type != "VARIABLE" else True,
             current.sku == after["sku"] if "sku" in after else True,
-            not current.hidden]
+            current.hidden is (after.get("hidden") is True)]   # G08: a hidden-at-creation item must still be hidden
     if count_known and counted is not None:
         same.append(current.stock is not None and format_quantity(current.stock) == counted)
     if not all(same):

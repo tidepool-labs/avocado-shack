@@ -394,6 +394,17 @@ class RestoreAMaker(SkillCase):
         before_products, before_head = self._read("products.json"), self.repo.head()
         held = [p["id"] for p in json.loads(before_products)["products"] if p.get("status") == "held"]
         self.assertTrue(held, "the real held products are the held-product control")
+        # A plain proposal without a delivered card must not restore a maker on the live path, even with its exact code.
+        with mock.patch.dict(self.conv.settings, liveSite="fixture.example.invalid", approvalNeedsCode=True):
+            self.assertEqual(self._asks("maker.restore", {"maker": "Etto"}, "bring Etto back on the website")[0], "proposed")
+            self.assertFalse(self.out.sent[-1]["attachments"])
+            code = self.drafts()[-1]["code"]
+            self.assertEqual(self.say(f"yes {code}"), "no-target")
+            self.assertIn("because it brings a maker back onto the website", "\n".join(self.replies()))
+            self.nothing_written()
+            self.assertEqual(self.repo.head(), before_head)
+            self.assertEqual(self.say(f"no {code}"), "rejected")
+            self.replies()
         self.assertEqual(self._asks("maker.restore", {"maker": "Etto"})[0], "proposed")
         draft = self.drafts()[-1]
         self.assertEqual(live_policy.check(self.editor.prepare(json.loads(draft["ops_json"]))["draft"]), ["not live: maker.restore"], "restoring a maker stays private")

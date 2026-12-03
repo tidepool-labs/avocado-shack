@@ -26,7 +26,7 @@ if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().pa
 
 from hass import answer_reader, bridge, cloud_codex, conversation, editor as editor_mod, inbox as inbox_mod, interpreter_local, interpreter_prompt  # noqa: E402
 from hass import label_reader, nl_prep, preview, receiver, relay, relay_photos, sandbox, stagelog  # noqa: E402
-from hass.content_model import load_content  # noqa: E402
+from hass.content_model import Content, load_content  # noqa: E402
 from hass.ops import load_registry  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -395,22 +395,58 @@ def is_busy(exc) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and any(w in str(exc).lower() for w in ("locked", "busy"))
 
 
+class _PublicSkillTransport(cloud_codex.CodexTransport):
+    """Only standalone requests get the public prompt; never drop private context and guess without it."""
+    def __call__(self, url, body, headers, timeout):
+        fields = json.loads(json.loads(body)["messages"][-1]["content"])
+        if fields.get("pending") != [] or fields.keys() - {"message", "pending", "today", "weekday", "public_hours"}:
+            self.started = time.monotonic()
+            raise interpreter_local._Failed("codex-local")
+        return super().__call__(url, body, headers, timeout)  # unchanged finance and number checks, including the original text
+
+
 def interpreter_builder(cfg, worktree):
     def build():
+        from hass.skills import dispatch, load_skills, router
+        from hass.sitegen import parse_hours
+
         content = load_content(Path(worktree) / "hass" / "content")
-        prompt = interpreter_prompt.build(load_registry(), content)
+        ops = load_registry()
+        mode = (conversation.load_settings(cfg["state"], bool(cfg.get("photos")))["skillsMode"]
+                if "state" in cfg else dispatch.DEFAULT_MODE)
+        skills = load_skills() if mode != dispatch.DEFAULT_MODE else None
+        prompt = interpreter_prompt.build(ops, content)
         itp, hinter = cfg["interpreter"], nl_prep.make_hinter(content)  # HASS-NL-1
+        hours = content.store.get("hours") if skills is not None else None
+        hours = hours if parse_hours(hours)["days"] is not None else None
+        public = Content([], {}, {}, {})  # no editable catalog, hidden records, contact info or owner prose in system instructions
+
+        def skill_prompt(fields, cloud=False):
+            earlier = fields.get("recent", {}).get("earlier", [])
+            text = " ".join([*earlier, fields["message"]])
+            ranked = router.candidates(text, hints=fields.get("hints"), skills=skills)
+            if cloud and hours and any(name == "shop.hours" for name, _ in ranked):
+                fields["public_hours"] = hours  # strict weekday/clock grammar; also checked by the cloud transport
+            preface = ("Use the Skills reply shapes below for registered skills. Legacy operation rules apply only if no "
+                       "registered skill handles the request. Never invent missing context. For shop.hours, use public_hours "
+                       "(when supplied) or the Store hours, preserving every unaffected day.\n\n")
+            return preface + interpreter_prompt.build(ops, public if cloud else content, skills, ranked)
 
         def one(c, api):
-            if api == "codex": return interpreter_local.LocalInterpreter(None, c["model"], prompt, timeout=c.get("timeout", 12), hinter=hinter,
-                                                                         api=api, transport=cloud_codex.CodexTransport(c.get("effort", "low")))
+            if api == "codex":
+                transport = (_PublicSkillTransport if skills is not None else cloud_codex.CodexTransport)(c.get("effort", "low"))
+                # Unlike the local path, the public path never creates hints from the editable corpus.
+                return interpreter_local.LocalInterpreter(None, c["model"], prompt if skills is None else "Public skill reader",
+                    timeout=c.get("timeout", 12), hinter=hinter if skills is None else None, api=api, transport=transport,
+                    prompt_for=None if skills is None else lambda fields: skill_prompt(fields, cloud=True))
             return interpreter_local.LocalInterpreter(c["url"], c["model"], prompt, timeout=c.get("timeout", 30),
-                                                      think=c.get("think"), hinter=hinter, api=api)
+                think=c.get("think"), hinter=hinter, api=api, prompt_for=None if skills is None else skill_prompt)
         main = one(itp, itp.get("api", "ollama"))
         if "fallback" not in itp: return main  # HASS-INTERP-OPENAI-1: no fallback block, no second call
         fb = one(itp["fallback"], itp["fallback"].get("api", "ollama"))
         if main.api == "codex": cloud_codex.budget(main.transport, fb)  # HASS-CLOUD-CODEX-1: cloud + local inside the 30 s deadline
-        return interpreter_local.FallbackInterpreter(main, fb, lambda r: conversation._checked(r) is r)
+        return interpreter_local.FallbackInterpreter(main, fb,
+            lambda r: conversation._checked(r) is r or (skills is not None and dispatch.checked(r) is not None))
     return build
 
 

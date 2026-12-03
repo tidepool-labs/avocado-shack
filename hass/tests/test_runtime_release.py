@@ -736,6 +736,117 @@ class TransactionTests(unittest.TestCase):
             self.run_release()
         self.assertEqual(self.git("symbolic-ref", "--short", "HEAD"), "do-not-detach")
 
+    def on_named_old(self):
+        self.git("checkout", "-q", "-b", "retained-runtime")
+        self.args.expected_old_ref = "refs/heads/retained-runtime"
+        # Deliberately not on origin/main, like the retained deployed runtime.
+        self.git("commit", "-q", "-s", "--allow-empty", "-m", "local runtime")
+        self.old = self.args.expected_old = self.git("rev-parse", "HEAD")
+        self.before = (json.dumps(dict(json.loads(self.before), runtimeCommit=self.old)) + "\n").encode()
+        release.private_write(self.host, self.before)
+
+    def undo_args(self, obj):
+        self.args.undo_from = obj.run_dir.name
+        self.args.expected_old_ref = None
+        self.args.expected_old, self.args.target = self.new, self.old
+
+    def test_named_branch_is_restored_after_failed_start(self):
+        self.on_named_old()
+        obj, code = self.run_release(("start",))
+        self.assertEqual(code, 1)
+        self.assertEqual(self.phase(obj), "rolled-back")
+        self.assert_old()
+        self.assertEqual(self.git("symbolic-ref", "HEAD"), self.args.expected_old_ref)
+        self.assertTrue(obj.active)
+
+    def test_undo_only_restores_the_completed_release_preimage(self):
+        self.on_named_old()
+        ref = self.args.expected_old_ref
+        forward, code = self.run_release()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.git("rev-parse", ref), self.old)
+        self.undo_args(forward)
+        backward, code = self.run_release()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.phase(backward), "released")
+        self.assert_old()
+        self.assertEqual(self.git("symbolic-ref", "HEAD"), ref)
+        self.assertTrue(backward.active)
+        self.assertTrue(backward.pending_commands)
+
+    def test_failed_undo_restores_new_pin_and_detached_checkout(self):
+        self.on_named_old()
+        ref = self.args.expected_old_ref
+        forward, code = self.run_release()
+        self.assertEqual(code, 0)
+        forward_host = release.private_read(self.host)
+        self.undo_args(forward)
+        backward, code = self.run_release(("start",))
+        self.assertEqual(code, 1)
+        self.assertEqual(self.phase(backward), "rolled-back")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git("symbolic-ref", "-q", "HEAD")
+        self.assertEqual(self.git("rev-parse", ref), self.old)
+        self.assertEqual(release.private_read(self.host), forward_host)
+        self.assertTrue(backward.active)
+
+    def test_undo_refuses_moved_branch_without_resetting_it(self):
+        self.on_named_old()
+        ref = self.args.expected_old_ref
+        forward, code = self.run_release()
+        self.assertEqual(code, 0)
+        self.undo_args(forward)
+        self.git("update-ref", ref, self.new, self.old)
+        with self.assertRaisesRegex(release.Refused, "runtime-branch-drift"):
+            self.run_release()
+        self.assertEqual(self.git("rev-parse", ref), self.new)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
+
+    def test_undo_refuses_non_latest_receipt_or_bad_host_preimage(self):
+        self.on_named_old()
+        forward, code = self.run_release()
+        self.assertEqual(code, 0)
+        self.undo_args(forward)
+        active_receipt = self.args.undo_from
+        stale = self.args.receipts / "run-aaaaaaaa"
+        stale.mkdir(mode=0o700)
+        self.args.undo_from = stale.name
+        with self.assertRaisesRegex(release.Refused, "undo-not-last-release"):
+            self.run_release()
+        self.args.undo_from = active_receipt
+        assert forward.run_dir is not None
+        release.private_write(forward.run_dir / "host.before", self.before + b"\n")
+        with self.assertRaisesRegex(release.Refused, "undo-host-preimage"):
+            self.run_release()
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
+
+    def test_undo_refuses_host_edit_before_stopping(self):
+        self.on_named_old()
+        forward, code = self.run_release()
+        self.assertEqual(code, 0)
+        self.undo_args(forward)
+        current = release.private_read(self.host) + b"\n"
+        release.private_write(self.host, current)
+        obj, code = self.run_release()
+        self.assertEqual(code, 1)
+        self.assertIn("undo-host-changed", self.out.getvalue())
+        self.assertNotIn("stop", obj.calls)
+        self.assertEqual(release.private_read(self.host), current)
+
+    def test_undo_does_not_switch_while_new_card_receipt_is_pending(self):
+        self.on_named_old()
+        forward, code = self.run_release()
+        self.assertEqual(code, 0)
+        self.undo_args(forward)
+        undo = FixtureRelease(self.args)
+        undo.pending_output = undo.pending_output.replace("card_receipt_pending 0", "card_receipt_pending 1")
+        with contextlib.redirect_stdout(self.out):
+            self.assertEqual(undo.run(), 1)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
+        self.assertTrue(undo.active)
+        self.assertEqual(undo.checkouts, [])
+
     def test_target_not_on_main_refused(self):
         self.git("update-ref", "refs/remotes/origin/main", self.old)
         with self.assertRaises(release.Refused):

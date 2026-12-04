@@ -45,6 +45,7 @@ records, per metric:
 5. **Reconciliation.** For each metric to enable, an independent authoritative total (for example, the till's own
    daily report) for named ranges, matched exactly in cents, orders or units. Only metrics that reconcile are enabled;
    one that does not stays unavailable, and a clean import alone enables nothing.
-6. **Freshness.** How often the source updates and the age ceiling after which it is shown as stale.
+6. **Freshness.** How often the source updates and the age ceiling after which it is shown as stale. The source must
+   stamp its last successful update: a qualification without one is refused whole (`sales_source.NO_STAMP_REASON`).
 
 Margin needs this plus effective-dated costs (T017, `OWNER-DASHBOARD-COSTS.md`).

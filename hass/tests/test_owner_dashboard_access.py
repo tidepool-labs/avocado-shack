@@ -29,6 +29,7 @@ import re
 import stat
 import subprocess
 import unittest
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -355,13 +356,17 @@ class OwnerGate(unittest.TestCase):
             "sign-in fails": (ON, SignIn(RuntimeError("sign-in down"))),
         }
         paths = sorted(views.ROUTES) + ["/inventory", "/../", "//", "/nope"]
+        head_denied = replace(views.DENIED, body=b"")      # HEAD: the same denial, no body
         for reason, (config, sign_in) in denied.items():
             for method in ("GET", "HEAD", "POST", "DELETE"):
                 for path in paths:
                     with self.subTest(reason=reason, method=method, path=path):
                         till = SpyTill()
-                        self.assertIs(ask(method, path, (("period", "zz"),), config=config, sign_in=sign_in, till=till),
-                                      views.DENIED)
+                        got = ask(method, path, (("period", "zz"),), config=config, sign_in=sign_in, till=till)
+                        if method == "HEAD":
+                            self.assertEqual(got, head_denied)
+                        else:
+                            self.assertIs(got, views.DENIED)
                         self.assertEqual(till.reads, 0)
         self.assertEqual((views.DENIED.status, views.DENIED.outcome), (403, "denied"))
 
@@ -446,6 +451,24 @@ class PrivateResponses(unittest.TestCase):
         response = ask(till=SpyTill(RuntimeError(f"/private/{self.CANARY}")))
         self.assertIs(response, views.FAILED)
         self.assertNotIn(self.CANARY.encode(), response.body)
+
+    def test_head_has_no_body_on_any_path(self):
+        """HTTP HEAD never carries a body (a host sending one can corrupt a kept-alive connection): denied, error and
+        shown answers alike keep GET's status, outcome and headers and drop only the body."""
+        cases = {   # name: ask() arguments other than the method
+            "denied": dict(sign_in=access.NO_SIGN_IN),
+            "unknown path": dict(path="/nope"),
+            "bad parameter": dict(query=(("period", "zz"),)),
+            "failing source": dict(till=SpyTill(RuntimeError("down"))),
+            "shown": {},
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name):
+                get, head = ask("GET", **kwargs), ask("HEAD", **kwargs)
+                self.assertNotEqual(get.body, b"")
+                self.assertEqual((head.status, head.outcome, head.headers, head.body),
+                                 (get.status, get.outcome, get.headers, b""))
+        self.assertEqual([ask("HEAD", **kwargs).status for kwargs in cases.values()], [403, 404, 400, 500, 200])
 
     def test_every_response_is_no_store_private_and_self_contained(self):
         with till_state((NOW, every_status_rows())) as state:

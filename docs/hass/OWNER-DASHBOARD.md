@@ -16,7 +16,8 @@ boundary test fails any PR that makes the storefront, the site generator, the pu
 ## Boundary rules
 
 - Read only to Clover, the website and Hass records: dashboard modules import only the reviewed read modules in
-  `ALLOWED_HASS_IMPORTS` (the private till cache, opened with sqlite `mode=ro`, and pure helpers) and no outbound
+  `ALLOWED_HASS_IMPORTS` (the private till cache, opened with sqlite `mode=ro`, and pure helpers), never the writers
+  of those modules (`HASS_WRITERS`, checked against each module's source) or their private names, and no outbound
   transport. They never call the till, the sync, a report writer, the publisher or a release step.
 - Missing or unqualified data is shown as unavailable, never as zero. Exact sales, refunds and costed margin stay
   unavailable until a source is qualified (tasks T010 and T017); none is today.

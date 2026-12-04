@@ -1,6 +1,6 @@
-"""Owner dashboard test fixtures (AGE-596, Spec Kit task T002): the ONE factory for synthetic till data.
+"""Owner dashboard test fixtures (AGE-596, Spec Kit task T002): the ONE factory for synthetic till and sales data.
 
-Every row is invented here, in test memory: never a real Clover item, store or shop value. `till_state` writes the rows
+Every row is invented here, in test memory: never a real Clover item, store, sale or shop value. `till_state` writes the rows
 with the till cache's own writer (hass.clover.cache, exactly as the sync stores a pull) into a private folder under the
 system temporary directory, outside the checkout, and removes it on exit. Dashboard code only ever READS that folder.
 
@@ -12,6 +12,7 @@ import os
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 from hass.clover import cache
@@ -46,6 +47,26 @@ def every_status_rows():
         item("FX-TWIN-A", "Fixture Twin", "3"),
         item("FX-TWIN-B", "Fixture Twin", "8"),
     ]
+
+
+SALES_SOURCE = "fixture-sales-export"   # an invented sales source: no such export exists (docs/hass/OWNER-DASHBOARD-SALES.md)
+
+
+def sale_record(event, order, at, merchandise_cents, *, discount_cents=0, item=None, unit="each", units="1",
+                category=None, version=1, status="final", currency="USD", source=SALES_SOURCE):
+    """One normalized completed-sale line (hass.owner_dashboard.sales_source.FIELDS), invented. `units` is text or None."""
+    return {"source": source, "event": event, "version": version, "at": at, "kind": "completed-sale", "status": status,
+            "order": order, "item": item, "unit": unit, "category": category, "currency": currency,
+            "merchandise_cents": merchandise_cents, "discount_cents": discount_cents,
+            "units": None if units is None else Decimal(units)}
+
+
+def refund_record(event, at, refund_cents, *, original=None, item=None, unit="each", units="1", version=1,
+                  status="final", currency="USD", source=SALES_SOURCE):
+    """One normalized merchandise-refund line, invented; `at` is when the refund happened."""
+    return {"source": source, "event": event, "version": version, "at": at, "kind": "merchandise-refund",
+            "status": status, "item": item, "unit": unit, "original": original, "currency": currency,
+            "refund_cents": refund_cents, "units": None if units is None else Decimal(units)}
 
 
 @contextmanager

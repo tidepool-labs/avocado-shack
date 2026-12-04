@@ -67,8 +67,9 @@ boundary test fails any PR that makes the storefront, the site generator, the pu
 | --- | --- | --- |
 | 1 Setup | T001 receipt, T002 skeleton and fixture factory | merged (#749) |
 | 2a Foundations | T004, T006 Pacific periods and per-metric coverage (`periods.py`, `coverage.py`; V03 in `hass/tests/test_owner_dashboard_periods.py`) | merged (#750) |
-| 2b Foundations | T003, T005 owner access gate and request handling (`access.py`, `views.py`; V01 in `hass/tests/test_owner_dashboard_access.py`) | this change |
-| 3 Inventory (MVP) | T007–T009 | after foundations |
+| 2b Foundations | T003, T005 owner access gate and request handling (`access.py`, `views.py`; V01 in `hass/tests/test_owner_dashboard_access.py`) | merged (#751) |
+| 3a Inventory (MVP) | T007, T008 read-only current inventory adapter, statuses, alerts, search and stable paging (`inventory.py`; V02 in `hass/tests/test_owner_dashboard_inventory.py`) | this change |
+| 3b Inventory (MVP) | T009 overview, inventory page and styles | after 3a |
 | 4–6 Sales, margin, website/activity | T010–T024 | conditional on qualified sources |
 | 7 Acceptance | T025–T026 | last |
 

@@ -264,6 +264,8 @@ def total(projection, component, window, now):
     as_of = None if q.as_of is None else utc(q.as_of)
     if projection.refused is not None:
         return Metric(None, _missing(window, fresh, as_of, projection.refused))
+    if as_of is None:       # a projection built past normalize() with no stamp: still never quoted
+        return Metric(None, _missing(window, fresh, None, NO_STAMP_REASON))
     if component not in projection.enabled:
         reason = "did not reconcile" if component in projection.failed else "not qualified"
         return Metric(None, _missing(window, fresh, as_of, reason))

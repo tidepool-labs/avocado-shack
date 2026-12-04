@@ -235,6 +235,17 @@ class Rankings(unittest.TestCase):
         self.assertEqual(dict((r.key, r.net) for r in ranking.rows), {"I-AVO": 1800, "I-HONEY": 700, "I-LIME": 450})
         self.assertEqual((ranking.unattributed_lines, ranking.unattributed_cents), (2, -900))
 
+    def test_a_refund_with_its_own_item_ranks_there_when_its_original_has_none(self):
+        # R1 names A3 (linked to no item) and carries I-HONEY: only one item is known, so no disagreement.
+        records = RECORDS[:-2] + [refund_record("R1", z(2026, 12, 3, 19, 5), 600, original="A3", item="I-HONEY"),
+                                  RECORDS[-1]]
+        ranking = sales.ranking(qualified(records), THU_TO_NOON, NOW)
+        # By hand: I-AVO 1800; I-HONEY 800 - 100 - R1 600; I-LIME 450; only R2 -300 unattributed.
+        self.assertEqual([(r.key, r.net, r.lines) for r in ranking.rows],
+                         [("I-AVO", 1800, 1), ("I-LIME", 450, 1), ("I-HONEY", 100, 2)])
+        self.assertEqual((ranking.unattributed_lines, ranking.unattributed_cents), (1, -300))
+        self.assertEqual(sum(r.net for r in ranking.rows) + ranking.unattributed_cents, TODAY["net"])
+
 
 class HourAndWeekday(unittest.TestCase):
     def test_hours_are_pacific_occurrence_hours(self):

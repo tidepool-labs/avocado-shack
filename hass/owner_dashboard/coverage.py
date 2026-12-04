@@ -9,7 +9,8 @@ present never prove it. Against a period's range a metric is:
   unavailable          - none of it is, or there is no range. The value is absent, never zero.
 Freshness is separate from state: fresh, stale, unreachable (the last attempt failed; the older value may still show),
 expired (too old to quote) or unknown (no qualified ceiling, or a stamp that cannot be trusted). As-of is the last
-SUCCESSFUL read: a failed attempt never advances it.
+SUCCESSFUL read: a failed attempt never advances it. An expired value, or one whose stamp cannot be trusted, is
+withheld outright (quotable): shown() gives None and compare() does not compare it, whatever its coverage.
 
 A comparison is made only when both ranges are fully covered on the same basis; All time is not applicable; no percent
 is given against a zero or negative baseline. Money and quantities are exact (int or Decimal), never float.
@@ -100,11 +101,20 @@ def _exact(value):
     return value
 
 
+def quotable(coverage):
+    """Whether the source's freshness lets a value be shown at all. Fails closed: expired (too old to quote, e.g. a till
+    count over 24 h old) and unknown with an as-of (a stamp that cannot be trusted, such as one in the future, or a
+    source with no qualified ceiling) withhold it. Fresh, stale and unreachable still show, labelled; unknown with no
+    as-of at all only says the source keeps no read time."""
+    return coverage.freshness != "expired" and not (coverage.freshness == "unknown" and coverage.as_of is not None)
+
+
 def shown(value, coverage):
-    """The value to present: None when the metric is unavailable (or the source gave none), else the value - for a
-    partial metric a subtotal of the covered dates. Zero is only ever a covered, genuine zero."""
+    """The value to present: None when the metric is unavailable, its freshness is not quotable, or the source gave
+    none; else the value - for a partial metric a subtotal of the covered dates. Zero is only ever a covered, genuine,
+    quotable zero."""
     _exact(value)
-    return None if coverage.state == "unavailable" else value
+    return None if coverage.state == "unavailable" or not quotable(coverage) else value
 
 
 @dataclass(frozen=True)
@@ -121,6 +131,8 @@ def compare(current, prior, current_coverage, prior_coverage):
     if prior_coverage is None:
         return Comparison("not-applicable")
     if current_coverage.state not in BASES or prior_coverage.state not in BASES or current is None or prior is None:
+        return Comparison("not-covered")
+    if not (quotable(current_coverage) and quotable(prior_coverage)):
         return Comparison("not-covered")
     if current_coverage.basis != prior_coverage.basis:
         return Comparison("basis-differs")

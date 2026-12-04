@@ -9,7 +9,8 @@ so a clock change moves midnight; a Sunday week start; a prior month or prior ye
 against February, Dec 31 of a leap year); a spring-forward comparison endpoint that does not exist; the repeated
 fall-back hour merged into one bucket; All time given a comparison; an unknown period silently shown as Today; a missing
 coverage range or an unreachable till reported as a measured zero; a percent change against a zero or negative baseline;
-a failed refresh advancing the as-of time; a future stamp treated as fresh.
+a failed refresh advancing the as-of time; a future stamp treated as fresh; a fully covered value presented or compared
+once its freshness is expired (over 24 h for the till) or its stamp cannot be trusted.
 """
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -217,6 +218,36 @@ class Freshness(unittest.TestCase):
             snap, ok = cache.read(state, IDENTITY)
             self.assertIsNone(snap)
             self.assertEqual(coverage.inventory_freshness(None, NOW, ok), "unknown")
+
+    def test_a_value_is_shown_and_compared_only_while_its_freshness_is_quotable(self):
+        # The freshness verdict joined to the presented value (RETURN 1 on #750), across the 24 h boundary: a fully
+        # covered till count read 24 h ago still shows (labelled not current); a microsecond later, or with a stamp
+        # from the future, it is withheld and not compared, however well covered.
+        count, proven, part = Decimal("42"), [(z(2026, 11, 1), z(2026, 12, 3))], [(z(2026, 11, 1), z(2026, 12, 1))]
+        prior = coverage.assess(proven, WEEK.prior, freshness="fresh", as_of=NOW)
+        ages = {timedelta(minutes=10): count, timedelta(minutes=21): count, timedelta(hours=24): count,
+                timedelta(hours=24, microseconds=1): None, timedelta(hours=25): None, -timedelta(minutes=2): count,
+                -timedelta(hours=1): None}
+        for failure, ok_label in ((None, "stale"), (("unreachable", NOW + timedelta(minutes=1)), "unreachable")):
+            with till_state((NOW, every_status_rows()), failure=failure) as state:
+                snap, ok = cache.read(state, IDENTITY)
+            assert snap is not None
+            for age, expected in ages.items():
+                with self.subTest(failure=ok_label, age=age):
+                    fresh = coverage.inventory_freshness(snap.fetched_at, NOW + age, ok)
+                    full = coverage.assess(proven, WEEK.current, freshness=fresh, as_of=snap.fetched_at)
+                    partial = coverage.assess(part, WEEK.current, freshness=fresh, as_of=snap.fetched_at)
+                    self.assertEqual((full.state, partial.state), ("measured", "partial"))
+                    self.assertEqual((coverage.shown(count, full), coverage.shown(count, partial)), (expected, expected))
+                    self.assertEqual(coverage.compare(count, Decimal(40), full, prior).state,
+                                     "not-covered" if expected is None else "compared")
+                    self.assertEqual(coverage.compare(count, Decimal(40), prior, full).state,
+                                     "not-covered" if expected is None else "compared")
+            self.assertEqual(coverage.inventory_freshness(snap.fetched_at, NOW + timedelta(hours=24), ok), ok_label)
+        # A source that keeps no read time at all still shows a covered value; an unqualified ceiling with a read does not.
+        self.assertEqual(coverage.shown(count, coverage.assess(proven, WEEK.current)), count)
+        unqualified = coverage.freshness(NOW, NOW + timedelta(hours=1), None)
+        self.assertIsNone(coverage.shown(count, coverage.assess(proven, WEEK.current, freshness=unqualified, as_of=NOW)))
 
     def test_other_sources_are_unknown_until_a_ceiling_is_qualified(self):
         hour = timedelta(hours=1)

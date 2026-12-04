@@ -175,9 +175,9 @@ and owner-path readback. Outcomes only: no principal, item, count or shop value 
 
 ### Tests and CI
 
-- Targeted, local, on this branch after the #755 RETURN 1 fix was merged up: `python3 -B -m unittest discover -s
-  hass/tests -p 'test_owner_dashboard_*.py'` ran **138 tests, OK** in about 5 s (access 19, periods 17, inventory 27,
-  sales gate 20, movement 15, sales figures 19, sales page 12, served UI 9). Before each phase PR, bugs injected into
+- Targeted, local, on this branch after the #756 RETURN 1 fix was merged up: `python3 -B -m unittest discover -s
+  hass/tests -p 'test_owner_dashboard_*.py'` ran **139 tests, OK** in about 5 s (access 19, periods 17, inventory 27,
+  sales gate 20, movement 15, sales figures 20, sales page 12, served UI 9). Before each phase PR, bugs injected into
   its own code were each caught by at least one of its tests (red checks), and every RETURN fix added the test that
   would have caught it.
 - The new test files need no shard registration: `hass/tests/ci_shards.py` lists every `hass/tests/test*.py` by the

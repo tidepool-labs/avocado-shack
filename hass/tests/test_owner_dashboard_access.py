@@ -3,12 +3,15 @@
 Contract: the dashboard is private and read only. It ships switched off; no public, publish or deploy path loads it; its
 modules import only allowlisted hass read modules and no outbound transport; its fixtures live outside the checkout.
 Believable bugs caught: a config read from a file as the string "false" (truthy) opening the dashboard, or an enabled
-switch with nobody enrolled; a dashboard module importing the Clover client, sync or the site publisher; the storefront,
+switch with nobody enrolled; a dashboard module importing the Clover client, sync or the site publisher, or reaching the
+allowlisted cache's writers (`from hass.clover.cache import write_items`, `cache.write_items(...)`, a getattr or alias of
+the module), or a new writer added to an allowlisted module without being listed in HASS_WRITERS; the storefront,
 the site generator or a deploy unit importing or naming the dashboard; a published site file carrying a dashboard path;
 fixture data written into the checkout or readable under another till.
 """
 import ast
 import os
+import re
 import stat
 import subprocess
 import unittest
@@ -17,7 +20,7 @@ from pathlib import Path
 from hass import owner_dashboard, sitegen
 from hass.clover import cache
 from hass.content_model import REPO_ROOT, load_and_validate
-from hass.owner_dashboard import ALLOWED_HASS_IMPORTS, OUTBOUND_MODULES, DashboardConfig
+from hass.owner_dashboard import ALLOWED_HASS_IMPORTS, HASS_WRITERS, OUTBOUND_MODULES, DashboardConfig
 from hass.tests.owner_dashboard_fixtures import IDENTITY, NOW, OTHER_STORE, every_status_rows, till_state
 
 PACKAGE = REPO_ROOT / "hass" / "owner_dashboard"
@@ -33,12 +36,34 @@ def _hass_ok(name):
     return name in ALLOWED_HASS_IMPORTS or name == PACKAGE_NAME or name.startswith(PACKAGE_NAME + ".")
 
 
+def _out_of_bounds(module, name):
+    """Why `module.name` is out of bounds for a dashboard module (`module` allowlisted), or None for a permitted read."""
+    if name == "*":
+        return f"star import from {module}"
+    if name.startswith("_"):
+        return f"private {module}.{name}"
+    if name in HASS_WRITERS.get(module, ()):
+        return f"writer {module}.{name}"
+    return None
+
+
+def _dotted(node):
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    return ".".join([node.id] + parts[::-1]) if isinstance(node, ast.Name) else None
+
+
 def import_findings(source, filename="<dashboard module>"):
-    """Every import in `source` a dashboard module may not make, as readable strings (empty when clean)."""
+    """Every import or module access in `source` a dashboard module may not make, as readable strings (empty when clean)."""
+    tree = ast.parse(source, filename)
     found = []
-    for node in ast.walk(ast.parse(source, filename)):
+    bound = {}   # a local name or full dotted path -> the allowlisted hass module it reaches
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names = [a.name for a in node.names]
+            bound.update({a.asname or a.name: a.name for a in node.names if a.name in ALLOWED_HASS_IMPORTS})
         elif isinstance(node, ast.ImportFrom):
             if node.level > 1:
                 found.append(f"relative import outside the package (level {node.level})")
@@ -48,8 +73,11 @@ def import_findings(source, filename="<dashboard module>"):
             base = node.module or ""
             if _outbound(base) or _hass_ok(base):
                 names = [base]
+                if base in ALLOWED_HASS_IMPORTS:   # `from hass.clover.cache import write_items` names a writer directly
+                    found.extend(filter(None, (_out_of_bounds(base, a.name) for a in node.names)))
             else:  # `from hass.clover import client` imports the submodule hass.clover.client
                 names = [f"{base}.{a.name}" for a in node.names]
+                bound.update({a.asname or a.name: n for a, n in zip(node.names, names) if n in ALLOWED_HASS_IMPORTS})
         elif (isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute))
               and getattr(node.func, "id", getattr(node.func, "attr", "")) in ("import_module", "__import__")):
             found.append("dynamic import")
@@ -61,7 +89,55 @@ def import_findings(source, filename="<dashboard module>"):
                 found.append(f"outbound {name}")
             elif (name == "hass" or name.startswith("hass.")) and not _hass_ok(name):
                 found.append(f"not allowlisted {name}")
+    # Module-qualified access (`cache.write_items(...)`): an allowlisted module is used only as `module.<permitted read>`;
+    # getattr/vars on it, or handing the module object on (`save = cache`), would let a writer through unseen.
+    prefixes = {p for path in bound for p in (".".join(path.split(".")[:i]) for i in range(1, path.count(".") + 1))}
+    values = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Name, ast.Attribute)) or (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)):
+            continue
+        path = _dotted(node)
+        if isinstance(node, ast.Attribute) and _dotted(node.value) in bound:
+            module = bound[_dotted(node.value)]
+            reason = _out_of_bounds(module, node.attr)
+            if reason:
+                found.append(reason)
+            elif not isinstance(node.ctx, ast.Load):
+                found.append(f"assignment into {module}")
+        elif path in bound and id(node) not in values:
+            found.append(f"module object {bound[path]} used as a value")
+        elif path in prefixes and id(node) not in values:
+            found.append(f"module object {path} used as a value")
     return found
+
+
+SQL_WRITE = re.compile(r"\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b")
+
+
+def module_writers(source):
+    """The public functions of a module's source that write: they run write SQL (a literal, a module constant holding one,
+    or executescript) themselves or through another function of the module. Docstrings are not SQL."""
+    tree = ast.parse(source)
+    sql = {t.id for n in tree.body if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)
+           and isinstance(n.value.value, str) and SQL_WRITE.search(n.value.value) for t in n.targets if isinstance(t, ast.Name)}
+    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+    def nodes(fn):
+        body = fn.body[1:] if ast.get_docstring(fn) is not None else fn.body
+        return [n for stmt in body for n in ast.walk(stmt)]
+
+    def direct(fn):
+        return any((isinstance(n, ast.Constant) and isinstance(n.value, str) and SQL_WRITE.search(n.value))
+                   or (isinstance(n, ast.Name) and n.id in sql)
+                   or (isinstance(n, ast.Attribute) and n.attr == "executescript") for n in nodes(fn))
+
+    calls = {name: {n.id for n in nodes(fn) if isinstance(n, ast.Name) and n.id in funcs} for name, fn in funcs.items()}
+    writes = {name for name, fn in funcs.items() if direct(fn)}
+    while True:
+        more = {name for name, called in calls.items() if called & writes} - writes
+        if not more:
+            return {name for name in writes if not name.startswith("_")}
+        writes |= more
 
 
 class SwitchedOffByDefault(unittest.TestCase):
@@ -100,14 +176,40 @@ class ReadOnlyImports(unittest.TestCase):
             "import subprocess": "outbound subprocess",
             "from .. import editor": "relative import outside the package (level 2)",
             "importlib.import_module('hass.clover.sender')": "dynamic import",
+            # The cache module is allowlisted for its reads; its writers open the real cache for writing.
+            "from hass.clover.cache import write_items": "writer hass.clover.cache.write_items",
+            "from hass.clover.cache import read, record_failure as note": "writer hass.clover.cache.record_failure",
+            "from hass.clover.cache import _open_write": "private hass.clover.cache._open_write",
+            "from hass.clover.cache import *": "star import from hass.clover.cache",
+            "from hass.clover import cache\ncache.write_items(s, [], now, i)": "writer hass.clover.cache.write_items",
+            "from hass.clover import cache as c\nc.record_failure(s, 'x', now)": "writer hass.clover.cache.record_failure",
+            "import hass.clover.cache\nhass.clover.cache.write_items(s, [], now, i)": "writer hass.clover.cache.write_items",
+            "import hass.clover.cache as c\nc._open_write(s)": "private hass.clover.cache._open_write",
+            "from hass.clover import cache\ngetattr(cache, 'write_' + 'items')": "module object hass.clover.cache used as a value",
+            "from hass.clover import cache\nsave = cache\nsave.write_items()": "module object hass.clover.cache used as a value",
+            "import hass.clover.cache\nvars(hass.clover)": "module object hass.clover used as a value",
+            "from hass.clover import cache\ncache.read = lambda *a: None": "assignment into hass.clover.cache",
         }
         for source, finding in bad.items():
             with self.subTest(source=source):
                 self.assertIn(finding, import_findings(source))
-        clean = ("from hass.clover import cache, reads\nfrom hass.clover.cache import read\nimport hass.clover.mapper\n"
+        clean = ("from hass.clover import cache, reads\nfrom hass.clover.cache import read, history\nimport hass.clover.mapper\n"
                  "from . import access\nfrom hass.owner_dashboard import periods\nimport sqlite3, json\n"
-                 "from urllib.parse import quote\n")
+                 "from urllib.parse import quote\nimport hass.clover.cache as c\n"
+                 "snap, ok = cache.read(state, cache.identity_of(config))\nc.history(state, i)\n"
+                 "reads.freshness(snap, now)\nhass.clover.mapper.format_money(1)\nerr = cache.CacheUnsafe\n")
         self.assertEqual(import_findings(clean), [])
+
+    def test_the_writer_list_names_every_writer_of_each_allowlisted_module(self):
+        # A writer added to an allowlisted module (or a read that starts writing) must be listed, so it is refused here.
+        self.assertLessEqual(set(HASS_WRITERS), ALLOWED_HASS_IMPORTS)
+        for module in sorted(ALLOWED_HASS_IMPORTS):
+            with self.subTest(module=module):
+                path = REPO_ROOT / (module.replace(".", "/") + ".py")
+                self.assertEqual(module_writers(path.read_text(encoding="utf-8")), set(HASS_WRITERS.get(module, ())))
+        self.assertEqual(module_writers("Q = 'DELETE FROM t'\ndef _w(db):\n    db.execute(Q)\ndef save(db):\n    _w(db)\n"
+                                        "def look(db):\n    '''UPDATE nothing.'''\n    return db.execute('SELECT 1')\n"),
+                         {"save"})
 
 
 class NoPublicRoute(unittest.TestCase):

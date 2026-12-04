@@ -11,7 +11,7 @@ server, storefront or deploy unit calls it. Every request runs the same order:
      a request's path, parameter or value;
   5. the view, which receives the Grant and the read-only sources. A view never writes, syncs, refreshes or sends.
 Every response, denials and errors included, is marked no-store and private, and carries a restrictive content policy
-(no third-party scripts, fonts or frames).
+(no third-party scripts, fonts or frames). A HEAD response never has a body, whatever its status.
 
 Pages (T009): the overview (period selector, the inventory snapshot card with its alerts, and an honest "not available"
 for each panel whose source is not qualified) and the inventory list (search, filters, sort and stable paging). The
@@ -20,7 +20,7 @@ templates in templates/ filled with escaped text; the one stylesheet, static/das
 its hash in the content policy, so a page needs nothing from anywhere else.
 """
 from base64 import b64encode
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from html import escape
 from pathlib import Path
@@ -393,7 +393,13 @@ ROUTES = {
 
 def handle(request, *, now, config=OFF, sign_in=access.NO_SIGN_IN, sources=None):
     """The Response to `request` at the frozen page instant `now`. `sources` maps a source name ("till") to its reader;
-    it is touched only after the owner gate lets the request through."""
+    it is touched only after the owner gate lets the request through. A HEAD request gets the same status, outcome and
+    headers as GET would on every path (denials and errors included), with no body."""
+    response = _dispatch(request, now, config, sign_in, sources)
+    return replace(response, body=b"") if getattr(request, "method", None) == "HEAD" else response
+
+
+def _dispatch(request, now, config, sign_in, sources):
     grant = access.authorize(request, config, sign_in, now)
     if grant is None:
         return DENIED
@@ -409,4 +415,4 @@ def handle(request, *, now, config=OFF, sign_in=access.NO_SIGN_IN, sources=None)
         return BAD_REQUEST
     except Exception:   # a failing read is shown as unavailable, never as a partial page or a traceback
         return FAILED
-    return Response(200, b"" if request.method == "HEAD" else body, "shown")
+    return Response(200, body, "shown")

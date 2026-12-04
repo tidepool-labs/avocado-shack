@@ -1,4 +1,4 @@
-"""Owner dashboard boundary (AGE-596, Spec Kit hass-owner-dashboard V01). T002 skeleton contract; T003 extends this module.
+"""Owner dashboard boundary (AGE-596, Spec Kit hass-owner-dashboard V01). T002 skeleton contract, extended by T003.
 
 Contract: the dashboard is private and read only. It ships switched off; no public, publish or deploy path loads it; its
 modules import only allowlisted hass read modules and no outbound transport; its fixtures live outside the checkout.
@@ -8,19 +8,31 @@ allowlisted cache's writers (`from hass.clover.cache import write_items`, `cache
 the module), or a new writer added to an allowlisted module without being listed in HASS_WRITERS; the storefront,
 the site generator or a deploy unit importing or naming the dashboard; a published site file carrying a dashboard path;
 fixture data written into the checkout or readable under another till.
+
+T003 (owner gate, request handling): only a verified, live, enrolled and unrevoked owner sees a page, and the gate runs
+before any source is read. Believable bugs caught: a subroute or public helper that serves data without the gate; an
+identity taken from an ordinary header, a cookie or a string/dict the sign-in passed through; an expired, naive or
+empty session, a not-enrolled or revoked owner (mid-session included) or a failing sign-in let through; a denial that
+differs by reason or path; a response that is cacheable, echoes the request or shows the principal; a read that
+writes, creates or touches the till cache.
 """
 import ast
+import inspect
 import os
 import re
 import stat
 import subprocess
 import unittest
+from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 from hass import owner_dashboard, sitegen
 from hass.clover import cache
 from hass.content_model import REPO_ROOT, load_and_validate
-from hass.owner_dashboard import ALLOWED_HASS_IMPORTS, HASS_WRITERS, OUTBOUND_MODULES, DashboardConfig
+from hass.owner_dashboard import ALLOWED_HASS_IMPORTS, HASS_WRITERS, OUTBOUND_MODULES, DashboardConfig, access, views
+from hass.owner_dashboard.access import Session
 from hass.tests.owner_dashboard_fixtures import IDENTITY, NOW, OTHER_STORE, every_status_rows, till_state
 
 PACKAGE = REPO_ROOT / "hass" / "owner_dashboard"
@@ -258,6 +270,228 @@ class FixtureIsolation(unittest.TestCase):
             self.assertFalse(reachable)
             assert snapshot is not None
             self.assertEqual(snapshot.fetched_at, NOW)
+
+
+# T003: the owner gate. Principals are synthetic canaries: no response, header or repr may ever contain them.
+OWNER = "owner-principal-canary-7f3a"
+STRANGER = "stranger-principal-canary-19c2"
+ON = DashboardConfig(enabled=True, owners=frozenset({OWNER}))
+LATER = NOW + timedelta(minutes=5)
+# Ordinary client claims of identity. The dashboard must never treat any of them as who is asking.
+CLAIMS = (("X-Forwarded-User", OWNER), ("Remote-User", OWNER), ("X-Owner", OWNER), ("Authorization", f"Bearer {OWNER}"),
+          ("Cookie", f"owner={OWNER}"))
+
+
+class SignIn:
+    """A stand-in for the future approved sign-in: answers every verify with a fixed value, or raises it."""
+
+    def __init__(self, answer):
+        self.answer = answer
+
+    def verify(self, request):
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+class SpyTill:
+    """Counts reads of the till source; reads the real (fixture) cache when given one."""
+
+    def __init__(self, inner=None):
+        self.inner, self.reads = inner, 0
+
+    def read(self):
+        self.reads += 1
+        if isinstance(self.inner, Exception):
+            raise self.inner
+        return (None, True) if self.inner is None else self.inner.read()
+
+
+def live(principal=OWNER, minutes=30):
+    return Session(principal, NOW + timedelta(minutes=minutes))
+
+
+_LIVE = object()   # ask()'s default: a sign-in that verifies the enrolled owner
+
+
+def ask(method="GET", path="/", query=(), *, config=ON, sign_in=_LIVE, till=None, now=LATER):
+    sign_in = SignIn(live()) if sign_in is _LIVE else sign_in
+    return views.handle(views.Request(method, path, query, CLAIMS), now=now, config=config, sign_in=sign_in,
+                        sources={"till": till if till is not None else SpyTill()})
+
+
+def tree_state(folder):
+    """Every file under `folder` with its bytes, size, mode and modification time (a read must change none of them)."""
+    return {str(p.relative_to(folder)): (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns)
+            for p in sorted(Path(folder).rglob("*")) if p.is_file()}
+
+
+class OwnerGate(unittest.TestCase):
+    def test_every_denial_is_one_fixed_response_given_before_any_read(self):
+        denied = {
+            "switched off, owner enrolled": (DashboardConfig(owners=frozenset({OWNER})), SignIn(live())),
+            "switched on, nobody enrolled": (DashboardConfig(enabled=True), SignIn(live())),
+            "no sign-in (only header claims)": (ON, access.NO_SIGN_IN),
+            "sign-in missing": (ON, None),
+            "identity passed through as a string": (ON, SignIn(OWNER)),
+            "identity passed through as a dict": (ON, SignIn({"principal": OWNER, "expires": live().expires})),
+            "session look-alike": (ON, SignIn(SimpleNamespace(principal=OWNER, expires=live().expires))),
+            "empty principal": (DashboardConfig(enabled=True, owners=frozenset({OWNER, ""})), SignIn(live(""))),
+            "not enrolled": (ON, SignIn(live(STRANGER))),
+            "expired session": (ON, SignIn(Session(OWNER, LATER))),
+            "naive expiry": (ON, SignIn(Session(OWNER, (NOW + timedelta(hours=1)).replace(tzinfo=None)))),
+            "revoked while still enrolled": (DashboardConfig(enabled=True, owners=frozenset({OWNER}),
+                                                             revoked=frozenset({OWNER})), SignIn(live())),
+            "revoked list read as a list": (DashboardConfig(enabled=True, owners=frozenset({OWNER}),
+                                                            revoked=[STRANGER]), SignIn(live())),  # type: ignore[arg-type]
+            "sign-in fails": (ON, SignIn(RuntimeError("sign-in down"))),
+        }
+        paths = sorted(views.ROUTES) + ["/inventory", "/../", "//", "/nope"]
+        head_denied = replace(views.DENIED, body=b"")      # HEAD: the same denial, no body
+        for reason, (config, sign_in) in denied.items():
+            for method in ("GET", "HEAD", "POST", "DELETE"):
+                for path in paths:
+                    with self.subTest(reason=reason, method=method, path=path):
+                        till = SpyTill()
+                        got = ask(method, path, (("period", "zz"),), config=config, sign_in=sign_in, till=till)
+                        if method == "HEAD":
+                            self.assertEqual(got, head_denied)
+                        else:
+                            self.assertIs(got, views.DENIED)
+                        self.assertEqual(till.reads, 0)
+        self.assertEqual((views.DENIED.status, views.DENIED.outcome), (403, "denied"))
+
+    def test_only_the_approved_owner_gets_the_page_and_it_never_shows_who_they_are(self):
+        with till_state((NOW, every_status_rows())) as state:
+            till = SpyTill(views.TillSource(state, IDENTITY))
+            page = ask(till=till)
+            self.assertEqual((page.status, page.outcome, till.reads), (200, "shown", 1))
+            self.assertIn(b"Till snapshot (current): last good read 2026-12-02 12:00 Pacific.", page.body)
+            self.assertIn(b"<h2>Inventory</h2><p>Not available yet.</p>", page.body)
+            head = ask("HEAD", till=till)
+            self.assertEqual((head.status, head.body), (200, b""))
+            other = ask(till=SpyTill(views.TillSource(state, OTHER_STORE)))   # another till's cache is not this till
+            self.assertIn(b"Till snapshot: none read yet.", other.body)
+        grant = access.authorize(views.Request("GET", "/"), ON, SignIn(live()), LATER)
+        self.assertIsNotNone(grant)
+        for shown in (page.body, repr(page).encode(), repr(ON).encode(), repr(live()).encode(), repr(grant).encode(),
+                      repr(views.Request("GET", "/", (), CLAIMS)).encode()):
+            self.assertNotIn(OWNER.encode(), shown)
+        self.assertEqual(access.entitlement(ON, OWNER).state, "approved")
+        self.assertEqual(access.entitlement(ON, STRANGER).state, "not-approved")
+        self.assertEqual(access.entitlement(DashboardConfig(enabled=True, owners=frozenset({OWNER}),
+                                                            revoked=frozenset({OWNER})), OWNER).state, "revoked")
+
+    def test_each_request_is_checked_so_revocation_and_expiry_end_a_live_session(self):
+        sign_in = SignIn(live(minutes=10))          # one session, still presented by the browser
+        self.assertEqual(ask(sign_in=sign_in, now=NOW).status, 200)
+        self.assertEqual(ask(sign_in=sign_in, now=NOW + timedelta(minutes=9, seconds=59)).status, 200)
+        self.assertIs(ask(sign_in=sign_in, now=NOW + timedelta(minutes=10)), views.DENIED)   # expiry is exclusive
+        revoked = DashboardConfig(enabled=True, owners=frozenset({OWNER}), revoked=frozenset({OWNER}))
+        self.assertIs(ask(sign_in=sign_in, now=NOW, config=revoked), views.DENIED)
+        removed = DashboardConfig(enabled=True, owners=frozenset({STRANGER}))
+        self.assertIs(ask(sign_in=sign_in, now=NOW, config=removed), views.DENIED)
+        self.assertIs(ask(sign_in=sign_in, now=NOW, config=owner_dashboard.OFF), views.DENIED)
+
+    def test_no_view_can_be_reached_around_the_gate(self):
+        public = sorted(n for n, v in vars(views).items()
+                        if inspect.isfunction(v) and v.__module__ == views.__name__ and not n.startswith("_"))
+        self.assertEqual(public, ["handle"], "the only public entry point is handle(); views are registered routes")
+        approved = access.OwnerEntitlement(OWNER, "approved")
+        with self.assertRaises(PermissionError):
+            access.Grant(object(), approved, live().expires)                  # a Grant cannot be made by hand
+        for path, (handler, _) in views.ROUTES.items():
+            for fake in (None, SimpleNamespace(entitlement=approved, expires=live().expires), "approved"):
+                with self.subTest(path=path, grant=type(fake).__name__):
+                    till = SpyTill()
+                    with self.assertRaises(PermissionError):
+                        handler(fake, {}, {"till": till}, LATER)
+                    self.assertEqual(till.reads, 0)
+
+
+class PrivateResponses(unittest.TestCase):
+    CANARY = "zz-echo-canary"
+
+    def test_methods_paths_and_parameters_outside_a_route_are_refused_without_echo(self):
+        refused = {
+            ("POST", "/", ()): views.NOT_ALLOWED, ("PUT", "/", ()): views.NOT_ALLOWED,
+            ("DELETE", "/", ()): views.NOT_ALLOWED, ("OPTIONS", "/", ()): views.NOT_ALLOWED,
+            ("GET", f"/{self.CANARY}", ()): views.NOT_FOUND, ("GET", "/index.html", ()): views.NOT_FOUND,
+            ("GET", "/", (("period", self.CANARY),)): views.BAD_REQUEST,
+            ("GET", "/", (("period", "Week"),)): views.BAD_REQUEST,
+            ("GET", "/", (("period", "week"), ("period", "month"))): views.BAD_REQUEST,
+            ("GET", "/", ((self.CANARY, "1"),)): views.BAD_REQUEST,
+        }
+        for (method, path, query), expected in refused.items():
+            with self.subTest(method=method, path=path, query=query):
+                till = SpyTill()
+                response = ask(method, path, query, till=till)
+                self.assertIs(response, expected)
+                self.assertNotIn(self.CANARY.encode(), response.body + repr(response.headers).encode())
+        for key in ("today", "week", "month", "ytd", "all"):
+            with self.subTest(period=key):
+                page = ask(query=(("period", key),))
+                self.assertEqual(page.status, 200)
+                self.assertIn(f'href="?period={key}" aria-current="page"'.encode(), page.body)
+                self.assertEqual(page.body.count(b'aria-current="page"'), 1)
+
+    def test_a_failing_source_is_unavailable_not_a_traceback(self):
+        response = ask(till=SpyTill(RuntimeError(f"/private/{self.CANARY}")))
+        self.assertIs(response, views.FAILED)
+        self.assertNotIn(self.CANARY.encode(), response.body)
+
+    def test_head_has_no_body_on_any_path(self):
+        """HTTP HEAD never carries a body (a host sending one can corrupt a kept-alive connection): denied, error and
+        shown answers alike keep GET's status, outcome and headers and drop only the body."""
+        cases = {   # name: ask() arguments other than the method
+            "denied": dict(sign_in=access.NO_SIGN_IN),
+            "unknown path": dict(path="/nope"),
+            "bad parameter": dict(query=(("period", "zz"),)),
+            "failing source": dict(till=SpyTill(RuntimeError("down"))),
+            "shown": {},
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name):
+                get, head = ask("GET", **kwargs), ask("HEAD", **kwargs)
+                self.assertNotEqual(get.body, b"")
+                self.assertEqual((head.status, head.outcome, head.headers, head.body),
+                                 (get.status, get.outcome, get.headers, b""))
+        self.assertEqual([ask("HEAD", **kwargs).status for kwargs in cases.values()], [403, 404, 400, 500, 200])
+
+    def test_every_response_is_no_store_private_and_self_contained(self):
+        responses = [views.DENIED, views.NOT_ALLOWED, views.NOT_FOUND, views.BAD_REQUEST, views.FAILED, ask()]
+        for response in responses:
+            with self.subTest(outcome=response.outcome):
+                headers = dict(response.headers)
+                self.assertIn(response.outcome, views.OUTCOMES)
+                self.assertIn("no-store", headers["Cache-Control"])
+                self.assertIn("private", headers["Cache-Control"])
+                self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+                self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+                self.assertIn("noindex", headers["X-Robots-Tag"])
+                self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+                for outside in (b"http:", b"https:", b"<script", b"//", b"<link", b"<iframe", b"<form"):
+                    self.assertNotIn(outside, response.body.replace(b"<!doctype html>", b""))
+
+
+class ReadsChangeNothing(unittest.TestCase):
+    def test_owner_and_denied_requests_leave_the_till_state_byte_for_byte_unchanged(self):
+        with till_state((NOW, every_status_rows()), failure=("unreachable", NOW + timedelta(minutes=1))) as state:
+            before = tree_state(state)
+            self.assertTrue(before)
+            till = views.TillSource(state, IDENTITY)
+            for key in ("today", "week", "month", "ytd", "all"):
+                self.assertEqual(ask(query=(("period", key),), till=till).status, 200)
+            self.assertIn(b"Till snapshot (the till could not be reached on the last try)", ask(till=till).body)
+            ask("HEAD", till=till)
+            ask("POST", till=till)
+            ask(sign_in=SignIn(live(STRANGER)), till=till)
+            self.assertEqual(tree_state(state), before)
+
+    def test_a_read_with_no_cache_creates_none(self):
+        with till_state() as state:
+            self.assertIn(b"Till snapshot: none read yet.", ask(till=views.TillSource(state, IDENTITY)).body)
+            self.assertEqual(sorted(state.iterdir()), [])
 
 
 if __name__ == "__main__":

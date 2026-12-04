@@ -23,6 +23,25 @@ boundary test fails any PR that makes the storefront, the site generator, the pu
   unavailable until a source is qualified (tasks T010 and T017); none is today.
 - No customer, payment, staff or private cost values in this repository, its fixtures or its logs.
 
+## Access (T003, T005)
+
+`hass/owner_dashboard/views.handle()` is the one entry point; nothing mounts it yet. Every request meets the owner gate
+(`hass/owner_dashboard/access.py`) first, before any source is read:
+
+- Only the configured sign-in says who is asking. Hass has none, so the default `NO_SIGN_IN` denies everyone. Request
+  headers (`X-Forwarded-User`, `Remote-User`, `Authorization`, cookies), client addresses and URL secrets are never
+  an identity, and a sign-in that hands back a plain string or dict instead of a verified `Session` is refused.
+- A request passes only for an enrolled, unrevoked owner with a live session, checked again on every request, so a
+  revocation (`DashboardConfig.revoked`) or an expiry ends access mid-session. Principals never appear in a page, a
+  repr or a log; the only thing to log is the categorical outcome.
+- Every denial is the same fixed 403 whatever the reason, method or path. After the gate: GET and HEAD only (405),
+  registered routes only (404), declared parameters only, each once and valid (400). No response echoes the request.
+  A HEAD answer has GET's status and headers and never a body, denials and errors included.
+- Every response is `no-store, private`, `noindex`, `no-referrer`, framing refused, and a content policy that allows
+  no third-party script, font, frame or form target. A failing read is shown as a fixed "not available" page.
+- View handlers are private and demand a `Grant`, which only the gate can make. The overview shell shows the period
+  selector and the till snapshot's age; each panel says "Not available yet" until its task lands.
+
 ## T001 — go receipt (2026-12-03)
 
 | Prerequisite | Disposition |
@@ -47,8 +66,8 @@ boundary test fails any PR that makes the storefront, the site generator, the pu
 | Phase | Tasks | State |
 | --- | --- | --- |
 | 1 Setup | T001 receipt, T002 skeleton and fixture factory | merged (#749) |
-| 2a Foundations | T004, T006 Pacific periods and per-metric coverage (`periods.py`, `coverage.py`; V03 in `hass/tests/test_owner_dashboard_periods.py`) | this change |
-| 2b Foundations | T003, T005 owner access boundary and request handling | next |
+| 2a Foundations | T004, T006 Pacific periods and per-metric coverage (`periods.py`, `coverage.py`; V03 in `hass/tests/test_owner_dashboard_periods.py`) | merged (#750) |
+| 2b Foundations | T003, T005 owner access gate and request handling (`access.py`, `views.py`; V01 in `hass/tests/test_owner_dashboard_access.py`) | this change |
 | 3 Inventory (MVP) | T007–T009 | after foundations |
 | 4–6 Sales, margin, website/activity | T010–T024 | conditional on qualified sources |
 | 7 Acceptance | T025–T026 | last |

@@ -36,6 +36,7 @@ boundary test fails any PR that makes the storefront, the site generator, the pu
   repr or a log; the only thing to log is the categorical outcome.
 - Every denial is the same fixed 403 whatever the reason, method or path. After the gate: GET and HEAD only (405),
   registered routes only (404), declared parameters only, each once and valid (400). No response echoes the request.
+  A HEAD answer has GET's status and headers and never a body, denials and errors included.
 - Every response is `no-store, private`, `noindex`, `no-referrer`, framing refused, and a content policy that allows
   no third-party script, font, frame or form target. A failing read is shown as a fixed "not available" page.
 - View handlers are private and demand a `Grant`, which only the gate can make. The overview shell shows the period

@@ -176,7 +176,7 @@ _WHY = {"no-cache": "No till snapshot has been read yet.",
         "bad-key": "The last pull has items without a usable till id, so it is not shown.",
         "changing": "The till cache changed while it was being read. Reload in a moment."}
 _STATUS = {"out": "Out", "low": "Low", "in-stock": "In stock", "no-count": "No count", "unreadable": "Count unreadable",
-           "not-quoted": "Count withheld (too old)"}
+           "not-quoted": "Count withheld"}
 _COUNT_GAP = {"no-count": "no count", "unreadable": "unreadable", "not-quoted": "withheld"}
 _SHOWN = {"visible": "Shown", "hidden": "Hidden", "unavailable": "Unavailable"}
 _SORT = {"label": "Name", "count": "Count", "category": "Category"}

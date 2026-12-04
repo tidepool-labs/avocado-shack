@@ -9,7 +9,8 @@ till is refused outright: its rows are never shown, not even as names.
 Inventory is a current snapshot, not a period: the date selector never changes it. Counts follow the till reader's own
 age rules (coverage.inventory_freshness): current to 20 min, labelled older after that, the failure named when the last
 attempt failed, and NOT QUOTED when too old (over 24 h) or of unknown age. Then the catalog still lists (its till is
-verified) but every count, status and alert is withheld.
+verified) but every count, status and alert is withheld: every item is "not-quoted", even one whose count was missing
+(an old missing count is not presented as a current one), and the no-count group is empty.
 
 Each item is listed exactly once by its stable till id; a name or SKU is never a join key. A missing count is "no count",
 never zero; an unreadable (non-finite) count is "unreadable", never zero. Counts at or below 0 are out, above 0 through
@@ -101,9 +102,7 @@ def count_state(stock):
 
 
 def _item(raw, quoted):
-    state = count_state(raw.stock)
-    if not quoted and state != "no-count":
-        state = "not-quoted"
+    state = count_state(raw.stock) if quoted else "not-quoted"   # withheld: even a missing count is not stated
     return InventoryItem(key=raw.id, name=raw.name, sku=_text(raw.sku), barcode=_text(raw.code),
                          categories=tuple(c for c in raw.categories if isinstance(c, str) and c),
                          price_cents=raw.price_cents if isinstance(raw.price_cents, int) else None,

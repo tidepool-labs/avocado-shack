@@ -120,10 +120,11 @@ class AgeAndSource(unittest.TestCase):
                 view = inventory.load(state, IDENTITY, now)
                 self.assertEqual((view.state, view.freshness, view.as_of, view.counts_quoted), ("shown", fresh, taken, quoted))
                 self.assertEqual(len(view.items), len(EXPECTED))
-                if not quoted:
-                    self.assertEqual({i.count_state for i in view.items}, {"not-quoted", "no-count"})
+                if not quoted:   # every status withheld, a missing count included; no alert or no-count group
+                    self.assertEqual({i.count_state for i in view.items}, {"not-quoted"})
                     self.assertEqual({i.on_hand for i in view.items}, {None})
                     self.assertEqual(inventory.alerts(view), ((), ()))
+                    self.assertEqual(inventory.no_count(view), ())
 
     def test_fresh_recovery_shows_the_new_pull(self):
         later = NOW + timedelta(hours=2)
@@ -357,11 +358,15 @@ class InventoryPages(unittest.TestCase):
         self.assertIn("withheld", card)
         self.assertNotIn("<h3>", card)
         self.assertEqual(len(rows), 10)
-        for name, row in rows:
+        for name, row in rows:      # a missing count is withheld too: an old "no count" is not stated as current
             with self.subTest(name=name):
-                expected = ("no count", "No count") if name == "Fixture Uncounted" else \
-                    ("withheld", "Count withheld (too old)")
-                self.assertEqual((row[3], row[4]), expected)
+                self.assertEqual((row[3], row[4]), ("withheld", "Count withheld"))
+        with till_state((NOW + timedelta(hours=1), every_status_rows())) as state:     # future stamp: age unknown
+            card = section(get(state, now=NOW).body, 'id="inventory-heading"', "</section>")
+            rows = listed(get(state, "/inventory", now=NOW).body)
+        self.assertIn("Till snapshot (age unknown)", card)
+        self.assertNotIn("<h3>", card)
+        self.assertEqual({(row[3], row[4]) for _, row in rows}, {("withheld", "Count withheld")})
 
     def test_search_finds_a_known_item_and_shows_the_query_back_escaped(self):
         with till_state((NOW, every_status_rows())) as state:

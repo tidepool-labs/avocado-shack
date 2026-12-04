@@ -242,5 +242,86 @@ class Runway(unittest.TestCase):
         self.assertEqual({(r.state, r.reason) for r in got.values()}, {("none", "counts-not-quoted")})
 
 
+# T016 slow movers. Week Tue Nov 10 00:00 PST to Tue Nov 17 00:00 PST: exactly 7 days (no clock change inside).
+WEEK = Range(z(2026, 11, 10, 8), z(2026, 11, 17, 8))
+FIRST4 = Range(z(2026, 11, 10, 8), z(2026, 11, 14, 8))           # the first 4 days of WEEK
+SLOW_ROWS = [
+    item("SL-A", "Slow A", "10", unit_name="each"),
+    item("SL-B", "Slow B", "10", unit_name="each"),
+    item("SL-LB", "Slow Pounds", "4", unit_name="lb"),
+    item("SL-MIX", "Slow Mixed", "5", unit_name="each"),
+    item("SL-NONE", "Slow Unsold", "5", unit_name="each"),
+    item("SL-HIDE", "Slow Hidden", "5", unit_name="each", hidden=True),
+    item("SL-NOCOUNT", "Slow No Count", None, unit_name="each"),
+    item("SL-OUT", "Slow Out", "0", unit_name="each"),
+]
+SLOW_SALES = [
+    sale_record("SL-1", "SO-1", z(2026, 11, 11, 19), 600, item="SL-A", units="6"),
+    sale_record("SL-2", "SO-2", z(2026, 11, 15, 19), 800, item="SL-A", units="8"),
+    sale_record("SL-3", "SO-3", z(2026, 11, 12, 19), 350, item="SL-B", units="3.5"),
+    sale_record("SL-4", "SO-4", z(2026, 11, 16, 19), 175, item="SL-LB", unit="lb", units="1.75"),
+    sale_record("SL-5", "SO-5", z(2026, 11, 11, 20), 100, item="SL-MIX", units="1"),
+    sale_record("SL-6", "SO-6", z(2026, 11, 16, 20), 100, item="SL-MIX", unit="lb", units="1"),
+    sale_record("SL-7", "SO-7", z(2026, 11, 13, 19), 700, item="SL-HIDE", units="7"),
+    sale_record("SL-8", "SO-8", z(2026, 11, 13, 20), 700, item="SL-OUT", units="7"),
+    sale_record("SL-9", "SO-9", z(2026, 11, 17, 8), 9900, item="SL-B", units="99"),       # at the end: not inside
+    refund_record("SL-R", z(2026, 11, 12, 21), 200, original="SL-1", item="SL-A", units="2"),  # a return is not demand
+]
+NOW_S = z(2026, 11, 20, 20)
+SLOW_QUAL = Qualification(SALES_SOURCE, "USD", frozenset({"units"}), ((z(2026, 11, 1, 7), NOW_S),), NOW_S,
+                          timedelta(hours=1))
+# By hand: each = A 6 + 8, B 3.5, Mixed 1, Hidden 7, Out 7 = 32.5; lb = Pounds 1.75 + Mixed 1 = 2.75.
+WEEK_UNITS = Reference("units", WEEK, {"each": Decimal("32.5"), "lb": Decimal("2.75")})
+# First four days only (A 6, B 3.5, Mixed 1, Hidden 7, Out 7 each; no pounds).
+FIRST4_UNITS = Reference("units", FIRST4, {"each": Decimal("24.5")})
+
+
+class SlowMovers(unittest.TestCase):
+    def setUp(self):
+        self._cm = till_state((NOW_S - timedelta(minutes=5), SLOW_ROWS))
+        state = self._cm.__enter__()
+        self.addCleanup(self._cm.__exit__, None, None, None)
+        self.view = inventory.load(state, IDENTITY, NOW_S)
+        self.expired = inventory.load(state, IDENTITY, NOW_S + timedelta(hours=25))
+
+    def slow(self, qualification=SLOW_QUAL, refs=(WEEK_UNITS,), window=WEEK, view=None, now=NOW_S):
+        proj = sales_source.reconcile(sales_source.normalize(SLOW_SALES, qualification), refs)
+        return movement.slow_movers(view or self.view, proj, window, now)
+
+    def test_lowest_daily_gross_units_first_within_each_unit(self):
+        got = self.slow()
+        self.assertEqual((got.state, got.days, got.coverage.state), ("shown", Decimal(7), "measured"))
+        # B 3.5/7 = 0.5, Out 7/7 = 1, A 14/7 = 2 (each); Pounds 1.75/7 = 0.25 (lb). Hidden and No Count are not listed.
+        self.assertEqual([(r.key, r.unit, r.units, r.per_day) for r in got.rows], [
+            ("SL-B", "each", Decimal("3.5"), Decimal("0.5")), ("SL-OUT", "each", Decimal(7), Decimal(1)),
+            ("SL-A", "each", Decimal(14), Decimal(2)), ("SL-LB", "lb", Decimal("1.75"), Decimal("0.25"))])
+        self.assertEqual(got.unsold, (("SL-NONE", "Slow Unsold"),))
+        self.assertEqual(got.uncertain, (("SL-MIX", "Slow Mixed"),))
+
+    def test_partial_coverage_uses_only_the_covered_days(self):
+        partial = replace(SLOW_QUAL, spans=((z(2026, 11, 1, 7), FIRST4.end),))
+        got = self.slow(partial, (FIRST4_UNITS,))
+        self.assertEqual((got.coverage.state, got.days), ("partial", Decimal(4)))
+        # Over Nov 10-13 only: Mixed 1/4, B 3.5/4, A 6/4, Out 7/4 (each); Pounds sold only later: no recorded sale.
+        self.assertEqual([(r.key, r.per_day) for r in got.rows], [
+            ("SL-MIX", Decimal("0.25")), ("SL-B", Decimal("0.875")), ("SL-A", Decimal("1.5")),
+            ("SL-OUT", Decimal("1.75"))])
+        self.assertEqual(got.unsold, (("SL-LB", "Slow Pounds"), ("SL-NONE", "Slow Unsold")))
+        self.assertEqual(got.uncertain, ())
+
+    def test_no_list_without_reconciled_trusted_sales_or_quoted_counts(self):
+        cases = {
+            "no source": (movement.slow_movers(self.view, sales_source.current(), WEEK, NOW_S),
+                          "no qualified sales source"),
+            "reference mismatch": (self.slow(refs=(replace(WEEK_UNITS, expected={"each": Decimal(32)}),)),
+                                   "did not reconcile"),
+            "untrusted stamp": (self.slow(replace(SLOW_QUAL, ceiling=None)), movement.WITHHELD),
+            "expired counts": (self.slow(view=self.expired, now=NOW_S + timedelta(hours=25)), "till counts not quoted"),
+        }
+        for name, (got, reason) in cases.items():
+            with self.subTest(name):
+                self.assertEqual((got.state, got.reason, got.rows, got.unsold), ("unavailable", reason, (), ()))
+
+
 if __name__ == "__main__":
     unittest.main()

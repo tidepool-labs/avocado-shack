@@ -18,9 +18,18 @@ for each panel whose source is not qualified) and the inventory list (search, fi
 period selector is carried from page to page; inventory is a current snapshot and never changes with it. Pages are the
 templates in templates/ filled with escaped text; the one stylesheet, static/dashboard.css, is inlined and allowed by
 its hash in the content policy, so a page needs nothing from anywhere else.
+
+Sales page (T016): two separate panels that never feed each other. Measured sales come only through the sales gate
+(sales_source; the "sales" source, default sales_source.current(), the refusal): figures with coverage and comparison,
+a chart drawn as a data table with a bar per bucket, item and category rankings, hour and weekday views, slow movers
+and days of stock left. With no qualified source the panel is one honest "not available" and shows no figure, chart,
+ranking, runway or slow mover. Observed stock decreases come only from the till's own reads (movement), always under
+their label that says they include stock edits and are not sales, with their covered intervals and excluded items.
 """
 from base64 import b64encode
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from hashlib import sha256
 from html import escape
 from pathlib import Path
@@ -30,13 +39,13 @@ from urllib.parse import urlencode
 from hass.clover.mapper import format_money, norm_name
 
 from . import OFF
-from . import access, inventory, periods
+from . import access, coverage, inventory, movement, periods, sales, sales_source
 
 _HERE = Path(__file__).resolve().parent
 CSS = (_HERE / "static" / "dashboard.css").read_text(encoding="utf-8")
 STYLE_HASH = "'sha256-" + b64encode(sha256(CSS.encode("utf-8")).digest()).decode("ascii") + "'"
 _TEMPLATES = {name: Template((_HERE / "templates" / f"{name}.html").read_text(encoding="utf-8"))
-              for name in ("overview", "inventory")}
+              for name in ("overview", "inventory", "sales")}
 
 PRIVATE_HEADERS = (
     ("Cache-Control", "no-store, private, max-age=0"),
@@ -96,6 +105,10 @@ class TillSource:
 
     def snapshot(self, now):
         return inventory.load(self.state, self.identity, now)
+
+    def decreases(self, view, key, now):
+        """Observed stock decreases over period `key` from this till's own per-read counts (read only)."""
+        return movement.load_period(self.state, self.identity, view, key, now)
 
 
 class _BadParameter(ValueError):
@@ -174,7 +187,8 @@ _PANELS = (("Sales", "Not available: no qualified sales source. The till cache h
            ("Website", "Not available yet."),
            ("Hass activity", "Not available yet."))
 _ALERT_ROWS = 10           # per alert list on the overview; the inventory page lists every row
-_PAGES = (("/", "Overview", "./"), ("/inventory", "Inventory", "inventory"))   # relative links, so a mount prefix works
+# Page links, relative so a mount prefix works.
+_PAGES = (("/", "Overview", "./"), ("/inventory", "Inventory", "inventory"), ("/sales", "Sales", "sales"))
 _UNIVERSAL_NOTE = "Hidden and unavailable items never raise an alert; they stay in the full list."
 
 
@@ -384,10 +398,353 @@ def _inventory_list(grant, params, sources, now):
     return _page("Inventory", page_html)
 
 
+# T016: the Sales page. Measured sales and observed stock decreases are separate panels from separate sources.
+_SALES_STATE = {"measured": "Measured", "estimated": "Estimated", "partial": "Partial", "unavailable": "Not available"}
+_SOURCE_FRESH = {"fresh": "current", "stale": "not current", "unreachable": "the source could not be reached on the last try",
+                 "expired": "too old to quote", "unknown": "update time unknown"}
+_FIGURE = {"net": "Net item sales", "orders": "Completed orders",
+           "average": "Average sale (net item sales / completed orders)", "merchandise": "Merchandise sales",
+           "discounts": "Discounts", "refunds": "Merchandise refunds", "units": "Units sold",
+           "returned_units": "Units returned", "net_units": "Net units (sold less returned, per unit)"}
+_GRAIN = {"hour": "By hour", "day": "By day", "month": "By month"}
+_TOP = 5
+_NO_SALES = ("The till cache holds no orders, payments or refunds, and a drop in stock is not a sale. Net item sales, "
+             "orders, average sale, rankings, hour and weekday views, slow movers and days of stock left stay "
+             "unavailable until a sales source is qualified and reconciled.")
+_EXCLUDED = {"no-count-now": "no count now", "item-changed": "item changed since, so its earlier unit is unknown",
+             "no-comparable-pair": "no comparable pair of reads"}
+_NO_RUNWAY = {"no-sales-source": "no qualified sales source", "units-not-reconciled": "sold units are not reconciled",
+              "history-incomplete": "the 28 completed days before today are not all covered",
+              "unit-uncertain": "sold in another unit, or the till names no unit", "no-demand": "no units sold",
+              "no-count": "no count", "counts-not-quoted": "counts too old to quote"}
+
+
+def _when(moment):
+    return f"{moment.astimezone(periods.PACIFIC):%Y-%m-%d %H:%M}"
+
+
+def _spans(ranges):
+    return "; ".join(f"{_when(r.start)} to {_when(r.end)}" for r in ranges)
+
+
+def _coverage(cov):
+    """A metric's coverage in words: state, covered dates and gaps (Pacific), source freshness and last update."""
+    word = _SALES_STATE[cov.state]
+    if cov.state == "partial" and cov.basis == "estimated":
+        word += ", estimated"
+    parts = [word + (f": {cov.reason}" if cov.state == "unavailable" and cov.reason else "")]
+    if cov.spans:
+        parts.append(f"covers {_spans(cov.spans)} Pacific")
+    if cov.gaps:
+        parts.append(f"not covered {_spans(cov.gaps)} Pacific")
+    fresh = f"source {_SOURCE_FRESH[cov.freshness]}"
+    parts.append(fresh + (f", last update {_when(cov.as_of)} Pacific" if cov.as_of else ""))
+    if cov.state != "unavailable" and not coverage.quotable(cov):
+        parts.append(f"Withheld: {sales.WITHHELD}")
+    return escape(". ".join(parts) + ".")
+
+
+def _money(cents):
+    """Signed money from exact cents; a Decimal average is rounded half up to the cent only here."""
+    if isinstance(cents, Decimal):
+        cents = int(cents.quantize(Decimal(1), rounding=ROUND_HALF_UP))
+    return ("-" if cents < 0 else "") + format_money(abs(cents))
+
+
+def _quantity(pairs):
+    return ", ".join(f"{_number(q)} {escape(u)}" for u, q in pairs) if pairs else "0"
+
+
+def _amount(name, value):
+    if value is None:
+        return '<span class="muted">not available</span>'
+    if name in sales.UNIT_FIGURES:
+        return _quantity(value)
+    return str(value) if name == "orders" else _money(value)
+
+
+def _signed(name, change):
+    if name == "orders":
+        return f"{change:+d}"
+    return ("+" if change >= 0 else "") + _money(change)
+
+
+def _one_change(name, comparison, unit=None):
+    if comparison.state == "not-applicable":
+        return "Not applicable"
+    if comparison.state == "not-covered":
+        return "Not compared: both periods must be fully covered"
+    if comparison.state == "basis-differs":
+        return "Not compared: measured differently"
+    if unit is not None:
+        text = ("+" if comparison.change >= 0 else "") + f"{_number(comparison.change)} {escape(unit)}"
+    else:
+        text = _signed(name, comparison.change)
+    if comparison.percent is None:
+        return text + " (no percent: the earlier value is zero or less)"
+    return text + f" ({comparison.percent.quantize(Decimal('0.1'), rounding=ROUND_HALF_UP)}%)"
+
+
+def _change(figure):
+    name, comparison = figure.name, figure.comparison
+    if figure.prior_coverage is None:
+        return "Not applicable"
+    if name not in sales.UNIT_FIGURES:
+        return _one_change(name, comparison)
+    if not comparison:    # no unit on either side: a genuine no-change only when both sides are shown and fully covered
+        both = figure.value is not None and figure.prior is not None and \
+            figure.coverage.state in coverage.BASES and figure.prior_coverage.state in coverage.BASES
+        return "No change: none in either period" if both else "Not compared: both periods must be fully covered"
+    return "; ".join(_one_change(name, c, unit) for unit, c in comparison)
+
+
+def _figures_table(figures):
+    head = "".join(f'<th scope="col">{c}</th>' for c in ("Figure", "This period", "Coverage", "Earlier period",
+                                                           "Change"))
+    rows = []
+    for name in sales.FIGURES:
+        f = figures[name]
+        prior = "Not applicable" if f.prior_coverage is None else _amount(name, f.prior)
+        rows.append(f'<tr><th scope="row">{escape(_FIGURE[name])}</th><td class="num">{_amount(name, f.value)}</td>'
+                    f"<td class=\"wrap\">{_coverage(f.coverage)}</td><td class=\"num\">{prior}</td>"
+                    f"<td class=\"wrap\">{_change(f)}</td></tr>")
+    return ('<div class="table-scroll" role="region" aria-labelledby="figures-caption" tabindex="0"><table>'
+            '<caption id="figures-caption">Sales figures (net item sales exclude tax, tips and fees)</caption>'
+            f'<thead><tr>{head}</tr></thead>\n<tbody>\n' + "\n".join(rows) + "\n</tbody></table></div>")
+
+
+def _bucket_label(bucket, grain):
+    local = bucket.local
+    if grain == "hour":
+        return f"{local:%H:%M %Z}"           # the offset tells a repeated fall-back hour apart
+    return f"{local:%a %Y-%m-%d}" if grain == "day" else f"{local:%b %Y}"
+
+
+def _chart(points, grain):
+    """Net item sales and orders per bucket: a data table whose bar column repeats the written amount. Never an empty
+    chart: when no bucket may be shown, only the reason."""
+    if not points:
+        return "<p>Chart not available: this period has no range yet.</p>"
+    shown = [p for p in points if p.net is not None]
+    if not shown:
+        return f"<p>Chart not available: {escape(_why(points[0].coverage))}.</p>"
+    top = max(max(p.net for p in shown), 0)
+    best = max(shown, key=lambda p: (p.net, -p.bucket.start.timestamp()))
+    total = sum(p.net for p in shown)
+    missing = len(points) - len(shown)
+    summary = (f"{_GRAIN[grain]}, {len(points)} buckets. Shown total {_money(total)}; highest "
+               f"{_bucket_label(best.bucket, grain)} at {_money(best.net)}."
+               + (f" {missing} buckets not available (not zero)." if missing else ""))
+    rows = []
+    for p in points:
+        label = _bucket_label(p.bucket, grain)
+        if p.net is None:
+            cells = '<td class="num"><span class="muted">not available</span></td><td class="num"></td><td></td>'
+        else:
+            bar = (f'<meter min="0" max="{top}" value="{max(p.net, 0)}" aria-hidden="true"></meter>' if top > 0 else "")
+            orders = "" if p.orders is None else str(p.orders)
+            cells = f'<td class="num">{_money(p.net)}</td><td class="num">{orders}</td><td>{bar}</td>'
+        rows.append(f'<tr><th scope="row">{escape(label)}</th><td>{escape(_spans((p.bucket,)))}</td>{cells}</tr>')
+    head = "".join(f'<th scope="col">{c}</th>' for c in ("Bucket (Pacific)", "From / to", "Net item sales",
+                                                           "Orders", "Bar"))
+    return (f'<p class="note">{escape(summary)}</p>'
+            '<div class="table-scroll" role="region" aria-labelledby="chart-caption" tabindex="0"><table>'
+            f'<caption id="chart-caption">Net item sales and completed orders, {_GRAIN[grain].lower()} (US dollars)'
+            f'</caption><thead><tr>{head}</tr></thead>\n<tbody>\n' + "\n".join(rows) + "\n</tbody></table></div>")
+
+
+def _rank_rows(rows, names):
+    return "".join(f'<tr><th scope="row">{escape(names(r.key))}</th><td class="num">{_money(r.net)}</td>'
+                   f'<td class="num">{r.lines}</td></tr>' for r in rows)
+
+
+def _ranking(title, ranking, names):
+    if ranking.state != "shown":
+        return f"<h3>{title}</h3><p>Not available: {escape(ranking.reason or 'not covered')}.</p>"
+    parts = [f"<h3>{title}</h3>", f'<p class="note">{_coverage(ranking.coverage)}</p>']
+    if not ranking.rows:
+        parts.append("<p>No sale or refund lines in the covered dates.</p>")
+    head = '<thead><tr><th scope="col">Name</th><th scope="col">Net item sales</th><th scope="col">Lines</th></tr></thead>'
+    for label, rows in (("Highest", ranking.top(_TOP)), ("Lowest", ranking.bottom(_TOP) if len(ranking.rows) > _TOP
+                                                          else ())):
+        if rows:
+            parts.append(f'<div class="table-scroll" role="region" aria-label="{title}: {label.lower()}" tabindex="0">'
+                         f'<table><caption>{title}: {label.lower()} {len(rows)}</caption>{head}<tbody>'
+                         f"{_rank_rows(rows, names)}</tbody></table></div>")
+    if ranking.unattributed_lines:
+        parts.append(f"<p>{ranking.unattributed_lines} lines ({_money(ranking.unattributed_cents)}) are linked to no "
+                     "item: they are in net item sales but not ranked.</p>")
+    return "\n".join(parts)
+
+
+def _why(cov):
+    """Why nothing under `cov` may be shown: its unavailable reason, or that the source's stamp is not quotable."""
+    if cov.state == "unavailable":
+        return cov.reason or "not covered"
+    return sales.WITHHELD if not coverage.quotable(cov) else "not covered"
+
+
+def _reached(spans, by):
+    """The Pacific hours of day (or weekdays) the covered spans reach. A slot outside them is not in the period: it
+    is never shown as a zero."""
+    size = 24 if by == "hour" else 7
+    seen = set()
+    for span in spans:
+        cursor = span.start
+        while cursor < span.end and len(seen) < size:   # Pacific offsets are whole hours: UTC hours step Pacific hours
+            local = cursor.astimezone(periods.PACIFIC)
+            seen.add(local.hour if by == "hour" else local.weekday())
+            cursor = cursor.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    return seen
+
+
+def _profile(title, profile):
+    if profile.state != "shown":
+        return f"<h3>{title}</h3><p>Not available: {escape(profile.reason or 'not covered')}.</p>"
+    label = (lambda i: f"{i:02d}:00") if profile.by == "hour" else (lambda i: sales.WEEKDAYS[i])
+    reached = _reached(profile.coverage.spans, profile.by)
+    rows = "".join(f'<tr><th scope="row">{label(s.index)}</th><td class="num">{_money(s.net)}</td>'
+                   f'<td class="num">{"" if s.orders is None else s.orders}</td></tr>' if s.index in reached else
+                   f'<tr><th scope="row">{label(s.index)}</th><td class="num"><span class="muted">not in the period'
+                   '</span></td><td class="num"></td></tr>' for s in profile.slots)
+    return (f"<h3>{title}</h3><p class=\"note\">{_coverage(profile.coverage)}</p>"
+            f'<div class="table-scroll" role="region" aria-label="{title}" tabindex="0"><table><thead><tr>'
+            f'<th scope="col">{"Hour (Pacific)" if profile.by == "hour" else "Weekday"}</th>'
+            f'<th scope="col">Net item sales</th><th scope="col">Orders</th></tr></thead><tbody>{rows}</tbody></table>'
+            "</div>")
+
+
+def _names(items):
+    return ", ".join(escape(name) for _, name in items)
+
+
+def _slow(result):
+    if result.state != "shown":
+        return f"<h3>Slow movers</h3><p>Not available: {escape(result.reason or 'not covered')}.</p>"
+    days = result.days.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    parts = ["<h3>Slow movers</h3>",
+             f'<p class="note">Items on the till with a count and sales in the covered dates, lowest average units '
+             f"per day first within each unit, over {_number(days)} covered days. {_coverage(result.coverage)}</p>"]
+    if result.rows:
+        rows = "".join(f'<tr><th scope="row">{escape(r.name)}</th><td>{escape(r.unit)}</td>'
+                       f'<td class="num">{_number(r.units)}</td>'
+                       f'<td class="num">{_number(r.per_day.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))}</td></tr>'
+                       for r in result.rows)
+        parts.append('<div class="table-scroll" role="region" aria-label="Slow movers" tabindex="0"><table><thead><tr>'
+                     '<th scope="col">Item</th><th scope="col">Unit</th><th scope="col">Sold</th>'
+                     f'<th scope="col">Per day</th></tr></thead><tbody>{rows}</tbody></table></div>')
+    if result.unsold:
+        parts.append(f"<p>No recorded sales in the covered dates (sales before them are not known): "
+                     f"{_names(result.unsold)}.</p>")
+    if result.uncertain:
+        parts.append(f"<p>Sold in another unit or without units, so not compared: {_names(result.uncertain)}.</p>")
+    return "\n".join(parts)
+
+
+def _runway(view, projection, now):
+    title = "<h3>Days of stock left <span class=\"tag\">Estimate</span></h3>"
+    if view is None or view.state != "shown":
+        return f"{title}<p>Not available: no till snapshot.</p>"
+    found = movement.runways(view, projection, now)
+    listed = [i for i in view.items if i.actionable]
+    estimates = sorted((found[i.key].days, norm_name(i.name), i.key, i) for i in listed
+                       if found[i.key].state == "estimate")
+    others = {}
+    for i in listed:
+        if found[i.key].state == "none":
+            others[found[i.key].reason] = others.get(found[i.key].reason, 0) + 1
+    window = movement.demand_window(now)
+    parts = [title, f'<p class="note">Current count / average gross units sold per day over the 28 completed Pacific '
+                    f"days {escape(_spans((window,)))}; returns are not demand.</p>"]
+    if estimates:
+        rows = "".join(f'<tr><th scope="row">{escape(i.name)}</th><td class="num">{_count(i)}</td>'
+                       f'<td class="num">{_number(days.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))}</td></tr>'
+                       for days, _, _, i in estimates)
+        parts.append('<div class="table-scroll" role="region" aria-label="Days of stock left" tabindex="0"><table>'
+                     '<thead><tr><th scope="col">Item</th><th scope="col">Count</th>'
+                     f'<th scope="col">Days left (estimate)</th></tr></thead><tbody>{rows}</tbody></table></div>')
+    out = sum(found[i.key].state == "out" for i in listed)
+    if out:
+        parts.append(f"<p>Out of stock: {out} items.</p>")
+    parts += [f"<p>No estimate for {n} items: {escape(_NO_RUNWAY[reason])}.</p>" for reason, n in sorted(others.items())]
+    return "\n".join(parts)
+
+
+def _measured_sales(key, projection, view, now):
+    if projection.refused is not None:
+        why = projection.refused if projection.refused == sales_source.NO_SOURCE_REASON else \
+            f"the sales source's records were refused ({projection.refused})"
+        return f"<p>Not available: {escape(why)}.</p>\n<p>{escape(_NO_SALES)}</p>"
+    span = sales.bounds(key, projection, now)
+    names = {i.key: i.name for i in view.items} if view is not None and view.state == "shown" else {}
+    item_name = lambda k: names.get(k, "Item not in the current till list")   # noqa: E731
+    return "\n".join((
+        _figures_table(sales.figures(projection, span, now)),
+        "<h3>Over the period</h3>", _chart(sales.series(projection, span, now), span.grain),
+        _ranking("Items by net item sales", sales.ranking(projection, span.current, now, "item"), item_name),
+        _ranking("Categories by net item sales", sales.ranking(projection, span.current, now, "category"), str),
+        _profile("By hour of day", sales.profile(projection, span.current, now, "hour")),
+        _profile("By weekday", sales.profile(projection, span.current, now, "weekday")),
+        _slow(movement.slow_movers(view, projection, span.current, now)) if view is not None else
+        "<h3>Slow movers</h3><p>Not available: no till snapshot.</p>",
+        _runway(view, projection, now)))
+
+
+def _unit_name(unit):
+    return escape(unit) if unit else '<span class="muted">no unit named</span>'
+
+
+def _decreases(view, till, key, now):
+    """The observed stock decreases panel: never sales, always with its covered intervals and the items left out."""
+    if view is None or view.state != "shown":
+        return f"<p>Not available: no till snapshot. {escape(_status(view))}</p>"
+    found = till.decreases(view, key, now)
+    if found.state != "shown":
+        return f"<p>Not available: {escape(found.reason)}.</p>"
+    parts = [f'<p class="note">{_coverage(found.coverage)}</p>',
+             f'<p class="note">Pairs of consecutive till reads at most {int(movement.MAX_GAP.total_seconds() // 60)} '
+             "minutes apart, wholly inside the period; only drops count, a restock is never negative.</p>"]
+    if found.coverage.state == "unavailable":
+        parts.append("<p>No covered interval in this period, so no decrease is shown (not zero).</p>")
+    else:
+        total = "; ".join(f"{_number(q)} {_unit_name(u)}" for u, q in found.totals) or "0"
+        parts.append(f"<p>Total, per unit (never added across units): {total}.</p>")
+        if found.rows:
+            rows = "".join(f'<tr><th scope="row">{escape(r.name)}</th><td>{_unit_name(r.unit)}</td>'
+                           f'<td class="num">{_number(r.decrease)}</td><td class="num">{r.pairs}</td>'
+                           f'<td class="num">{r.left_out}</td></tr>' for r in found.rows)
+            parts.append('<div class="table-scroll" role="region" aria-labelledby="stock-caption" tabindex="0"><table>'
+                         f'<caption id="stock-caption">{escape(movement.LABEL)}</caption><thead><tr>'
+                         '<th scope="col">Item</th><th scope="col">Unit</th><th scope="col">Decrease</th>'
+                         '<th scope="col">Pairs counted</th><th scope="col">Pairs left out</th></tr></thead>'
+                         f"<tbody>{rows}</tbody></table></div>")
+    if found.excluded:
+        items = "".join(f"<li>{escape(name)}: {_EXCLUDED[why]}</li>" for _, name, why in found.excluded)
+        parts.append(f'<h3>Left out: {len(found.excluded)}</h3><ul>{items}</ul>')
+    if found.unlisted:
+        parts.append(f"<p>{found.unlisted} items in the read history are no longer on the till and are not shown.</p>")
+    return "\n".join(parts)
+
+
+def _sales_page(grant, params, sources, now):
+    """Measured sales (through the sales gate only) and observed stock decreases (the till's reads only), side by side
+    and never mixed."""
+    access.require(grant)
+    key = _period(params)
+    reader = sources.get("sales")
+    projection = sales_source.current() if reader is None else reader.projection()
+    view = _snapshot(sources, now)
+    body = _TEMPLATES["sales"].substitute(
+        _nav("/sales", key, now), sales=_measured_sales(key, projection, view, now), stock_label=escape(movement.LABEL),
+        stock=_decreases(view, sources.get("till"), key, now))
+    return _page("Sales and stock movement", body)
+
+
 # path -> (handler, accepted parameter names). Every handler takes the Grant first and calls access.require on it.
 ROUTES = {
     "/": (_overview, frozenset({"period"})),
     "/inventory": (_inventory_list, _INVENTORY_PARAMS),
+    "/sales": (_sales_page, frozenset({"period"})),
 }
 
 

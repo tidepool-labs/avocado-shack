@@ -175,10 +175,11 @@ and owner-path readback. Outcomes only: no principal, item, count or shop value 
 
 ### Tests and CI
 
-- Targeted, local, at the Phase 7a head `2b83a764`: `python3 -B -m unittest discover -s hass/tests -p
-  'test_owner_dashboard_*.py'` ran **135 tests, OK** in about 5 s (access 19, periods 17, inventory 27, sales gate 19,
-  movement 13, sales figures 19, sales page 12, served UI 9). Before each phase PR, bugs injected into its own code were
-  each caught by at least one of its tests (red checks), and every RETURN fix added the test that would have caught it.
+- Targeted, local, on this branch after the #755 RETURN 1 fix was merged up: `python3 -B -m unittest discover -s
+  hass/tests -p 'test_owner_dashboard_*.py'` ran **138 tests, OK** in about 5 s (access 19, periods 17, inventory 27,
+  sales gate 20, movement 15, sales figures 19, sales page 12, served UI 9). Before each phase PR, bugs injected into
+  its own code were each caught by at least one of its tests (red checks), and every RETURN fix added the test that
+  would have caught it.
 - The new test files need no shard registration: `hass/tests/ci_shards.py` lists every `hass/tests/test*.py` by the
   unittest discovery walk, and a dashboard path selects the full Hass tier.
 - Required CI (`check` workflow) and independent review (Terra, `gpt-6.1-terra`) at the exact merged head:
@@ -200,7 +201,7 @@ and owner-path readback. Outcomes only: no principal, item, count or shop value 
 | Metric | State today | Source and coverage |
 | --- | --- | --- |
 | Current inventory, statuses, out/low alerts, search, filters | **Enabled** | Private same-till cache, read with sqlite `mode=ro`; fresh to 20 min, age shown; counts withheld after 24 h or at an unknown age; a missing count is never 0 |
-| Observed stock decreases (includes stock edits; not sales) | **Enabled**, labelled proxy | The till's own consecutive reads at most 35 min apart; covered intervals and gaps listed; per unit; never money |
+| Observed stock decreases (includes stock edits; not sales) | **Enabled**, labelled proxy | The till's own consecutive reads at most 35 min apart; each item and each per-unit total shows only the intervals it was actually counted over (a missing count or item edit is a gap); per unit; never money |
 | Net item sales, orders, average sale, units, comparisons | Unavailable | No qualified sales source (`OWNER-DASHBOARD-SALES.md`); the gate's connector is off |
 | Item/category rankings, chart, hour/weekday, slow movers | Unavailable | Same gate; the page shows one "not available" line, never an empty chart or zero |
 | Days of stock left (runway) | Unavailable | Needs 28 reconciled Pacific days of sales units; the stock-decrease proxy never stands in |

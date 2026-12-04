@@ -1,0 +1,57 @@
+# Hass owner dashboard
+
+A private, read-only owner view of the shop's till inventory, and later of sales, margin, website and Hass activity where
+a source qualifies. Built from the Spec Kit feature `hass-owner-dashboard` (spec, plan, tasks, data model, owner-view
+contract and validation guide) under build issue AGE-596. Code: `hass/owner_dashboard/`. Boundary tests:
+`hass/tests/test_owner_dashboard_access.py`. Test data: `hass/tests/owner_dashboard_fixtures.py` (synthetic only).
+
+## State: switched off
+
+Hass has no owner sign-in today, so the dashboard ships **switched off**: no route, no served page, no enrolled owner.
+The default `hass.owner_dashboard.OFF` opens nothing; only an explicit `enabled=True` with at least one enrolled owner
+switches it on, and nothing wires that yet. Enrolling an owner, choosing the sign-in and any phone access are later owner
+decisions, each separate from this build. Nothing here is on the public site or in the site publish set, and the
+boundary test fails any PR that makes the storefront, the site generator, the publish path or a deploy unit name it.
+
+## Boundary rules
+
+- Read only to Clover, the website and Hass records: dashboard modules import only the reviewed read modules in
+  `ALLOWED_HASS_IMPORTS` (the private till cache, opened with sqlite `mode=ro`, and pure helpers) and no outbound
+  transport. They never call the till, the sync, a report writer, the publisher or a release step.
+- Missing or unqualified data is shown as unavailable, never as zero. Exact sales, refunds and costed margin stay
+  unavailable until a source is qualified (tasks T010 and T017); none is today.
+- No customer, payment, staff or private cost values in this repository, its fixtures or its logs.
+
+## T001 — go receipt (2026-12-03)
+
+| Prerequisite | Disposition |
+| --- | --- |
+| Implementation admission | **GO.** G assigned the dashboard build on 2026-12-03 (issue AGE-596): owner-only, behind an existing owner login or shipped switched off; Clover read-only; no publication beyond the normal on-merge deploy. This is the separate implementation admission the plan asked for. |
+| First live Clover write with readback and undo | **Still held by the Hass lead; does not gate this build.** The dashboard never writes to the till, and the later, specific AGE-596 instruction governs over the design-time sequencing note. Not re-verified in this run. |
+| Base | `tidepool-labs/avocado-shack` `main` at `bccf046e51ed97ccc75cdbc7452b3601f0194d55`; source assumptions rechecked there (cache schema, `mode=ro` reads, publish allowlist). |
+
+## Source decisions
+
+| Source | Decision | Owning task |
+| --- | --- | --- |
+| Till inventory | Use the existing private, same-till cache snapshot with its freshness rules (fresh to 20 min, no counts after 24 h). A missing count is not zero. Never trigger a sync. | T008 |
+| Stock movement | Observed count decreases only, labelled as including stock edits, never as sales. | T015 |
+| Sales, refunds, orders | Unavailable: the cache holds no orders, payments or refunds. Needs a separately qualified read-only source. | T010 |
+| Purchase costs, margin | Unavailable without effective-dated costs, item links and qualified sales. A current note never fills history. | T017 |
+| Website catalog | Explicit-link local comparison; "live" only from an existing served-revision receipt. No page-view source. | T021–T022 |
+| Hass activity | Allowlisted categories, statuses and times only; never raw operation text or messages. | T021, T023 |
+
+## Progress
+
+| Phase | Tasks | State |
+| --- | --- | --- |
+| 1 Setup | T001 receipt, T002 skeleton and fixture factory | this change |
+| 2 Foundations | T003–T006 access boundary, periods and coverage | next |
+| 3 Inventory (MVP) | T007–T009 | after foundations |
+| 4–6 Sales, margin, website/activity | T010–T024 | conditional on qualified sources |
+| 7 Acceptance | T025–T026 | last |
+
+## Undo
+
+Each phase is one squash-merged PR: revert it. The dashboard holds no state of its own and changes no other data, so a
+revert leaves the till, the site and Hass records untouched.

@@ -75,6 +75,24 @@ of invented records. For a later, separately admitted source the gate:
 - counts only inside the source's proven coverage (partial coverage is a labelled subtotal), puts a refund at the
   Pacific moment it happened, counts distinct orders, and keeps units per recorded unit, never added across units.
 
+## Stock movement and runway (T012, T015)
+
+`hass/owner_dashboard/movement.py`, not yet on a page (T016). Proof: V03–V04 in
+`hass/tests/test_owner_dashboard_movement.py`, against hand-written expected values for invented reads and sales.
+
+- **Observed stock decreases — includes stock edits; not sales.** Read only from the till cache's own per-read counts
+  (same till only, reads no newer than the snapshot shown). Only positive drops between two consecutive reads that both
+  hold a good count, at most 35 minutes apart, and whose whole interval lies inside the period; a drop over a period
+  boundary, a gap or a missing count is left out, and a restock is never a negative sale. Coverage lists the covered
+  read intervals and the gaps; a gap is never zero.
+- The cache keeps no unit per read, so a pair counts only when the item's till record has not changed since the pair
+  began; an item with no such pair is listed as excluded, never as a zero decrease. Totals are per unit, never added
+  across units. Withheld (expired or unknown-age) counts show no decreases at all.
+- **Runway** is an estimate only from reconciled sales units (the sales gate): all 28 completed Pacific days before
+  today proven covered, no conflicting revisions, every sale line in the item's own counted unit; runway = current
+  count / (gross units sold / 28), returns not netted. Out of stock shows out. No sales source qualifies today, so no
+  item has a runway, and the stock-decrease proxy never stands in for one.
+
 ## T001 — go receipt (2026-12-03)
 
 | Prerequisite | Disposition |
@@ -103,8 +121,9 @@ of invented records. For a later, separately admitted source the gate:
 | 2b Foundations | T003, T005 owner access gate and request handling (`access.py`, `views.py`; V01 in `hass/tests/test_owner_dashboard_access.py`) | PR #751 |
 | 3a Inventory (MVP) | T007, T008 read-only current inventory adapter, statuses, alerts, search and stable paging (`inventory.py`; V02 in `hass/tests/test_owner_dashboard_inventory.py`) | PR #752 |
 | 3b Inventory (MVP) | T009 overview, inventory page and styles (`views.py`, `templates/`, `static/dashboard.css`; V02 page journey and V07 warm loads in `hass/tests/test_owner_dashboard_inventory.py`) | PR #753 |
-| 4a Sales gate | T010 sales source receipt (`OWNER-DASHBOARD-SALES.md`: none qualifies), T011 V04 cases and T013 gated normalization and reconciliation with the connector off (`sales_source.py`; `hass/tests/test_owner_dashboard_sales.py`) | this change |
-| 4b–6 Sales figures, movement, margin, website/activity | T012, T014–T024 | conditional on qualified sources |
+| 4a Sales gate | T010 sales source receipt (`OWNER-DASHBOARD-SALES.md`: none qualifies), T011 V04 cases and T013 gated normalization and reconciliation with the connector off (`sales_source.py`; `hass/tests/test_owner_dashboard_sales.py`) | PR #754 |
+| 4b Stock movement | T012 V03–V04 movement and runway cases, T015 observed stock decreases and gated runway (`movement.py`; `hass/tests/test_owner_dashboard_movement.py`) | this change |
+| 4c–6 Sales figures and panel, margin, website/activity | T014, T016–T024 | conditional on qualified sources |
 | 7 Acceptance | T025–T026 | last |
 
 ## Undo

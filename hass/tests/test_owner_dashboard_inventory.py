@@ -13,14 +13,20 @@ an empty-key row accepted; unknown counts sorted as zero; a read that creates or
 Extends no cache test: hass/tests cover the cache's own read/refusal; this proves the dashboard's projection of it.
 """
 import os
+import re
 import sqlite3
+import time
 import unittest
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from html import unescape
 from unittest import mock
+from urllib.parse import parse_qsl
 
 from hass.clover import cache
-from hass.owner_dashboard import inventory
+from hass.owner_dashboard import DashboardConfig, inventory, periods, views
+from hass.owner_dashboard.access import Session
 from hass.tests.owner_dashboard_fixtures import IDENTITY, NOW, OTHER_STORE, every_status_rows, item, till_state
 
 # key -> (count state, on hand), by hand from every_status_rows().
@@ -235,6 +241,175 @@ class FindingAndPaging(unittest.TestCase):
         self.assertEqual(find(text=""), [])
         with self.assertRaises(ValueError):
             inventory.sort_items(self.view.items, "price")
+
+
+# T009: the inventory journey through the served pages (views.handle), behind a stand-in owner sign-in.
+OWNER = "inventory-owner-canary"
+ON = DashboardConfig(enabled=True, owners=frozenset({OWNER}))
+LATER = NOW + timedelta(minutes=5)
+ROW = re.compile(r'<tr><th scope="row">(.*?)</th>(.*?)</tr>')
+CELL = re.compile(r"<td[^>]*>(.*?)</td>")
+TAG = re.compile(r"<[^>]+>")
+
+
+class SignIn:
+    def verify(self, request):
+        return Session(OWNER, NOW + timedelta(days=2))
+
+
+def get(state, path="/", query=(), now=LATER, identity=IDENTITY):
+    return views.handle(views.Request("GET", path, tuple(query)), now=now, config=ON, sign_in=SignIn(),
+                        sources={"till": views.TillSource(state, identity)})
+
+
+def text(fragment):
+    return unescape(TAG.sub("", fragment))
+
+
+def listed(body):
+    """(name, [cell text...]) for each table row of an inventory page."""
+    return [(unescape(name), [text(c) for c in CELL.findall(cells)]) for name, cells in ROW.findall(body.decode())]
+
+
+def walk(state, query=(), now=LATER):
+    """Every row of every page, reached only by following each page's own "Next page" link."""
+    rows, seen = [], 0
+    while True:
+        page = get(state, "/inventory", query, now)
+        assert page.status == 200, page.status
+        rows += listed(page.body)
+        seen += 1
+        nxt = re.search(r'<a href="\?([^"]*)" rel="next">', page.body.decode())
+        if nxt is None:
+            return rows, seen
+        query = parse_qsl(unescape(nxt.group(1)))
+
+
+def section(body, start, end):
+    page = body.decode()
+    return page[page.index(start):page.index(end, page.index(start))]
+
+
+class InventoryPages(unittest.TestCase):
+    """V02 through the pages: each usable item exactly once on some page, statuses in words, unknown never zero, the
+    snapshot unchanged by the period selector, and counts withheld once expired. Believable bugs caught: a pager link
+    that skips or repeats a page; a filter lost between pages; a missing count rendered as 0; hidden items alerting;
+    the period selector changing the snapshot; expired counts still shown on the card or the list; a search echoed
+    unescaped; another till's rows rendered; a malformed page or filter value served instead of refused."""
+
+    def test_every_item_once_across_the_pages_in_any_order_or_filter(self):
+        extra = [item(f"FX-P{i:03d}", f"Fixture Page {i:03d}", str(i % 9)) for i in range(127)]
+        with till_state((NOW, every_status_rows() + extra)) as state:
+            everything = Counter(r["name"] for r in every_status_rows() + extra)
+            for query in ((), (("sort", "count"), ("order", "desc")), (("sort", "category"),), (("period", "all"),)):
+                with self.subTest(query=query):
+                    rows, pages = walk(state, query)
+                    self.assertEqual((Counter(name for name, _ in rows), pages), (everything, 3))
+            low, _ = walk(state, (("stock", "low"),))
+            expected = Counter(["Fixture Fraction", "Fixture Five", "Fixture Unavailable", "Fixture Twin"]) + \
+                Counter(f"Fixture Page {i:03d}" for i in range(127) if 0 < i % 9 <= 5)
+            self.assertEqual(Counter(name for name, _ in low), expected)
+            self.assertIs(get(state, "/inventory", (("page", "4"),)), views.BAD_REQUEST)   # past the end
+
+    def test_each_status_in_words_and_a_missing_count_never_zero(self):
+        with till_state((NOW, every_status_rows())) as state:
+            rows = listed(get(state, "/inventory").body)
+        # name -> [(count cell, status cell, on the till)], by hand from every_status_rows()
+        cells = {}
+        for name, row in rows:
+            cells.setdefault(name, []).append((row[3], row[4], row[5]))
+        self.assertEqual(cells["Fixture Negative"], [("-1", "Out", "Shown")])
+        self.assertEqual(cells["Fixture Zero"], [("0", "Out", "Shown")])
+        self.assertEqual(cells["Fixture Fraction"], [("2.5 lb", "Low", "Shown")])
+        self.assertEqual(cells["Fixture Uncounted"], [("no count", "No count", "Shown")])
+        self.assertEqual(cells["Fixture Hidden"], [("0", "Out", "Hidden")])
+        self.assertEqual(cells["Fixture Unavailable"], [("1", "Low", "Unavailable")])
+        self.assertEqual(sorted(cells["Fixture Twin"]), [("3", "Low", "Shown"), ("8", "In stock", "Shown")])
+        self.assertEqual(len(rows), 10)
+
+    def test_overview_alerts_out_then_low_for_actionable_items_and_no_count_apart(self):
+        with till_state((NOW, every_status_rows())) as state:
+            body = get(state).body
+        card = section(body, 'id="inventory-heading"', "</section>")
+        tally = re.findall(r"<li>([A-Za-z ]+)<strong>(\d+)</strong></li>", card)
+        self.assertEqual(tally, [("Items listed", "10"), ("Out", "2"), ("Low", "3"), ("No count", "1")])
+        names = lambda start, end: [n.strip() for n in re.findall(r"<li>([^:<]+)", section(body, start, end))]  # noqa: E731
+        self.assertEqual(names("<h3>Out of stock", "<h3>Low"), ["Fixture Negative", "Fixture Zero"])
+        self.assertEqual(names("<h3>Low", "<h3>No count"), ["Fixture Fraction", "Fixture Twin", "Fixture Five"])
+        self.assertEqual(names("<h3>No count", "</ul>"), ["Fixture Uncounted"])
+        self.assertNotIn("Fixture Hidden", card)
+        self.assertNotIn("Fixture Unavailable", card)
+        self.assertIn('href="inventory?period=today&amp;stock=out&amp;visibility=visible"', card)
+
+    def test_the_snapshot_does_not_change_with_the_period(self):
+        with till_state((NOW, every_status_rows())) as state:
+            cards = {section(get(state, query=(("period", k),)).body, 'id="inventory-heading"', "<p><a href=")
+                     for k in periods.KEYS}
+            tables = {section(get(state, "/inventory", (("period", k),)).body, "<table>", "</table>") for k in periods.KEYS}
+        self.assertEqual((len(cards), len(tables)), (1, 1))
+
+    def test_expired_counts_are_withheld_on_the_card_and_the_list(self):
+        later = NOW + timedelta(hours=25)
+        with till_state((NOW, every_status_rows())) as state:
+            card = section(get(state, now=later).body, 'id="inventory-heading"', "</section>")
+            rows = listed(get(state, "/inventory", now=later).body)
+        self.assertIn("Till snapshot (too old to quote)", card)
+        self.assertIn("withheld", card)
+        self.assertNotIn("<h3>", card)
+        self.assertEqual(len(rows), 10)
+        for name, row in rows:
+            with self.subTest(name=name):
+                expected = ("no count", "No count") if name == "Fixture Uncounted" else \
+                    ("withheld", "Count withheld (too old)")
+                self.assertEqual((row[3], row[4]), expected)
+
+    def test_search_finds_a_known_item_and_shows_the_query_back_escaped(self):
+        with till_state((NOW, every_status_rows())) as state:
+            find = lambda q: [n for n, _ in listed(get(state, "/inventory", (("q", q),)).body)]  # noqa: E731
+            self.assertEqual(find("fx-02"), ["Fixture Zero"])
+            self.assertEqual(find("000000000017"), ["Fixture Five"])
+            self.assertEqual(find("fixture twin"), ["Fixture Twin", "Fixture Twin"])
+            odd = get(state, "/inventory", (("q", '<b>"x'),)).body
+            self.assertIn(b'value="&lt;b&gt;&quot;x"', odd)
+            self.assertNotIn(b'<b>"x', odd)
+            self.assertIn(b"No items match.", odd)
+            blank = get(state, "/inventory", (("q", ""), ("category", ""), ("stock", ""), ("visibility", ""),
+                                              ("sort", ""), ("order", ""), ("period", "week")))
+            self.assertEqual(len(listed(blank.body)), 10)                  # an empty form field is no filter
+
+    def test_another_till_or_no_cache_lists_nothing(self):
+        with till_state((NOW, every_status_rows()), identity=OTHER_STORE) as state:
+            for path in ("/", "/inventory"):
+                body = get(state, path).body
+                self.assertIn(b"belongs to a different till", body)
+                self.assertNotIn(b"Fixture", body)
+        with till_state() as state:
+            self.assertIn(b"Till snapshot: none read yet.", get(state, "/inventory").body)
+
+    def test_bad_filter_sort_or_page_values_are_refused(self):
+        bad = (("stock", "zero"), ("visibility", "public"), ("sort", "price"), ("order", "up"), ("page", "0"),
+               ("page", "01"), ("page", "-1"), ("page", "\uff12"), ("page", "999999"), ("q", "x" * 81),
+               ("q", "a\x00b"), ("category", "a\nb"))
+        with till_state((NOW, every_status_rows())) as state:
+            for pair in bad:
+                with self.subTest(pair=pair):
+                    self.assertEqual(get(state, "/inventory", (pair,)).outcome, "bad-request")
+            self.assertEqual(get(state, "/inventory", (("q", "a"), ("q", "b"))).outcome, "bad-request")
+
+    def test_twenty_warm_loads_each_within_two_seconds(self):
+        # V07 for the inventory journey: at least 19 of 20 warm loads of each page within 2 s, on a 300-item till.
+        rows = [item(f"FX-W{i:03d}", f"Fixture Warm {i:03d}", str(i % 11), categories=(f"Cat {i % 6}",))
+                for i in range(300)]
+        with till_state((NOW, rows)) as state:
+            for path, query in (("/", (("period", "month"),)), ("/inventory", (("q", "warm 1"), ("sort", "count")))):
+                get(state, path, query)
+                times = []
+                for _ in range(20):
+                    start = time.perf_counter()
+                    self.assertEqual(get(state, path, query).status, 200)
+                    times.append(time.perf_counter() - start)
+                with self.subTest(path=path):
+                    self.assertGreaterEqual(sum(t < 2.0 for t in times), 19)
 
 
 if __name__ == "__main__":

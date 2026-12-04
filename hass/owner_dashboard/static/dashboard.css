@@ -1,0 +1,52 @@
+/* Owner dashboard (AGE-596, T009). Phone first; the same reading order on desktop. Inlined into each page and allowed
+   by its hash in the page's content policy: no external stylesheet, font or image. Status is always written out in
+   words; colour only repeats it. */
+:root { color-scheme: light; --ink: #1d2520; --muted: #55605a; --line: #c9d1cc; --panel: #f4f7f5; --focus: #0b57d0;
+        --out: #8a1c1c; --low: #7a4b00; --none: #3d4a8a; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink);
+       background: #fff; }
+main { max-width: 72rem; margin: 0 auto; padding: 0.75rem; }
+h1 { font-size: 1.4rem; margin: 0.25rem 0 0.5rem; }
+h2 { font-size: 1.15rem; margin: 0 0 0.5rem; }
+h3 { font-size: 1rem; margin: 0.75rem 0 0.25rem; }
+a { color: var(--focus); }
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, .table-scroll:focus-visible {
+  outline: 3px solid var(--focus); outline-offset: 2px; }
+nav ul { list-style: none; display: flex; flex-wrap: wrap; gap: 0.25rem 0.5rem; margin: 0 0 0.5rem; padding: 0; }
+nav a { display: inline-block; padding: 0.35rem 0.6rem; border: 1px solid var(--line); border-radius: 0.4rem;
+        text-decoration: none; min-height: 2.25rem; }
+nav a[aria-current] { background: var(--ink); color: #fff; border-color: var(--ink); font-weight: 600; }
+.period-range, .note, .muted { color: var(--muted); }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 0.5rem; padding: 0.75rem;
+        margin: 0 0 0.75rem; }
+.tag { font-size: 0.8rem; font-weight: 600; border: 1px solid var(--ink); border-radius: 0.3rem; padding: 0 0.3rem;
+       vertical-align: middle; }
+.tally { list-style: none; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.5rem; padding: 0;
+         margin: 0.5rem 0; }
+.tally li { background: #fff; border: 1px solid var(--line); border-radius: 0.4rem; padding: 0.4rem 0.5rem; }
+.tally strong { display: block; font-size: 1.3rem; }
+.alerts { margin: 0; padding-left: 1.2rem; }
+.st { font-weight: 600; white-space: nowrap; }
+.st-out { color: var(--out); }
+.st-low { color: var(--low); }
+.st-no-count, .st-unreadable, .st-not-quoted { color: var(--none); }
+.filters { display: grid; grid-template-columns: 1fr; gap: 0.4rem; margin: 0 0 0.75rem; }
+.filters label { font-weight: 600; font-size: 0.9rem; }
+.filters input, .filters select, .filters button { font: inherit; min-height: 2.5rem; padding: 0.3rem 0.4rem;
+                                                    width: 100%; }
+.table-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 0.4rem; }
+table { border-collapse: collapse; width: 100%; min-width: 40rem; }
+caption { text-align: left; padding: 0.4rem 0.5rem; font-weight: 600; }
+th, td { text-align: left; padding: 0.4rem 0.5rem; border-top: 1px solid var(--line); vertical-align: top; }
+td { white-space: nowrap; }
+thead th { background: var(--panel); }
+td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pager { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0.75rem 0; }
+@media (min-width: 48rem) {
+  main { padding: 1rem 1.5rem; }
+  .tally { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .filters { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: end; }
+  .overview { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 0.75rem; }
+  .overview .wide { grid-column: 1 / -1; }
+}

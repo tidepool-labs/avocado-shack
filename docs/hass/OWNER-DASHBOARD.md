@@ -38,8 +38,26 @@ boundary test fails any PR that makes the storefront, the site generator, the pu
   registered routes only (404), declared parameters only, each once and valid (400). No response echoes the request.
 - Every response is `no-store, private`, `noindex`, `no-referrer`, framing refused, and a content policy that allows
   no third-party script, font, frame or form target. A failing read is shown as a fixed "not available" page.
-- View handlers are private and demand a `Grant`, which only the gate can make. The overview shell shows the period
-  selector and the till snapshot's age; each panel says "Not available yet" until its task lands.
+- View handlers are private and demand a `Grant`, which only the gate can make.
+
+## Pages (T009)
+
+Two pages, both behind the gate and both read only. Proof: V02 page journey in
+`hass/tests/test_owner_dashboard_inventory.py` (`InventoryPages`), V01 additions in the access test.
+
+- **Overview** (`/`): page links, the persistent period selector with its exact Pacific range and comparison basis,
+  and the inventory card marked **Current snapshot**: the last good read and its age, tallies, out then low alerts
+  (visible, available items only; hidden and unavailable never alert), the no-count group kept apart, and links into
+  the list. Sales, Margin, Website and Hass activity each say why they are not available; none shows an empty number.
+- **Inventory** (`/inventory`): every item of the snapshot, 50 rows a page with Previous/Next links that keep the
+  search, filters and sort. Search by name, SKU or barcode; filter by category, count status and till visibility;
+  sort by name, count (unknown counts last) or category. Statuses are words (Out, Low, In stock, No count, Count
+  unreadable, Count withheld); a missing count is never 0. Bad or out-of-range values are a fixed 400.
+- The period selector is carried between pages but never changes the inventory. Expired (over 24 h) or unknown-age
+  counts are withheld on both pages; another till's cache shows nothing at all.
+- Pages are `templates/overview.html` and `templates/inventory.html` filled with escaped text. The one stylesheet,
+  `static/dashboard.css`, is inlined and allowed by its SHA-256 hash in the content policy (no `unsafe-inline`), so a
+  page loads nothing from anywhere else. The only form is the inventory search: GET, to the same page.
 
 ## T001 — go receipt (2026-12-03)
 
@@ -67,8 +85,8 @@ boundary test fails any PR that makes the storefront, the site generator, the pu
 | 1 Setup | T001 receipt, T002 skeleton and fixture factory | merged (#749) |
 | 2a Foundations | T004, T006 Pacific periods and per-metric coverage (`periods.py`, `coverage.py`; V03 in `hass/tests/test_owner_dashboard_periods.py`) | PR #750 |
 | 2b Foundations | T003, T005 owner access gate and request handling (`access.py`, `views.py`; V01 in `hass/tests/test_owner_dashboard_access.py`) | PR #751 |
-| 3a Inventory (MVP) | T007, T008 read-only current inventory adapter, statuses, alerts, search and stable paging (`inventory.py`; V02 in `hass/tests/test_owner_dashboard_inventory.py`) | this change |
-| 3b Inventory (MVP) | T009 overview, inventory page and styles | after 3a |
+| 3a Inventory (MVP) | T007, T008 read-only current inventory adapter, statuses, alerts, search and stable paging (`inventory.py`; V02 in `hass/tests/test_owner_dashboard_inventory.py`) | PR #752 |
+| 3b Inventory (MVP) | T009 overview, inventory page and styles (`views.py`, `templates/`, `static/dashboard.css`; V02 page journey and V07 warm loads in `hass/tests/test_owner_dashboard_inventory.py`) | this change |
 | 4–6 Sales, margin, website/activity | T010–T024 | conditional on qualified sources |
 | 7 Acceptance | T025–T026 | last |
 

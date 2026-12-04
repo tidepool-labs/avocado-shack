@@ -15,8 +15,14 @@ identity taken from an ordinary header, a cookie or a string/dict the sign-in pa
 empty session, a not-enrolled or revoked owner (mid-session included) or a failing sign-in let through; a denial that
 differs by reason or path; a response that is cacheable, echoes the request or shows the principal; a read that
 writes, creates or touches the till cache.
+
+T009 (pages): believable bugs caught: a page pulling a stylesheet, font, image or script from elsewhere, or a style
+the content policy's hash does not cover; a form that posts or submits elsewhere; the selected period and the current
+page sharing one aria-current marker; another till's cache shown on the overview card.
 """
 import ast
+import base64
+import hashlib
 import inspect
 import os
 import re
@@ -30,7 +36,8 @@ from types import SimpleNamespace
 from hass import owner_dashboard, sitegen
 from hass.clover import cache
 from hass.content_model import REPO_ROOT, load_and_validate
-from hass.owner_dashboard import ALLOWED_HASS_IMPORTS, HASS_WRITERS, OUTBOUND_MODULES, DashboardConfig, access, views
+from hass.owner_dashboard import (ALLOWED_HASS_IMPORTS, HASS_WRITERS, OUTBOUND_MODULES, DashboardConfig, access,
+                                  inventory, views)
 from hass.owner_dashboard.access import Session
 from hass.tests.owner_dashboard_fixtures import IDENTITY, NOW, OTHER_STORE, every_status_rows, till_state
 
@@ -294,16 +301,18 @@ class SignIn:
 
 
 class SpyTill:
-    """Counts reads of the till source; reads the real (fixture) cache when given one."""
+    """Counts reads of the till source; reads the real (fixture) cache when given one, else shows no cache."""
 
     def __init__(self, inner=None):
         self.inner, self.reads = inner, 0
 
-    def read(self):
+    def snapshot(self, now):
         self.reads += 1
         if isinstance(self.inner, Exception):
             raise self.inner
-        return (None, True) if self.inner is None else self.inner.read()
+        if self.inner is None:
+            return inventory.InventoryView("unavailable", "no-cache", "unknown", None, ())
+        return self.inner.snapshot(now)
 
 
 def live(principal=OWNER, minutes=30):
@@ -362,11 +371,13 @@ class OwnerGate(unittest.TestCase):
             page = ask(till=till)
             self.assertEqual((page.status, page.outcome, till.reads), (200, "shown", 1))
             self.assertIn(b"Till snapshot (current): last good read 2026-12-02 12:00 Pacific.", page.body)
-            self.assertIn(b"<h2>Inventory</h2><p>Not available yet.</p>", page.body)
+            self.assertIn(b"<h2>Sales</h2><p>Not available: no qualified sales source.", page.body)
             head = ask("HEAD", till=till)
             self.assertEqual((head.status, head.body), (200, b""))
             other = ask(till=SpyTill(views.TillSource(state, OTHER_STORE)))   # another till's cache is not this till
-            self.assertIn(b"Till snapshot: none read yet.", other.body)
+            self.assertIn(b"Till snapshot: not available.", other.body)
+            self.assertIn(b"belongs to a different till", other.body)
+            self.assertNotIn(b"Fixture", other.body)
         grant = access.authorize(views.Request("GET", "/"), ON, SignIn(live()), LATER)
         self.assertIsNotNone(grant)
         for shown in (page.body, repr(page).encode(), repr(ON).encode(), repr(live()).encode(), repr(grant).encode(),
@@ -427,8 +438,9 @@ class PrivateResponses(unittest.TestCase):
             with self.subTest(period=key):
                 page = ask(query=(("period", key),))
                 self.assertEqual(page.status, 200)
-                self.assertIn(f'href="?period={key}" aria-current="page"'.encode(), page.body)
-                self.assertEqual(page.body.count(b'aria-current="page"'), 1)
+                self.assertIn(f'href="?period={key}" aria-current="true"'.encode(), page.body)
+                self.assertEqual(page.body.count(b'aria-current="true"'), 1)    # the selected period
+                self.assertEqual(page.body.count(b'aria-current="page"'), 1)    # the page itself
 
     def test_a_failing_source_is_unavailable_not_a_traceback(self):
         response = ask(till=SpyTill(RuntimeError(f"/private/{self.CANARY}")))
@@ -436,19 +448,38 @@ class PrivateResponses(unittest.TestCase):
         self.assertNotIn(self.CANARY.encode(), response.body)
 
     def test_every_response_is_no_store_private_and_self_contained(self):
-        responses = [views.DENIED, views.NOT_ALLOWED, views.NOT_FOUND, views.BAD_REQUEST, views.FAILED, ask()]
+        with till_state((NOW, every_status_rows())) as state:
+            till = views.TillSource(state, IDENTITY)
+            pages = [ask(till=till), ask(path="/inventory", till=till)]
+        self.assertEqual([p.status for p in pages], [200, 200])
+        responses = [views.DENIED, views.NOT_ALLOWED, views.NOT_FOUND, views.BAD_REQUEST, views.FAILED] + pages
         for response in responses:
-            with self.subTest(outcome=response.outcome):
+            with self.subTest(outcome=response.outcome, size=len(response.body)):
                 headers = dict(response.headers)
                 self.assertIn(response.outcome, views.OUTCOMES)
                 self.assertIn("no-store", headers["Cache-Control"])
                 self.assertIn("private", headers["Cache-Control"])
-                self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
-                self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+                policy = headers["Content-Security-Policy"]
+                self.assertIn("default-src 'none'", policy)
+                self.assertIn("frame-ancestors 'none'", policy)
+                self.assertIn("form-action 'self'", policy)
                 self.assertIn("noindex", headers["X-Robots-Tag"])
                 self.assertEqual(headers["Referrer-Policy"], "no-referrer")
-                for outside in (b"http:", b"https:", b"<script", b"//", b"<link", b"<iframe", b"<form"):
-                    self.assertNotIn(outside, response.body.replace(b"<!doctype html>", b""))
+                body = response.body.replace(b"<!doctype html>", b"")
+                for outside in (b"http:", b"https:", b"<script", b"//", b"<link", b"<iframe", b"<img", b"url(",
+                                b"@import", b"action=", b"<base"):
+                    self.assertNotIn(outside, body)
+                # Only the inventory search is a form, and it only reads (GET, to this same page).
+                self.assertEqual(body.count(b"<form"), body.count(b'<form method="get" '))
+                # The one stylesheet is inline and allowed only by its own hash: an edit to the CSS that is not the
+                # hashed text (or a second style element) would be blocked by the browser, leaving the page unstyled.
+                styles = re.findall(rb"<style>(.*?)</style>", body, re.S)
+                self.assertEqual(len(styles), 1)
+                digest = base64.b64encode(hashlib.sha256(styles[0]).digest()).decode()
+                self.assertIn(f"style-src 'sha256-{digest}';", policy)
+                self.assertNotIn("'unsafe-inline'", policy)
+                self.assertNotIn(b" style=", body)
+        self.assertEqual(pages[1].body.count(b"<form"), 1)
 
 
 class ReadsChangeNothing(unittest.TestCase):
@@ -459,6 +490,8 @@ class ReadsChangeNothing(unittest.TestCase):
             till = views.TillSource(state, IDENTITY)
             for key in ("today", "week", "month", "ytd", "all"):
                 self.assertEqual(ask(query=(("period", key),), till=till).status, 200)
+                self.assertEqual(ask(path="/inventory", query=(("period", key), ("q", "fixture"), ("sort", "count")),
+                                     till=till).status, 200)
             self.assertIn(b"Till snapshot (the till could not be reached on the last try)", ask(till=till).body)
             ask("HEAD", till=till)
             ask("POST", till=till)

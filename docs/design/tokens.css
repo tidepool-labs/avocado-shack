@@ -1,0 +1,30 @@
+/* Proposed direction A. Example only. Never imported by the storefront. */
+:root {
+  --shack-paper: #F7F2E7;
+  --shack-crate: #ECE6D8;
+  --shack-forest: #1F4538;
+  --shack-soil: #8E3829;
+  --shack-twine: #857A65;
+  --shack-space-4: 4px;
+  --shack-space-8: 8px;
+  --shack-space-12: 12px;
+  --shack-space-16: 16px;
+  --shack-space-24: 24px;
+  --shack-space-32: 32px;
+  --shack-space-48: 48px;
+  --shack-radius-image: 0;
+  --shack-radius-control: 4px;
+  --shack-radius-panel: 8px;
+  --shack-target-secondary: 44px;
+  --shack-target-primary: 48px;
+  --shack-title: Georgia, "Times New Roman", serif;
+  --shack-body: Arial, Helvetica, sans-serif;
+  --shack-phone-title: 400 32px/34px var(--shack-title);
+  --shack-wide-title: 400 42px/45px var(--shack-title);
+  --shack-item: 700 16px/22px var(--shack-body);
+  --shack-price: 700 22px/28px var(--shack-body);
+  --shack-unit: 400 14px/20px var(--shack-body);
+  --shack-stock: 700 13px/18px var(--shack-body);
+  --shack-body-text: 400 16px/24px var(--shack-body);
+  --shack-title-tracking: -0.02em;
+}

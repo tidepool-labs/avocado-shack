@@ -1,0 +1,70 @@
+.brand-guide{max-width:850px}
+.brand-page{padding:25px 0;display:grid;gap:14px;border-bottom:1px solid var(--line)}
+.brand-page h1{font-size:clamp(40px,7vw,69px)}
+.brand-page h2{font-size:clamp(32px,5vw,49px)}
+.brand-page p{max-width:65ch}
+.quick-mark,.sample-ticket,.rule-box{background:#ece6d8;padding:14px}
+.quick-mark,.sample-ticket{display:flex;align-items:center;gap:16px}
+.quick-mark img{width:74px;height:58px;object-fit:contain}
+.quick-mark p{margin-top:3px}
+.quick-colors{display:grid;grid-template-columns:repeat(5,1fr);gap:5px;font-size:12px}
+.quick-colors div{display:grid;gap:2px}
+.quick-colors span{display:block;height:32px;border:1px solid #857a65}
+.quick-colors small{font-size:clamp(9px,2.5vw,12px)}
+.quick-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.quick-grid p{font-size:14px;margin-top:4px}
+.sample-ticket{justify-content:space-between}
+.marks{display:grid;gap:12px}
+.mark{display:grid;place-items:center;min-height:99px;border:1px solid #857a65}
+.mark img{width:104px;height:82px;object-fit:contain}
+.mark.light{background:#f7f2e7}
+.mark.dark{background:#1f4538}
+.mark.dark span{display:grid;place-items:center;padding:0 12px;background:#f7f2e7}
+.mark.mono{background:white;color:#181818}
+.existing-wordmark{font:700 19px/1.2 Arial,Helvetica,sans-serif;letter-spacing:.07em;text-align:center}
+.existing-wordmark small{display:block;font-size:10px;letter-spacing:.14em;margin-top:6px}
+.brand-guide figcaption{font-size:13px;line-height:1.4;margin:4px 0}
+.color-list,.contrast{display:grid;gap:5px}
+.color-list>div{display:grid;grid-template-columns:40px 1fr;align-items:center;gap:0 9px}
+.color-list>div span{grid-row:span 2;height:30px;border:1px solid #857a65}
+.color-list small{font-size:12px}
+.contrast>div{border-top:1px solid var(--line);display:grid;grid-template-columns:1fr 1fr;gap:8px;padding-top:3px;font-size:12px}
+.specimen{padding:11px 0;border-top:1px solid var(--line)}
+.specimen p{font-size:12px;margin-top:3px}
+.type-mobile,.type-desktop{font-family:Georgia,'Times New Roman',serif;letter-spacing:-.02em}
+.type-mobile{font-size:32px;line-height:34px}
+.type-desktop{font-size:42px;line-height:45px}
+.type-item{font:700 16px/22px Arial,Helvetica,sans-serif}
+.type-body{font:400 16px/24px Arial,Helvetica,sans-serif}
+.type-price{font:700 22px/28px Arial,Helvetica,sans-serif;font-variant-numeric:tabular-nums}
+.type-price span{font:400 14px/20px Arial,Helvetica,sans-serif}
+.type-label{font:700 13px/18px Arial,Helvetica,sans-serif}
+.space-scale{display:flex;flex-wrap:wrap;gap:9px;margin:8px 0}
+.space-scale span{display:grid;gap:4px;text-align:center;font-size:12px}
+.space-scale i{height:8px;background:var(--dark)}
+.scales h3:not(:first-child){margin-top:10px}
+.radii,.component-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.radii span{padding:5px 9px;background:#ece6d8;border:1px solid #857a65;font-size:13px}
+.radii span:nth-child(2){border-radius:4px}.radii span:nth-child(3){border-radius:8px}
+.component-row button{background:#1f4538;color:#f7f2e7;border:0;border-radius:4px;min-height:48px;padding:8px 14px;font:700 15px Arial,Helvetica,sans-serif}
+.component-row button:focus-visible,.focus-demo{outline:3px solid #8e3829;outline-offset:3px}
+.component-row button:disabled{color:#1f4538;background:#ece6d8;border:1px solid #857a65}
+.guide-tile{display:grid;grid-template-columns:64px 1fr auto;align-items:center;gap:12px;padding:8px 0;border-bottom:1px solid #857a65}
+.guide-tile img{width:64px;height:60px;object-fit:cover}
+.guide-tile small{display:block;font-size:13px}
+.error{padding:10px;border:1px solid #8e3829;border-left-width:4px;color:#8e3829}
+.error p{margin-top:2px}
+.crops{display:grid;gap:8px}
+.crops img{width:100%;height:126px;object-fit:cover}
+.crops .poor-crop{object-fit:contain;background:#ece6d8}
+.crops .store-crop{object-position:88% 58%}
+.crops b{display:block}
+.rule-box p{margin:4px 0 0}
+@media screen and (min-width:650px){.marks,.crops{grid-template-columns:repeat(3,1fr)}}
+@media print{
+.brand-page{padding:5px 0;border:0;gap:9px}.brand-page h2{font-size:32px}.brand-page h1{font-size:44px}
+.brand-page nav{display:none}
+.brand-page .lead{font-size:18px}
+.brand-page .fixture{margin:0}
+.mark{min-height:74px}.mark img{height:68px}.crops img{height:105px}
+}

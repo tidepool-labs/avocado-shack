@@ -1,0 +1,76 @@
+{
+  "focus": [
+    {
+      "name": "Skip to the food",
+      "top": 12,
+      "height": 50,
+      "visible": true,
+      "centerHit": true,
+      "outline": "rgb(172, 72, 40) solid 3px"
+    },
+    {
+      "name": "Come visit the Shack ↗",
+      "top": 8,
+      "height": 44,
+      "visible": true,
+      "centerHit": true,
+      "outline": "rgb(172, 72, 40) solid 3px"
+    },
+    {
+      "name": "AVOCADO SHACK\nTHE NEIGHBORHOOD MARKET",
+      "top": 112,
+      "height": 44,
+      "visible": true,
+      "centerHit": true,
+      "outline": "rgb(172, 72, 40) solid 3px"
+    },
+    {
+      "name": "The Food",
+      "top": 176,
+      "height": 44,
+      "visible": true,
+      "centerHit": true,
+      "outline": "rgb(172, 72, 40) solid 3px"
+    },
+    {
+      "name": "The Hiking Club",
+      "top": 176,
+      "height": 44,
+      "visible": true,
+      "centerHit": true,
+      "outline": "rgb(172, 72, 40) solid 3px"
+    },
+    {
+      "name": "The Newsletter",
+      "top": 176,
+      "height": 44,
+      "visible": true,
+      "centerHit": true,
+      "outline": "rgb(172, 72, 40) solid 3px"
+    },
+    {
+      "name": "Meet the maker\n: AG Berries",
+      "top": 542,
+      "height": 44,
+      "visible": true,
+      "centerHit": true,
+      "outline": "rgb(172, 72, 40) solid 2px"
+    },
+    {
+      "name": "Meet the maker\n: Ava’s",
+      "top": 440,
+      "height": 44,
+      "visible": true,
+      "centerHit": true,
+      "outline": "rgb(172, 72, 40) solid 2px"
+    }
+  ],
+  "visibleMaker": "AG Berries\n\nRaspberries\n\nBased in Arroyo Grande, California\n\nAG Berries\n\nA tender berry with enough acidity to keep its sweetness interesting. Eat it fresh. Sometimes the right thing to do is almost nothing.\n\nMeet the maker\n: AG Berries",
+  "catalog": {
+    "count": 170,
+    "unique": 170,
+    "price": 0,
+    "stock": 0
+  },
+  "errorOnLanding": false
+}

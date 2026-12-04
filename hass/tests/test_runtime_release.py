@@ -198,8 +198,11 @@ class TransactionTests(unittest.TestCase):
             code = obj.run()
         return obj, code
 
+    def receipt(self, obj):
+        return json.loads(release.private_read(obj.run_dir / "receipt.json"))
+
     def phase(self, obj):
-        return json.loads(release.private_read(obj.run_dir / "receipt.json"))["phase"]
+        return self.receipt(obj)["phase"]
 
     def assert_old(self):
         self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
@@ -551,6 +554,7 @@ class TransactionTests(unittest.TestCase):
     def test_disconnected_output_does_not_prevent_rollback(self):
         obj, code = self.failed_selftest_with_disconnected_output(pending=False)
         self.assertEqual((code, self.phase(obj)), (1, "rolled-back"))
+        self.assertEqual(self.receipt(obj)["refusal_reason"], "selftest")
         self.assert_old()
         self.assertTrue(obj.active)
         assert obj.pending is not None
@@ -559,6 +563,8 @@ class TransactionTests(unittest.TestCase):
     def test_disconnected_output_cannot_skip_pending_work_stop(self):
         obj, code = self.failed_selftest_with_disconnected_output(pending=True)
         self.assertEqual((code, self.phase(obj)), (2, "rollback-failed"))
+        self.assertEqual(self.receipt(obj)["refusal_reason"], "selftest")
+        self.assertIn("emergency-stop", obj.calls)
         self.assertFalse(obj.active)
         assert obj.pending is not None
         self.assertTrue(obj.pending.exists())
@@ -784,6 +790,27 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(self.phase(obj), "rolled-back")
         self.assert_old()
 
+    def test_post_switch_exception_text_is_not_a_refusal_reason(self):
+        for error in (RuntimeError("fixture private child output"), release.Refused("fixture-private-value")):
+            with self.subTest(error=type(error).__name__):
+                obj = FixtureRelease(self.args)
+                console = io.StringIO()
+
+                def hook(label):
+                    if label == "selftest" and obj.write_attempted and not obj.rollback_mode:
+                        raise error
+
+                obj.pending_hook = hook
+                with contextlib.redirect_stdout(console), contextlib.redirect_stderr(console):
+                    self.assertEqual(obj.run(), 1)
+                self.assertEqual(self.phase(obj), "rolled-back")
+                self.assertEqual(self.receipt(obj)["refusal_reason"], "interrupted-or-error")
+                self.assertIn("RELEASE refused interrupted-or-error\n", console.getvalue())
+                self.assertNotIn(str(error), console.getvalue())
+                assert obj.run_dir is not None
+                self.assertNotIn(str(error), (obj.run_dir / "receipt.json").read_text())
+                self.assert_old()
+
     def test_rollback_failure_is_not_success(self):
         obj, code = self.run_release(["start", "stop"])
         self.assertEqual(code, 2)
@@ -855,10 +882,12 @@ class TransactionTests(unittest.TestCase):
         forward, code = self.run_release()
         self.assertEqual(code, 0)
         self.assertEqual(self.git("rev-parse", ref), self.old)
+        self.assertNotIn("refusal_reason", self.receipt(forward))
         self.undo_args(forward)
         backward, code = self.run_release()
         self.assertEqual(code, 0)
         self.assertEqual(self.phase(backward), "released")
+        self.assertNotIn("refusal_reason", self.receipt(backward))
         self.assert_old()
         self.assertEqual(self.git("symbolic-ref", "HEAD"), ref)
         self.assertTrue(backward.active)

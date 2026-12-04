@@ -30,9 +30,34 @@ BACKUP = "hass-backup.service"
 BACKUP_SCOPE = "requested-and-waited; start job may be shared"  # never claims sole ownership
 TICK_NS = 1_000_000_000 // os.sysconf("SC_CLK_TCK")  # /proc/<pid>/stat starttime unit
 
+# Only these fixed labels can leave the apply exception handler. Command
+# timeouts share the same labels with a fixed suffix; never use exception text.
+APPLY_COMMAND_LABELS = frozenset({
+    "acceptance", "backup", "backup-before", "backup-journal", "backup-result", "backup-timer",
+    "detached", "git", "health-idle", "host-check", "inbox", "owned-tree", "pending-work",
+    "restart-count", "runtime-branch", "selftest", "stage", "start", "stop", "tests", "unit-launch", "unit-state",
+})
+APPLY_REFUSAL_CODES = APPLY_COMMAND_LABELS | {label + "-timeout" for label in APPLY_COMMAND_LABELS} | {
+    "backup-ambiguous", "backup-busy", "backup-invocation", "backup-window", "duplicate-host-key",
+    "health-not-idle", "host-changed", "host-json", "host-pin", "inbox-not-empty", "insufficient-switch-budget",
+    "pending-work-checker", "pending-work-incomplete", "pending-work-state", "pending-work-store",
+    "pending-work-store-alias", "private-file", "release-last-changed", "release-pending-changed",
+    "runtime-branch-drift", "runtime-identity", "runtime-index-locked", "runtime-not-detached", "runtime-root",
+    "runtime-target-path-exists", "selftest-summary", "time-budget", "undo-host-changed", "unit-launch-before-pin",
+    "unit-launch-boot", "unit-launch-unstable",
+}
+
 
 class Refused(Exception):
     pass
+
+
+def safe_refusal_reason(exc):
+    if type(exc) is Refused and len(exc.args) == 1:
+        (code,) = exc.args
+        if type(code) is str and code in APPLY_REFUSAL_CODES:
+            return code
+    return "interrupted-or-error"
 
 
 def release_notice(message):
@@ -426,10 +451,10 @@ class Release:
         self.pending.unlink()
         self.mutating = False
 
-    def record(self, phase):
+    def record(self, phase, *, refusal_reason=None):
         if self.run_dir:
             assert self.old_host is not None
-            private_write(self.run_dir / "receipt.json", (json.dumps({
+            receipt = {
                 "phase": phase, "old": self.a.expected_old, "target": self.a.target,
                 "runtime": str(self.a.runtime), "host": str(self.a.host),
                 "state_root": str(self.a.state_root), "old_ref": self.a.expected_old_ref,
@@ -439,7 +464,10 @@ class Release:
                                        hashlib.sha256(self.previous_last).hexdigest()),
                 "elapsed_seconds": round(time.monotonic() - self.start, 3),
                 "witness": self.witness,
-            }, sort_keys=True) + "\n").encode())
+            }
+            if refusal_reason is not None:
+                receipt["refusal_reason"] = refusal_reason
+            private_write(self.run_dir / "receipt.json", (json.dumps(receipt, sort_keys=True) + "\n").encode())
         if self.pending is not None:
             if phase == "switching":
                 private_write(self.pending, (str(self.run_dir) + "\n").encode())
@@ -641,7 +669,7 @@ class Release:
         if self.a.expected_old_ref is not None:
             self.attach_branch(self.a.expected_old_ref, old)
 
-    def rollback(self):
+    def rollback(self, *, refusal_reason):
         # Rollback has a separate 3-minute budget; never start a mixed runtime/pin.
         self.rollback_mode = True
         self.deadline = time.monotonic() + 180
@@ -675,7 +703,7 @@ class Release:
         self.clean_old_head()
         if private_read(self.a.host) != self.old_host:
             raise Refused("rollback-host-changed")
-        self.record("rolled-back")
+        self.record("rolled-back", refusal_reason=refusal_reason)
 
     def run(self):
         if self.a.undo_from is not None and (not self.a.apply or self.a.expected_old_ref is not None
@@ -717,17 +745,17 @@ class Release:
                 self.apply()
                 return 0
             except (Exception, KeyboardInterrupt) as exc:
-                cause = str(exc) if isinstance(exc, Refused) else "interrupted-or-error"
-                release_notice("refused " + cause)
+                reason = safe_refusal_reason(exc)
+                release_notice("refused " + reason)
                 if self.mutating:
                     try:
-                        self.rollback()
+                        self.rollback(refusal_reason=reason)
                     except (Exception, KeyboardInterrupt):
                         # A failed rollback must not leave new/unknown code answering.
                         self.deadline = time.monotonic() + 30
                         with contextlib.suppress(Exception):
                             self.command("emergency-stop", ["systemctl", "--user", "stop", *reversed(UNITS)])
-                        self.record("rollback-failed")
+                        self.record("rollback-failed", refusal_reason=reason)
                         return 2
                 return 1
             finally:

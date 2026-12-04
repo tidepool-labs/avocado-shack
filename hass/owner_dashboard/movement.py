@@ -6,8 +6,10 @@ same-till only), never from sales. They include stock edits, breakage and recoun
 is never a sale, an order or a profit. For one item, a pair is two CONSECUTIVE reads that both hold a good (finite) count
 and are at most MAX_GAP apart; only a positive difference counts (a restock is never a negative sale). A pair counts in a
 period only when its whole interval [first read, second read] lies inside the period's [start, end): a drop that
-straddles a boundary belongs to neither side. Coverage is the union of those read intervals, so a gap (a failed or
-missed sync, a pause) is shown as a gap and never as zero.
+straddles a boundary belongs to neither side. Coverage is the union of the intervals of the pairs actually COUNTED: per
+row for that item, per unit total for the pairs counted for every row of that unit (the total sums only those), and for
+the panel the pairs counted for every row. A gap (a failed or missed sync, a pause, a missing count, an item edit) is
+shown as a gap and never as zero.
 
 Historical units are not recorded per read. A pair is comparable only when the item's record has not changed since the
 pair began (its till modified time, from the coherent current snapshot, is known and no later than the first read), so
@@ -64,6 +66,7 @@ class MovementRow:
     decrease: Decimal                # sum of positive drops over the counted pairs (0 is a covered, genuine zero)
     pairs: int                       # pairs counted
     left_out: int                    # in-period pairs not comparable (item changed, a missing or unreadable count)
+    coverage: coverage.SourceCoverage   # exactly the intervals of the counted pairs (left-out pairs are gaps)
 
 
 @dataclass(frozen=True)
@@ -71,10 +74,12 @@ class Movement:
     label: str
     state: str                       # shown | unavailable
     reason: "str | None"
-    coverage: coverage.SourceCoverage
+    coverage: coverage.SourceCoverage   # intervals counted for EVERY row (a gap if any row's pair was left out)
     rows: tuple                      # MovementRow per item with at least one counted pair, label order
-    totals: tuple                    # ((unit or None, Decimal), ...): per unit, never across units
-    excluded: tuple                  # ((key, name, reason), ...) listed items with no counted pair; reason in EXCLUDED
+    totals: tuple                    # ((unit or None, Decimal or None, SourceCoverage), ...): per unit, never across
+    #                                  units; summed only over the pairs counted for every row of that unit, with
+    #                                  exactly those intervals as its coverage (None when the rows share no pair)
+    excluded: tuple                  # ((key, name, reason), ...) every counted item with no counted pair; in EXCLUDED
     unlisted: int = 0                # history items not in the current snapshot: no verified metadata, never shown
 
 
@@ -120,33 +125,44 @@ def observed(view, history, window):
     reads = _reads(history, view.as_of)
     pairs = [(a, b, before, after) for (a, before), (b, after) in zip(reads, reads[1:])
              if b - a <= MAX_GAP and window is not None and window.start <= a and b < window.end]
-    cov = coverage.assess([(a, b) for a, b, _, _ in pairs], window, basis="estimated", freshness=view.freshness,
-                          as_of=view.as_of)
-    rows, excluded = [], []
+
+    def assess(counted):
+        """The estimated coverage of exactly the pairs (by index) a value was counted over."""
+        return coverage.assess([pairs[n][:2] for n in counted], window, basis="estimated", freshness=view.freshness,
+                               as_of=view.as_of)
+
+    def common(group):
+        """The pairs counted for every row in `group`: the only intervals a sum over the group is complete for."""
+        return sorted(set.intersection(*(set(drops[r.key]) for r in group))) if group else []
+
+    rows, excluded, drops = [], [], {}
     for item in view.items:
         if item.count_state == "no-count":
             excluded.append((item.key, item.name, "no-count-now"))
             continue
-        drop, counted, left, changed = Decimal(0), 0, 0, 0
-        for a, b, before, after in pairs:
+        counted, left, changed = {}, 0, 0
+        for n, (a, b, before, after) in enumerate(pairs):
             first, second = before.get(item.key), after.get(item.key)
             if item.modified is None or item.modified > a:
                 changed += 1
             elif _good(first) and _good(second):
-                counted += 1
-                drop += max(first - second, Decimal(0))
+                counted[n] = max(first - second, Decimal(0))
                 continue
             left += 1
         if counted:
-            rows.append(MovementRow(item.key, item.name, item.unit, drop, counted, left))
-        elif left:
+            drops[item.key] = counted
+            rows.append(MovementRow(item.key, item.name, item.unit, sum(counted.values(), Decimal(0)), len(counted),
+                                    left, assess(counted)))
+        else:       # no pair at all (one read, no history, only gaps) is still listed, never dropped or zero
             excluded.append((item.key, item.name, "item-changed" if changed else "no-comparable-pair"))
-    totals = {}
-    for row in rows:
-        totals[row.unit] = totals.get(row.unit, Decimal(0)) + row.decrease
+    totals = []
+    for unit in sorted({row.unit for row in rows}, key=_unit_key):
+        group = [row for row in rows if row.unit == unit]
+        shared = common(group)
+        value = sum((drops[row.key][n] for row in group for n in shared), Decimal(0)) if shared else None
+        totals.append((unit, value, assess(shared)))
     unlisted = len({k for _, counts in reads for k in counts} - {i.key for i in view.items})
-    return Movement(LABEL, "shown", None, cov, tuple(rows), tuple(sorted(totals.items(), key=lambda t: _unit_key(t[0]))),
-                    tuple(excluded), unlisted)
+    return Movement(LABEL, "shown", None, assess(common(rows)), tuple(rows), tuple(totals), tuple(excluded), unlisted)
 
 
 def load(state, identity, view, window):
@@ -194,7 +210,9 @@ def runways(view, projection, now):
     else:
         cov = coverage.assess(q.spans, window, freshness=fresh, as_of=q.as_of)
         clean = not any(at in window for at in projection.conflicts)
-        blocked = None if cov.state == "measured" and coverage.quotable(cov) and clean else "history-incomplete"
+        stamped = q.as_of is not None      # quotable() lets an unstamped source through; a runway needs its stamp
+        blocked = None if cov.state == "measured" and stamped and coverage.quotable(cov) and clean else \
+            "history-incomplete"
     sales = [e for e in projection.events if e.kind == "completed-sale" and e.at in window] if blocked is None else []
     out = {}
     for item in view.items:

@@ -219,6 +219,19 @@ class UnavailableIsNeverZero(unittest.TestCase):
                                                            AS_OF))
         self.assertEqual(total(no_ceiling, "orders", DEC2, PAGE).coverage.freshness, "unknown")
 
+    def test_a_source_with_no_update_time_is_refused_not_quoted(self):
+        # coverage.quotable lets an unknown freshness with no as-of through; the gate must refuse such a source first.
+        unstamped = Qualification(SALES_SOURCE, "USD", frozenset(COMPONENTS), (COVERED,), None, timedelta(hours=1))
+        projection = qualified(qualification=unstamped)
+        self.assertEqual((projection.refused, projection.enabled), (sales_source.NO_STAMP_REASON, frozenset()))
+        for component in COMPONENTS:
+            self.assertIsNone(total(projection, component, DEC2, PAGE).value)
+        # Built past the gate (enabled by hand, no stamp): total() still quotes nothing.
+        lenient = sales_source.Projection(unstamped, qualified().events, enabled=frozenset(COMPONENTS))
+        for component in COMPONENTS:
+            metric = total(lenient, component, DEC2, PAGE)
+            self.assertEqual((metric.value, metric.coverage.reason), (None, sales_source.NO_STAMP_REASON))
+
 
 class OnlyAllowlistedRecords(unittest.TestCase):
     def refused(self, record):

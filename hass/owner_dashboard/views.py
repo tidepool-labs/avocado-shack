@@ -694,6 +694,12 @@ def _unit_name(unit):
     return escape(unit) if unit else '<span class="muted">no unit named</span>'
 
 
+def _counted(cov):
+    """The intervals one decrease value was counted over (Pacific); partial when the period has gaps."""
+    word = "covers the whole period" if cov.state in coverage.BASES else "partial"
+    return f"{word}: {_spans(cov.spans)} Pacific"
+
+
 def _decreases(view, till, key, now):
     """The observed stock decreases panel: never sales, always with its covered intervals and the items left out."""
     if view is None or view.state != "shown":
@@ -701,23 +707,27 @@ def _decreases(view, till, key, now):
     found = till.decreases(view, key, now)
     if found.state != "shown":
         return f"<p>Not available: {escape(found.reason)}.</p>"
-    parts = [f'<p class="note">{_coverage(found.coverage)}</p>',
+    parts = [f'<p class="note">Counted for every item listed: {_coverage(found.coverage)}</p>',
              f'<p class="note">Pairs of consecutive till reads at most {int(movement.MAX_GAP.total_seconds() // 60)} '
-             "minutes apart, wholly inside the period; only drops count, a restock is never negative.</p>"]
-    if found.coverage.state == "unavailable":
+             "minutes apart, wholly inside the period; only drops count, a restock is never negative. A missing count "
+             "or an item change is a gap for that item.</p>"]
+    if not found.rows:
         parts.append("<p>No covered interval in this period, so no decrease is shown (not zero).</p>")
     else:
-        total = "; ".join(f"{_number(q)} {_unit_name(u)}" for u, q in found.totals) or "0"
-        parts.append(f"<p>Total, per unit (never added across units): {total}.</p>")
-        if found.rows:
-            rows = "".join(f'<tr><th scope="row">{escape(r.name)}</th><td>{_unit_name(r.unit)}</td>'
-                           f'<td class="num">{_number(r.decrease)}</td><td class="num">{r.pairs}</td>'
-                           f'<td class="num">{r.left_out}</td></tr>' for r in found.rows)
-            parts.append('<div class="table-scroll" role="region" aria-labelledby="stock-caption" tabindex="0"><table>'
-                         f'<caption id="stock-caption">{escape(movement.LABEL)}</caption><thead><tr>'
-                         '<th scope="col">Item</th><th scope="col">Unit</th><th scope="col">Decrease</th>'
-                         '<th scope="col">Pairs counted</th><th scope="col">Pairs left out</th></tr></thead>'
-                         f"<tbody>{rows}</tbody></table></div>")
+        totals = "".join(f"<li>{_unit_name(u)}: {_number(q)}, {_counted(cov)}</li>" if q is not None else
+                         f"<li>{_unit_name(u)}: no interval counted for every item, so no total (not zero)</li>"
+                         for u, q, cov in found.totals)
+        parts.append("<p>Total, per unit (never added across units), only over the intervals counted for every item "
+                     f"of that unit:</p><ul>{totals}</ul>")
+        rows = "".join(f'<tr><th scope="row">{escape(r.name)}</th><td>{_unit_name(r.unit)}</td>'
+                       f'<td class="num">{_number(r.decrease)}</td><td class="num">{r.pairs}</td>'
+                       f'<td class="num">{r.left_out}</td><td>{_counted(r.coverage)}</td></tr>' for r in found.rows)
+        parts.append('<div class="table-scroll" role="region" aria-labelledby="stock-caption" tabindex="0"><table>'
+                     f'<caption id="stock-caption">{escape(movement.LABEL)}</caption><thead><tr>'
+                     '<th scope="col">Item</th><th scope="col">Unit</th><th scope="col">Decrease</th>'
+                     '<th scope="col">Pairs counted</th><th scope="col">Pairs left out</th>'
+                     '<th scope="col">Counted intervals</th></tr></thead>'
+                     f"<tbody>{rows}</tbody></table></div>")
     if found.excluded:
         items = "".join(f"<li>{escape(name)}: {_EXCLUDED[why]}</li>" for _, name, why in found.excluded)
         parts.append(f'<h3>Left out: {len(found.excluded)}</h3><ul>{items}</ul>')

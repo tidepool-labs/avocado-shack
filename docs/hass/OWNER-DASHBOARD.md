@@ -190,8 +190,9 @@ and owner-path readback. Outcomes only: no principal, item, count or shop value 
 | #751 | 2b | `cf6c5595` | run 47292784031 success | APPROVED after one RETURN (HEAD bodies on denials and errors) | `e7527019` |
 | #752 | 3a | `1100e645` | run 47302516872 success | APPROVED after one RETURN (withheld pulls kept a no-count group) | `5e9a6677` |
 | #753 | 3b | `3ecfa474` | run 47308597533 success | APPROVED, no RETURN | `2ddce8c8` |
+| #754 | 4a | `e7fc3d1e` | run 47315702755 success | APPROVED, no RETURN | `b2711c9c` |
 
-  PRs #754–#758 and this change each get their own exact-head CI and review before the merge driver merges them; no
+  PRs #755–#758 and this change each get their own exact-head CI and review before the merge driver merges them; no
   outcome is claimed for them here.
 
 ### Metrics: enabled and unavailable

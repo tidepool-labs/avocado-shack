@@ -113,24 +113,31 @@ class NoSalesSource(unittest.TestCase):
         self.assertTrue(stock.startswith('id="stock-heading">Observed stock decreases \u2014 includes stock edits; '
                                          "not sales</h2>"))
         # By hand: one pair (READ1 -> READ2), wholly inside today. Avocado 10 -> 7; Honey's restock is not negative.
-        # Every till item is listed in name order (the proxy is not an alert: hidden items count too).
+        # Every till item is listed in name order (the proxy is not an alert: hidden items count too), each with
+        # exactly the interval it was counted over.
+        pair = "partial: 2026-12-03 11:40 to 2026-12-03 11:55 Pacific"
         self.assertEqual(table(stock, "<caption"), [
-            ("Fixture Avocado", ["each", "3", "1", "0"]), ("Fixture Hidden", ["each", "0", "1", "0"]),
-            ("Fixture Honey", ["each", "0", "1", "0"]), ("Fixture Idle", ["each", "0", "1", "0"]),
-            ("Fixture Lime", ["lb", "0", "1", "0"])])
-        self.assertIn("Total, per unit (never added across units): 3 each; 0 lb.", text(stock))
-        self.assertIn("covers 2026-12-03 11:40 to 2026-12-03 11:55 Pacific", text(stock))
+            ("Fixture Avocado", ["each", "3", "1", "0", pair]), ("Fixture Hidden", ["each", "0", "1", "0", pair]),
+            ("Fixture Honey", ["each", "0", "1", "0", pair]), ("Fixture Idle", ["each", "0", "1", "0", pair]),
+            ("Fixture Lime", ["lb", "0", "1", "0", pair])])
+        self.assertIn("Total, per unit (never added across units), only over the intervals counted for every item of "
+                      f"that unit: each: 3, {pair} lb: 0, {pair}", text(stock))
+        self.assertIn("Counted for every item listed: Partial, estimated. covers 2026-12-03 11:40 to 2026-12-03 11:55 "
+                      "Pacific", text(stock))
         self.assertNotIn("$", stock)
         # All time starts at the till's earliest read, so the same pair is counted there too.
         with till_state(*pulls()) as state:
             all_time = panel(get({"till": views.TillSource(state, IDENTITY)}, (("period", "all"),)).body,
                              "stock-heading")
-        self.assertEqual(table(all_time, "<caption")[0], ("Fixture Avocado", ["each", "3", "1", "0"]))
-        # One read only: no pair, so no covered interval. That is a gap, never a total of zero.
+        first = table(all_time, "<caption")[0]
+        self.assertEqual((first[0], first[1][:4]), ("Fixture Avocado", ["each", "3", "1", "0"]))
+        # One read only: no pair, so no covered interval. That is a gap, never a total of zero, and every counted
+        # item is still listed as left out.
         with till_state(*pulls(at=(READ2,), counts=COUNTS[1:])) as state:
             single = panel(get({"till": views.TillSource(state, IDENTITY)}).body, "stock-heading")
         self.assertIn("No covered interval in this period, so no decrease is shown (not zero).", single)
         self.assertNotIn("Total", single)
+        self.assertIn("Fixture Avocado: no comparable pair of reads", text(single))
 
 
 class QualifiedSource(unittest.TestCase):

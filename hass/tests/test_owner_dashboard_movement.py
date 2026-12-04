@@ -9,9 +9,11 @@ Every expected value is written by hand from the invented reads in READS (PST = 
 code under test. Believable bugs caught: a drop that straddles midnight counted on either day; a period end treated as
 inclusive; a pair bridging a 45-minute gap or a missing count; a restock subtracted as a negative sale; pounds and
 eaches added into one total; a pair from before an item edit (unit unknown) counted; an item with no comparable pair or
-no count shown as a zero decrease; a read newer than the snapshot mixed in; an expired snapshot still quoted; the proxy
-(stock edits) turned into sales or a runway; a runway from 27 covered days, from a 24-hour-step window across the
-fall-back change, from an unreconciled or conflicting source, from another unit, or with returns netted out of demand.
+no count shown as a zero decrease or dropped from the list; coverage or a unit total claiming an interval where a row's
+count was missing or its item changed; a read newer than the snapshot mixed in; an expired snapshot still quoted; the
+proxy (stock edits) turned into sales or a runway; a runway from 27 covered days, from a 24-hour-step window across the
+fall-back change, from an unreconciled, conflicting or unstamped source, from another unit, or with returns netted out
+of demand.
 Extends no existing test: test_owner_dashboard_inventory proves the snapshot, test_owner_dashboard_sales the gate.
 """
 import os
@@ -62,13 +64,23 @@ TODAY = Range(z(2026, 12, 2, 8), PAGE)
 # By hand, Pacific Dec 2 so far (pairs T1-T2, T2-T3, T4-T5, T5-T6; T0-T1 straddles midnight, T3-T4 is a gap):
 # A 2 + 0 + 1 + 0 = 3 (the 8 over midnight and the 6 over the gap are not counted); B 0.25 + restock + 0.5 = 0.75;
 # C only from its 09:20 edit: 1 + 0, two pairs left out; E 2 + 0, its two pairs touching the missing 08:20 count left out.
-ROWS = {   # key: (unit, decrease, pairs counted, pairs left out)
-    "MV-A": (None, Decimal("3"), 4, 0),
-    "MV-B": ("lb", Decimal("0.75"), 4, 0),
-    "MV-C": ("each", Decimal("1"), 2, 2),
-    "MV-E": (None, Decimal("2"), 2, 2),
+# Each row covers exactly its counted pairs: C and E only T4-T6, although the reads T1-T3 are contiguous.
+BOTH, LATE = (Range(T1, T3), Range(T4, T6)), (Range(T4, T6),)
+ROWS = {   # key: (unit, decrease, pairs counted, pairs left out, covered spans)
+    "MV-A": (None, Decimal("3"), 4, 0, BOTH),
+    "MV-B": ("lb", Decimal("0.75"), 4, 0, BOTH),
+    "MV-C": ("each", Decimal("1"), 2, 2, LATE),
+    "MV-E": (None, Decimal("2"), 2, 2, LATE),
 }
 EXCLUDED = (("MV-D", "Move D", "no-count-now"), ("MV-F", "Move F", "item-changed"))
+# Per-unit totals sum only the pairs counted for EVERY row of the unit: no unit = A + E over T4-T6 only = 1 + 2 = 3
+# (not A's 3 + E's 2 = 5, which would hide E's missing T1-T3); each = C 1 over T4-T6; lb = B 0.75 over both spans.
+TOTALS = ((None, Decimal("3"), "partial", LATE), ("each", Decimal("1"), "partial", LATE),
+          ("lb", Decimal("0.75"), "partial", BOTH))
+# No comparable pair anywhere (no history, one read, or only a gap): every counted item is listed, none vanishes.
+NO_PAIR = (("MV-A", "Move A", "no-comparable-pair"), ("MV-B", "Move B", "no-comparable-pair"),
+           ("MV-C", "Move C", "no-comparable-pair"), ("MV-D", "Move D", "no-count-now"),
+           ("MV-E", "Move E", "no-comparable-pair"), ("MV-F", "Move F", "no-comparable-pair"))
 
 
 def pulls():
@@ -87,7 +99,11 @@ def files(state):
 
 
 def rows_of(result):
-    return {r.key: (r.unit, r.decrease, r.pairs, r.left_out) for r in result.rows}
+    return {r.key: (r.unit, r.decrease, r.pairs, r.left_out, r.coverage.spans) for r in result.rows}
+
+
+def totals_of(result):
+    return tuple((unit, value, cov.state, cov.spans) for unit, value, cov in result.totals)
 
 
 class ObservedDecreases(unittest.TestCase):
@@ -107,12 +123,36 @@ class ObservedDecreases(unittest.TestCase):
         self.assertEqual(rows_of(got), ROWS)
         self.assertEqual([r.key for r in got.rows], ["MV-A", "MV-B", "MV-C", "MV-E"])
         self.assertEqual(got.excluded, EXCLUDED)
-        self.assertEqual(got.totals, ((None, Decimal("5")), ("each", Decimal("1")), ("lb", Decimal("0.75"))))
+        self.assertEqual(totals_of(got), TOTALS)
         self.assertEqual(got.unlisted, 1)                                # MV-H: history only, never shown
-        cov = got.coverage
+        cov = got.coverage                                               # counted for every row: T4-T6 only
         self.assertEqual((cov.state, cov.basis, cov.freshness, cov.as_of), ("partial", "estimated", "fresh", T6))
-        self.assertEqual(cov.spans, (Range(T1, T3), Range(T4, T6)))
-        self.assertEqual(cov.gaps, (Range(TODAY.start, T1), Range(T3, T4), Range(T6, PAGE)))
+        self.assertEqual(cov.spans, LATE)
+        self.assertEqual(cov.gaps, (Range(TODAY.start, T4), Range(T6, PAGE)))
+
+    def test_missing_counts_and_item_edits_are_gaps_even_between_contiguous_reads(self):
+        got = {r.key: r.coverage for r in movement.observed(self.view, self.history, TODAY).rows}
+        for key in ("MV-C", "MV-E"):        # C edited at T4, E without a count at T2: T1-T3 is a gap for both
+            self.assertEqual((got[key].state, got[key].gaps), ("partial", (Range(TODAY.start, T4), Range(T6, PAGE))))
+        self.assertEqual(got["MV-A"].gaps, (Range(TODAY.start, T1), Range(T3, T4), Range(T6, PAGE)))
+        # Contiguous reads T1-T2-T3 only: E (both pairs touch its missing count) and C (edited later) are listed out,
+        # and nothing claims their interval.
+        short = movement.observed(self.view, self.history, Range(T1, T3 + timedelta(minutes=1)))
+        self.assertEqual(rows_of(short), {"MV-A": (None, Decimal("2"), 2, 0, (Range(T1, T3),)),
+                                          "MV-B": ("lb", Decimal("0.25"), 2, 0, (Range(T1, T3),))})
+        self.assertEqual(short.excluded, (("MV-C", "Move C", "item-changed"), ("MV-D", "Move D", "no-count-now"),
+                                          ("MV-E", "Move E", "no-comparable-pair"), ("MV-F", "Move F", "item-changed")))
+        self.assertEqual(totals_of(short), ((None, Decimal("2"), "partial", (Range(T1, T3),)),
+                                            ("lb", Decimal("0.25"), "partial", (Range(T1, T3),))))
+
+    def test_items_with_no_comparable_pair_are_listed_not_dropped(self):
+        cases = {"no history": ([], TODAY), "one read": (self.history[-1:], TODAY),
+                 "only a gap": (self.history, Range(T3, T4 + timedelta(minutes=1)))}
+        for name, (history, window) in cases.items():
+            with self.subTest(name):
+                got = movement.observed(self.view, history, window)
+                self.assertEqual((got.state, got.rows, got.totals, got.coverage.state), ("shown", (), (), "unavailable"))
+                self.assertEqual(got.excluded, NO_PAIR)
 
     def test_a_drop_over_midnight_belongs_to_neither_day(self):
         yesterday = Range(z(2026, 12, 1, 8), z(2026, 12, 2, 8))
@@ -123,7 +163,7 @@ class ObservedDecreases(unittest.TestCase):
 
     def test_the_period_end_is_exclusive(self):
         got = movement.observed(self.view, self.history, Range(T1, T3))   # T2-T3 ends AT the end: not inside
-        self.assertEqual(rows_of(got)["MV-A"], (None, Decimal("2"), 1, 0))
+        self.assertEqual(rows_of(got)["MV-A"], (None, Decimal("2"), 1, 0, (Range(T1, T2),)))
         self.assertEqual(got.coverage.spans, (Range(T1, T2),))
 
     def test_samples_skip_missing_counts_and_reads_after_the_snapshot(self):
@@ -230,6 +270,10 @@ class Runway(unittest.TestCase):
                                   "units-not-reconciled"),
             "conflicting revision": (projection(records=conflict), "history-incomplete"),
             "untrusted stamp": (projection(qualification=replace(QUAL, ceiling=None)), "history-incomplete"),
+            "no source stamp": (projection(qualification=replace(QUAL, as_of=None)), "no-sales-source"),
+            # reconciled and fully covered, but the stamp is gone (a projection built past the gate): still none
+            "stamp missing after the gate": (replace(projection(), qualification=replace(QUAL, as_of=None)),
+                                             "history-incomplete"),
         }
         for name, (proj, reason) in cases.items():
             with self.subTest(name):

@@ -7,7 +7,8 @@ never zero. This module is the one door a separately admitted, read-only source 
 
 - normalize(records, qualification): source-neutral records with only the allowlisted FIELDS (no customer, card, tender,
   employee, tax or tip field; a record with any other field, a float amount, a naive time or a mismatched currency makes
-  the whole batch refused). Void, test and unfinished records are left out. Repeated imports count once (by source,
+  the whole batch refused; so is a qualification with no `as_of`, since a figure without a source stamp cannot be
+  quoted). Void, test and unfinished records are left out. Repeated imports count once (by source,
   event id and version); a higher version replaces a lower one; two different records with one id and version are a
   conflict that leaves every total touching them unavailable.
 - reconcile(projection, references): a component (merchandise, discounts, refunds, orders, units, returned units) is
@@ -42,6 +43,7 @@ FIELDS = frozenset({
 _REQUIRED = frozenset({"source", "event", "version", "at", "kind", "status", "currency"})
 
 NO_SOURCE_REASON = "no qualified sales source"
+NO_STAMP_REASON = "the source gives no time of its last successful update"
 
 
 class SourceRefused(ValueError):
@@ -185,6 +187,8 @@ def normalize(records, qualification):
     """The Projection of a batch of source records under `qualification` (nothing enabled yet: see reconcile)."""
     if qualification.source is None:
         return current()
+    if qualification.as_of is None:     # no source stamp: nothing from it is quotable (fail closed)
+        return Projection(qualification, refused=NO_STAMP_REASON)
     by_key = {}
     try:
         for record in records:
@@ -260,6 +264,8 @@ def total(projection, component, window, now):
     as_of = None if q.as_of is None else utc(q.as_of)
     if projection.refused is not None:
         return Metric(None, _missing(window, fresh, as_of, projection.refused))
+    if as_of is None:       # a projection built past normalize() with no stamp: still never quoted
+        return Metric(None, _missing(window, fresh, None, NO_STAMP_REASON))
     if component not in projection.enabled:
         reason = "did not reconcile" if component in projection.failed else "not qualified"
         return Metric(None, _missing(window, fresh, as_of, reason))

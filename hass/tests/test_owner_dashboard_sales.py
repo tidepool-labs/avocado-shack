@@ -226,6 +226,11 @@ class UnavailableIsNeverZero(unittest.TestCase):
         self.assertEqual((projection.refused, projection.enabled), (sales_source.NO_STAMP_REASON, frozenset()))
         for component in COMPONENTS:
             self.assertIsNone(total(projection, component, DEC2, PAGE).value)
+        # Built past the gate (enabled by hand, no stamp): total() still quotes nothing.
+        lenient = sales_source.Projection(unstamped, qualified().events, enabled=frozenset(COMPONENTS))
+        for component in COMPONENTS:
+            metric = total(lenient, component, DEC2, PAGE)
+            self.assertEqual((metric.value, metric.coverage.reason), (None, sales_source.NO_STAMP_REASON))
 
 
 class OnlyAllowlistedRecords(unittest.TestCase):

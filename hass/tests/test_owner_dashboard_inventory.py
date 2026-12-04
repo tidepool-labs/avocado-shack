@@ -358,11 +358,15 @@ class InventoryPages(unittest.TestCase):
         self.assertIn("withheld", card)
         self.assertNotIn("<h3>", card)
         self.assertEqual(len(rows), 10)
-        for name, row in rows:
+        for name, row in rows:      # a missing count is withheld too: an old "no count" is not stated as current
             with self.subTest(name=name):
-                expected = ("no count", "No count") if name == "Fixture Uncounted" else \
-                    ("withheld", "Count withheld (too old)")
-                self.assertEqual((row[3], row[4]), expected)
+                self.assertEqual((row[3], row[4]), ("withheld", "Count withheld"))
+        with till_state((NOW + timedelta(hours=1), every_status_rows())) as state:     # future stamp: age unknown
+            card = section(get(state, now=NOW).body, 'id="inventory-heading"', "</section>")
+            rows = listed(get(state, "/inventory", now=NOW).body)
+        self.assertIn("Till snapshot (age unknown)", card)
+        self.assertNotIn("<h3>", card)
+        self.assertEqual({(row[3], row[4]) for _, row in rows}, {("withheld", "Count withheld")})
 
     def test_search_finds_a_known_item_and_shows_the_query_back_escaped(self):
         with till_state((NOW, every_status_rows())) as state:

@@ -16,7 +16,7 @@ Boundary (proved by hass/tests/test_owner_dashboard_access.py):
   (OUTBOUND_MODULES): no Clover client, sync, sender or
   writer, no report writer, no publish or release code, no mail. A new read source is added here deliberately, in review.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # The only hass modules a dashboard module may import. All read or pure: cache.read/history open the private cache with
 # sqlite mode=ro; reads and mapper are formatting/matching helpers; content_model is the validated content shape.
@@ -43,9 +43,12 @@ OUTBOUND_MODULES = frozenset({
 
 @dataclass(frozen=True)
 class DashboardConfig:
-    """The dashboard switch. `owners` is the set of individually enrolled owner principals (opaque, never shown or logged)."""
+    """The dashboard switch. `owners` is the set of individually enrolled owner principals (opaque, never shown or logged);
+    `revoked` lists principals whose access was withdrawn: they are denied on their next request, even mid-session and
+    even while still listed in `owners` (hass.owner_dashboard.access)."""
     enabled: bool = False
-    owners: frozenset = frozenset()
+    owners: frozenset = field(default=frozenset(), repr=False)    # principals never appear in a repr or a log line
+    revoked: frozenset = field(default=frozenset(), repr=False)
 
     def switched_on(self):
         """True only for an explicit boolean True switch with at least one enrolled owner. A truthy string such as "false"

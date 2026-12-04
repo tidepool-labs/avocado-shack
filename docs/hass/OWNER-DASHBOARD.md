@@ -76,6 +76,23 @@ of invented records. For a later, separately admitted source the gate:
 - counts only inside the source's proven coverage (partial coverage is a labelled subtotal), puts a refund at the
   Pacific moment it happened, counts distinct orders, and keeps units per recorded unit, never added across units.
 
+## Sales figures (T014)
+
+`hass/owner_dashboard/sales.py`, not yet on a page (T016). It only combines what the gate lets through, so today every
+figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate's reason. Proof: V04 in
+`hass/tests/test_owner_dashboard_sales_figures.py`, against a hand-worked reference of invented records.
+
+- Net item sales = merchandise − discounts − refunds; average sale = net item sales / completed orders (exact, rounded
+  only on the page; unavailable at zero orders); net units = units sold − units returned, per recorded unit. A combined
+  figure is unavailable, with the missing part's reason, when any part is; never a part filled with zero.
+- Each figure is compared with the preceding comparable range through the shared rules (both ranges fully covered on
+  one basis, no percent against a zero or negative baseline, All time not applicable). A source that lags the page
+  instant gives a labelled partial subtotal and no comparison.
+- Rankings by item or recorded category use net item sales over the covered part, ties by key. A refund ranks under its
+  item, else under the item of the original line it names; a line linked to no item stays in the total and is reported
+  as unattributed, never ranked. Chart buckets follow the period's grain; hour of day and weekday use the Pacific
+  occurrence time.
+
 ## Stock movement and runway (T012, T015)
 
 `hass/owner_dashboard/movement.py`, not yet on a page (T016). Proof: V03–V04 in
@@ -123,8 +140,9 @@ of invented records. For a later, separately admitted source the gate:
 | 3a Inventory (MVP) | T007, T008 read-only current inventory adapter, statuses, alerts, search and stable paging (`inventory.py`; V02 in `hass/tests/test_owner_dashboard_inventory.py`) | merged (#752) |
 | 3b Inventory (MVP) | T009 overview, inventory page and styles (`views.py`, `templates/`, `static/dashboard.css`; V02 page journey and V07 warm loads in `hass/tests/test_owner_dashboard_inventory.py`) | merged (#753) |
 | 4a Sales gate | T010 sales source receipt (`OWNER-DASHBOARD-SALES.md`: none qualifies), T011 V04 cases and T013 gated normalization and reconciliation with the connector off (`sales_source.py`; `hass/tests/test_owner_dashboard_sales.py`) | merged (#754) |
-| 4b Stock movement | T012 V03–V04 movement and runway cases, T015 observed stock decreases and gated runway (`movement.py`; `hass/tests/test_owner_dashboard_movement.py`) | this change |
-| 4c–6 Sales figures and panel, margin, website/activity | T014, T016–T024 | conditional on qualified sources |
+| 4b Stock movement | T012 V03–V04 movement and runway cases, T015 observed stock decreases and gated runway (`movement.py`; `hass/tests/test_owner_dashboard_movement.py`) | merged (#755) |
+| 4c Sales figures | T014 net sales, orders, average, units, comparisons, item/category rankings, chart buckets and hour/weekday views (`sales.py`; V04 in `hass/tests/test_owner_dashboard_sales_figures.py`) | this change |
+| 4d–6 Sales page, margin, website/activity | T016 sales and stock-decrease panels (with slow movers), T017–T024 | T016 next; the rest conditional on qualified sources |
 | 7 Acceptance | T025–T026 | last |
 
 ## Undo

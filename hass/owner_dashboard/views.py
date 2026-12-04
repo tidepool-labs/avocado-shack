@@ -305,8 +305,8 @@ def _overview(grant, params, sources, now):
     (never an empty number)."""
     access.require(grant)
     key = _period(params)
-    panels = "\n".join(f'<section class="card"><h2>{escape(name)}</h2><p>{escape(why)}</p></section>'
-                       for name, why in _PANELS)
+    panels = "\n".join(f'<section class="card" aria-labelledby="panel-{n}"><h2 id="panel-{n}">{escape(name)}</h2>'
+                       f"<p>{escape(why)}</p></section>" for n, (name, why) in enumerate(_PANELS, 1))
     body = _TEMPLATES["overview"].substitute(_nav("/", key, now), inventory=_inventory_card(_snapshot(sources, now), key),
                                              panels=panels)
     return _page("Shop dashboard", body)

@@ -19,6 +19,9 @@ writes, creates or touches the till cache.
 T009 (pages): believable bugs caught: a page pulling a stylesheet, font, image or script from elsewhere, or a style
 the content policy's hash does not cover; a form that posts or submits elsewhere; the selected period and the current
 page sharing one aria-current marker; another till's cache shown on the overview card.
+
+T025: the response, privacy and read-only checks below walk views.ROUTES, so a route added later is checked without
+being listed here. The served-UI checks for every route are in test_owner_dashboard_ui.
 """
 import ast
 import base64
@@ -376,7 +379,7 @@ class OwnerGate(unittest.TestCase):
             page = ask(till=till)
             self.assertEqual((page.status, page.outcome, till.reads), (200, "shown", 1))
             self.assertIn(b"Till snapshot (current): last good read 2026-12-02 12:00 Pacific.", page.body)
-            self.assertIn(b"<h2>Sales</h2><p>Not available: no qualified sales source.", page.body)
+            self.assertIn(b'<h2 id="panel-1">Sales</h2><p>Not available: no qualified sales source.', page.body)
             head = ask("HEAD", till=till)
             self.assertEqual((head.status, head.body), (200, b""))
             other = ask(till=SpyTill(views.TillSource(state, OTHER_STORE)))   # another till's cache is not this till
@@ -473,8 +476,8 @@ class PrivateResponses(unittest.TestCase):
     def test_every_response_is_no_store_private_and_self_contained(self):
         with till_state((NOW, every_status_rows())) as state:
             till = views.TillSource(state, IDENTITY)
-            pages = [ask(till=till), ask(path="/inventory", till=till), ask(path="/sales", till=till)]
-        self.assertEqual([p.status for p in pages], [200, 200, 200])
+            pages = [ask(path=path, till=till) for path in sorted(views.ROUTES)]   # every delivered route (T025)
+        self.assertEqual([p.status for p in pages], [200] * len(views.ROUTES))
         responses = [views.DENIED, views.NOT_ALLOWED, views.NOT_FOUND, views.BAD_REQUEST, views.FAILED] + pages
         for response in responses:
             with self.subTest(outcome=response.outcome, size=len(response.body)):
@@ -512,13 +515,14 @@ class ReadsChangeNothing(unittest.TestCase):
             self.assertTrue(before)
             till = views.TillSource(state, IDENTITY)
             for key in ("today", "week", "month", "ytd", "all"):
-                self.assertEqual(ask(query=(("period", key),), till=till).status, 200)
+                for path in sorted(views.ROUTES):          # every delivered route (T025)
+                    self.assertEqual(ask(path=path, query=(("period", key),), till=till).status, 200)
                 self.assertEqual(ask(path="/inventory", query=(("period", key), ("q", "fixture"), ("sort", "count")),
                                      till=till).status, 200)
-                self.assertEqual(ask(path="/sales", query=(("period", key),), till=till).status, 200)
             self.assertIn(b"Till snapshot (the till could not be reached on the last try)", ask(till=till).body)
-            ask("HEAD", till=till)
-            ask("POST", till=till)
+            for path in sorted(views.ROUTES):
+                ask("HEAD", path, till=till)
+                ask("POST", path, till=till)
             ask(sign_in=SignIn(live(STRANGER)), till=till)
             self.assertEqual(tree_state(state), before)
 

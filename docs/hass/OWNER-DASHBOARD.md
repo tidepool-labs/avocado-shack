@@ -161,7 +161,7 @@ no-source state), slow movers in `hass/tests/test_owner_dashboard_movement.py`, 
 | 3b Inventory (MVP) | T009 overview, inventory page and styles (`views.py`, `templates/`, `static/dashboard.css`; V02 page journey and V07 warm loads in `hass/tests/test_owner_dashboard_inventory.py`) | merged (#753) |
 | 4a Sales gate | T010 sales source receipt (`OWNER-DASHBOARD-SALES.md`: none qualifies), T011 V04 cases and T013 gated normalization and reconciliation with the connector off (`sales_source.py`; `hass/tests/test_owner_dashboard_sales.py`) | merged (#754) |
 | 4b Stock movement | T012 V03–V04 movement and runway cases, T015 observed stock decreases and gated runway (`movement.py`; `hass/tests/test_owner_dashboard_movement.py`) | merged (#755) |
-| 4c Sales figures | T014 net sales, orders, average, units, comparisons, item/category rankings, chart buckets and hour/weekday views (`sales.py`; V04 in `hass/tests/test_owner_dashboard_sales_figures.py`) | PR #756 |
+| 4c Sales figures | T014 net sales, orders, average, units, comparisons, item/category rankings, chart buckets and hour/weekday views (`sales.py`; V04 in `hass/tests/test_owner_dashboard_sales_figures.py`) | merged (#756) |
 | 4d Sales page | T016 measured-sales and observed-stock-decrease panels, chart tables, rankings, hour/weekday, slow movers and runway (`views.py`, `templates/sales.html`, `movement.slow_movers`; `hass/tests/test_owner_dashboard_sales_page.py`) | PR #757 |
 | 5a Margin gate | T017 cost source receipt (`OWNER-DASHBOARD-COSTS.md`: none qualifies), T018 V05 cases and T019 effective-dated, eligible-only costed margin with coverage and gaps (`margin.py`, `sales.counted`; `hass/tests/test_owner_dashboard_margin.py`) | this change |
 | 5b Margin page | T020 covered-item and combined margin with omitted-data states (`margin_views.py`, `templates/margin.html`) | not started |
@@ -195,8 +195,9 @@ and owner-path readback. Outcomes only: no principal, item, count or shop value 
 | #753 | 3b | `3ecfa474` | run 47308597533 success | APPROVED, no RETURN | `2ddce8c8` |
 | #754 | 4a | `e7fc3d1e` | run 47315702755 success | APPROVED, no RETURN | `b2711c9c` |
 | #755 | 4b | `93a05320` | run 47328133803 success | APPROVED after one RETURN (coverage over all read pairs; unstamped sales source quotable) | `b5d2f8c6` |
+| #756 | 4c | `1c45ab6d` | run 47340987004 success | APPROVED after one RETURN (refund with its own item unattributed when its original had none) | `ef76e702` |
 
-  PRs #756–#758 and this change each get their own exact-head CI and review before the merge driver merges them; no
+  PRs #757–#758 and this change each get their own exact-head CI and review before the merge driver merges them; no
   outcome is claimed for them here.
 
 ### Metrics: enabled and unavailable

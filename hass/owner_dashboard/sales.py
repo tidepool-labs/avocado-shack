@@ -17,8 +17,9 @@ A combined figure is unavailable, with its missing part's reason, when any part 
 Rankings: net item sales per item or per recorded category over the covered parts of a range, highest first, ties by key
 (bottom: lowest first, ties by key). A sale line belongs to its item and its one recorded category (else
 UNKNOWN_CATEGORY). A refund belongs to its own item, else to the item of the original sale line it names when that line
-is in the projection; when the two disagree it is not attributed. A line linked to no item stays in the shop total and
-is reported as unattributed, never ranked: item rows plus the unattributed amount equal net item sales.
+is in the projection; only when both items are known and differ is it not attributed. A line linked to no item stays
+in the shop total and is reported as unattributed, never ranked: item rows plus the unattributed amount equal net item
+sales.
 
 Series: net and orders per chart bucket at the period's grain (periods.buckets: hours today, days this week/month, months
 year to date/all time; a repeated fall-back hour is two buckets told apart by offset), each bucket with its own coverage.
@@ -212,7 +213,10 @@ def _attribution(event, originals):
     origin = None if event.original is None else originals.get((event.key[0], event.original))
     if origin is None:
         return event.item, event.category
-    item = origin.item if event.item in (None, origin.item) else None
+    if origin.item is None or event.item in (None, origin.item):
+        item = origin.item if event.item is None else event.item
+    else:
+        item = None                  # both known and different: not attributed
     return item, origin.category if event.category == UNKNOWN_CATEGORY else event.category
 
 

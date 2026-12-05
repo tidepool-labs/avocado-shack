@@ -120,16 +120,16 @@ Losing the terminal (SIGHUP) does not cancel a move that passed the attended TTY
 check. Ctrl-C and SIGTERM still request cancellation and recovery. If the terminal
 or output disconnects, inspect the receipt and unit state before retrying.
 
-Private receipts: `~/.local/state/hass-releases/run-*/receipt.json` contain only
-phase, commit IDs, paths, checkout identities, undo source, a hash of `host.before`,
-elapsed seconds, a `witness`, and (on rollback) a `refusal_reason`.
-In a `rolled-back` or `rollback-failed` receipt, read `refusal_reason` for the fixed
-guard code that triggered recovery (for example, `selftest`), not the reason
-recovery itself failed. `interrupted-or-error` means no recognized guard code was
-available; child output and exception details are never included in this field.
-An older rollback receipt without the field cannot identify the original refusal.
-Successful releases and undos have no refusal reason. The field is diagnostic
-only; it does not clear a pending marker or authorize a retry.
+Private receipts: `~/.local/state/hass-releases/run-*/receipt.json` contain phase,
+commit IDs, paths, checkout identities, undo source, the host preimage hash (if
+read), elapsed seconds, and a `witness`. For `refused` (before the switch),
+`rolled-back`, or `rollback-failed`, the receipt and a private `run.log` give
+the original `failed_step` (for example, `staging-tests` or `target-selftest`)
+and fixed `refusal_reason`. `interrupted-or-error` means no recognized guard
+code was available. Neither file includes child output or exception text.
+Plan-only and refusals before a private run directory is created do not write
+receipts. Older receipts may lack one or both fields. These fields do not clear
+a pending marker or authorize a retry.
 
 The `witness` records:
 - `backup_invocation` + `backup_job` + `backup_scope`: the one fresh successful backup

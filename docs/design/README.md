@@ -1,8 +1,10 @@
 # Avocado Shack · Mobile storefront design review
 
-**Proposed · December 4, 2026**
+**Design review · December 4, 2026**
 
-Choose a direction here before implementation. This branch contains design documents only. The designs show future commerce states with example prices, stock and fulfillment. They do not create orders or change the current catalog.
+Direction A was selected for a private phone preview on December 5. [Preview implementation](../../previews/produce-counter/README.md).
+
+The review compares five directions and shows example future prices, stock and fulfillment. The selected preview uses the existing in-person catalog and original gallery renders.
 
 | Open | What’s inside |
 | --- | --- |
@@ -18,7 +20,7 @@ Choose a direction here before implementation. This branch contains design docum
 
 **A · Compact produce counter.** Keep a truthful pickup line and three scannable facts close together: product, price per unit and stock. Use actual shelf crops and carry the large photo above the name on the narrow product page. This gives up the immersive opening of the farmstand and the full department landing of the grocer. It gives a repeat shopper a faster way to compare food without losing the Morro Bay shop identity.
 
-The public capture has no online checkout. Before offering an order, confirm which items can be bought online, exact units and selling prices, stock behavior, pickup timing and whether delivery is offered. Check the selected direction on a physical phone. Treat the wireframes as a decision aid and all design values as Proposed until the owner chooses. Keep the guide and token paths stable after approval.
+The public capture has no online checkout. Before offering an order, confirm which items can be bought online, exact units and selling prices, stock behavior, pickup timing and whether delivery is offered. Check the selected direction on a physical phone. The wireframes record the pre-selection review. The guide and token paths remain stable. The chosen preview does not authorize any commerce or production rollout.
 
 ## Reproduce
 

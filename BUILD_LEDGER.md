@@ -3551,3 +3551,9 @@ Historical issue #2 (kept in the private archive, so not linked here). Progress,
 ### Issue #3 — reliable everyday operation
 
 Historical issue #3 (kept in the private archive, so not linked here). Progress: [AV1352-01](#site-catalog-illustrations-are-disclosed-in-the-note-and-alt-text-av1352-01--november-5-2026), [AV1352-02](#site-unavailable-shared-catalog-items-are-explained-av1352-02--november-6-2026), [AV1352-10](#audit-unsourced-products-worksheet-for-michael-av1352-10--november-5-2026), [AV1352-12](#h25-acceptance-map-registers-the-av1352-phone-modules-av1352-12--november-19-2026) cover the illustration note and alt text, unavailable shared-item messages, the unsourced-products report that changes no record and leaves the answers to Michael, and the acceptance map. A generated illustration is not a product photo. Still open: nothing was published, and H25 stays a release step, never a fixture pass.
+
+## Direction A phone preview — December 5, 2026
+
+The owner selected the compact produce counter and asked to preserve the existing rendered product gallery. The separate preview builds from the repo's public catalog allowlist. All 170 catalog records match the audited deployment. Narrow product views place the large gallery above the name. The preview has search, food details, maker notes and store visit information. The store photographs in the wireframe are reference material.
+
+The private preview runs on loopback with an isolated phone review endpoint. Production remained on the audited site revision. No checkout, inventory, Clover or store records changed. See previews/produce-counter/README.md for the layout checks and rebuild instructions.

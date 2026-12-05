@@ -380,6 +380,35 @@ class TransactionTests(unittest.TestCase):
             self.run_release()
         self.assert_old()
 
+    def test_unattended_releases_without_a_terminal(self):
+        """G 2026-12-05: unattended installs with automatic rollback; the same gates run, only the TTY is not needed."""
+        self.args.attended, self.args.unattended = False, True
+        with patch("sys.stdin.isatty", return_value=False):
+            obj, code = self.run_release()
+        self.assertEqual((code, self.phase(obj), self.receipt(obj)["mode"]), (0, "released", "unattended"))
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
+        self.assertLess(obj.calls.index("tests"), obj.calls.index("stop"))
+        self.assertLess(obj.calls.index("backup-result"), obj.calls.index("stop"))
+
+    def test_unattended_failed_target_check_rolls_back_and_records_why(self):
+        self.args.attended, self.args.unattended = False, True
+        obj, seen = FixtureRelease(self.args), []
+        def hook(label):
+            if label == "selftest":
+                seen.append(label)
+                if len(seen) == 2: raise release.Refused("selftest")
+        obj.pending_hook = hook
+        with patch("sys.stdin.isatty", return_value=False), contextlib.redirect_stdout(self.out):
+            self.assertEqual(obj.run(), 1)
+        receipt = self.receipt(obj)
+        self.assertEqual((receipt["phase"], receipt["mode"], receipt["failed_step"], receipt["refusal_reason"]),
+                         ("rolled-back", "unattended", "target-selftest", "selftest"))
+        self.assert_old()
+
+    def test_attended_and_unattended_together_are_a_usage_error(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            release.arguments(["--target", "a" * 40, "--expected-old", "b" * 40, "--apply", "--attended", "--unattended"])
+
     def test_pre_stop_failures_never_switch_or_stop(self):
         for label in ("selftest", "host-check", "inbox", "acceptance", "tests", "backup-before", "backup",
                       "backup-result", "backup-journal"):

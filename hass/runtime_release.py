@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AVB-04: attended runtime release. Default is a metadata-only plan, never apply.
+"""AVB-04: runtime release, attended or unattended (G 2026-12-05). Default is a metadata-only plan, never apply.
 
 Run from a stable tools checkout, NOT the runtime being switched. See
  docs/hass/RUNTIME-RELEASE.md. No unit installation, secret access, or publication.
@@ -464,6 +464,7 @@ class Release:
                 "last_before_sha256": (None if self.previous_last is None else
                                        hashlib.sha256(self.previous_last).hexdigest()),
                 "elapsed_seconds": round(time.monotonic() - self.start, 3),
+                "mode": "unattended" if self.a.unattended else "attended",
                 "witness": self.witness,
             }
             if failure is not None:
@@ -732,7 +733,7 @@ class Release:
             print(json.dumps({"result": "plan-only", "old": self.a.expected_old,
                               "old_ref": self.a.expected_old_ref, "target": self.a.target, "apply": False}))
             return 0
-        if not self.a.attended or not sys.stdin.isatty():
+        if not (self.a.unattended or self.a.attended and sys.stdin.isatty()):
             raise Refused("attended-terminal-required")
         # Private transaction root is deliberately separate from live state and Git.
         root = self.a.receipts
@@ -799,14 +800,18 @@ def arguments(argv=None):
     parser.add_argument("--target", required=True, help="Reviewed merged-main SHA, or exact receipt-bound undo SHA")
     parser.add_argument("--expected-old", required=True, help="Expected runtime full commit SHA")
     parser.add_argument("--expected-old-ref", help="Full refs/heads/... of the existing runtime (default: detached)")
-    parser.add_argument("--undo-from", help="Run ID of the last completed forward release; attended apply only")
+    parser.add_argument("--undo-from", help="Run ID of the last completed forward release; apply only")
     parser.add_argument("--runtime", type=Path, default=home / ".local/share/hass/runtime")
     parser.add_argument("--host", type=Path, default=home / ".local/state/hass/host/host.json")
     parser.add_argument("--state-root", type=Path, default=home / ".local/state/hass")
     parser.add_argument("--python", type=Path, default=home / ".local/share/hass/venv/bin/python3")
     parser.add_argument("--receipts", type=Path, default=home / ".local/state/hass-releases")
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--attended", action="store_true", help="Operator confirms existing approval; does not grant it")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--attended", action="store_true", help="Operator confirms existing approval; does not grant it")
+    mode.add_argument("--unattended", action="store_true",
+                      help="Confirms G's standing approval of unattended Hass installs with automatic rollback "
+                           "(G 2026-12-05); no terminal needed. Does not grant approval")
     args = parser.parse_args(argv)
     if not SHA.fullmatch(args.target) or not SHA.fullmatch(args.expected_old):
         parser.error("commits must be full lowercase 40-hex SHA values")
@@ -826,7 +831,7 @@ def main(argv=None):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupt)
     # Losing the attended terminal must not kill an authorized move mid-switch.
-    # The TTY check still gates apply; Ctrl-C and SIGTERM still request rollback.
+    # The TTY check still gates attended apply; Ctrl-C and SIGTERM still request rollback.
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
         return Release(arguments(argv)).run()

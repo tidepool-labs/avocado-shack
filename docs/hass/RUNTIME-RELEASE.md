@@ -1,8 +1,10 @@
 # One-command Hass runtime release (AVB-04)
 
-**The script is not a deployment, and it is not live proof.** An attended operator can
+**The script is not a deployment, and it is not live proof.** An operator (attended,
+or unattended under G's 2026-12-05 standing approval) can
 move the runtime and its matching host pin together, or automatically put
-both back after a failed move. Without `--apply --attended` it prints a plan using
+both back after a failed move. Without `--apply --attended` or `--apply --unattended`
+it prints a plan using
 Git metadata only: no host/config reads, service calls or writes. A receipt-bound
 undo is apply-only.
 
@@ -10,8 +12,10 @@ undo is apply-only.
 
 - Use an independently reviewed, stable tools checkout **outside the live runtime**.
   Invoke it with the Hass venv Python; do not install it into `~/agent-work/bin`.
-- Obtain the existing attended release approval and ask G to stay off the chat.
-  Flags acknowledge that approval; they do not create it. Workers never run apply.
+- Approval: G approved unattended Hass installs with automatic rollback on 2026-12-05
+  ("Simplify. Go ahead and get everything live ASAP"; spec 004-hass-simplify-live), so
+  `--unattended` needs no person at a keyboard. `--attended` still requires an
+  interactive terminal. Flags acknowledge that approval; they do not create it.
 - Choose an exact, independently reviewed and CI-green merged-main commit. Fetch
   main separately and confirm that commit is on it. The script checks local
   `origin/main` ancestry, not GitHub approval/CI freshness; it never fetches or merges.
@@ -36,10 +40,26 @@ and the two full SHAs. Default host/runtime/state paths are the AVB-03 paths.
 ~/.local/share/hass/venv/bin/python3 -B TOOLS/hass/runtime_release.py --expected-old OLD40 --target TARGET40 --apply --attended
 ```
 
-Omit `--apply --attended` for the metadata-only plan. Apply requires an interactive
+Omit `--apply --attended` for the metadata-only plan. Attended apply requires an interactive
 terminal. `--runtime`, `--host`, `--state-root`, `--python` and `--receipts` are explicit
 path overrides, intended for isolated fixtures or an operator-confirmed layout;
 never point tests at live paths. Path overrides do not grant release authority.
+
+## Unattended
+
+Same gates, same automatic rollback, no terminal. Run it as a transient user unit so it
+outlives the shell that started it, with Node 22 first on `PATH` (a bare `systemd-run`
+gets Node 18 and staging refuses):
+
+```text
+systemd-run --user --unit hass-release-YYYYMMDD-HHMM --same-dir --collect --setenv=PATH=NODE22DIR:/usr/bin:/bin \
+  ~/.local/share/hass/venv/bin/python3 -B TOOLS/hass/runtime_release.py --expected-old OLD40 --target TARGET40 --apply --unattended
+```
+
+Read the result from the unit's exit status and the newest receipt (`mode` is
+`unattended`). A `refused`, `rolled-back` or `rollback-failed` receipt is a STOP: fix the
+recorded `failed_step` / `refusal_reason` through a reviewed change before any new
+attempt; there is no automatic retry. A pending marker is handled as described below.
 
 ## Undo a completed release
 
@@ -117,7 +137,7 @@ before recovery. The backup timer is left alone; no units are installed/reloaded
 
 Progress output is best-effort; losing it does not interrupt the recovery checks.
 Losing the terminal (SIGHUP) does not cancel a move that passed the attended TTY
-check. Ctrl-C and SIGTERM still request cancellation and recovery. If the terminal
+check (an unattended run has no terminal). Ctrl-C and SIGTERM still request cancellation and recovery. If the terminal
 or output disconnects, inspect the receipt and unit state before retrying.
 
 Private receipts: `~/.local/state/hass-releases/run-*/receipt.json` contain phase,

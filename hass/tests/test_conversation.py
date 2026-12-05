@@ -29,6 +29,23 @@ def _ops(*ops):
     return {"ops": _req(*ops)["ops"], "revises": None}
 
 
+class ClockedEditor(conversation.Editor):
+    """Run the real editor on the same clock as the fixture conversation."""
+
+    def __init__(self, state, clock, registry=None):
+        super().__init__(state, registry)
+        self.clock = clock
+
+    def prepare(self, ops):
+        return editor.prepare({"ops": ops}, state=self.state, registry=self.registry, now=self.clock())
+
+    def apply(self, change_id, draft_hash):
+        return editor.apply(change_id, draft_hash, state=self.state, registry=self.registry, now=self.clock())
+
+    def render_draft(self, change_id):
+        return editor.render_draft(change_id, state=self.state, registry=self.registry, now=self.clock())
+
+
 class CountingEditor(conversation.Editor):
     def __init__(self, state):
         super().__init__(state, fixture_ops.registry())

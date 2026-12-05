@@ -15,7 +15,7 @@ from hass.content_model import REPO_ROOT
 from hass.fixture_chat import FixtureAdapter
 from hass.ops import load_registry
 from hass.tests import fixture_ops
-from hass.tests.test_conversation import ConversationTestCase, _ops
+from hass.tests.test_conversation import ClockedEditor, ConversationTestCase, _ops
 from hass.tests.test_editor import DESC, NEW_HOURS
 from hass.tests.test_hike_ops import HIKE, HIKE_ID, HikeTestCase
 
@@ -47,7 +47,7 @@ class H06TestCase(ConversationTestCase):
         self.interp.mapping.update({
             "desc2": _ops((DESC, {"id": "photo-product-001", "description": "Buttery."})),
             "add Avocado Shack quince": _ops(("product.add", NEW_PRODUCT))})
-        self.editor = conversation.Editor(self.repo.state, {**fixture_ops.registry(), **load_registry()})
+        self.editor = ClockedEditor(self.repo.state, lambda: self.now, {**fixture_ops.registry(), **load_registry()})
         self.previewer = self.make_previewer()
         self.conv = self.open()
         self.base = self.count()
@@ -77,7 +77,10 @@ class H06TestCase(ConversationTestCase):
 
 class UndoTests(H06TestCase):
     def test_selective_undo_keeps_later_edits(self):
-        a, b = self.apply("desc"), self.apply("hours")
+        a = self.apply("desc")
+        self.now += timedelta(seconds=1)  # Give history distinct approval times within the same displayed minute.
+        b = self.apply("hours")
+        self.now += timedelta(seconds=1)
         self.assertEqual((a["state"], b["state"], self.commits()), ("verified", "verified", 2))
         self.assertEqual(self.say(f"undo {a['code']}"), "proposed")
         [reply] = self.sent()

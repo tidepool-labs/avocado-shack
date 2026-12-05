@@ -389,6 +389,36 @@ class TransactionTests(unittest.TestCase):
                 self.assertNotIn("stop", obj.calls)
                 self.assert_old()
 
+    def test_refused_staging_keeps_private_diagnostics_without_switching(self):
+        obj, code = self.run_release(["tests"])
+        self.assertEqual(code, 1)
+        receipt = self.receipt(obj)
+        self.assertEqual(receipt["phase"], "refused")
+        self.assertEqual(receipt["refusal_reason"], "tests")
+        self.assertEqual(receipt["failed_step"], "staging-tests")
+        assert obj.run_dir and obj.pending and obj.stage
+        log = json.loads(release.private_read(obj.run_dir / "run.log"))
+        self.assertEqual(log, {key: receipt[key] for key in ("failed_step", "refusal_reason")})
+        self.assertNotIn("backup", obj.calls)
+        self.assertNotIn("stop", obj.calls)
+        self.assertFalse(obj.pending.exists())
+        self.assertFalse(obj.stage.exists())
+        self.assert_old()
+
+    def test_refusal_before_reading_host_still_records_phase(self):
+        obj = FixtureRelease(self.args)
+        with patch.object(release, "private_read", side_effect=release.Refused("private-file")), \
+                patch.object(release, "optional_private_read", return_value=None), contextlib.redirect_stdout(self.out):
+            self.assertEqual(obj.run(), 1)
+        receipt = self.receipt(obj)
+        self.assertEqual(receipt["phase"], "refused")
+        self.assertEqual(receipt["refusal_reason"], "private-file")
+        self.assertEqual(receipt["failed_step"], "host-preimage")
+        self.assertIsNone(receipt["host_before_sha256"])
+        assert obj.pending
+        self.assertFalse(obj.pending.exists())
+        self.assert_old()
+
     def test_partial_stop_failure_rolls_back(self):
         obj, code = self.run_release(["stop"])
         self.assertEqual(code, 1)
@@ -776,6 +806,7 @@ class TransactionTests(unittest.TestCase):
                 with contextlib.redirect_stdout(self.out):
                     self.assertEqual(obj.run(), 1)
                 self.assertEqual(self.phase(obj), "rolled-back")
+                self.assertEqual(self.receipt(obj)["failed_step"], f"target-{failure}")
                 self.assert_old()
 
     def test_interrupt_during_start_rolls_back(self):
@@ -809,12 +840,15 @@ class TransactionTests(unittest.TestCase):
                 self.assertNotIn(str(error), console.getvalue())
                 assert obj.run_dir is not None
                 self.assertNotIn(str(error), (obj.run_dir / "receipt.json").read_text())
+                self.assertNotIn(str(error), (obj.run_dir / "run.log").read_text())
                 self.assert_old()
 
     def test_rollback_failure_is_not_success(self):
         obj, code = self.run_release(["start", "stop"])
         self.assertEqual(code, 2)
         self.assertEqual(self.phase(obj), "rollback-failed")
+        self.assertEqual(self.receipt(obj)["refusal_reason"], "start")
+        self.assertEqual(self.receipt(obj)["failed_step"], "target-start")
         self.assertFalse(obj.active)
         self.args.expected_old, self.args.target = self.new, self.old
         with self.assertRaisesRegex(release.Refused, "unfinished-release"):

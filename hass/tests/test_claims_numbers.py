@@ -10,7 +10,7 @@ from unittest import mock
 
 from hass import claims, conversation, voice
 from hass.tests.test_claims import MAKERS, edit
-from hass.tests.test_conversation import ConversationTestCase, _ops
+from hass.tests.test_conversation import ClockedEditor, ConversationTestCase, _ops
 from hass.tests.test_hike_ops import HIKE, HIKE_ID
 
 POST = "post a hike Saturday 9am at Cass Hill"
@@ -98,7 +98,7 @@ class NumberTests(unittest.TestCase):
 class NumberConversationTests(ConversationTestCase):
     def setUp(self):
         super().setUp()
-        self.editor = conversation.Editor(self.repo.state)
+        self.editor = ClockedEditor(self.repo.state, lambda: self.now)
         self.conv = self.open()
 
     def ask(self, text, **extra):

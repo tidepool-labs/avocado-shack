@@ -172,6 +172,7 @@ class Release:
         self.last_release = None
         self.previous_last = None
         self.undo_preimage = None
+        self.step = "run-preimage"  # fixed label, never derived from child output
         # Ordering evidence observed by this run (receipt "witness"): the backup this run
         # started, and the host pin and unit launches on ONE monotonic clock and boot.
         self.witness = {}
@@ -451,22 +452,22 @@ class Release:
         self.pending.unlink()
         self.mutating = False
 
-    def record(self, phase, *, refusal_reason=None):
+    def record(self, phase, *, failure=None):
         if self.run_dir:
-            assert self.old_host is not None
             receipt = {
                 "phase": phase, "old": self.a.expected_old, "target": self.a.target,
                 "runtime": str(self.a.runtime), "host": str(self.a.host),
                 "state_root": str(self.a.state_root), "old_ref": self.a.expected_old_ref,
                 "target_ref": self.target_ref, "undo_from": self.a.undo_from,
-                "host_before_sha256": hashlib.sha256(self.old_host).hexdigest(),
+                "host_before_sha256": (None if self.old_host is None else
+                                       hashlib.sha256(self.old_host).hexdigest()),
                 "last_before_sha256": (None if self.previous_last is None else
                                        hashlib.sha256(self.previous_last).hexdigest()),
                 "elapsed_seconds": round(time.monotonic() - self.start, 3),
                 "witness": self.witness,
             }
-            if refusal_reason is not None:
-                receipt["refusal_reason"] = refusal_reason
+            if failure is not None:
+                receipt.update(failure)
             private_write(self.run_dir / "receipt.json", (json.dumps(receipt, sort_keys=True) + "\n").encode())
         if self.pending is not None:
             if phase == "switching":
@@ -512,6 +513,7 @@ class Release:
 
     def prepare(self):
         assert self.run_dir is not None
+        self.step = "host-preimage"
         self.old_host = private_read(self.a.host)
         if self.undo_preimage is None:
             self.new_host = host_pin(self.old_host, self.a.expected_old, self.a.target)
@@ -519,6 +521,7 @@ class Release:
             if host_pin(self.undo_preimage, self.a.target, self.a.expected_old) != self.old_host:
                 raise Refused("undo-host-changed")
             self.new_host = self.undo_preimage
+        self.step = "baseline"
         self.units(True)
         if self.command("backup-timer", ["systemctl", "--user", "is-active", "hass-backup.timer"]) != "active":
             raise Refused("backup-timer")
@@ -526,6 +529,7 @@ class Release:
         self.state_path()  # Bind the baseline and the later stopped read to the same editor state.
         self.selftest()  # No allow-list for existing failures (AVB-03 relay-stuck is a real gate).
         self.inbox_empty()
+        self.step = "staging-checkout"
         self.stage = self.run_dir / "stage"
         self.command("stage", ["git", "-C", self.a.runtime, "worktree", "add", "--detach", self.stage, self.a.target])
         # Staging has its own shared deadline; it cannot consume or enlarge the
@@ -539,26 +543,33 @@ class Release:
         # Short name: the shard trees nest below it (see run_parallel.py).
         self.stage_tmp = Path(tempfile.mkdtemp(prefix="hs"))
         try:
+            self.step = "staging-acceptance"
             self.command("acceptance", [self.a.python, "-B", "hass/acceptance.py"],
                          cwd=self.stage, timeout=STAGING_BUDGET_SECONDS)
+            self.step = "staging-tests"
             self.command("tests", [self.a.python, "-B", "hass/tests/run_parallel.py"],
                          cwd=self.stage, timeout=STAGING_BUDGET_SECONDS)
         finally:
             self.deadline = work_deadline + (time.monotonic() - staging_start)
             stage_tmp, self.stage_tmp = self.stage_tmp, None
             shutil.rmtree(stage_tmp, ignore_errors=True)
+        self.step = "backup"
         self.backup()
+        self.step = "prepared-receipt"
         private_write(self.run_dir / "host.before", self.old_host)
         self.record("prepared")
 
     def apply(self):
         self.prepare()
+        self.step = "begin-switch"
         if self.deadline - time.monotonic() < 180:
             raise Refused("insufficient-switch-budget")
         # Establish the recovery marker BEFORE the first stop (including partial stops).
         self.record("switching")
         self.mutating = True
+        self.step = "stop-units"
         self.stop()
+        self.step = "stopped-checks"
         self.clean_old_head()
         if private_read(self.a.host) != self.old_host:
             raise Refused("host-changed")
@@ -574,6 +585,7 @@ class Release:
         # Recovery may remove an index lock left by our own killed checkout; it must not pre-date it.
         if self.git_dir is not None and os.path.lexists(self.git_dir / "index.lock"):
             raise Refused("runtime-index-locked")
+        self.step = "target-checkout"
         if self.target_ref is not None:
             self.require_local_branch(self.target_ref, self.a.target)
         self.write_attempted = True  # a failed or interrupted checkout may still change files
@@ -582,6 +594,7 @@ class Release:
         else:
             self.attach_branch(self.target_ref, self.a.target)
         self.clean_head(self.a.target, self.target_ref)
+        self.step = "target-pin"
         if private_read(self.a.host) != self.old_host:
             raise Refused("host-changed")
         assert self.new_host is not None
@@ -592,14 +605,19 @@ class Release:
         self.witness["pinned_boottime_ns"] = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
         if boot_id() != self.witness["boot_id"]:
             raise Refused("unit-launch-boot")
+        self.step = "target-host-check"
         self.host_check()
+        self.step = "target-start"
         self.start_units()
+        self.step = "target-selftest"
         self.selftest()
+        self.step = "target-verify"
         self.units(True)
         self.unit_launches()
         self.clean_head(self.a.target, self.target_ref)
         if private_read(self.a.host) != self.new_host:
             raise Refused("host-changed")
+        self.step = "release-receipt"
         self.record("released")
 
     def target_only_paths(self):
@@ -669,7 +687,7 @@ class Release:
         if self.a.expected_old_ref is not None:
             self.attach_branch(self.a.expected_old_ref, old)
 
-    def rollback(self, *, refusal_reason):
+    def rollback(self, *, failure):
         # Rollback has a separate 3-minute budget; never start a mixed runtime/pin.
         self.rollback_mode = True
         self.deadline = time.monotonic() + 180
@@ -703,7 +721,7 @@ class Release:
         self.clean_old_head()
         if private_read(self.a.host) != self.old_host:
             raise Refused("rollback-host-changed")
-        self.record("rolled-back", refusal_reason=refusal_reason)
+        self.record("rolled-back", failure=failure)
 
     def run(self):
         if self.a.undo_from is not None and (not self.a.apply or self.a.expected_old_ref is not None
@@ -746,18 +764,29 @@ class Release:
                 return 0
             except (Exception, KeyboardInterrupt) as exc:
                 reason = safe_refusal_reason(exc)
+                failure = {"refusal_reason": reason, "failed_step": self.step}
                 release_notice("refused " + reason)
-                if self.mutating:
+                try:
+                    if self.mutating:
+                        try:
+                            self.rollback(failure=failure)
+                        except (Exception, KeyboardInterrupt):
+                            # A failed rollback must not leave new/unknown code answering.
+                            self.deadline = time.monotonic() + 30
+                            with contextlib.suppress(Exception):
+                                self.command("emergency-stop", ["systemctl", "--user", "stop", *reversed(UNITS)])
+                            self.record("rollback-failed", failure=failure)
+                            return 2
+                    else:
+                        self.record("refused", failure=failure)
+                    return 1
+                finally:
+                    # Separate from recovery and its marker writes. Log I/O must
+                    # not change the outcome or interrupt recovery.
                     try:
-                        self.rollback(refusal_reason=reason)
-                    except (Exception, KeyboardInterrupt):
-                        # A failed rollback must not leave new/unknown code answering.
-                        self.deadline = time.monotonic() + 30
-                        with contextlib.suppress(Exception):
-                            self.command("emergency-stop", ["systemctl", "--user", "stop", *reversed(UNITS)])
-                        self.record("rollback-failed", refusal_reason=reason)
-                        return 2
-                return 1
+                        private_write(self.run_dir / "run.log", (json.dumps(failure, sort_keys=True) + "\n").encode())
+                    except (OSError, KeyboardInterrupt):
+                        release_notice("diagnostic-log-unavailable")
             finally:
                 if self.stage and self.stage.exists():
                     with contextlib.suppress(Exception):

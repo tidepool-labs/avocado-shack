@@ -78,7 +78,7 @@ of invented records. For a later, separately admitted source the gate:
 
 ## Sales figures (T014)
 
-`hass/owner_dashboard/sales.py`, not yet on a page (T016). It only combines what the gate lets through, so today every
+`hass/owner_dashboard/sales.py`, shown on the Sales page (T016). It only combines what the gate lets through, so today every
 figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate's reason. Proof: V04 in
 `hass/tests/test_owner_dashboard_sales_figures.py`, against a hand-worked reference of invented records.
 
@@ -95,7 +95,7 @@ figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate
 
 ## Stock movement and runway (T012, T015)
 
-`hass/owner_dashboard/movement.py`, not yet on a page (T016). Proof: V03–V04 in
+`hass/owner_dashboard/movement.py`, shown on the Sales page (T016). Proof: V03–V04 in
 `hass/tests/test_owner_dashboard_movement.py`, against hand-written expected values for invented reads and sales.
 
 - **Observed stock decreases — includes stock edits; not sales.** Read only from the till cache's own per-read counts
@@ -110,6 +110,26 @@ figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate
   today proven covered, no conflicting revisions, every sale line in the item's own counted unit; runway = current
   count / (gross units sold / 28), returns not netted. Out of stock shows out. No sales source qualifies today, so no
   item has a runway, and the stock-decrease proxy never stands in for one.
+
+## Sales page (T016)
+
+`/sales` in `hass/owner_dashboard/views.py` with `templates/sales.html`, linked from every page and keeping the period.
+Proof: V03–V04 and V07 through the page in `hass/tests/test_owner_dashboard_sales_page.py` (a reconciled fixture and the
+no-source state), slow movers in `hass/tests/test_owner_dashboard_movement.py`, and the V01 checks over every route.
+
+- Two separate panels. **Measured sales** come only through the sales gate (a `sales` source; absent, the refusal).
+  With no qualified source (today) the panel says so in one paragraph and shows no amount, chart, ranking, slow mover or
+  runway. With a reconciled source: every figure with its coverage (state, covered dates, gaps, source freshness, last
+  update; "Withheld" when the stamp cannot be trusted), the earlier comparable value and the change; the chart is a
+  data table of written amounts with a bar per bucket (no script, no inline style) and a text summary, never an empty
+  chart; item and category rankings (unlinked lines reported, never ranked); hour and weekday tables in which slots the
+  period does not reach say "not in the period", not zero; slow movers; days of stock left.
+- **Slow movers**: items on the till with a quoted count and positive gross units over the covered part of the period,
+  lowest average units per covered day first, within one unit. Items with no sale line are "no recorded sales in the
+  covered dates"; the page never says "never sold". Lines in another unit leave the item uncertain.
+- **Observed stock decreases — includes stock edits; not sales**: the till's own reads only (All time from its earliest
+  read), with covered intervals, per-unit totals, the items left out and why, and no money. No covered interval is a
+  gap, not a zero total.
 
 ## T001 — go receipt (2026-12-03)
 
@@ -141,8 +161,9 @@ figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate
 | 3b Inventory (MVP) | T009 overview, inventory page and styles (`views.py`, `templates/`, `static/dashboard.css`; V02 page journey and V07 warm loads in `hass/tests/test_owner_dashboard_inventory.py`) | merged (#753) |
 | 4a Sales gate | T010 sales source receipt (`OWNER-DASHBOARD-SALES.md`: none qualifies), T011 V04 cases and T013 gated normalization and reconciliation with the connector off (`sales_source.py`; `hass/tests/test_owner_dashboard_sales.py`) | merged (#754) |
 | 4b Stock movement | T012 V03–V04 movement and runway cases, T015 observed stock decreases and gated runway (`movement.py`; `hass/tests/test_owner_dashboard_movement.py`) | merged (#755) |
-| 4c Sales figures | T014 net sales, orders, average, units, comparisons, item/category rankings, chart buckets and hour/weekday views (`sales.py`; V04 in `hass/tests/test_owner_dashboard_sales_figures.py`) | this change |
-| 4d–6 Sales page, margin, website/activity | T016 sales and stock-decrease panels (with slow movers), T017–T024 | T016 next; the rest conditional on qualified sources |
+| 4c Sales figures | T014 net sales, orders, average, units, comparisons, item/category rankings, chart buckets and hour/weekday views (`sales.py`; V04 in `hass/tests/test_owner_dashboard_sales_figures.py`) | merged (#756) |
+| 4d Sales page | T016 measured-sales and observed-stock-decrease panels, chart tables, rankings, hour/weekday, slow movers and runway (`views.py`, `templates/sales.html`, `movement.slow_movers`; `hass/tests/test_owner_dashboard_sales_page.py`) | this change |
+| 5–6 Margin, website/activity | T017–T024 | conditional on qualified sources |
 | 7 Acceptance | T025–T026 | last |
 
 ## Undo

@@ -5,7 +5,7 @@ a second linked drill worktree of the same throwaway repo; every dir lives under
 """
 
 import hashlib, json, os, shutil, subprocess, sys, unittest  # noqa: E401
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -57,7 +57,9 @@ class BackupTestCase(H06TestCase):
     def drill(self):
         """Two changes and one undo through the conversation; returns the owner's `history` reply."""
         a = self.apply("kumquat desc")
+        self.now += timedelta(seconds=1)  # Preserve history order after restore without relying on file mtimes.
         self.apply("kumquat hours")
+        self.now += timedelta(seconds=1)
         self.assertEqual(self.say(f"undo {a['code']}"), "proposed")
         self.sent()
         self.assertEqual(self.say("yes"), "approved")

@@ -6,9 +6,9 @@ Run: python3 -m unittest hass.tests.test_claims_access -v
 
 import unittest
 
-from hass import claims, conversation, voice
+from hass import claims, voice
 from hass.tests.test_claims import MAKERS, edit
-from hass.tests.test_conversation import ConversationTestCase, _ops
+from hass.tests.test_conversation import ClockedEditor, ConversationTestCase, _ops
 from hass.tests.test_hike_ops import HIKE, HIKE_ID
 
 POST = "post the Cass Hill hike Saturday 9am"
@@ -74,7 +74,7 @@ class AccessConversationTests(ConversationTestCase):
 
     def setUp(self):
         super().setUp()
-        self.editor = conversation.Editor(self.repo.state)
+        self.editor = ClockedEditor(self.repo.state, lambda: self.now)
         self.conv = self.open()
 
     def hike(self):

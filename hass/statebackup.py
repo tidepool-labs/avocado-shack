@@ -5,7 +5,8 @@
                                 | drill BACKUP --into DIR --worktree WT [--media-into DIR] | diff OLD NEW
 
 create refuses a symlinked or odd config.json/writer.lock before anything opens it, takes the writer lock and copies a
-settled state dir (config.json, drafts, changes, screenshots, the audit log and consistent sqlite snapshots of inbox.sqlite3, then
+settled state dir (config.json, drafts, changes, screenshots, the audit log, the skills' 0600 item-intake.jsonl and
+maker-sources.jsonl records and consistent sqlite snapshots of inbox.sqlite3, then
 conversation.sqlite3, transcript.sqlite3 and the till's clover/cache.sqlite3, clover/journal.sqlite3 and clover/bundles.sqlite3
 if present, the latter two while holding their own flock; plus Clover links, link drafts, receipts and reports. Till write state travels fenced, with fresh empty markers;
 never writer.lock, a till lock file, a journal, a symlink or an unknown entry) into a new private
@@ -40,6 +41,9 @@ from hass.npp.receipt import CARD_RE, JOB_RE, read_artifact  # noqa: E402
 MANIFEST, CONFIG, DB, LOCK = "MANIFEST.json", "config.json", "conversation.sqlite3", "writer.lock"
 INBOX = "inbox.sqlite3"  # H16 inbound queue; snapshotted like DB
 TRANSCRIPT = "transcript.sqlite3"  # Private append-only conversation history; online snapshot like DB.
+# Private append-only 0600 records the skills keep in the state folder (hass/skills/item_intake.py, dispatch.py); copied
+# whole. The installed runtime's backup already lists item-intake.jsonl, so a backup it made must verify here too.
+RECORDS = ("item-intake.jsonl", "maker-sources.jsonl")
 CLOVER = "clover/cache.sqlite3"  # till cache (hass/clover/cache.py); snapshotted; the item link table will join it
 JOURNAL, BUNDLES = "clover/journal.sqlite3", "clover/bundles.sqlite3"  # till write state (HCI-16): undo journal, change bundles
 LINKS = "clover/links.json"  # site product <-> Clover item link table; atomically replaced by its writer, so copied whole
@@ -61,6 +65,7 @@ NPP = "media/npp/"  # private listing receipts and immutable, content-addressed 
 MEDIA = (ORIG, NPP)
 FALLBACK_JPEG = r"screenshots/([0-9a-f]{64})\.jpg"  # frozen listing picture, named by its bytes; never arbitrary JPEGs
 FILE_RE = re.compile(r"config\.json|conversation\.sqlite3|inbox\.sqlite3|transcript\.sqlite3|clover/cache\.sqlite3|content\.bundle"
+                     rf"|{'|'.join(map(re.escape, RECORDS))}"
                      r"|clover/(?:journal|bundles)\.sqlite3|clover/links\.json"
                      rf"|{RECEIPT}|{GATE_DIR}/(?:STOP|FENCE)"
                      rf"|{re.escape(REHEARSAL)}|{re.escape(SITE)}|{SITE_REPORT.pattern}"
@@ -221,6 +226,9 @@ def _scan(sdir: Path):
         elif entry.name == "till-approvals.lock":
             if not _private_lock(entry.stat(follow_symlinks=False)): bad.append(f"unsafe lock: {entry.name}")
         elif entry.is_file(follow_symlinks=False) and entry.name in (CONFIG, DB, INBOX, TRANSCRIPT): files.append(entry.name)
+        elif entry.is_file(follow_symlinks=False) and entry.name in RECORDS:
+            if stat.S_IMODE(entry.stat(follow_symlinks=False).st_mode) != 0o600: bad.append(f"mode: {entry.name}")
+            else: files.append(entry.name)
         elif not (entry.is_file(follow_symlinks=False) and entry.name == LOCK): bad.append(f"unknown entry: {entry.name}")
     return files, bad
 

@@ -1,9 +1,12 @@
-// AV2152-12: tests for the contrast helpers and the committed audit's contracts. No browser is launched here.
+// AV2152-12: offline contrast helper tests. Set REPORTS_DIR to check the private audit too.
 //   node --test storefront-mockup/site-contrast.test.cjs
 'use strict';
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process'), util = require('util');
 const h = require('./site-contrast-qa.cjs');
-const repo = path.resolve(__dirname, '..'), report = fs.readFileSync(path.join(repo, 'reports/site-contrast-2026-11.md'), 'utf8');
+const repo = path.resolve(__dirname, '..');
+const reportsDir = process.env.REPORTS_DIR;
+const auditOnly = { skip: !reportsDir && 'Set REPORTS_DIR to check the private audit' };
+const readAudit = () => fs.readFileSync(path.join(reportsDir, 'site-contrast-2026-11.md'), 'utf8');
 const rgb = s => [1, 3, 5].map(i => parseInt(s.slice(i, i + 2), 16));
 const WHITE = [255, 255, 255], BLACK = [0, 0, 0];
 
@@ -141,12 +144,16 @@ test('status_is_not_site_conformance', () => {
   assert.equal(sum.counts.fail, 1);
   assert.equal(sum.failures.length, 1);
   assert.ok(sum.failures[0].rec.ok && h.contrastRatio(rgb(sum.failures[0].rec.color), WHITE) >= 4.5, 'failure row carries a passing suggestion');
-  // the committed audit records real failures and is still complete
+});
+
+test('archived_audit_is_complete_and_records_failures', auditOnly, () => {
+  const report = readAudit();
   assert.match(report, /\| \d+ \| [1-9]\d* \| \d+ \| 0 \|/, 'fail count above zero, unassessed zero');
   assert.match(report, /Complete: \*\*yes\*\*/);
 });
 
-test('conditional_matrix_is_not_empty', () => {
+test('conditional_matrix_is_not_empty', auditOnly, () => {
+  const report = readAudit();
   const rows = report.split('\n').filter(l => /^\| `[^`]+` \| `\/[^`]*` \|/.test(l));
   const ids = rows.map(l => l.split('`')[1]);
   for (const id of ['home-ordinary', 'home-notice-availability', 'home-unmatched-search', 'home-privacy-dialog', 'home-newsletter/saving', 'home-newsletter/success', 'home-newsletter/server-error', 'home-newsletter/unreachable', 'home-newsletter/closed-service',
@@ -160,7 +167,8 @@ test('conditional_matrix_is_not_empty', () => {
   }
 });
 
-test('recommendations_in_the_report_pass_independently', () => {
+test('recommendations_in_the_report_pass_independently', auditOnly, () => {
+  const report = readAudit();
   const fails = report.split('## Failing pairs')[1].split('## Exemptions')[0].split('\n').filter(l => /^\| \d+ \|/.test(l));
   assert.ok(fails.length > 0);
   for (const l of fails) {

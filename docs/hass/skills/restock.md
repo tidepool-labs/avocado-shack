@@ -1,7 +1,7 @@
 # Stock restock: note when more of a product is coming
 
 Code: `hass/skills/restock.py` (AV1109-04, SKILLS-STOCK-2 part 2). Cases: `hass/tests/fixtures/skills/restock/stock.restock.jsonl`.
-Tests: `hass/tests/test_skills_restock.py`, `hass/tests/test_morning_report_restock.py`. Design: `reports/hass/SKILLS-SPEC.md`
+Tests: `hass/tests/test_skills_restock.py`, `hass/tests/test_morning_report_restock.py`. Design: `SKILLS-SPEC.md` (private report archive on AgentOrange)
 section 3.8. Authoring guide: `docs/hass/SKILLS.md`. Wording: `docs/hass/VOICE.md`. The operation is AV1109-03's
 `product.set_restock` (`hass/ops/restock.py`).
 

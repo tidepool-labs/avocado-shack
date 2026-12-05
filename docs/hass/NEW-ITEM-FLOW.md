@@ -83,4 +83,4 @@ that came first: short answers, then the rules. Mike's side is in [the phone gui
 
 ## Rehearsal
 
-`reports/hass/live-add-2/` holds the sample photo, the result picture and the exact command (Pillow 12.0.0, scratch writer).
+`live-add-2` (private report archive on AgentOrange) holds the sample photo, the result picture and the exact command (Pillow 12.0.0, scratch writer).

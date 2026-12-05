@@ -1,7 +1,7 @@
 # Hike skills (SKILLS-HIKES-1)
 
 Six skills let Hass add, change, move, cancel, repeat and write up a hike, and draft the post about a hike that has happened.
-They are in `hass/skills/hikes.py`. Design: `reports/hass/SKILLS-SPEC.md` 3.10 to 3.15. Authoring guide: `docs/hass/SKILLS.md`.
+They are in `hass/skills/hikes.py`. Design: `SKILLS-SPEC.md` (private report archive on AgentOrange) 3.10 to 3.15. Authoring guide: `docs/hass/SKILLS.md`.
 Wording follows `docs/hass/VOICE.md`: short, plain, no ids, "I can't do that yet" said honestly.
 
 The model reads the sentence and fills slots. These skills turn the slots into typed `hike.*` ops. They write nothing themselves:

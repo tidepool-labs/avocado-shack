@@ -6,7 +6,7 @@ Continue the Hass messaging interface described in this repository. The private 
 
 1. Root [AGENTS.md](../../AGENTS.md), [README.md](../../README.md), [README.txt](../../README.txt) and [HERMES_HANDOFF.txt](../../HERMES_HANDOFF.txt).
 2. [Hass project plan](README.md), [feature backlog](FEATURES.md) and [technical plan](IMPLEMENTATION.md).
-3. [Storefront guide](../../storefront-mockup/README.md), [owner/brand brief](../../reports/hermes-handoff/OWNER_AND_PRODUCT_BRIEF.txt) and recent [build ledger](../../BUILD_LEDGER.md) entries. Older proposals do not override current scope.
+3. [Storefront guide](../../storefront-mockup/README.md), the owner/brand brief (private report kept on AgentOrange) and recent [build ledger](../../BUILD_LEDGER.md) entries. Older proposals do not override current scope.
 4. Start with [issue #1: working text demo](https://github.com/Grahammmm/avocado-shack/issues/1). [Issue #2](https://github.com/Grahammmm/avocado-shack/issues/2) covers the photo/voice trial, [#3](https://github.com/Grahammmm/avocado-shack/issues/3) reliable operation, and [#4](https://github.com/Grahammmm/avocado-shack/issues/4) future integrations. Record progress against feature IDs H01–H25.
 
 ## Start with an accurate baseline

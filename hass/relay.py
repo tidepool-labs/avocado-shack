@@ -364,7 +364,7 @@ def read_shot(path, base):
 class RelaySender:
     """Outbox adapter: send() stores the reply for the Mac to pull. Only the owner chat (and G's own chat, text only, when configured); no path is ever stored.
     With `shots_dir` (host `pictures` true) up to 2 screenshots from it travel as pictures; the rest are counted."""
-    def __init__(self, store, owner_chat, clock, shots_dir=None, g_chat=None, picture_chats=None):
+    def __init__(self, store, owner_chat, clock, shots_dir=None, g_chat=None, picture_chats=None, *, npp_media_root=None):
         """`owner_chat`: one chat id, or (HASS-OWNERS-2) a tuple of owner chats, each an owner's own one-to-one chat; the first is the main
         one (the host puts the configured ownerChat first). `picture_chats`: the owner chats that may get pictures (default: every
         owner chat; the Mac forwarder carries pictures to each of its owner chats). A picture for any other chat is dropped here and
@@ -373,6 +373,7 @@ class RelaySender:
         self.store, self.owner_chat, self.other_owner_chats, self.clock, self.shots_dir = store, chats[0], chats[1:], clock, shots_dir
         self.picture_chats = chats if picture_chats is None else tuple(picture_chats)
         self.g_chat = g_chat if isinstance(g_chat, str) and g_chat and g_chat not in chats else None  # G's one chat, text only
+        self.npp_media_root = Path(os.path.abspath(npp_media_root)) if npp_media_root is not None else None
 
     @property
     def owner_chats(self) -> tuple:
@@ -400,6 +401,16 @@ class RelaySender:
                 or type(png_sha256) is not str or not bridge.MAC_RE.fullmatch(png_sha256)):
             raise RelayRefused("card refused")
         data = read_shot(png_path, self.shots_dir) if self.shots_dir is not None else None
+        if data is None and self.shots_dir is not None and self.npp_media_root is not None:
+            # Only a tracked, digest-named NPP card, not another file from private media.
+            try:
+                path = Path(os.path.abspath(png_path))
+            except (OSError, TypeError, ValueError):
+                path = None
+            if (path is not None and path.parent.parent == self.npp_media_root / 'npp'
+                    and re.fullmatch(r'[0-9a-f]{4,12}', path.parent.name)
+                    and path.name == f'card-{png_sha256}.png'):
+                data = read_shot(path, self.npp_media_root)
         shots = (data,) if data is not None and sha256(data).hexdigest() == png_sha256 else ()
         return self.store.add(chat, text, 0, self.clock(), shots, card=(outbox_row_id, png_sha256))
 

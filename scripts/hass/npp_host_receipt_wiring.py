@@ -77,7 +77,8 @@ def _private_dir(path):
 
 def _run(tmp, attempts):
     state = _private_dir(tmp / "state")
-    media_root = _private_dir(state / "screenshots")  # inside the picture folder, so receipt wiring is tested alone
+    _private_dir(state / "screenshots")
+    media_root = _private_dir(state / "media")  # independent roots, as in a real host
     host_dir = _private_dir(tmp / "host")
     worktree = _private_dir(tmp / "worktree")
     settings = {"npp": True, "skillsMode": "ops-only", "ownerChat": CHAT, "mediaRoot": str(media_root)}
@@ -147,8 +148,11 @@ def _measure(worker, store, attempts):
     _expect(before["state"] == "queued" and before["delivered_at"] is None and before["transport_message_id"] is None)
     store.acknowledge_receipt(item["id"], {"outcome": "sent", "png_sha256": digest, "provider_guid": GUID}, FIXED)
     receipt = store.receipt_for(OUTBOX)
-    _expect(receipt["state"] == "confirmed" and receipt["png_sha256"] == digest and receipt["provider_guid"] == GUID
-            and npp_job.instant(receipt["confirmed_at"]) == FIXED)
+    if matched:
+        _expect(receipt["state"] == "confirmed" and receipt["png_sha256"] == digest and receipt["provider_guid"] == GUID
+                and npp_job.instant(receipt["confirmed_at"]) == FIXED)
+    else:
+        _expect(receipt["state"] == "failed")
     jobs.refresh_receipts()
     after = jobs.version(JOB, VERSION)
     consumed = (after["state"] == "delivered" and after["transport_message_id"] == GUID

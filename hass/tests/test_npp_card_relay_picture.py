@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -63,15 +64,16 @@ def tree_snapshot():
 
 
 def media_checked_against_its_own_folder(*, readable=True):
-    """Control only the frozen media card read; leave the screenshots read unchanged."""
+    """Observe real reads and optionally simulate loss at the media boundary."""
     original, calls = relay.read_shot, []
 
     def read(path, base):
         p = Path(path)
-        if p.name.startswith("card-") and p.parent.parent.name == "npp":
+        if p.name.startswith("card-") and Path(base).name == "media":
             calls.append(("media", Path(base)))
-            return original(path, p.parent) if readable else None
-        calls.append(("other", Path(base)))
+            return original(path, base) if readable else None
+        if p.name == "fixture.png":
+            calls.append(("other", Path(base)))
         return original(path, base)
 
     return read, calls
@@ -191,26 +193,45 @@ class NppCardRelayPictureTests(unittest.TestCase):
         (code, lines, err), calls = self.patched_pass_run()
         self.assertEqual((code, err, lines[-1]), (0, "", TRAILER_PASS))
         self.assertEqual([kind for kind, _base in calls], ["media", "other"])
+        self.assertEqual(calls[0][1].name, "media")
         self.assertEqual(calls[1][1].name, "screenshots")  # every other read keeps the original base
 
-    # C7: the unpatched CLI must complete with a healthy screenshots control and
-    # report findings and status consistent with what it measured. A readable and
-    # confirmed media card is success, not a regression. Bug: check-error, broken
-    # control, or a success exit despite a missing picture or confirmation.
+    # C7: production send must pass for both roots without a read shim.
     def test_c7_live_pins(self):
         result = run_subprocess()
-        self.assertEqual(result.stderr, "")
-        lines = result.stdout.splitlines()
-        self.assertGreaterEqual(len(lines), 3, lines)
-        self.assertEqual(lines[1], SHOTS_YES)
-        outcomes = {
-            MEDIA_YES: (0, [TRAILER_PASS]),
-            "relay media_card pictured=no confirmed=yes": (1, ["FAIL card-picture-dropped", TRAILER_FAIL]),
-            "relay media_card pictured=yes confirmed=no": (1, ["FAIL card-unconfirmed", TRAILER_FAIL]),
-            MEDIA_NO: (1, ["FAIL card-picture-dropped", "FAIL card-unconfirmed", TRAILER_FAIL]),
-        }
-        self.assertIn(lines[0], outcomes)
-        self.assertEqual((result.returncode, lines[2:]), outcomes[lines[0]])
+        self.assertEqual((result.returncode, result.stderr, result.stdout.splitlines()),
+                         (0, "", [MEDIA_YES, SHOTS_YES, TRAILER_PASS]))
+
+    def test_npp_media_is_not_a_general_attachment_root(self):
+        # The host must not attach random private media, follow links, or bypass pictures-off.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media, shots, host = (root / d for d in ('media', 'screenshots', 'host'))
+            for path in (media, shots, host):
+                path.mkdir(mode=0o700)
+            png = self.module.synthetic_png()
+            card, digest = self.module.receipt.Artifacts(media).write_card('abcd', png)
+            other = media / card.name
+            other.write_bytes(png)
+            link = card.parent.parent / 'dcba'
+            link.symlink_to(card.parent, target_is_directory=True)
+            tampered = card.parent / ('card-' + 'a' * 64 + '.png')
+            tampered.write_bytes(png)
+            store = relay.RelayStore(host)
+            try:
+                now, chat = self.module.NOW_EPOCH, self.module.CHAT
+                sender = relay.RelaySender(store, chat, lambda: now, shots, npp_media_root=media)
+                disabled = relay.RelaySender(store, chat, lambda: now, npp_media_root=media)
+                ordinary = sender.send(chat, 'Fixture attachment', (str(card),))
+                self.assertIsNone(store.picture(ordinary, 0))
+                cases = ((other, digest, sender), (link / card.name, digest, sender),
+                         (card, digest, disabled), (tampered, 'a' * 64, sender))
+                for oid, (path, sha, adapter) in enumerate(cases, 1):
+                    with self.subTest(case=oid):
+                        rid = adapter.send_card(oid, chat, 'Fixture card', str(path), sha)
+                        self.assertIsNone(store.picture(rid, 0))
+            finally:
+                store.db.close()
 
 
 def tree_root_elsewhere():

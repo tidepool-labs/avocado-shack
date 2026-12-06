@@ -319,8 +319,13 @@ class Worker:
         self.conv, self.rx, self.worktree, self.build, self.clock = conv, rx, Path(worktree), build, clock
         self.stage, self.current = stage, ""  # HASS-FAST-1: `current` is the message being handled (stage log only)
         conv.stage = stage
-        self.sender = relay.RelaySender(store, owner_chat_order(conv.settings), lambda: int(clock().timestamp()), shots_dir, conv.settings.get("gChat"))
+        jobs = getattr(conv, "npp", None)
+        self.sender = relay.RelaySender(store, owner_chat_order(conv.settings), lambda: int(clock().timestamp()),
+                                       shots_dir, conv.settings.get("gChat"),
+                                       npp_media_root=jobs.artifacts.root.parent if jobs is not None else None)
         self.receipt_for = self.sender.receipt_for
+        if jobs is not None:
+            jobs.receipt_for = self.receipt_for
         self.rev = editor_mod.content_revision(self.worktree)
         conv.interpreter = _Timed(conv.interpreter, self)
         conv.early_flush = lambda: conv.flush(self.sender)  # HASS-INTAKE-2: a photo's first question goes out on receipt, before the photo is fetched

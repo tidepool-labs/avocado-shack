@@ -76,7 +76,7 @@ def measure():
         control.write_bytes(png)
         store = relay.RelayStore(host)
         try:
-            sender = relay.RelaySender(store, (CHAT,), lambda: NOW_EPOCH, shots_dir, None)
+            sender = relay.RelaySender(store, (CHAT,), lambda: NOW_EPOCH, shots_dir, npp_media_root=media)
             media_rid, *media_result = send_and_ack(store, sender, MEDIA_OUTBOX_ID, path, png, sha)
             shots_rid, *shots_result = send_and_ack(store, sender, SCREENSHOTS_OUTBOX_ID, control, png, sha)
             if media_rid == shots_rid:

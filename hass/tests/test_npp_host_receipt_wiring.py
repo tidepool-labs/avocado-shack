@@ -171,12 +171,11 @@ class HostReceiptWiringTests(unittest.TestCase):
                          (True, False))
 
     def test_c7_live_pins(self):
-        # Measured at b9bfaf6e and again on the current base: the host did not bind the callback (baseline red). If the
-        # host is fixed the unpatched run turns healthy; the red fixture below must keep reporting the baseline either way.
+        # Production must bind both receipt and separate media root; the red control still proves the callback.
         result = run_script()
         self.assertEqual(result.stderr, "")
         lines = result.stdout.splitlines()
-        self.assertIn((result.returncode, lines), ((1, BASELINE), (0, HEALTHY)))
+        self.assertEqual((result.returncode, lines), (0, HEALTHY))
         rc, red = run_main(bound(lambda w: setattr(w.conv.npp, "receipt_for", None)))
         self.assertEqual((rc, red), (1, BASELINE))
 

@@ -5,6 +5,7 @@ unchanged). load_content here looks hass.conversation.load_content up at call ti
 the same name as the dispatcher.
 """
 import json
+import re
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -30,6 +31,12 @@ NOTHING = "Nothing is waiting for your yes."
 CANT_READ = "I can't look that up right now. Nothing has changed. Could you try again in a little while?"
 
 SHELF_ASK = "Is the shelf list right for today? Reply yes if it is, or tell me what is different."
+CLOVER_PREVIEW_STATUS = "Clover inventory writes aren't connected here yet. Nothing was added to Clover."
+_INVENTORY_WORDS = re.compile(r"\b(?:clover|inventory)\b", re.I)
+
+def asks_inventory(text):
+    """A local reply hint, not an instruction or authorization to write inventory."""
+    return bool(_INVENTORY_WORDS.search(text))
 
 
 def _iso(dt: datetime) -> str:

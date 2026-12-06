@@ -504,6 +504,7 @@ class Dispatcher:
 
     def intake_text(self, msg, now, req):
         """Separate typed purchase facts before the general interpreter sees any text."""
+        from hass.chat.shared import asks_inventory
         if not self.simple_intake(req): return msg, req
         brain = intake_llm.active(self.conv)
         if brain and req is not None: return msg, req  # HASS-LLM-INTAKE-1: the model reads this turn (_simple_answer)
@@ -514,6 +515,7 @@ class Dispatcher:
         slots = dict(req["slots"]) if req else {}
         slots["intake"] = {**slots.get("intake", {}), **answers,
                            "simple": bool(slots.get("intake", {}).get("simple") or not public)}
+        if asks_inventory(msg.text): slots["intake"]["inventory_requested"] = True
         if brain: slots = intake_llm.remember(slots, msg.text)  # his raw words for the model; ``texts`` keep only public words
         self.conv.requests.put(self._owner(), msg.provider_id, now, request_id=req["request_id"] if req else None,
                                state=req["state"] if req else "open", skill="item.add", slots=slots,
@@ -523,6 +525,7 @@ class Dispatcher:
 
     def _simple_advance(self, msg, now, req, new_slots, resolved=False):
         """One website-only draft. No interview or till planning; all writes use Conversation._draft."""
+        from hass.chat.shared import asks_inventory
         from hass.skills import intake_simple as simple
         conv = self.conv
         skill = self.registry.get("item.add")
@@ -532,6 +535,8 @@ class Dispatcher:
         slots = dict(req["slots"]) if req else {}
         if resolved and "intake" in new_slots: slots["intake"] = new_slots["intake"]
         texts = _joined(req, msg)
+        if any(asks_inventory(t) for t in (*texts, *slots.get("intake", {}).get("said", []))):
+            slots["intake"] = {**slots.get("intake", {}), "inventory_requested": True}
         ctx = self._ctx(now, texts)
         # Model fields still need owner-word provenance. Only checked label-reader data
         # supplies additional source words, never the raw image or model instructions.
@@ -1372,7 +1377,7 @@ class Dispatcher:
         return "backlog"
 
     # a photo (spec 2.7) --------------------------------------------------------------------------------------
-    def photo(self, msg, now, sha, caption, intake_answers=None):
+    def photo(self, msg, now, sha, caption, intake_answers=None, *, inventory_requested=False):
         """The stored original joins the owner's request. Returns a disposition, or None when the caption should now be read
         as an ordinary text of that request (``Conversation._request``)."""
         from hass import photo_polish
@@ -1383,6 +1388,7 @@ class Dispatcher:
             brain = intake_llm.active(conv)
             slots["intake"] = {**slots.get("intake", {}), **(intake_answers or {}), "simple": not bool(caption) or brain,
                                "reading_photo": conv.labels is not None or photo_polish.enabled(conv.settings)}
+            if inventory_requested: slots["intake"]["inventory_requested"] = True
             if brain:  # HASS-LLM-INTAKE-1: the model reads the caption with the photo's label reading; texts keep public words
                 slots = intake_llm.remember(slots, caption)
                 caption = item_intake.without_unresolved_finance(item_intake.caption_answers(caption or "")[0])

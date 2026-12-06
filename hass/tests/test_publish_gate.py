@@ -678,8 +678,9 @@ class PublishGate(unittest.TestCase):
     def test_render_failure_answers_once_and_explicit_retry_rechecks_policy(self):
         chat = self.chat()
         chat.conv.previewer.capture = mock.Mock(return_value={'ok': False, 'png': None, 'error': "Cannot find module 'playwright'"})
-        _, said = chat.say('sell for $2', base.JAR)
+        _, said = chat.say('This is a new inventory item. ' + LIVE_GLUE_CAPTION, base.JAR)
         self.assertIn("couldn't render the website card", said[0])
+        self.assertIn("Clover inventory writes aren't connected here yet. Nothing was added to Clover.", said[0])
         self.assertTrue(chat.out.sent[-1]['attachments'])
         code, = [row['code'] for row in chat.drafts()]
         self.assertIn('yes ' + code, said[0])
@@ -689,6 +690,7 @@ class PublishGate(unittest.TestCase):
         chat.conv._live_reasons = lambda draft: ['protected sentences: contact']
         _, (retried,) = chat.say('?')
         self.assertIn("can't put this", retried)
+        self.assertIn("Nothing was added to Clover.", retried)
         self.assertNotIn('yes ' + code, retried)
 
     def test_fallback_picture_survives_backup_verify_and_restore(self):
@@ -854,6 +856,17 @@ class PublishGate(unittest.TestCase):
         sent = chat.out.sent[-1]
         self.assertIn('Useful for furniture.', chat.rendered_preview['cardText'])
         self.assertNotEqual(hashlib.sha256(Path(sent['attachments'][0]).read_bytes()).hexdigest(), before)
+
+    def test_inventory_request_with_real_card_explains_the_website_yes(self):
+        chat = self.chat()
+        self.real_previewer(chat)
+        disposition, (said,) = chat.say('New inventory item. ' + LIVE_GLUE_CAPTION, base.JAR)
+        self.assertEqual(disposition, 'proposed')
+        self.assertEqual(Path(chat.out.sent[-1]['attachments'][0]).read_bytes()[:8], preview.PNG_SIGNATURE)
+        code, = [row['code'] for row in chat.drafts()]
+        self.assertEqual(said.splitlines(), [f"Reply yes {code} to post it.",
+                                             "Clover inventory writes aren't connected here yet. Nothing was added to Clover."])
+        self.assertEqual(chat.commits(), 0)
 
 
 if __name__ == '__main__':

@@ -16,6 +16,7 @@ import re
 import sqlite3
 
 from hass import photo_polish, transcript, voice
+from hass.chat.shared import asks_inventory, CLOVER_PREVIEW_STATUS
 from hass.clover import mapper
 from hass.npp.receipt import Artifacts, confirmation, instant, read_artifact
 from hass.skills import openreq
@@ -235,6 +236,8 @@ class Jobs:
         }
         if self.c.settings.get("tillSummary") is True:  # only that a count is settled; the number waits in private state
             private["qty_known"] = finance.qty is not None if finance.has_qty else bool(old.get("qty_known"))
+        if old.get("inventory_requested") is True or asks_inventory(msg.text):
+            private["inventory_requested"] = True
         req_id = self.c.requests.put(msg.chat, msg.provider_id, accepted, skill="npp", request_id=req["request_id"],
                                      texts=[*req["texts"], finance.public_words], slots={"intake": private}, turns=8,
                                      attachments=photos or req["attachments"])
@@ -315,6 +318,9 @@ class Jobs:
     def finish(self, job, seg, version, result, now):
         jid = job["job_id"]
         pid = self.one("SELECT provider_id FROM npp_turns WHERE segment_id=? ORDER BY rowid DESC LIMIT 1", seg["segment_id"])[0]
+        req = self.request(job, now) or {}
+        inventory_note = ("\n" + CLOVER_PREVIEW_STATUS
+                          if req.get("slots", {}).get("intake", {}).get("inventory_requested") is True else "")
         if isinstance(result, Card) and version:
             draft = result.draft
             prior = self.version(jid, version["parent_n"])
@@ -343,7 +349,7 @@ class Jobs:
                 if self.c.settings.get("tillSummary") is True and (till := self._till_line(jid, draft)) \
                         and not voice.check(f"{text}\n{till}", ids_ok=True):
                     text += "\n" + till  # a name that breaks a voice rule drops only this line, never the prompt
-                row = self.reply(job, text, pid, [str(card_path)], link=f"{jid}-{version['n']}")
+                row = self.reply(job, text + inventory_note, pid, [str(card_path)], link=f"{jid}-{version['n']}")
                 self.db.execute("UPDATE npp_versions SET image_variant=?,image_path=?,image_sha256=?,change_id=?,draft_hash=?,base=?,"
                                 "card_png_sha=?,outbox_id=?,queued_at=?,state='queued' WHERE job_id=? AND n=?",
                                 (*picture, draft["change_id"], draft["draft_hash"], draft["base"], card_sha, row, now.isoformat(), jid, version["n"]))
@@ -369,7 +375,7 @@ class Jobs:
         else:
             outcome, state = ("retake", "retake") if isinstance(result, Plan) and result.retake else ("render-failed", "editing")
             text = result.retake if isinstance(result, Plan) and result.retake else self.replies["guards"]["render_failed"]
-            self.reply(job, text, pid)
+            self.reply(job, text + inventory_note, pid)
         if version:
             self.db.execute("UPDATE npp_versions SET state='superseded' WHERE job_id=? AND n=?", (jid, version["n"]))
         self.db.execute("UPDATE npp_jobs SET state=? WHERE job_id=?", (state, jid))

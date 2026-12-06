@@ -461,7 +461,7 @@ def _parse_money(text):
     """"9.57" from a COMPLETE answer ("$9.57", "9.5", "9 dollars", "9 dollars and 57 cents", "nine dollars", "57 cents"), else None."""
     t = _clean(text).lower().rstrip(".!").strip()
     t = re.sub(r"\s+(?:each|apiece|a\s+piece|per\s+(?:item|unit|piece))$", "", t)
-    if t in ("a dollar", "a buck"): return "1.00"
+    if re.fullmatch(r"a (?:dollar|buck)(?: piece)?", t): return "1.00"
     cents = None
     if m := re.fullmatch(r"\$?\s*(\d{1,6})(?:\.(\d{1,2}))?(?:\s*(?:dollars?|bucks?|usd))?(?:\s*(?:each|apiece|(?:per|a|/)\s*[a-z]+))?", t):
         cents = int(m.group(1)) * 100 + int((m.group(2) or "0").ljust(2, "0"))

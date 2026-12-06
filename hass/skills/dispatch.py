@@ -639,7 +639,7 @@ class Dispatcher:
                 question = intake_llm.question_for(needed, again=already)  # one specific question, never the same loop
             if slots["intake"].get("needs_replacement") and not attachments:
                 needed, question = "photo", REPLACEMENT_PHOTO
-            elif needed == "name" and attachments and msg.attachments and not texts:
+            elif needed == "name" and msg.attachments and slots["intake"].get("standalone_photo"):
                 question = "What should I do with this photo? If it's for a new listing, what should I call it?"
             conv.requests.put(self._owner(), msg.provider_id, now, request_id=req["request_id"] if req else None,
                               skill="item.add", slots=slots, texts=texts, attachments=attachments,
@@ -1410,7 +1410,7 @@ class Dispatcher:
         return "backlog"
 
     # a photo (spec 2.7) --------------------------------------------------------------------------------------
-    def photo(self, msg, now, sha, caption, intake_answers=None, *, inventory_requested=False):
+    def photo(self, msg, now, sha, caption, intake_answers=None, *, inventory_requested=False, uncaptioned=False):
         """The stored original joins the owner's request. Returns a disposition, or None when the caption should now be read
         as an ordinary text of that request (``Conversation._request``)."""
         from hass import photo_polish
@@ -1421,6 +1421,9 @@ class Dispatcher:
             brain = intake_llm.active(conv)
             slots["intake"] = {**slots.get("intake", {}), **(intake_answers or {}), "simple": not bool(caption) or brain,
                                "reading_photo": conv.labels is not None or photo_polish.enabled(conv.settings)}
+            # A finance-only caption is stripped before dispatch. Keep only its
+            # presence through the label callback, not the private words.
+            slots["intake"]["standalone_photo"] = how == "opened" and uncaptioned
             slots["intake"].pop("needs_replacement", None)
             if inventory_requested: slots["intake"]["inventory_requested"] = True
             if brain:  # HASS-LLM-INTAKE-1: the model reads the caption with the photo's label reading; texts keep public words

@@ -2616,12 +2616,13 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         if self.skills_mode != dispatch_mod.DEFAULT_MODE and dispatch is not None and dispatch.photo_skills():  # SKILLS-FW-3 (spec 2.7)
             prior = self.db.execute("SELECT COALESCE(MAX(id), 0) FROM outbox").fetchone()[0]
             inventory_requested = asks_inventory(caption)
+            uncaptioned = not caption
             intake_answers = None
             if self.settings.get("itemIntake") is True and not intake_llm.active(self):  # HASS-LLM-INTAKE-1: the model reads it
                 caption, intake_answers = item_intake.caption_answers(caption, self._intake_fields)
             as_text = Inbound(**{**vars(msg), "text": caption})
             done = dispatch.photo(as_text, now, sha, caption, intake_answers=intake_answers,
-                                  inventory_requested=inventory_requested)
+                                  inventory_requested=inventory_requested, uncaptioned=uncaptioned)
             done = done if done is not None else self._request(as_text, now)
             req = self.requests.get(msg.chat, now)
             if (req and req["skill"] == "item.add" and req["state"] == "open" and req["attachments"][-1:] == [sha]

@@ -250,6 +250,10 @@ class PhotoDetails(unittest.TestCase):
         transport.answer = TimeoutError()
         d, said = chat.say("Bought for $1, sell for $2, 20 of them", base.JAR)
         self.assertEqual((d, chat.live()["asked_slot"]), ("question", ii.PREFIX + "name"))
+        question, = said
+        self.assertIn("name", question)
+        self.assertNotIn("What should I do with this photo?", question)
+        self.assertFalse(chat.drafts())
         self.assertFalse(chat.live()["slots"]["intake"].get("photo_details"))
         self.assertEqual(chat.live()["slots"]["intake"]["qty"], 20)
 

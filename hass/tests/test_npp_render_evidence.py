@@ -49,6 +49,38 @@ class TestFixedUI(unittest.TestCase):
 
 @unittest.skipUnless(preview.Previewer('.').env.get('PLAYWRIGHT_MODULE'), 'Playwright not installed')
 class TestBrowserEvidence(test_preview.BrowserCase):
+    def test_counter_title_focus_admits_only_the_exact_selected_item(self):
+        # The compact counter focuses the product name, not the article. A visible
+        # but unfocused item (or a title different from the draft) must still fail.
+        browser = preview.Previewer(self.repo.wt)
+        target = dict(kind='product', id='fixture', name='Fixture Jam', status='active',
+                      description='Plum jam.', price='$7.00', itemPage=True, cardOnly=True)
+        page = '''<!doctype html><meta charset="utf-8"><section id="market" class="counter-detail">
+          <button id="back">Back</button><div id="catalog-grid">
+            <article class="item-deep-link" data-product-id="fixture">
+              <div class="food-identity"><h3 tabindex="-1">Fixture Jam</h3></div>
+              <p class="product-price">$7.00</p><p class="food-description">Plum jam.</p>
+              <img alt="Jar" src="assets/products/photo-product-001.webp">
+            </article></div></section><script>
+              // The compact counter removes the legacy #market fragment before it focuses.
+              history.replaceState(null, '', location.pathname + location.search);
+              document.querySelector(FOCUS).focus({preventScroll: true});
+            </script>'''
+        out = self.repo.state / 'screenshots' / 'counter.png'
+
+        def capture(selector, expected):
+            html = page.replace('FOCUS', repr(selector)).encode()
+            return browser.capture({'storefront-mockup/index.html': html}, expected, out)
+
+        accepted = capture('h3', target)
+        self.assertTrue(accepted['ok'], accepted)
+        self.assertEqual(struct.unpack('>I', out.read_bytes()[16:20]), (390,))
+        for selector, expected in (('#back', target), ('h3', target | {'name': 'Other Jam'})):
+            with self.subTest(selector=selector, name=expected['name']):
+                rejected = capture(selector, expected)
+                self.assertFalse(rejected['ok'], rejected)
+                self.assertIs(rejected['checks']['itemPage'], False)
+
     def test_real_card_fragments_and_price_belong_to_this_png(self):
         # An older capture of the very same product must not validate a different image.
         wt = self.repo.wt

@@ -204,11 +204,12 @@ LIVE = {
     # The content gates still judge every record; contact details, trail details and hike copies stay private (OPS, PRIVATE).
     "store.set_hours": {"hours"}, "store.set_notice": {"text", "until", "from"}, "store.clear_notice": set(),
     "store.set_banner": {"text", "start", "end", "link"}, "store.clear_banner": set(),
-    "store.set_faq": None, "store.remove_faq": None, "store.set_page": None, "store.hide_page": None,
+    "store.set_faq": {"question", "answer"}, "store.remove_faq": {"question"},
+    "store.set_page": {"page", "title", "intro", "paragraphs"}, "store.hide_page": {"page"},
     "store.set_headline": {"first", "second"}, "store.set_intro": {"text"}, "store.set_story": {"text"},
     "store.set_sections": {"order", "hidden"}, "store.reset_sections": set(),
     "store.set_home_image": {"photo", "imageAlt"}, "store.clear_home_image": set(),
-    "maker.hide": None, "maker.restore": {"key"},
+    "maker.hide": {"key", "withProducts"}, "maker.restore": {"key"},
 }
 # Fields that are protected everywhere (FIELDS) except on a record the draft CREATES with the named live operation.
 # Changing the same field on an existing product or maker stays refused, and the maker's url is never in this table.

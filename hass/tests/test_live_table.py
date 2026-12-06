@@ -19,6 +19,11 @@ NOW = datetime(2026, 11, 8, 18, 0, tzinfo=timezone.utc)
 SITE = "fixture.example.invalid"
 PRODUCT = "photo-product-001"
 PENDING_UNLISTED = {"product.set_restock"}  # in the registry, in neither table: refused like any unlisted op
+# AGE-899 (G, 2026-12-05): the built website skills (hours, notice, banner, Questions, pages, home, story, makers)
+AGE_899 = ("store.set_hours", "store.set_notice", "store.clear_notice", "store.set_banner", "store.clear_banner",
+           "store.set_faq", "store.remove_faq", "store.set_page", "store.hide_page", "store.set_headline", "store.set_intro",
+           "store.set_story", "store.set_sections", "store.reset_sections", "store.set_home_image", "store.clear_home_image",
+           "maker.hide", "maker.restore")
 
 
 def op(opname, /, **args): return {"op": opname, "args": args}
@@ -40,14 +45,11 @@ class TableShape(unittest.TestCase):
             "store.confirm_selection", "specials.add", "specials.edit", "specials.remove", "specials.clear_expired",
             "hike.create", "hike.update", "hike.cancel", "maker.edit", "history.revert",
             "product.add", "maker.add", "product.set_photo",  # HASS-LIVE-ADD-1 (G, 2026-11-09); HASS-LIVE-ADD-2: a picture
-            # AGE-899 (G, 2026-12-05): the built website skills (hours, notice, banner, Questions, pages, home, story, makers)
-            "store.set_hours", "store.set_notice", "store.clear_notice", "store.set_banner", "store.clear_banner",
-            "store.set_faq", "store.remove_faq", "store.set_page", "store.hide_page", "store.set_headline", "store.set_intro",
-            "store.set_story", "store.set_sections", "store.reset_sections", "store.set_home_image", "store.clear_home_image",
-            "maker.hide", "maker.restore"]))
+            *AGE_899]))
         for name in ("store.set_phone", "store.clear_phone", "store.set_address", "club.set_intro", "hike.samples",
                      "product.set_availability_all", "route.add", "route.edit"):  # contact, trail and bulk changes stay private
             self.assertNotIn(name, policy.LIVE)
+        self.assertEqual([name for name in AGE_899 if policy.LIVE[name] is None], [])  # each new op lists its own arguments
         self.assertEqual(policy.LIVE["product.edit"], {"id", "description", "category"})
         self.assertEqual(policy.LIVE["maker.edit"], {"key", "story"})
         self.assertEqual(policy.LIVE["product.add"], {"name", "brand", "category", "description", "photo", "imageAlt", "producerKey",

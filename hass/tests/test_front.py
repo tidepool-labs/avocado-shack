@@ -168,12 +168,12 @@ class FrontTests(unittest.TestCase):
         self.assertEqual(skill_lint((FRONT_SECTIONS,FRONT_BANNER),self.ops,repo_root=REPO_ROOT),[])
         for skill in (FRONT_SECTIONS,FRONT_BANNER):
             self.assertEqual((skill.pack,skill.targets,skill.approval_class,skill.sandbox,skill.logs,skill.who),
-                             ('front',('site',),'A1','preview',('fields',),'owner'))
+                             ('front',('site',),'A1','full',('fields',),'owner'))
             results=testkit.run_file(REPO_ROOT/skill.cases,testkit.registry_skills())
             self.assertEqual([(r.id,r.problems) for r in results if not r.ok],[])
-        for name in ['store.set_sections','store.reset_sections','store.set_banner','store.clear_banner']:
-            self.assertIn(name,live_policy.PRIVATE)
-            self.assertNotIn(name,live_policy.LIVE)
+        for name in ['store.set_sections','store.reset_sections','store.set_banner','store.clear_banner']:  # AGE-899: live on a yes
+            self.assertNotIn(name,live_policy.PRIVATE)
+            self.assertIn(name,live_policy.LIVE)
         with self.assertRaises(SkillStop):
             plan_banner(BANNER|{'text':'The best food in town'}, {'today':DAY,'texts':['Come say hello']})
         self.assertTrue(plan_banner(BANNER|{'text':'The best food in town'}, {'today':DAY,'texts':['The best food in town']}))

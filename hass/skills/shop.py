@@ -566,7 +566,7 @@ _CASES = "hass/tests/fixtures/skills/shop/{}.jsonl"
 _INDEX, _HIKE = "storefront-mockup/index.html", "storefront-mockup/hike/index.html"
 
 SHOP_HOURS = Skill(
-    pack='site', targets=('site',), approval_class='A1', sandbox='preview', logs=('subjects', 'fields'), who='owner',
+    pack='site', targets=('site',), approval_class='A1', sandbox='full', logs=('subjects', 'fields'), who='owner',
     name="shop.hours", label="change the store hours",
     summary="Change the opening hours. Days he did not name keep exactly what the site says now.",
     triggers=(
@@ -582,7 +582,7 @@ SHOP_HOURS = Skill(
     slots=(Slot("hours", "text_list", True, ask=HOURS_ASK, limit=("store", "hoursLine")),),
     rules=tuple(HOURS_CHECKS), plan=plan_hours,
     edits=(("hass/content/store.json", "hours"), (_INDEX, "the hours in the Visit block")),
-    side_effects=("none",), preview="home", approval="owner-yes", live_class="private-only",
+    side_effects=("none",), preview="home", approval="owner-yes", live_class="chat-live",
     undo=Undo("revert", "none"),
     refuse=(("the hours would be empty", NO_EMPTY_HOURS),
             ("a day he did not name would change", "Do you want Saturday to stay 9am–5pm?"),
@@ -591,7 +591,7 @@ SHOP_HOURS = Skill(
     cases=_CASES.format("shop.hours"), version=1)
 
 SHOP_NOTICE = Skill(
-    pack='site', targets=('site',), approval_class='A1', sandbox='preview', logs=('subjects', 'fields'), who='owner',
+    pack='site', targets=('site',), approval_class='A1', sandbox='full', logs=('subjects', 'fields'), who='owner',
     name="shop.notice", label="put up a notice on the home page",
     summary="Put up, replace or take down the one dated notice at the top of the home page.",
     triggers=(
@@ -610,7 +610,7 @@ SHOP_NOTICE = Skill(
            Slot("until", "day", "unless:clear", ask=UNTIL_ASK)),
     rules=tuple(NOTICE_CHECKS), plan=plan_notice,
     edits=(("hass/content/store.json", "notice"), (_INDEX, "the notice at the top of the page")),
-    side_effects=("none",), preview="home", approval="owner-yes", live_class="private-only",
+    side_effects=("none",), preview="home", approval="owner-yes", live_class="chat-live",
     undo=Undo("revert", "After the last day the notice also disappears by itself, with no change."),
     refuse=(("a price or a deal is in the notice", DEAL_REPLY),
             ("the last day is more than 60 days away", NOTICE_LONG),

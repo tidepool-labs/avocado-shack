@@ -39,7 +39,15 @@ class TableShape(unittest.TestCase):
             "product.hide", "product.restore", "product.edit", "product.set_availability", "product.clear_availability",
             "store.confirm_selection", "specials.add", "specials.edit", "specials.remove", "specials.clear_expired",
             "hike.create", "hike.update", "hike.cancel", "maker.edit", "history.revert",
-            "product.add", "maker.add", "product.set_photo"]))  # HASS-LIVE-ADD-1 (G, 2026-11-09); HASS-LIVE-ADD-2: a picture
+            "product.add", "maker.add", "product.set_photo",  # HASS-LIVE-ADD-1 (G, 2026-11-09); HASS-LIVE-ADD-2: a picture
+            # AGE-899 (G, 2026-12-05): the built website skills (hours, notice, banner, Questions, pages, home, story, makers)
+            "store.set_hours", "store.set_notice", "store.clear_notice", "store.set_banner", "store.clear_banner",
+            "store.set_faq", "store.remove_faq", "store.set_page", "store.hide_page", "store.set_headline", "store.set_intro",
+            "store.set_story", "store.set_sections", "store.reset_sections", "store.set_home_image", "store.clear_home_image",
+            "maker.hide", "maker.restore"]))
+        for name in ("store.set_phone", "store.clear_phone", "store.set_address", "club.set_intro", "hike.samples",
+                     "product.set_availability_all", "route.add", "route.edit"):  # contact, trail and bulk changes stay private
+            self.assertNotIn(name, policy.LIVE)
         self.assertEqual(policy.LIVE["product.edit"], {"id", "description", "category"})
         self.assertEqual(policy.LIVE["maker.edit"], {"key", "story"})
         self.assertEqual(policy.LIVE["product.add"], {"name", "brand", "category", "description", "photo", "imageAlt", "producerKey",
@@ -96,15 +104,40 @@ class RealDrafts(unittest.TestCase):
                 reasons = self.refused(op("maker.edit", key=key, **{field: value}))
                 self.assertTrue(reasons, reasons)
 
-    def test_a_product_name_and_maker_hide_and_restore_are_private_and_named_in_plain_words(self):
-        """G's list is description and category, and the maker's about text: not a name, not hiding or restoring a maker."""
+    def test_a_product_name_is_private_and_named_in_plain_words(self):
+        """G's list is description and category, and the maker's about text: not a product name."""
         self.assertEqual(self.refused(op("product.edit", id=PRODUCT, name="New plain name")), ["not live: product.edit.name"])
         self.assertIn("more than the part I can change from chat", policy.refusal(["not live: product.edit.name"]))
-        for name in ("maker.hide", "maker.restore"):
-            self.assertIn(name, policy.PRIVATE)
-            self.assertNotIn(name, policy.LIVE)
-            self.assertIn("I've kept it on the list of changes to make by hand", policy.refusal([f"not live: {name}"]))
-        self.assertEqual(self.refused(op("maker.hide", key=self.maker_key(), withProducts=True)), ["not live: maker.hide"])
+
+    def test_website_skills_go_live_from_chat(self):
+        """AGE-899 (G, 2026-12-05): each built website skill's real op passes the table and the content gates."""
+        for label, ops in {
+            "hours": [op("store.set_hours", hours=["Monday 9am-5pm"])],
+            "notice": [op("store.set_notice", text="We close at 3 today.", until="2026-11-09")],
+            "banner": [op("store.set_banner", text="Fresh bread on Saturday", start="2026-11-08", end="2026-11-15")],
+            "faq": [op("store.set_faq", question="Do you take cards?", answer="Yes, every card.")],
+            "headline": [op("store.set_headline", first="Fresh food", second="for the neighborhood")],
+            "story": [op("store.set_story", text="A small shop that stocks what our neighbours make.")],
+            "maker hide": [op("maker.hide", key=self.maker_key(), withProducts=True)],
+        }.items():
+            with self.subTest(label=label):
+                self.assertEqual(self.refused(*ops), [])
+
+    def test_website_skills_keep_the_content_gates(self):
+        """The table admits the op; claims and contact details in its words are still refused (the editor itself refuses a
+        price in a banner before any draft exists)."""
+        for label, ops in {
+            "notice with a phone": [op("store.set_notice", text="Call 805 555 0123 to order.", until="2026-11-09")],
+            "banner with a claim": [op("store.set_banner", text="Organic avocados all week", start="2026-11-08", end="2026-11-15")],
+            "faq with a claim": [op("store.set_faq", question="Is it organic?", answer="Everything here is organic.")],
+        }.items():
+            with self.subTest(label=label):
+                self.assertTrue(self.refused(*ops), label)
+        priced = editor.prepare({"ops": [op("store.set_banner", text="Avocados 2 for 5 dollars", start="2026-11-08", end="2026-11-15")]},
+                                state=str(self.repo.state), now=NOW)
+        self.assertNotEqual(priced["result"], "ok", priced)
+        extra = {"ops": [op("store.set_notice", text="Closed today.", until="2026-11-09", link="/x")], "records": []}
+        self.assertEqual(policy.check(extra), ["not live: store.set_notice.link"])
 
     def test_undo_always_passes(self):
         self.assertEqual(policy.check(edit("old", "new", op="history.revert")), [])
@@ -137,10 +170,8 @@ class RealDrafts(unittest.TestCase):
             "product.edit brand": [op("product.edit", id=PRODUCT, brand="Someone Else")],
             "product.edit producer": [op("product.edit", id=PRODUCT, producerKey="Etto")],
             "product.edit name": [op("product.edit", id=PRODUCT, name="New plain name")],
-            "maker hide": [op("maker.hide", key=self.maker_key(), withProducts=True)],
             "new item with a picture file that is already on the site (image argument)": [op("product.add", name="Test jam", brand="Test Orchard", category="pantry", image="assets/products/photo-product-001.webp",
                             description="Sweet jam.")],
-            "hours": [op("store.set_hours", hours=["Monday 9am-5pm"])],
             "phone": [op("store.set_phone", phone="805 555 0123")],
             "address": [op("store.set_address", town="Somewhere")],
             "hike with trail": [op("hike.create", title="Walk", date="2026-11-14", time="08:00", meetingPoint="Trailhead",

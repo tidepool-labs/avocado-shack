@@ -93,8 +93,8 @@ def plan_banner(slots, ctx):
     return [{"op": "store.set_banner", "args": args}]
 
 
-_COMMON = dict(pack="front", targets=("site",), approval_class="A1", sandbox="preview", logs=("fields",), who="owner",
-               side_effects=("none",), preview="home", approval="owner-yes", live_class="private-only",
+_COMMON = dict(pack="front", targets=("site",), approval_class="A1", sandbox="full", logs=("fields",), who="owner",
+               side_effects=("none",), preview="home", approval="owner-yes", live_class="chat-live",  # AGE-899: live on a yes
                undo=Undo("revert", "none"), version=1)
 FRONT_SECTIONS = Skill(
     name="front.sections", label="move or hide a home page part",

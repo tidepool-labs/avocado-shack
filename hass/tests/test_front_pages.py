@@ -105,11 +105,13 @@ class PageTests(unittest.TestCase):
         for skill in (FRONT_PAGE,FRONT_FAQ):
             results = testkit.run_file(REPO_ROOT/skill.cases,testkit.registry_skills())
             self.assertEqual([(r.id,r.problems) for r in results if not r.ok],[])
-        for op in ('store.set_page','store.hide_page','store.set_faq','store.remove_faq'):
-            self.assertIn(op,live_policy.PRIVATE)
-            self.assertNotIn(op,live_policy.LIVE)
-            got=live_policy.check({'ops':[{'op':op,'args':{}}],'records':[]})
-            self.assertTrue(got,got)
+        for op in ('store.set_page','store.hide_page','store.set_faq','store.remove_faq'):  # AGE-899: live on a yes
+            self.assertNotIn(op,live_policy.PRIVATE)
+            self.assertIn(op,live_policy.LIVE)
+        # the claims gate still reads every page word on a live page change
+        got=live_policy.check({'ops':[{'op':'store.set_faq','args':{}}],'records':[{'collection':'store','key':'store','before':{},
+                               'after':{'pageFaq':{'shown':True,'title':'Questions','entries':[{'q':'Is it organic?','a':'Yes.'}]}}}]})
+        self.assertTrue(got,got)
         with self.assertRaises(SkillStop):
             plan_page({'template':'about',**{k:v for k,v in PAGE.items() if k!='page'},'title':'The best shop'}, {'texts':['Hello neighbors']})
         with self.assertRaises(SkillStop):

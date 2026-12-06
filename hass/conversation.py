@@ -31,7 +31,7 @@ from hass.npp.receipt import confirmation as card_confirmation, instant as npp_i
 # imported back here, so hass.conversation.<name> still works for every caller and test.
 from hass.chat.shared import (  # noqa: E402,F401
     LOCAL_TZ, q, FIND_TEXT_MAX, ALIAS_NAME_MAX, STATUS_PLAIN, COST_USAGE, CONTROL, NOTHING, CANT_READ, SHELF_ASK,
-    _iso, _is_undo)
+    _iso, _is_undo, asks_inventory, CLOVER_PREVIEW_STATUS)
 from hass.chat.commands import (  # noqa: E402,F401
     APPROVE, REJECT, UNDO_PHRASES, CANCEL_PHRASES, KEYWORD_RE, NEAR_RE, COMMAND_RE, HELP_TEXT, help_detail, MEMORY_RE, parse_keyword, COURTESY, parse_phone,
     parse_unknown_code, parse_near, parse_command, _note_key, parse_memory, READ_ONLY, _asked, read_command, read_memory)
@@ -1043,6 +1043,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 else:
                     text += "\nI couldn't attach a picture. Please send the photo again before confirming."
                 text += tail
+            if listing.get("intake", {}).get("inventory_requested") is True:
+                text += "\n" + CLOVER_PREVIEW_STATUS
         if self._paused(): text += "\n" + PAUSED_LINE
         reply_id = self._queue_reply(text, shots, long_ok=True, preview_retry=preview_retry)
         if listing:
@@ -2606,13 +2608,16 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         if said := self._photo_on_product(sha):
             self._reply(said)
             return self._request(Inbound(**{**vars(msg), "text": caption}), now) if caption else "photo-on-product"
-        if self.skills_mode != dispatch_mod.DEFAULT_MODE and self.dispatch.photo_skills():  # SKILLS-FW-3 (spec 2.7): the photo joins the open request
+        dispatch = self.dispatch
+        if self.skills_mode != dispatch_mod.DEFAULT_MODE and dispatch is not None and dispatch.photo_skills():  # SKILLS-FW-3 (spec 2.7)
             prior = self.db.execute("SELECT COALESCE(MAX(id), 0) FROM outbox").fetchone()[0]
+            inventory_requested = asks_inventory(caption)
             intake_answers = None
             if self.settings.get("itemIntake") is True and not intake_llm.active(self):  # HASS-LLM-INTAKE-1: the model reads it
                 caption, intake_answers = item_intake.caption_answers(caption, self._intake_fields)
             as_text = Inbound(**{**vars(msg), "text": caption})
-            done = self.dispatch.photo(as_text, now, sha, caption, intake_answers=intake_answers)
+            done = dispatch.photo(as_text, now, sha, caption, intake_answers=intake_answers,
+                                  inventory_requested=inventory_requested)
             done = done if done is not None else self._request(as_text, now)
             req = self.requests.get(msg.chat, now)
             if (req and req["skill"] == "item.add" and req["state"] == "open" and req["attachments"][-1:] == [sha]

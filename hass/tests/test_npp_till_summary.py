@@ -126,6 +126,14 @@ class TillSummaryJourneyTests(npp_job.JobTests):
         (text, _, _), = self.transport.cards.values()
         return text
 
+    def test_explicit_inventory_request_reports_no_clover_write(self):
+        self.say("New inventory item", photos=1)
+        self.work()
+        self.assertEqual(self.say("sell $8 each"), "npp-working")
+        self.work()
+        self.assertIn("Clover inventory writes aren't connected here yet. Nothing was added to Clover.", self.card_text())
+        self.assert_unpublished()
+
     def test_asks_count_then_shows_till_line_and_count_stays_private(self):
         self.turn_on()
         self.say("sell $8 each", photos=1)

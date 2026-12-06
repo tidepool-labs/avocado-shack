@@ -2606,6 +2606,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             dup[0]["summary"] if dup[0]["state"] == "needs-details" else "It's in a change waiting for your yes.")) or "photo-duplicate"
         caption = msg.text.replace("\ufffc", "").strip()  # handled as the next text, in this same transaction
         if said := self._photo_on_product(sha):
+            if (self.dispatch is not None and self.skills_mode != dispatch_mod.DEFAULT_MODE
+                    and self.dispatch.hold_catalog_photo(msg, now, caption, said)):
+                if sha in self._polish_jobs: self._polish_jobs.remove(sha)
+                return "question"
             self._reply(said)
             return self._request(Inbound(**{**vars(msg), "text": caption}), now) if caption else "photo-on-product"
         dispatch = self.dispatch

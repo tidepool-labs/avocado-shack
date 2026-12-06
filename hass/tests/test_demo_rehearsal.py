@@ -24,7 +24,7 @@ demo = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(demo)
 
 # What 02-DEMO-PLAN promises and main does not do yet (each is a named gap, never a silent pass).
-KNOWN_GAPS = {"s11-notice-live": "PLAN-11", "s14-pause-please": "QA1-02"}
+KNOWN_GAPS = {"s14-pause-please": "QA1-02"}  # s11-notice-live passes since AGE-899 put the notice live
 
 
 class Run:

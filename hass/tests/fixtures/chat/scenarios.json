@@ -150,14 +150,22 @@
    "disposition": "question", "has": ["I can add Limited to 8 people. Ask at the Shack to save a place. to its description instead"]},
   {"owner": "no", "model": null, "disposition": "offer-no", "has": ["Okay, I've left it as it is. Nothing changed."]}]},
 
-{"id": "hours-refused-again-at-yes", "area": "hours",
+{"id": "club-words-refused-again-at-yes", "area": "hike",
  "about": "A yes to a change that cannot go live says what it was about, why it stops, and that nothing is lost.",
+ "turns": [
+  {"owner": "change the hiking club intro to: Walk with us every Sunday",
+   "model": {"ops": [{"op": "club.set_intro", "args": {"text": "Walk with us every Sunday."}}], "revises": null},
+   "disposition": "proposed", "has": ["because it changes the hiking club words"]},
+  {"owner": "yes {code}", "model": null, "disposition": "no-target",
+   "has": ["About the intro", "because it changes the hiking club words", "Nothing will be published.", "so it isn't lost."]}]},
+
+{"id": "hours-go-live-on-yes", "area": "hours",
+ "about": "G 12-05 (AGE-899): shop hours go live on the owner's yes.",
  "turns": [
   {"owner": "change Saturday hours to 8 to 4",
    "model": {"ops": [{"op": "store.set_hours", "args": {"hours": ["Monday–Friday 9am–6pm", "Saturday 8am–4pm · Closed Sunday"]}}], "revises": null},
-   "disposition": "proposed", "has": ["because it changes the shop hours"]},
-  {"owner": "yes {code}", "model": null, "disposition": "no-target",
-   "has": ["About the opening hours for Avocado Shack: I can't put this on the website from chat, because it changes the shop hours. Nothing will be published."]}]},
+   "disposition": "proposed", "has": ["Saturday 8am–4pm", "Reply yes {code} to put it on the website"], "lacks": ["can't put this"]},
+  {"owner": "yes {code}", "model": null, "disposition": "approved"}]},
 
 {"id": "special-no-price", "area": "specials",
  "about": "A weekly special in his words goes live with the yes.",
@@ -183,13 +191,13 @@
    "disposition": "question", "has": ["is the shelf list right for today?"]},
   {"owner": "yes", "model": null, "disposition": "proposed", "has": ["Lemons", "Reply yes {code} to put it on the website"]}]},
 
-{"id": "hours-are-kept-for-by-hand", "area": "hours",
- "about": "Shop hours can't change from chat: plain why, nothing lost, never 'ask Graham'.",
+{"id": "trail-details-are-kept-for-by-hand", "area": "hike",
+ "about": "Trail details can't change from chat: plain why, nothing lost, never 'ask Graham'.",
  "turns": [
-  {"owner": "we're open till 7 on weekdays now",
-   "model": {"ops": [{"op": "store.set_hours", "args": {"hours": ["Monday–Friday 9am–7pm", "Saturday 9am–5pm · Closed Sunday"]}}], "revises": null},
+  {"owner": "hide the Cass Hill loop trail",
+   "model": {"ops": [{"op": "route.hide", "args": {"id": "idea-cass-hill"}}], "revises": null},
    "disposition": "proposed",
-   "has": ["I can't put this on the website from chat, because it changes the shop hours.", "Nothing will be published.",
+   "has": ["I can't put this on the website from chat, because it is trail details.", "Nothing will be published.",
            "I've kept it on the list of changes to make by hand, so it isn't lost."]}]},
 
 {"id": "new-item-asks-for-the-photo", "area": "new-items",

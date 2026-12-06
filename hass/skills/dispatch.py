@@ -59,6 +59,10 @@ TOO_MANY = "That is more than {limit} changes at once ({count}). Send it in smal
 PLAN_FAILED = "Sorry, I could not set that up, so nothing was changed. Please send the change again."
 PRICE = "The website does not show prices, so nothing was drafted. Send the change without the price."
 PHOTO_FOR = "What is this photo for: {labels}?"
+REPLACEMENT_PHOTO = "Please send a different photo before I can show the new card."
+ASK_FOR_CARD = re.compile(
+    r"(?:(?:can|could) you )?(?:please )?(?:show|send) (?:me )?(?:an? (?:image|photo|picture) of )?"
+    r"(?:the |my )?(?:product |listing )?(?:card|preview)[?!.]*", re.I)
 PHOTO_MISMATCH = "A photo goes with {labels}. Which one is it?"
 NO_SKILL_SAID = "I can't do that yet. I wrote it down as request #{n}. Nothing on the site changed."
 HIDDEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]")
@@ -502,6 +506,26 @@ class Dispatcher:
         return ((getattr(self.conv, "settings", None) or {}).get("itemIntake") is True
                 and self.registry.get("item.add") is not None and (req is None or req["skill"] == "item.add"))
 
+    def hold_catalog_photo(self, msg, now, caption, match):
+        """Keep the known catalog photo out of an unmistakable new-item request."""
+        conv, owner = self.conv, self._owner()
+        req = conv.requests.get(owner, now)
+        if not self.simple_intake(req) or (req and (req["state"] != "open" or req["attachments"] or req["draft_code"])):
+            return False
+        public, facts = item_intake.caption_answers(caption, getattr(conv, "_intake_fields", None))
+        purchase = not public and {"price", "cost", "qty"} <= facts.keys()
+        slots = dict(req["slots"]) if req else {}
+        if not (purchase or (req and (req["asked_slot"] == item_intake.PREFIX + "photo"
+                                     or slots.get("intake", {}).get("needs_replacement")))):
+            return False
+        question = match.rsplit(". To change that product,", 1)[0] + ". Please send a different photo for the new item."
+        slots["intake"] = {**slots.get("intake", {}), **facts, "simple": True, "needs_replacement": True}
+        conv.requests.put(owner, msg.provider_id, now, request_id=req["request_id"] if req else None,
+                          skill="item.add", slots=slots, texts=req["texts"] if req else [],
+                          asked_slot=item_intake.PREFIX + "photo", question=question)
+        conv._reply(question)
+        return True
+
     def intake_text(self, msg, now, req):
         """Separate typed purchase facts before the general interpreter sees any text."""
         from hass.chat.shared import asks_inventory
@@ -583,7 +607,8 @@ class Dispatcher:
             except ValueError as exc:
                 conv._reply(str(exc))
                 return "not-drafted"
-        if slots.get('name') and slots['intake'].get('price') and not slots.get('photo'):
+        if (slots.get('name') and slots['intake'].get('price') and not slots.get('photo')
+                and not slots['intake'].get('needs_replacement')):
             from hass import photo_polish
             if not slots['intake'].get('generation_error'):
                 sha, error = photo_polish.generate_product(conv.settings['mediaRoot'], slots, conv.polish_transport)
@@ -612,6 +637,10 @@ class Dispatcher:
             if already: question = "Tell me what to change, or send the missing " + needed + "."
             if brain and not (needed == "photo" and slots["intake"].get("generation_error")):
                 question = intake_llm.question_for(needed, again=already)  # one specific question, never the same loop
+            if slots["intake"].get("needs_replacement") and not attachments:
+                needed, question = "photo", REPLACEMENT_PHOTO
+            elif needed == "name" and msg.attachments and slots["intake"].get("standalone_photo"):
+                question = "What should I do with this photo? If it's for a new listing, what should I call it?"
             conv.requests.put(self._owner(), msg.provider_id, now, request_id=req["request_id"] if req else None,
                               skill="item.add", slots=slots, texts=texts, attachments=attachments,
                               asked_slot=item_intake.PREFIX + needed, question=question, draft_code=revises)
@@ -664,6 +693,10 @@ class Dispatcher:
         if unknown and not msg.attachments:
             self.conv._reply(self.conv._no_target(unknown, [], []), long_ok=True)
             return "no-target"
+        if (not msg.attachments and req["slots"].get("intake", {}).get("needs_replacement")
+                and (simple.NEXT.fullmatch(words) or ASK_FOR_CARD.fullmatch(words))):
+            self.conv._reply(REPLACEMENT_PHOTO)
+            return "question"
         # Keep every accepted source word across edits, not the financial clauses.
         asked = (req["asked_slot"] or "").removeprefix(item_intake.PREFIX)
         if req["slots"].get("intake", {}).get("reading_photo"):
@@ -1377,7 +1410,7 @@ class Dispatcher:
         return "backlog"
 
     # a photo (spec 2.7) --------------------------------------------------------------------------------------
-    def photo(self, msg, now, sha, caption, intake_answers=None, *, inventory_requested=False):
+    def photo(self, msg, now, sha, caption, intake_answers=None, *, inventory_requested=False, uncaptioned=False):
         """The stored original joins the owner's request. Returns a disposition, or None when the caption should now be read
         as an ordinary text of that request (``Conversation._request``)."""
         from hass import photo_polish
@@ -1388,6 +1421,10 @@ class Dispatcher:
             brain = intake_llm.active(conv)
             slots["intake"] = {**slots.get("intake", {}), **(intake_answers or {}), "simple": not bool(caption) or brain,
                                "reading_photo": conv.labels is not None or photo_polish.enabled(conv.settings)}
+            # A finance-only caption is stripped before dispatch. Keep only its
+            # presence through the label callback, not the private words.
+            slots["intake"]["standalone_photo"] = how == "opened" and uncaptioned
+            slots["intake"].pop("needs_replacement", None)
             if inventory_requested: slots["intake"]["inventory_requested"] = True
             if brain:  # HASS-LLM-INTAKE-1: the model reads the caption with the photo's label reading; texts keep public words
                 slots = intake_llm.remember(slots, caption)

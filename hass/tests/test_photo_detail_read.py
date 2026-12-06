@@ -5,13 +5,17 @@ live-image accuracy receipt. The photo harness uses a synthetic jar for storage.
 """
 import json
 import unittest
+from hashlib import sha256
 from types import SimpleNamespace
 
 from hass import cloud_codex, label_reader
+from hass.content_model import REPO_ROOT
 from hass.skills import item_add, item_intake as ii, testkit
 from hass.tests import test_item_add_dispatch as base
+from hass.tests.test_browser_freshness import catalog_of
 from hass.tests.test_label_reader import reader, recorded
 from hass.tests.test_photo_draft import JPG
+from hass.tests.test_product_new import badges
 
 GLUE = {
     "name": "Wood Glue", "brand": "Gorilla", "category": "pantry",
@@ -113,6 +117,71 @@ class PhotoDetails(unittest.TestCase):
         self.assertEqual((live["slots"]["name"], live["slots"]["maker"]), ("Rigatoni", "Etto"))
         self.assertEqual([q[0] for q in chat.asked], [public])
 
+    def test_catalog_photo_waits_for_replacement_without_losing_purchase_facts(self):
+        chat, label = self.chat()
+        existing, replacement = (sha256((REPO_ROOT / p).read_bytes()).hexdigest() for p in (base.BAG, base.JAR))
+        products = chat.kit.wt / "hass/content/products.json"
+        doc = json.loads(products.read_text())
+        image = f"assets/products/photo-{existing[:16]}.jpg"
+        next(p for p in doc["products"] if p["status"] == "active")["image"] = image
+        asset = chat.kit.wt / "storefront-mockup" / image
+        asset.parent.mkdir(parents=True, exist_ok=True)
+        asset.write_bytes((REPO_ROOT / base.BAG).read_bytes())
+        products.write_text(json.dumps(doc))
+        testkit._git(chat.kit.wt, "add", str(asset))
+        testkit._git(chat.kit.wt, "commit", "-q", "-s", "-am", "Bind fixture catalog photo")
+        before = testkit._git(chat.kit.wt, "rev-parse", "HEAD")
+
+        request_ids = []
+        for text, image in (("I just bought 100 of them at a dollar piece, and I will sell them at two dollars.", base.BAG),
+                            ("Could you show me a picture of the product card?", None)):
+            with self.subTest(text=text):
+                disposition, (said,) = chat.say(text, image)
+                self.assertEqual(disposition, "question", said)
+                self.assertIn("different photo", said)
+                request = chat.live()
+                assert request is not None
+                request_ids.append(request["request_id"])
+                facts = request["slots"]["intake"]
+                self.assertEqual((facts["price"], facts["cost"], facts["qty"]), ("2.00", "1.00", 100))
+                self.assertEqual(request["attachments"], [])
+                self.assertFalse(chat.kit.previewer.requests)
+                self.assertFalse(chat.drafts())
+                self.assertFalse(label.calls)
+
+        disposition, said = chat.say("", base.JAR)
+        self.assertEqual(disposition, "proposed", said)
+        self.assertEqual(len(label.calls), 1)
+        request = chat.live()
+        assert request is not None
+        self.assertEqual(request_ids, [request["request_id"]] * 2)
+        self.assertEqual(request["attachments"], [replacement])
+        facts = request["slots"]["intake"]
+        self.assertEqual((facts["price"], facts["cost"], facts["qty"]), ("2.00", "1.00", 100))
+        draft, = chat.drafts()
+        self.assertEqual(draft["state"], "proposed")
+        add, = [op["args"] for op in json.loads(draft["ops_json"]) if op["op"] == "product.add"]
+        self.assertEqual(add["photo"], replacement)
+        self.assertTrue(chat.kit.previewer.requests)
+        rendered = chat.conv.editor.render_draft(draft["change_id"])
+        self.assertEqual(rendered["result"], "ok")
+        public, = [p for p in catalog_of(rendered["files"])[0] if p["name"] == GLUE["name"]]
+        html, = badges([{"card": True, "product": public, "now": "2026-11-17T20:00:00Z"}])
+        self.assertIn("$2.00", html)
+        self.assertNotIn("$1.00", html)
+        self.assertIn("Private (not shown on the website): cost $1.00, quantity 100", "\n".join(said).splitlines())
+        self.assertNotRegex(html, r"\b100\s+(?:in stock|items|units|each)\b")
+        self.assertNotIn("cost", add)
+        self.assertNotIn("qty", add)
+        self.assertEqual(testkit._git(chat.kit.wt, "rev-parse", "HEAD"), before)
+
+    def test_unrecognized_bare_photo_asks_what_to_do(self):
+        chat, _ = self.chat({})
+        disposition, (said,) = chat.say("", base.JAR)
+        self.assertEqual(disposition, "question")
+        self.assertIn("What should I do with this photo?", said)
+        self.assertFalse(chat.drafts())
+
     def test_an_existing_claim_question_resumes_as_preview_not_a_yes_no_loop(self):
         chat, _ = self.chat()
         chat.say("Bought for $1, sell for $2, 20 of them", base.JAR)
@@ -181,6 +250,10 @@ class PhotoDetails(unittest.TestCase):
         transport.answer = TimeoutError()
         d, said = chat.say("Bought for $1, sell for $2, 20 of them", base.JAR)
         self.assertEqual((d, chat.live()["asked_slot"]), ("question", ii.PREFIX + "name"))
+        question, = said
+        self.assertIn("name", question)
+        self.assertNotIn("What should I do with this photo?", question)
+        self.assertFalse(chat.drafts())
         self.assertFalse(chat.live()["slots"]["intake"].get("photo_details"))
         self.assertEqual(chat.live()["slots"]["intake"]["qty"], 20)
 

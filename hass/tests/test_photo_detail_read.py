@@ -169,7 +169,7 @@ class PhotoDetails(unittest.TestCase):
         html, = badges([{"card": True, "product": public, "now": "2026-11-17T20:00:00Z"}])
         self.assertIn("$2.00", html)
         self.assertNotIn("$1.00", html)
-        self.assertNotIn("$1.00", "\n".join(said))
+        self.assertIn("Private (not shown on the website): cost $1.00, quantity 100", "\n".join(said).splitlines())
         self.assertNotRegex(html, r"\b100\s+(?:in stock|items|units|each)\b")
         self.assertNotIn("cost", add)
         self.assertNotIn("qty", add)

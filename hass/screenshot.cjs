@@ -180,9 +180,14 @@ function cardEvidence(card){
             if(target.cardOnly)cardShot=card;
             await card.scrollIntoViewIfNeeded();
             if(itemPage){
-              checks.itemPage=vp==='phone'&&await card.evaluate((el,id)=>
-                innerWidth===390&&new URL(location.href).searchParams.get('item')===id&&
-                document.activeElement===el&&!!el.querySelector('.food-identity h3'),target.id);
+              // Legacy links focus the article; the compact counter focuses its title.
+              // Both must focus the exact selected item, not arbitrary page content.
+              checks.itemPage=vp==='phone'&&await card.evaluate((el,{id,name})=>{
+                const title=el.querySelector('.food-identity h3'), focus=document.activeElement;
+                const counterTitle=el.closest('#market.counter-detail')&&focus===title;
+                return innerWidth===390&&new URL(location.href).searchParams.get('item')===id&&
+                  el.classList.contains('item-deep-link')&&title?.textContent===name&&(focus===el||!!counterTitle);
+              },target);
             }
             if(!itemPage||target.expandMakerStory===true)await card.locator('details').evaluateAll(els=>els.forEach(e=>e.open=true));
             await card.locator('img').first().evaluate(e=>e.decode()).catch(()=>{});
@@ -250,7 +255,9 @@ function cardEvidence(card){
     let cardOutput={};
     if(cardShot){
       const clip=target.itemPage?await cardShot.evaluate(el=>{
-        el.blur(); // selection was already checked; omit only the focus ring
+        // Selection was already checked; omit only its focus ring.
+        const focus=document.activeElement;
+        if(focus===el||focus===el.querySelector('.food-identity h3'))focus?.blur();
         el.scrollIntoView({block:'start',behavior:'instant'});
         const box=el.getBoundingClientRect();
         return {x:0,y:Math.ceil(box.top+scrollY),width:innerWidth,height:Math.floor(box.height)};

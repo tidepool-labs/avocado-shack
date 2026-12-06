@@ -7,13 +7,17 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from hass.clover import admission, drafts as d
-from hass.clover.client import SessionEnded
-from hass.clover.credential import load_write_token
+from hass.clover.client import CloverError, SessionEnded
+from hass.clover.credential import load_token, load_write_token
 from hass.clover.journal import Journal
-from hass.clover.mapper import parse_item, format_quantity
+from hass.clover.mapper import norm_name, parse_item, format_quantity
 
 REFUSED = "I can read the till but I can't change it yet."
 IMAGE = re.compile(r"[0-9a-f]{64}")
+
+
+def _read_only_check():
+    raise SessionEnded("the shared key needs an attended TESTITEM admission")
 
 
 def _stored(draft, image_sha256=None, session=None):
@@ -53,6 +57,8 @@ class ApplyEngine:
     def _client(self):
         if not self.config.writes_allowed:
             raise d.DraftRefused(REFUSED)
+        if self.config.single_key_testitem:
+            return self.factory(load_token(self.config.token_file), check=_read_only_check)
         return self.factory(load_write_token(self.config))
 
     def _day(self):
@@ -61,17 +67,23 @@ class ApplyEngine:
     def offer(self, draft, *, sender, chat, image_sha256=None):
         if (sender, chat) not in self.owners or draft.site_ops:
             raise d.DraftRefused("Owner-only till draft; site bundles require the existing site apply path.")
+        return self._offer(draft, sender, chat, image_sha256)
+
+    def _offer(self, draft, sender, chat, image_sha256):
         with self.journal.locked() as db:
             sess = self._gate(db, draft.undo_of)
             code = secrets.token_hex(4)
+            stored = _stored(draft, image_sha256, sess)
+            if self.config.single_key_testitem:
+                admission.check_testitem(db, json.loads(stored))
             db.execute("INSERT INTO changes VALUES(?,?,?,?,?,'draft',NULL,NULL)",
-                       (code, _stored(draft, image_sha256, sess), sender, chat, self.clock() + 600))
+                       (code, stored, sender, chat, self.clock() + 600))
         return code, draft.render(code)
 
     def _gate(self, db, undo):
         """Returns the open attended session (None without one); its id goes into every draft offered in it. CL2a-2: the
         chat worker sees it from the journal (enough to draft and hand over); only the sender may send (admit)."""
-        if not self.config.writes_allowed:
+        if not self.config.writes_allowed or (self.config.single_key_testitem and self.session is None):
             raise d.DraftRefused(REFUSED)
         sess = None
         if self.session is not None:
@@ -115,6 +127,8 @@ class ApplyEngine:
                 if sku and (draft.kind == "set_sku" or not item_id):
                     listed = client.list_items()
                     before = {i.get("id") for i in listed}
+                    if self.config.single_key_testitem and any(norm_name(i.get("name") or "") == "testitem" for i in listed):
+                        raise d.DraftRefused("TESTITEM already exists on the till. Nothing was changed; reconcile it first.")
                     if any(i.get("id") != item_id and any(
                             (i.get(field) or "").casefold() == sku.casefold() for field in ("sku", "code"))
                            for i in listed):
@@ -126,6 +140,10 @@ class ApplyEngine:
                     path = request["path"].replace("{newItemId}", item_id or "{newItemId}")   # a counted create's count
                     try:
                         result = client.write(request["method"], path, payload)
+                    except CloverError as exc:
+                        if self.config.single_key_testitem and exc.status in (401, 403):
+                            raise d.DraftRefused(f"Clover refused the TESTITEM write ({exc.status}). Don't retry; check key permissions.") from None
+                        raise
                     finally:
                         sent += 1
                     if path == "/items":

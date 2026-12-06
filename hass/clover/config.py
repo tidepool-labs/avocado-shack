@@ -11,7 +11,8 @@ from dataclasses import dataclass, field
 from hass.clover.mapper import CATEGORIES, MAX_PRICE_CENTS
 
 KEYS = {"environment", "merchantId", "tokenFile", "liveApproved", "dailyWriteCap", "priceConfirmPct", "maxPriceCents",
-        "lowStockThreshold", "maxStock", "categoryMap", "writeTokenFile", "writes", "siteStock", "siteStockWords", "writeMode"}
+        "lowStockThreshold", "maxStock", "categoryMap", "writeTokenFile", "writes", "siteStock", "siteStockWords", "writeMode",
+        "singleKeyTestitem"}
 REQUIRED = ("environment", "merchantId", "tokenFile")
 
 
@@ -41,11 +42,20 @@ class CloverConfig:
     site_stock: str = "off"
     site_stock_words: str = "words"
     write_mode: str | None = None
+    single_key_testitem: bool = False
+
+    @property
+    def effective_write_token_file(self):
+        return self.token_file if self.single_key_testitem else self.write_token_file
 
     @property
     def writes_allowed(self):
-        """All three write gates are required, even on sandbox; the service also validates the separate file."""
-        return self.live_approved and self.writes and bool(self.write_token_file) and self.write_token_file != self.token_file
+        """The shared key is only eligible for the attended production TESTITEM trial."""
+        if self.single_key_testitem:
+            token_gate = self.environment == "production" and self.write_mode == "live" and not self.write_token_file
+        else:
+            token_gate = bool(self.write_token_file) and self.write_token_file != self.token_file
+        return self.live_approved and self.writes and token_gate
 
 
 def _int(v, low, high):
@@ -64,6 +74,7 @@ def from_settings(raw):
         "tokenFile": isinstance(raw.get("tokenFile"), str) and 0 < len(raw["tokenFile"]) <= 4096 and raw["tokenFile"].startswith("/"),
         "writeTokenFile": isinstance(raw.get("writeTokenFile", ""), str) and ("writeTokenFile" not in raw or (raw["writeTokenFile"].startswith("/") and raw["writeTokenFile"] != raw.get("tokenFile"))),
         "writes": type(raw.get("writes", False)) is bool,
+        "singleKeyTestitem": type(raw.get("singleKeyTestitem", False)) is bool,
         "writeMode": raw.get("writeMode") in ("dry-run", "live"),
         "siteStock": raw.get("siteStock", "off") in ("off", "auto", "draft"),
         "siteStockWords": raw.get("siteStockWords", "words") in ("words", "limited"),
@@ -81,7 +92,10 @@ def from_settings(raw):
     cfg = CloverConfig(raw["environment"], raw["merchantId"], raw["tokenFile"], raw.get("dailyWriteCap", 20), raw.get("priceConfirmPct", 25),
                         raw.get("maxPriceCents", MAX_PRICE_CENTS), raw.get("lowStockThreshold", 5), raw.get("maxStock", 100_000), dict(cmap),
                         raw.get("liveApproved", False), raw.get("writeTokenFile", ""), raw.get("writes", False),
-                        raw.get("siteStock", "off"), raw.get("siteStockWords", "words"), raw.get("writeMode"))
+                        raw.get("siteStock", "off"), raw.get("siteStockWords", "words"), raw.get("writeMode"),
+                        raw.get("singleKeyTestitem", False))
+    if cfg.single_key_testitem and (not cfg.writes_allowed or "writeTokenFile" in raw):
+        raise ConfigProblem(["singleKeyTestitem"])
     if cfg.write_mode == "live" and not cfg.writes_allowed:
         raise ConfigProblem(["writeMode"])
     return cfg

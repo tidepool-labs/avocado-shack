@@ -70,6 +70,20 @@ class CloverHostEngineTests(test_clover_client.NoNetwork, test_host.HostCase):
         self.assertEqual(self.check({**self.base, "writeMode": "live"}),
                          (2, {"result": "config", "fields": ["clover.writeMode"]}))
 
+    def test_single_key_is_explicit_and_checked_by_metadata_only(self):
+        live = {**self.base, "environment": "production", "writes": True, "liveApproved": True, "writeMode": "live",
+                "singleKeyTestitem": True}
+        for overrides in ({"singleKeyTestitem": False}, {"singleKeyTestitem": 1}, {"writes": False}, {"liveApproved": False},
+                          {"environment": "sandbox"}, {"writeMode": "dry-run"}, {"writeTokenFile": str(self.write_file)}):
+            with self.subTest(overrides=overrides), self.assertRaises(config.ConfigProblem):
+                config.from_settings({**live, **overrides})
+        with mock.patch.object(credential, "inspect", return_value=None) as inspect:
+            self.assertEqual(self.check(live), (0, {"result": "ok", "clover": "ok", "writeMode": "live",
+                                                   "singleKeyTestitem": True}))
+            inspect.assert_called_once_with(str(self.read_file))
+        self.read_loader.assert_not_called()
+        self.write_loader.assert_not_called()
+
     def test_c2_engine_by_mode(self):
         # C2: write gates alone must not attach an engine; the wrong factory or unconditional G ownership would leak authority.
         self.assertFalse(hasattr(self.build_clover_worker(None), "till"))

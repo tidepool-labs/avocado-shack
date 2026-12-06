@@ -702,12 +702,15 @@ def _run(args, root, clock):
     if args.cmd == "check":  # Clover token files are checked by stat only.
         clover = clover_state(cfg)
         write_mode = cfg.get("clover", {}).get("writeMode")
-        if clover == "ok" and write_mode == "live":
+        single_key_testitem = cfg.get("clover", {}).get("singleKeyTestitem", False)
+        if clover == "ok" and write_mode == "live" and not single_key_testitem:
             from hass.clover.credential import inspect
             clover = inspect(cfg["clover"]["writeTokenFile"]) or "ok"
-        output = {"clover": clover}
+        output: dict[str, str | bool] = {"clover": clover}
         if write_mode is not None:
             output["writeMode"] = write_mode
+        if single_key_testitem:
+            output["singleKeyTestitem"] = True
         if clover not in ("ok", "not configured"): raise Refuse({"result": "clover", **output})
         return {"result": "ok", **output}
     host_dir = Path(args.host).resolve().parent

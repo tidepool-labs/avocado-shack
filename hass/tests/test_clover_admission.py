@@ -10,13 +10,15 @@ import os
 import sqlite3
 import tempfile
 import threading
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from hass.clover import admission, drafts as d
+from hass.clover import admission, credential, drafts as d
 from hass.clover.apply import ApplyEngine
-from hass.clover.client import CloverWriteClient, Request, Response
+from hass.clover.chat import BundleEngine
+from hass.clover.client import CloverWriteClient, Request, Response, SessionEnded
 from hass.clover.config import from_settings
 from hass.clover.transport import UrllibTransport
 from hass.tests.test_clover_client import FAKE_TOKEN, NoNetwork
@@ -35,6 +37,9 @@ class Clock:
 
 
 class Admitted(NoNetwork):
+    def token_settings(self):
+        return {"environment": "sandbox", "tokenFile": str(self.state / "fake-read"), "writeTokenFile": str(self.token)}
+
     def setUp(self):
         super().setUp()
         tmp = tempfile.TemporaryDirectory()
@@ -42,8 +47,8 @@ class Admitted(NoNetwork):
         self.state = Path(tmp.name)
         os.chmod(self.state, 0o700)
         self.token = self.write_token("fake-write")
-        self.settings = {"environment": "sandbox", "merchantId": "FAKEMERCH0001", "tokenFile": str(self.state / "fake-read"),
-                         "writeTokenFile": str(self.token), "writes": True, "liveApproved": True, "writeMode": "live"}
+        self.settings = {**self.token_settings(), "merchantId": "FAKEMERCH0001", "writes": True,
+                         "liveApproved": True, "writeMode": "live"}
         self.cfg = from_settings(self.settings)
         self.till, self.clock = NewItemTill(), Clock()
         ready = patch.dict(admission._SENDER, pid=os.getpid(), supervisor=os.getppid())
@@ -120,6 +125,87 @@ class SessionTests(Admitted):
         from hass.clover.mapper import parse_item
         with self.assertRaisesRegex(d.DraftRefused, "picture"):
             self.offer(d.build_set_stock(parse_item(self.till.items["FAKEITEM00001"]), 3, self.cfg), image_sha256=IMAGE)
+
+
+class SingleKeyTestitem(Admitted):
+    def token_settings(self):
+        return {"environment": "production", "tokenFile": str(self.token), "singleKeyTestitem": True}
+
+    def setUp(self):
+        super().setUp()
+        self.draft = d.build_create_item("TESTITEM", 123, None, [], self.cfg, hidden=True)
+
+    def test_shared_key_needs_scoped_attended_admission_and_exact_draft(self):
+        with self.assertRaises(credential.CredentialError):
+            credential.load_write_token(self.cfg)
+        with self.assertRaises(SessionEnded):
+            self.engine._client().write("POST", "/items", self.draft.requests[0]["json"])
+        with self.assertRaisesRegex(d.DraftRefused, "session is not open"):
+            self.offer(self.draft)
+        self.open()
+        owner = ("mike", "private")
+        bundle = BundleEngine(self.state, self.cfg, self.engine.factory, mike=owner, clock=self.clock, attended=True)
+        for draft in (self.counted("TESTITEM"), d.build_create_item("TESTITEM", 123, None, [], self.cfg),
+                      d.build_create_item("Real item", 123, None, [], self.cfg, hidden=True),
+                      replace(self.draft, site_ops=({"op": "product.set_availability"},)),
+                      replace(self.draft, requests=({"method": "POST", "path": "/items", "json": {
+                          **self.draft.requests[0]["json"], "hidden": False}},))):
+            with self.subTest(draft=draft.kind), self.assertRaisesRegex(d.DraftRefused, "only try one hidden TESTITEM"):
+                self.offer(draft, bundle)
+        with self.assertRaisesRegex(d.DraftRefused, "only try one hidden TESTITEM"):
+            self.offer(self.draft, bundle, image_sha256=IMAGE)
+        # A waiting row cannot grant permission for a different request, even with the correct session and code.
+        code = self.offer(self.draft, bundle)
+        with self.engine.journal.locked() as db:
+            db.execute("UPDATE changes SET draft=json_replace(draft,'$.requests[0].path','/items/FAKEITEM00001') WHERE code=?",
+                       (code,))
+        with patch.object(admission, "load_write_token", side_effect=AssertionError("write key loaded")):
+            with self.assertRaisesRegex(d.DraftRefused, "only try one hidden TESTITEM"):
+                self.yes(code, bundle)
+        self.assertEqual(self.writes(), [])
+
+    def test_shared_key_sends_one_hidden_create_and_reads_it_back(self):
+        journal = self.engine.journal
+        self.open()
+        code, other = self.offer(self.draft), self.offer(self.draft)
+        self.assertEqual(self.yes(code), "applied")
+        self.assertEqual(self.writes(), [("POST", "/items")])
+        self.assertTrue(self.till.items["NEWITEM"]["hidden"])
+        self.assertEqual(json.loads(self.rows()[code]["result"])["result_item_id"], "NEWITEM")
+        self.assertTrue(any(r.method == "GET" and "/items/NEWITEM?" in r.url for r in self.till.seen))
+        with self.assertRaisesRegex(d.DraftRefused, "already attempted"):
+            self.yes(other)
+        admission.close_session(journal, self.clock)
+        self.engine = self.make()
+        self.open()
+        with self.assertRaisesRegex(d.DraftRefused, "already attempted"):
+            self.offer(self.draft)
+        self.assertEqual(self.writes(), [("POST", "/items")])
+
+    def test_shared_key_rechecks_for_a_hidden_duplicate_before_sending(self):
+        self.open()
+        code = self.offer(self.draft)
+        self.till.items["FAKEITEM00001"].update(name="testitem", hidden=True)
+        with self.assertRaisesRegex(d.DraftRefused, "already exists"):
+            self.yes(code)
+        self.assertEqual(self.writes(), [])
+
+    def test_shared_key_refusal_never_retries(self):
+        self.open()
+        code = self.offer(self.draft)
+
+        def forbidden(req):
+            if req.method == "POST":
+                self.till.seen.append(req)
+                return Response(403, {}, b"{}")
+            return self.till(req)
+
+        with self.assertRaisesRegex(d.DraftRefused, r"\(403\).*Don't retry"):
+            self.yes(code, self.make(transport=forbidden))
+        self.assertEqual(self.rows()[code]["status"], "failed")
+        with self.assertRaisesRegex(d.DraftRefused, "already attempted"):
+            self.offer(self.draft)
+        self.assertEqual(self.writes(), [("POST", "/items")])
 
 
 class CompetingApprovals(Admitted):

@@ -199,6 +199,17 @@ LIVE = {
     # skill's "<Maker> is based in <place>."); never the link (url). A maker on its own is refused (see _lone_makers).
     "maker.add": {"key", "name", "place", "story"},
     "history.revert": None,
+    # AGE-899 (G, 2026-12-05, specs/004-hass-simplify-live FR-003): the built website skills go live on the owner's yes. Hours,
+    # notice, banner, Questions page, template pages, home words, parts and photo, the store story, and carrying a maker or not.
+    # The content gates still judge every record; contact details, trail details and hike copies stay private (OPS, PRIVATE).
+    "store.set_hours": {"hours"}, "store.set_notice": {"text", "until", "from"}, "store.clear_notice": set(),
+    "store.set_banner": {"text", "start", "end", "link"}, "store.clear_banner": set(),
+    "store.set_faq": {"question", "answer"}, "store.remove_faq": {"question"},
+    "store.set_page": {"page", "title", "intro", "paragraphs"}, "store.hide_page": {"page"},
+    "store.set_headline": {"first", "second"}, "store.set_intro": {"text"}, "store.set_story": {"text"},
+    "store.set_sections": {"order", "hidden"}, "store.reset_sections": set(),
+    "store.set_home_image": {"photo", "imageAlt"}, "store.clear_home_image": set(),
+    "maker.hide": {"key", "withProducts"}, "maker.restore": {"key"},
 }
 # Fields that are protected everywhere (FIELDS) except on a record the draft CREATES with the named live operation.
 # Changing the same field on an existing product or maker stays refused, and the maker's url is never in this table.
@@ -207,18 +218,10 @@ LONE_MAKER = "maker.add without a new product"
 # Why an operation stays private. Plain words, finishing "it ..."; an operation in neither table gets the general line.
 PRIVATE = {
     "product.set_availability_all": "changes availability for a shelf or maker",
-    "maker.hide": "takes a maker off the website", "maker.restore": "brings a maker back onto the website",
     "hike.repeat": "copies a hike", "hike.complete": "records how a hike went", "hike.recap": "records how a hike went",
     "hike.samples": "changes the sample hikes",
     "store.set_phone": "is contact details", "store.clear_phone": "is contact details", "store.set_address": "is contact details",
-    "store.set_hours": "changes the shop hours", "store.set_notice": "changes the shop notice", "store.clear_notice": "changes the shop notice",
-    "store.set_headline": "changes the home page words", "store.set_intro": "changes the home page words",
-    "store.set_sections": "changes the home page parts", "store.reset_sections": "changes the home page parts",
-    "store.set_banner": "changes the dated top banner", "store.clear_banner": "changes the dated top banner",
-    "store.set_page": "changes a template page", "store.hide_page": "hides a template page",
-    "store.set_faq": "changes the Questions page", "store.remove_faq": "changes the Questions page",
-    "store.set_story": "changes the home page words", "club.set_intro": "changes the hiking club words",
-    "store.set_home_image": "changes the home page photo", "store.clear_home_image": "changes the home page photo",
+    "club.set_intro": "changes the hiking club words",
     "route.add": "is trail details", "route.edit": "is trail details", "route.hide": "is trail details", "route.restore": "is trail details",
 }
 

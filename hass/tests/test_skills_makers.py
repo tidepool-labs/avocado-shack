@@ -95,11 +95,11 @@ class Declaration(unittest.TestCase):
             add = m.plan_add({"name": "Bee Happy Farm", "place": "Atascadero, California", "story": "Bees on the hill."}, ctx())
             self.assertTrue(blocked(add))
             self.assertTrue(blocked(m.plan_edit({"maker": "Etto", "place": "Templeton, California"}, ctx())))
-            self.assertTrue(blocked(m.plan_hide({"maker": "Etto", "with_products": True}, ctx())))  # G: only the about text is live
+            self.assertFalse(blocked(m.plan_hide({"maker": "Etto", "with_products": True}, ctx())))  # AGE-899 (G 12-05): live on a yes
         finally:
             scratch.close()
         self.assertEqual({s.name: s.live_class for s in m.SKILLS},
-                         {"maker.add": "private-only", "maker.edit": "private-only", "maker.hide": "private-only", "maker.restore": "private-only"})
+                         {"maker.add": "private-only", "maker.edit": "private-only", "maker.hide": "chat-live", "maker.restore": "chat-live"})
 
     def test_triggers_are_the_spec_sentences_and_unique_across_the_four(self):
         texts = [t.text.lower() for s in m.SKILLS for t in s.triggers]
@@ -348,7 +348,7 @@ class RestoreAMaker(SkillCase):
             self.assertEqual(scratch.editor.apply(hide["change_id"], hide["draft_hash"])["result"], "applied")
             base = scratch.head()
             restore = scratch.editor.prepare(m.plan_restore({"maker": "Etto"}, scratch._ctx()))
-            self.assertEqual(live_policy.check(restore["draft"]), ["not live: maker.restore"], "restoring a maker stays private (G 2026-11-08: only the about text is live)")
+            self.assertEqual(live_policy.check(restore["draft"]), [], "restoring a maker goes live on the owner's yes (AGE-899, G 2026-12-05)")
             disposition, out = scratch.say("Etto is back")
             self.assertEqual(disposition, "proposed", out)
             self.assertEqual(testkit.plain_words_problems("\n".join(out)), [])
@@ -394,20 +394,18 @@ class RestoreAMaker(SkillCase):
         before_products, before_head = self._read("products.json"), self.repo.head()
         held = [p["id"] for p in json.loads(before_products)["products"] if p.get("status") == "held"]
         self.assertTrue(held, "the real held products are the held-product control")
-        # A plain proposal without a delivered card must not restore a maker on the live path, even with its exact code.
+        # AGE-899 (G 2026-12-05): on the live path the live gate admits a restore; a no still writes nothing.
         with mock.patch.dict(self.conv.settings, liveSite="fixture.example.invalid", approvalNeedsCode=True):
             self.assertEqual(self._asks("maker.restore", {"maker": "Etto"}, "bring Etto back on the website")[0], "proposed")
-            self.assertFalse(self.out.sent[-1]["attachments"])
-            code = self.drafts()[-1]["code"]
-            self.assertEqual(self.say(f"yes {code}"), "no-target")
-            self.assertIn("because it brings a maker back onto the website", "\n".join(self.replies()))
+            draft = self.drafts()[-1]
+            self.assertEqual(self.conv._live_reasons(self.editor.show(draft["change_id"]).get("draft")), [])
+            self.assertEqual(self.say(f"no {draft['code']}"), "rejected")
             self.nothing_written()
             self.assertEqual(self.repo.head(), before_head)
-            self.assertEqual(self.say(f"no {code}"), "rejected")
             self.replies()
         self.assertEqual(self._asks("maker.restore", {"maker": "Etto"})[0], "proposed")
         draft = self.drafts()[-1]
-        self.assertEqual(live_policy.check(self.editor.prepare(json.loads(draft["ops_json"]))["draft"]), ["not live: maker.restore"], "restoring a maker stays private")
+        self.assertEqual(live_policy.check(self.editor.prepare(json.loads(draft["ops_json"]))["draft"]), [], "restoring a maker goes live on a yes")
         self.nothing_written()
         self.assertEqual(self.say(f"yes {draft['code']}"), "approved")
         self.assertEqual(self.commits(), 1)

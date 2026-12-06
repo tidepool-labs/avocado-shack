@@ -97,7 +97,7 @@ class Made(unittest.TestCase):
         want = {"sample.tuck_away": "chat-live",  # product.hide is in live_policy.LIVE with {id}
                 "sample.reword": "chat-live",  # product.edit may carry description
                 "sample.rename": "private-only",  # the same op may not carry name live
-                "sample.new_intro": "private-only"}  # store.set_intro is a PRIVATE op
+                "sample.new_intro": "chat-live"}  # store.set_intro is live since AGE-899 (G, 2026-12-05)
         for _key, (name, _r) in self.runs.items():
             skill = self.skill(name)
             with self.subTest(name):
@@ -115,7 +115,7 @@ class Made(unittest.TestCase):
                 skill = self.skill(name)
                 self.assertEqual((skill.pack, skill.targets, skill.approval_class, skill.logs, skill.who),
                                  ("site", ("site",), "A1", ("subjects", "fields"), "owner"))
-                self.assertEqual(skill.sandbox, "full" if key in ("product", "text") else "preview")
+                self.assertEqual(skill.sandbox, "full" if key in ("product", "text", "store") else "preview")
 
     def test_a_label_over_an_already_live_op_is_never_called_private_only(self):
         """The reviewer's case: product.hide is already live, so a generated hide skill must say so (live_policy gates drafts, not this label)."""
@@ -124,7 +124,8 @@ class Made(unittest.TestCase):
         self.assertEqual(scaffold.live_boundary("product.edit", True, {"description": "description"})[0], "chat-live")
         self.assertEqual(scaffold.live_boundary("product.edit", True, {"name": "name"})[0], "private-only")  # name is never live
         self.assertEqual(scaffold.live_boundary("store.set_phone", False, {"phone": "phone"})[0], "private-only")
-        self.assertEqual(scaffold.live_boundary("store.set_hours", False, {})[0], "private-only")
+        self.assertEqual(scaffold.live_boundary("store.set_hours", False, {})[0], "chat-live")  # AGE-899
+        self.assertEqual(scaffold.live_boundary("club.set_intro", False, {})[0], "private-only")
         self.assertEqual(scaffold.live_boundary("route.add", False, {})[0], "private-only")
         # and it agrees with the gate that does decide: a real draft of the sample's plan passes live_policy.check
         draft = {"ops": [{"op": "product.hide", "args": {"id": "photo-product-042"}}],

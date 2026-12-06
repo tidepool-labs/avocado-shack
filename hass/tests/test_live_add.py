@@ -207,17 +207,18 @@ class TheRulesOnRealDrafts(LiveAddBase):
         self.assertEqual(self.reasons(maker_op(), product_op(self.sha, producerKey=next(iter(json.loads(
             (self.repo.wt / "hass/content/makers.json").read_text())["makers"])), brand="Someone")), reasons)
 
-    def test_2_an_existing_makers_place_and_link_and_hiding_stay_private(self):
+    def test_2_an_existing_makers_place_and_link_stay_private_and_hiding_goes_live(self):
         key = next(iter(json.loads((self.repo.wt / "hass/content/makers.json").read_text())["makers"]))
         for field, value in (("place", "Somewhere, California"), ("url", "https://example.com/about")):
             with self.subTest(field=field):
                 reasons = self.reasons(op("maker.edit", key=key, **{field: value}))
                 self.assertIn(f"not live: maker.edit.{field}", reasons)
-        for name, args in (("maker.hide", {"key": key, "withProducts": True}), ("maker.restore", {"key": key})):
+        # AGE-899 (G, 2026-12-05): carrying a maker or not is a website skill that goes live on the owner's yes
+        for name in ("maker.hide", "maker.restore"):
             with self.subTest(op=name):
-                self.assertIn(name, policy.PRIVATE)
-                self.assertNotIn(name, policy.LIVE)
-        self.assertEqual(self.reasons(op("maker.hide", key=key, withProducts=True)), ["not live: maker.hide"])
+                self.assertNotIn(name, policy.PRIVATE)
+                self.assertIn(name, policy.LIVE)
+        self.assertEqual(self.reasons(op("maker.hide", key=key, withProducts=True)), [])
         # the field gate itself, on records: place on an EXISTING maker is protected even beside a live maker.add
         draft = {"ops": [op("maker.add", key="a", name="A", place="B", story="C"), product_op("0" * 64, producerKey="a")], "records": [
             {"collection": "makers", "key": "old", "before": {"place": "One"}, "after": {"place": "Two"}}]}
@@ -257,7 +258,7 @@ class TheRulesOnRealDrafts(LiveAddBase):
             self.assertIn("protected field: makers.place", policy.check(draft))
 
     def test_the_new_product_op_text_of_every_private_operation_is_unchanged(self):
-        for name in ("maker.hide", "maker.restore", "store.set_phone", "store.set_hours", "route.add", "hike.samples"):
+        for name in ("store.set_phone", "store.set_address", "route.add", "hike.samples"):
             with self.subTest(op=name):
                 self.assertIn(name, policy.PRIVATE)
                 self.assertIn("I've kept it on the list of changes to make by hand", policy.refusal([f"not live: {name}"]))

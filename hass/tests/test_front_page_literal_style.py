@@ -128,7 +128,7 @@ class LiteralScanTests(unittest.TestCase):
         self.assertTrue(plan_faq({"question": "Is parking near?", "answer": "Yes, say hello."}, {"texts": ["Is parking near? Yes, say hello."]}))
         self.assertEqual([s.name for s in SKILLS], ["front.sections", "front.banner", "front.page", "front.faq"])
         for skill in (FRONT_SECTIONS, FRONT_BANNER, FRONT_PAGE, FRONT_FAQ):
-            self.assertEqual((skill.version, skill.live_class), (1, "private-only"))
+            self.assertEqual((skill.version, skill.live_class), (1, "chat-live"))  # AGE-899: live on the owner's yes
             self.assertIs(load_skills().skills[skill.name].plan, skill.plan)
         self.assertEqual([s.name for s in FRONT_PAGE.slots], ["template", "title", "intro", "paragraphs", "hide"])
         rows = [r["id"] for r in acceptance_run.load_rows(acceptance_run.DEFAULT_ROWS) if r.get("skill", "").startswith("front.")]

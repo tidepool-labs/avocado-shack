@@ -14,11 +14,24 @@ from hass.tests import fixture_ops
 from hass.tests.test_conversation import CHAT, OWNER, SETTINGS, ConversationTestCase, _ops
 from hass.tests.test_editor import WriterRepo
 from hass.tests.test_live_policy import edit
+from hass.tests.test_set_photo import ALT, FIXTURES, PhotoRepo
 
 NOW = datetime(2026, 11, 8, 18, 0, tzinfo=timezone.utc)
 SITE = "fixture.example.invalid"
 PRODUCT = "photo-product-001"
 PENDING_UNLISTED = {"product.set_restock"}  # in the registry, in neither table: refused like any unlisted op
+# AGE-899 (G, 2026-12-05): the built website skills (hours, notice, banner, Questions, pages, home, story, makers), each with
+# the exact arguments it may carry live (every argument the op takes: a missing one would leave the skill unusable from chat).
+AGE_899 = {
+    "store.set_hours": {"hours"}, "store.set_notice": {"text", "until", "from"}, "store.clear_notice": set(),
+    "store.set_banner": {"text", "start", "end", "link"}, "store.clear_banner": set(),
+    "store.set_faq": {"question", "answer"}, "store.remove_faq": {"question"},
+    "store.set_page": {"page", "title", "intro", "paragraphs"}, "store.hide_page": {"page"},
+    "store.set_headline": {"first", "second"}, "store.set_intro": {"text"}, "store.set_story": {"text"},
+    "store.set_sections": {"order", "hidden"}, "store.reset_sections": set(),
+    "store.set_home_image": {"photo", "imageAlt"}, "store.clear_home_image": set(),
+    "maker.hide": {"key", "withProducts"}, "maker.restore": {"key"},
+}
 
 
 def op(opname, /, **args): return {"op": opname, "args": args}
@@ -39,7 +52,16 @@ class TableShape(unittest.TestCase):
             "product.hide", "product.restore", "product.edit", "product.set_availability", "product.clear_availability",
             "store.confirm_selection", "specials.add", "specials.edit", "specials.remove", "specials.clear_expired",
             "hike.create", "hike.update", "hike.cancel", "maker.edit", "history.revert",
-            "product.add", "maker.add", "product.set_photo"]))  # HASS-LIVE-ADD-1 (G, 2026-11-09); HASS-LIVE-ADD-2: a picture
+            "product.add", "maker.add", "product.set_photo",  # HASS-LIVE-ADD-1 (G, 2026-11-09); HASS-LIVE-ADD-2: a picture
+            *AGE_899]))
+        for name in ("store.set_phone", "store.clear_phone", "store.set_address", "club.set_intro", "hike.samples",
+                     "product.set_availability_all", "route.add", "route.edit"):  # contact, trail and bulk changes stay private
+            self.assertNotIn(name, policy.LIVE)
+        registry = load_registry()
+        for name, allowed in AGE_899.items():  # each new op lists exactly its own arguments: no wildcard, none left out
+            with self.subTest(op=name):
+                self.assertEqual(policy.LIVE[name], allowed)
+                self.assertEqual(set(registry[name].args), allowed)
         self.assertEqual(policy.LIVE["product.edit"], {"id", "description", "category"})
         self.assertEqual(policy.LIVE["maker.edit"], {"key", "story"})
         self.assertEqual(policy.LIVE["product.add"], {"name", "brand", "category", "description", "photo", "imageAlt", "producerKey",
@@ -96,15 +118,26 @@ class RealDrafts(unittest.TestCase):
                 reasons = self.refused(op("maker.edit", key=key, **{field: value}))
                 self.assertTrue(reasons, reasons)
 
-    def test_a_product_name_and_maker_hide_and_restore_are_private_and_named_in_plain_words(self):
-        """G's list is description and category, and the maker's about text: not a name, not hiding or restoring a maker."""
+    def test_a_product_name_is_private_and_named_in_plain_words(self):
+        """G's list is description and category, and the maker's about text: not a product name."""
         self.assertEqual(self.refused(op("product.edit", id=PRODUCT, name="New plain name")), ["not live: product.edit.name"])
         self.assertIn("more than the part I can change from chat", policy.refusal(["not live: product.edit.name"]))
-        for name in ("maker.hide", "maker.restore"):
-            self.assertIn(name, policy.PRIVATE)
-            self.assertNotIn(name, policy.LIVE)
-            self.assertIn("I've kept it on the list of changes to make by hand", policy.refusal([f"not live: {name}"]))
-        self.assertEqual(self.refused(op("maker.hide", key=self.maker_key(), withProducts=True)), ["not live: maker.hide"])
+
+    def test_website_skills_keep_the_content_gates(self):
+        """The table admits the op; claims and contact details in its words are still refused (the editor itself refuses a
+        price in a banner before any draft exists)."""
+        for label, ops in {
+            "notice with a phone": [op("store.set_notice", text="Call 805 555 0123 to order.", until="2026-11-09")],
+            "banner with a claim": [op("store.set_banner", text="Organic avocados all week", start="2026-11-08", end="2026-11-15")],
+            "faq with a claim": [op("store.set_faq", question="Is it organic?", answer="Everything here is organic.")],
+        }.items():
+            with self.subTest(label=label):
+                self.assertTrue(self.refused(*ops), label)
+        priced = editor.prepare({"ops": [op("store.set_banner", text="Avocados 2 for 5 dollars", start="2026-11-08", end="2026-11-15")]},
+                                state=str(self.repo.state), now=NOW)
+        self.assertNotEqual(priced["result"], "ok", priced)
+        extra = {"ops": [op("store.set_notice", text="Closed today.", until="2026-11-09", link="/x")], "records": []}
+        self.assertEqual(policy.check(extra), ["not live: store.set_notice.link"])
 
     def test_undo_always_passes(self):
         self.assertEqual(policy.check(edit("old", "new", op="history.revert")), [])
@@ -137,10 +170,8 @@ class RealDrafts(unittest.TestCase):
             "product.edit brand": [op("product.edit", id=PRODUCT, brand="Someone Else")],
             "product.edit producer": [op("product.edit", id=PRODUCT, producerKey="Etto")],
             "product.edit name": [op("product.edit", id=PRODUCT, name="New plain name")],
-            "maker hide": [op("maker.hide", key=self.maker_key(), withProducts=True)],
             "new item with a picture file that is already on the site (image argument)": [op("product.add", name="Test jam", brand="Test Orchard", category="pantry", image="assets/products/photo-product-001.webp",
                             description="Sweet jam.")],
-            "hours": [op("store.set_hours", hours=["Monday 9am-5pm"])],
             "phone": [op("store.set_phone", phone="805 555 0123")],
             "address": [op("store.set_address", town="Somewhere")],
             "hike with trail": [op("hike.create", title="Walk", date="2026-11-14", time="08:00", meetingPoint="Trailhead",
@@ -169,6 +200,62 @@ class RealDrafts(unittest.TestCase):
         draft = self.draft(op("product.hide", id=PRODUCT))
         draft["records"] = draft["records"] * 11
         self.assertEqual(policy.check(draft), ["more than 10 records"])
+
+
+class WebsiteSkillsOnRealDrafts(unittest.TestCase):
+    """AGE-899 (G, 2026-12-05): every built website op, with every argument it lists, prepares a real draft on real content
+    (production registry, a stored photo) and passes the unchanged live gate. A clear, remove, hide, reset or restore runs on
+    the state its set put there first, so each op is usable on the site, not only on the untouched fixture."""
+
+    def setUp(self):
+        self.repo = PhotoRepo()
+        self.addCleanup(self.repo.cleanup)
+        self.sha = self.repo.store((FIXTURES / "pixel.jpg").read_bytes())
+        self.registry = load_registry()
+
+    def draft(self, *ops):
+        out = editor.prepare({"ops": list(ops)}, state=str(self.repo.state), registry=self.registry, now=NOW)
+        self.assertEqual(out["result"], "ok", out)
+        return out["draft"]
+
+    def applied(self, *ops):
+        draft = self.draft(*ops)
+        out = editor.apply(draft["change_id"], draft["draft_hash"], state=str(self.repo.state), registry=self.registry, now=NOW)
+        self.assertEqual(out["result"], "applied", out)
+
+    def maker_key(self):
+        return next(iter(json.loads((self.repo.wt / "hass/content/makers.json").read_text())["makers"]))
+
+    def test_each_op_with_every_live_argument_passes_the_live_gate(self):
+        notice = op("store.set_notice", text="We close at 3 today.", **{"from": "2026-11-08"}, until="2026-11-09")
+        banner = op("store.set_banner", text="Fresh bread on Saturday", start="2026-11-08", end="2026-11-15", link="visit")
+        faq = op("store.set_faq", question="Do you take cards?", answer="Yes, every card.")
+        page = op("store.set_page", page="about", title="About the shop", intro="A small shop on the corner.",
+                  paragraphs=["We stock what our neighbours make.", "Come in and say hello."])
+        sections = op("store.set_sections", order=["visit", "market", "our-way", "newsletter"], hidden=["newsletter"])
+        home_image = op("store.set_home_image", photo=self.sha, imageAlt=ALT)
+        key = self.maker_key()
+        hide = op("maker.hide", key=key, withProducts=True)
+        cases = (  # (op under test, apply it after the check so the next op has something to clear, remove, hide, reset or restore)
+            (op("store.set_hours", hours=["Monday–Friday 9am–6pm", "Saturday 9am–4pm · Closed Sunday"]), False),
+            (notice, True), (op("store.clear_notice"), False),
+            (banner, True), (op("store.clear_banner"), False),
+            (faq, True), (op("store.remove_faq", question="Do you take cards?"), False),
+            (page, True), (op("store.hide_page", page="about"), False),
+            (op("store.set_headline", first="Fresh food", second="for the neighborhood"), False),
+            (op("store.set_intro", text="Good food from the people next door."), False),
+            (op("store.set_story", text="A small shop that stocks what our neighbours make."), False),
+            (sections, True), (op("store.reset_sections"), False),
+            (home_image, True), (op("store.clear_home_image"), False),
+            (hide, True), (op("maker.restore", key=key), False),
+        )
+        self.assertEqual(sorted(case["op"] for case, _ in cases), sorted(AGE_899))  # every new op, once
+        for case, then_apply in cases:
+            with self.subTest(op=case["op"]):
+                self.assertEqual(set(case["args"]), AGE_899[case["op"]])  # the draft carries every argument the table lists
+                self.assertEqual(policy.check(self.draft(case)), [])
+            if then_apply:
+                self.applied(case)
 
 
 class RefusedIsSavedPrivately(ConversationTestCase):

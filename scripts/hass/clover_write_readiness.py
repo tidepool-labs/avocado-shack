@@ -167,12 +167,15 @@ def main(argv=None):
             # failure, rather than making the whole host input unreadable.
             settings = dict(raw)
             path = settings.get("writeTokenFile", "")
-            if "tokenFile" in settings and path == settings["tokenFile"]:
+            if "tokenFile" in settings and path == settings["tokenFile"] and settings.get("singleKeyTestitem") is not True:
                 settings.pop("writeTokenFile", None)
             config = from_settings(settings)
-            checks["settings"] = "ok" if {"writes", "liveApproved", "writeTokenFile"} <= raw.keys() else "missing"
+            write_setting = "singleKeyTestitem" if config.single_key_testitem else "writeTokenFile"
+            checks["settings"] = "ok" if {"writes", "liveApproved", write_setting} <= raw.keys() else "missing"
             checks["daily_cap"] = "ok" if config.daily_write_cap <= 5 else "over_cap"
-            checks["write_token_file"] = _write_token(config, path)
+            # This diagnostic must never certify general writes with the one-off trial key.
+            checks["write_token_file"] = ((credential.inspect(config.token_file) or "testitem-only")
+                                          if config.single_key_testitem else _write_token(config, path))
             try:
                 checks["read_only_day"] = _read_only_day(state, config, now)
             except FileNotFoundError:

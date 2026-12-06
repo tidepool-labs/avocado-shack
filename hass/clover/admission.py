@@ -46,6 +46,8 @@ from hass.clover import drafts as d
 from hass.clover.cache import _private_dir
 from hass.clover.client import SessionEnded
 from hass.clover.credential import load_write_token
+from hass.clover.mapper import create_payload
+from hass.clover.sku import is_hass_sku
 
 LIVE_SENDER_READY = True   # CL2a-3: only the released foreground child can hold live authority
 _SENDER = {}
@@ -56,6 +58,8 @@ ENDED = "The till session is not open, so I can't change the till now. Nothing w
 BUSY = "Another till approval is still being processed, so nothing was changed."
 MOVED = "The till settings changed since the session opened, so nothing was changed."
 EARLIER = "That code was shown in an earlier till session, so nothing was changed. Ask for a fresh draft."
+TESTITEM_ONLY = "The shared Clover key can only try one hidden TESTITEM at $1.23, without stock, category, or website changes."
+TESTITEM_USED = "The shared-key TESTITEM trial was already attempted. Check the till; don't retry."
 SCHEMA = ("CREATE TABLE IF NOT EXISTS admissions(code TEXT PRIMARY KEY, session TEXT NOT NULL, draft_sha TEXT NOT NULL,"
           " admitted_at REAL NOT NULL, expires REAL NOT NULL, state TEXT NOT NULL, legs INTEGER NOT NULL DEFAULT 0);"
           "CREATE UNIQUE INDEX IF NOT EXISTS one_unspent ON admissions(state) WHERE state='admitted';")
@@ -261,10 +265,26 @@ def _lift_fence(journal):
 
 def bound_settings(config):
     """The write settings a session binds: no token, only where it is and which file it is."""
-    path = os.path.realpath(config.write_token_file)
+    path = os.path.realpath(config.effective_write_token_file)
     st = os.stat(path)
-    return {"environment": config.environment, "merchant": config.merchant_id, "writeTokenFile": path,
-            "token": [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]}
+    bound = {"environment": config.environment, "merchant": config.merchant_id, "writeTokenFile": path,
+             "token": [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]}
+    if config.single_key_testitem:
+        bound["singleKeyTestitem"] = True
+    return bound
+
+
+def check_testitem(db, entry):
+    """Check the values AND actual request, both at preview and after the owner's yes."""
+    if db.execute("SELECT 1 FROM meta WHERE k='singleKeyTestitemAttempt'").fetchone():
+        raise d.DraftRefused(TESTITEM_USED)
+    sku = entry.get("after", {}).get("sku")
+    if (entry.get("kind") != "create_item" or entry.get("item_id") is not None or entry.get("undo_of") is not None
+            or entry.get("site_ops") or "image_sha256" in entry or entry.get("label") != "TESTITEM"
+            or not isinstance(sku, str) or not is_hass_sku(sku) or not sku.startswith("AS-GEN-TESTITEM-")
+            or entry.get("after") != {"name": "TESTITEM", "sku": sku, "price": 123, "hidden": True}
+            or entry.get("requests") != [{"method": "POST", "path": "/items", "json": create_payload("TESTITEM", 123, sku, True)}]):
+        raise d.DraftRefused(TESTITEM_ONLY)
 
 
 def sha(text):
@@ -450,7 +470,7 @@ class SessionGate:
             entry = json.loads(stored_draft)
             issued_in, legs = entry.get("session"), len(entry.get("requests") or ())
         except (ValueError, AttributeError, TypeError):
-            issued_in, legs = None, 0
+            entry, issued_in, legs = {}, None, 0
         if issued_in != sess["id"]:   # #691 RETURN item 2: a code is good only in the session that showed its draft
             raise d.DraftRefused(EARLIER)
         db.execute("UPDATE admissions SET state='expired' WHERE state='admitted' AND expires<=?", (now,))
@@ -458,7 +478,11 @@ class SessionGate:
             raise d.DraftRefused(BUSY)
         if db.execute("SELECT 1 FROM admissions WHERE code=?", (code,)).fetchone():
             raise d.DraftRefused("That is not a current till approval code.")
-        token = load_write_token(self.config)       # once per admission; never reloaded for this change
+        if self.config.single_key_testitem:
+            check_testitem(db, entry)
+            token = load_write_token(self.config, testitem_admitted=True)
+        else:
+            token = load_write_token(self.config)   # once per admission; never reloaded for this change
         self.require_open(db)                        # the token file is still the bound one after loading it
         mono_end = min(mono_end, authority_bound() or 0.0)
         if not time.monotonic() < mono_end:          # preparation outlasted the approval or the session: nothing admitted
@@ -485,6 +509,9 @@ class Admission:
         if cur.rowcount != 1:
             raise d.DraftRefused(ENDED)
         self._guard()
+        if self.gate.config.single_key_testitem:
+            # Commit the only attempt before sending, including when the result is uncertain or the process crashes.
+            self.db.execute("INSERT INTO meta VALUES('singleKeyTestitemAttempt',?)", (self.code,))
 
     def void(self):
         """Refused before any write (stale item, SKU taken, ...): the admission can never be spent later."""

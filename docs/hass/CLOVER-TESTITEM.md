@@ -36,3 +36,32 @@ python3 -B scripts/hass/clover_write_readiness.py --host <private-host-config> -
 Require exit 0, `result: pass` and `testitem_inventory: ok` before moving on
 to any real item. This command reads local evidence; it doesn't contact Clover
 or verify the register itself. Keep the journal and receipts private.
+
+## AGE-305: one-off existing-key permission trial
+
+This is a different test from the inventory proof above. No site, category or
+count change is in scope. Only after review, green CI, and a verified guarded
+runtime cutover, back up the private host config and enable `singleKeyTestitem:
+true` for production alongside `writes: true`, `liveApproved: true`, and
+`writeMode: live`. Omit `writeTokenFile` and leave the configured `tokenFile`
+untouched. `host.py check` reports the mode without opening the Clover key;
+the write-readiness report will say `testitem-only`, not ready for general
+inventory writes. Require a clean read-only day and a clear target first.
+
+- With G attending and native Clover cleanup available to him, use the existing
+  attended sender (`hass/clover/cli.py session run --minutes 5 --host <host>`).
+  Do not clear STOP or a pause to run the test. In the private owner chat use
+  `new hidden till item: TESTITEM, 1.23` with no category. Compare the exact
+  preview (name, generated SKU, $1.23, hidden, not counted, no category or site
+  change); the same owner replies `yes <code>` only if all match.
+- Require the applied receipt and a live, matching hidden read via
+  `hass/clover/cli.py item --host <host> --code <code> --hidden yes`. Keep IDs,
+  codes and receipts private. On a 401/403 close the session and stop: the key
+  did not authorize the write. On ambiguity close and reconcile; do not resend.
+- Close the sender and verify FENCE is present. Only G removes the trial artifact
+  in Clover: match the created item by receipt ID and SKU, not name, and leave it
+  alone if it has changed. Hass has no delete route. Run the same receipt-bound
+  item read again: only `read: not-found` verifies removal; a transport or auth
+  failure does not. Restore the prior host settings and verify the read-only path.
+  Never reset the journal's one-attempt record. A passed trial does not authorize
+  edits to existing inventory or publication of the salt listing.

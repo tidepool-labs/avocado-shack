@@ -507,6 +507,9 @@ too in live mode. It does not open either token.
 `"live"` is an attended operator setting, not a default. It also requires
 `writes: true`, `liveApproved: true` and a separate `writeTokenFile`, even in
 sandbox. The service loads that token only when the live engine needs a client.
+The default-off [AGE-305 permission trial](CLOVER-TESTITEM.md#age-305-one-off-existing-key-permission-trial)
+is the sole exception: a production-only shared key may attempt one hidden
+TESTITEM through the same attended gates. It does not enable normal writes.
 
 **Attended session, one admission per yes (CL2a-1, `hass/clover/admission.py`).**
 In `live` the host's engine changes the till only inside a session opened by

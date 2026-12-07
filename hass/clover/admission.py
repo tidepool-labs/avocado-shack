@@ -79,11 +79,16 @@ def control_paths(release):
 
 
 def _anchored(path):
-    """fd of the folder `path`, every component opened from '/' with O_NOFOLLOW (a symlink anywhere on the way fails)."""
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    """fd of the folder `path`, every component opened from '/' with O_NOFOLLOW (a symlink anywhere on the way fails).
+    AGE-1602: '/' and the folders above are held as O_PATH (walked, never read), so a sandboxed service - systemd
+    PrivateTmp under AppArmor's unprivileged_userns, which denies reading root's folders - sees the same gate as the
+    attended terminal. Only the gate folder itself is opened for reading."""
+    parts = [p for p in str(path).split("/") if p]
+    fd = os.open("/", (os.O_PATH if parts else os.O_RDONLY) | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        for part in [p for p in str(path).split("/") if p]:
-            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        for i, part in enumerate(parts):
+            mode = os.O_RDONLY if i == len(parts) - 1 else os.O_PATH
+            nxt = os.open(part, mode | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
             os.close(fd)
             fd = nxt
     except BaseException:
@@ -407,14 +412,24 @@ def close_session(journal, clock):
             "stop": marker(journal, "STOP") or "unknown"}
 
 
+def _evident(journal, sess):
+    """The chat worker's view (journal evidence, never authority): a proved open row whose bound gate shows both markers
+    absent. Enough to prepare a draft in that session; only the sender's in-memory grant can send."""
+    return bool(LIVE_SENDER_READY and sess and sess.get("state") == "open" and sess.get("proved") is True
+                and _clear(journal, sess))
+
+
 def status(journal, clock):
-    """Read-only for the runbook: session state, each marker separately (present / absent / unknown) and unspent count."""
+    """Read-only for the runbook: session state, each marker separately (present / absent / unknown) and unspent count.
+    `open`/`authority` are this process's own grant, so from another terminal they always read false/none; `chatOpen` is
+    what the chat worker sees (it can show drafts in this session)."""
     with journal.locked() as db:
         db.executescript(SCHEMA)
         sess, now = session(db), clock()
         unspent = db.execute("SELECT count(*) FROM admissions WHERE state='admitted' AND expires>?", (now,)).fetchone()[0]
     is_open = authorized(sess) and now < sess["until"] and _clear(journal, sess)
     return {"result": "ok", "open": is_open, "authority": "this-process" if authorized(sess) else "none",
+            "chatOpen": _evident(journal, sess) and sess["opened"] <= now < sess["until"],
             "state": sess and sess.get("state"), "until": sess and sess["until"],
             "stop": marker(journal, "STOP") or "unknown", "fence": marker(journal, "FENCE") or "unknown",
             "unspent": unspent, "liveSender": sender_ready()}
@@ -432,7 +447,7 @@ class SessionGate:
         """Journal evidence suffices to prepare a draft, never to send it."""
         db.executescript(SCHEMA)
         sess = session(db)
-        if not LIVE_SENDER_READY or not sess or sess.get("state") != "open" or sess.get("proved") is not True or not _clear(self.journal, sess):
+        if not _evident(self.journal, sess):
             raise d.DraftRefused(ENDED)
         return self._in_time(sess)
 

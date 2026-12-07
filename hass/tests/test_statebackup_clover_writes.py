@@ -12,6 +12,7 @@ from unittest import mock
 from hass import statebackup
 
 from hass.tests.test_clover_client import NoNetwork
+from hass.tests.test_clover_sender import sandboxed_open
 from hass.tests.test_statebackup import STAMP, BackupTestCase, tree
 
 JOURNAL, BUNDLES, LINKS, CACHE = statebackup.JOURNAL, statebackup.BUNDLES, statebackup.LINKS, statebackup.CLOVER
@@ -250,7 +251,10 @@ class TillWriteStateBackupTests(NoNetwork, BackupTestCase):
         self.assertEqual(statebackup.create(state, self.bk)["problems"], ["open gate: clover/gate"])
         stop.touch(mode=0o600)
         self.assertEqual(os.listdir(self.bk), [])  # every refusal left nothing behind
-        self.assertEqual(statebackup.create(str(state), str(self.bk))["result"], "ok")
+        # AGE-1602: hass-backup runs as a systemd PrivateTmp service that AppArmor may not let read root's '/'. Bug caught:
+        # the gate walk read '/', so a settled gate read as "open or unsafe" and the 12-07 03:30 backup failed.
+        with sandboxed_open():
+            self.assertEqual(statebackup.create(str(state), str(self.bk))["result"], "ok")
 
     # Contract C3: verify hashes and mode-checks the new files and runs the sqlite integrity check on both new stores.
     # Bug caught: the new rels are listed but skipped by verify, so a changed byte, a loose mode or a corrupt store

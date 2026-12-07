@@ -439,7 +439,7 @@ def interpreter_builder(cfg, worktree):
 
         def one(c, api):
             if api == "codex":
-                transport = (_PublicSkillTransport if skills is not None else cloud_codex.CodexTransport)(c.get("effort", "low"))
+                transport = (_PublicSkillTransport if skills is not None else cloud_codex.CodexTransport)(c.get("effort", "low"), profile=c.get("anthropicProfile"))
                 # Unlike the local path, the public path never creates hints from the editable corpus.
                 return interpreter_local.LocalInterpreter(None, c["model"], prompt if skills is None else "Public skill reader",
                     timeout=c.get("timeout", 12), hinter=hinter if skills is None else None, api=api, transport=transport,

@@ -50,7 +50,10 @@ inventory writes. Require a clean read-only day and a clear target first.
 
 - With G attending and native Clover cleanup available to him, use the existing
   attended sender (`hass/clover/cli.py session run --minutes 5 --host <host>`).
-  Do not clear STOP or a pause to run the test. In the private owner chat use
+  Do not clear STOP or a pause to run the test. From another terminal,
+  `session status` shows `open: false` and `authority: none` by design (only
+  the sender holds authority); require `chatOpen: true` before sending, which
+  is what the chat worker sees. In the private owner chat use
   `new hidden till item: TESTITEM, 1.23` with no category. Compare the exact
   preview (name, generated SKU, $1.23, hidden, not counted, no category or site
   change); the same owner replies `yes <code>` only if all match.

@@ -5,10 +5,12 @@ START (the moment bytes would be handed over) to a file. This test process is th
 
 Run: python3 -B -m unittest hass.tests.test_clover_sender -v
 """
+import errno
 import json
 import os
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,23 @@ from hass.tests.test_clover_client import FAKE_TOKEN
 
 OWNER = harness.OWNER
 REPO = Path(__file__).resolve().parents[2]
+
+
+def sandboxed_open():
+    """AGE-1602: what AppArmor's unprivileged_userns profile does to a systemd PrivateTmp service (hass-worker,
+    hass-backup): opening a folder of another owner (root's '/') for reading is EACCES; an O_PATH walk still works."""
+    real = os.open
+
+    def deny(path, flags, mode=0o777, *, dir_fd=None):
+        if not flags & os.O_PATH:
+            try:
+                st = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError:
+                st = None
+            if st is not None and stat.S_ISDIR(st.st_mode) and st.st_uid != os.getuid():
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+        return real(path, flags, mode, dir_fd=dir_fd)
+    return patch.object(os, "open", deny)
 
 
 class SenderCase(unittest.TestCase):
@@ -131,6 +150,31 @@ class PositiveControl(SenderCase):
         self.assertEqual(sender.remote(self.chat.journal, "close")["sender"], "dead")
         out = self.finished()
         self.assertEqual((out["result"], out["cause"], out["fence"]), ("ok", "close", "present"))
+
+
+class SandboxedChatWorker(SenderCase):
+    """AGE-1602, the 08:24 attended trial: `session run` in the operator's terminal opened a proved session, but the chat
+    worker (hass-worker, a systemd PrivateTmp service that AppArmor may not let read root's '/') found no valid gate and
+    answered the owner's draft with "The till session is not open". This test process is that sandboxed worker."""
+
+    def test_sandboxed_chat_worker_shows_the_draft_and_its_yes_applies_once(self):
+        self.supervise()
+        self.until(self.is_open)
+        with sandboxed_open():
+            with self.assertRaises(PermissionError):
+                os.close(os.open("/", os.O_RDONLY | os.O_DIRECTORY))   # the denial is in force here
+            code = self.offer()                                     # was DraftRefused(ENDED)
+            seen = admission.status(self.chat.journal, time.time)
+            self.assertEqual((seen["chatOpen"], seen["open"], seen["authority"]), (True, False, "none"))
+            t, out = self.yes_in_thread(code)
+            t.join(30)
+        self.assertEqual(out, ["applied"])
+        self.assertEqual(self.starts(), [("POST", "/items"), ("PUT", "/item_stocks/NEWITEM")])
+        self.assertEqual(sender.remote(self.chat.journal, "close")["sender"], "dead")
+        self.assertEqual(self.finished()["fence"], "present")
+        with sandboxed_open():
+            self.assertFalse(admission.status(self.chat.journal, time.time)["chatOpen"])
+            self.assertEqual(admission.marker(self.chat.journal, "FENCE"), "present")
 
 
 class Veto(SenderCase):

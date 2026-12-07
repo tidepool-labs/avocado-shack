@@ -28,7 +28,8 @@
           Ctrl-C = stop). stop / close (here or from another terminal): the supervisor SIGKILLs the sender first (no storage,
           no lock), then stop puts the emergency STOP down (no command clears it), the death is verified, the FENCE goes back
           and the closed row is read back; anything not proved = `closure-fault`. status shows STOP and FENCE as
-          present/absent/unknown.
+          present/absent/unknown, and chatOpen: whether the chat worker can show drafts in the session (open/authority
+          are only ever true inside the sender itself).
 Exit 0 ok (sync: also "skipped" by the backoff), 1 Clover failed or an unexpected error (class name only), 2 not configured, config,
 state, cache or token refused. Output never holds a header, the token, a response body, an item name, a price, a path, or any customer
 or sales data. The live `check` and `sync` are run by the operator after review and merge (docs/hass/CLOVER.md, "Go live: read-only").

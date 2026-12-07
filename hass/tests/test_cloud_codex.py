@@ -20,6 +20,7 @@ from hass.tests.test_conversation import ConversationTestCase
 TOKEN, SECRET = "tok-SECRET-123", "PROMPT-SECRET-words"
 LOCAL = {"url": "http://127.0.0.1:8010", "model": "qwen", "api": "openai", "timeout": 60}
 BLOCK_OK = {"api": "codex", "model": "gpt-6.1-sol", "effort": "low", "timeout": 12, "fallback": LOCAL}
+SONNET_OK = {**BLOCK_OK, "model": "claude-sonnet-5-5", "anthropicProfile": "sonnet-coder"}  # AGE-1713
 SSE = ['data: {"type": "response.output_text.delta", "delta": "{\\"question\\": "}', "",
        'data: {"type": "response.output_text.delta", "delta": "\\"Which day should change?\\"}"}', "",
        'data: {"type": "response.completed"}', "", "data: [DONE]"]
@@ -102,6 +103,73 @@ class HermesRunnerTests(unittest.TestCase):
         out = io.StringIO()
         hermes.main(["x", "/root"], io.StringIO(request()), out, lambda root: 1 / 0)
         self.assertEqual(json.loads(out.getvalue()), {"ok": False, "code": "hermes", "ms": 0})
+
+
+class ClaudeRunnerTests(unittest.TestCase):
+    """AGE-1713: a request with "profile" is one Anthropic call through that Hermes profile's own client, never the Codex route.
+    Contract: the Sonnet route keeps the codex route's request shape, short codes and silence (no prompt or credential out)."""
+
+    def run_one(self, raw=None, said='{"question": "Which day should change?"}'):
+        self.calls, self.codex = [], []
+
+        def chat(model, messages, timeout):
+            self.calls.append((model, messages, timeout))
+            if isinstance(said, BaseException): raise said
+            return said
+
+        def claude(root, profile):
+            self.profile = profile
+            return chat
+        out = io.StringIO()
+        hermes.main(["x", "/root"], io.StringIO(raw or request(model="claude-sonnet-5-5", profile="sonnet-coder")), out,
+                    lambda root: self.codex.append(root) or (lambda: (TOKEN, "https://cg/x/"), lambda *a: (200, SSE)), claude)
+        self.assertNotIn(SECRET, out.getvalue())
+        return json.loads(out.getvalue())
+
+    def test_one_claude_call_through_the_profile_with_the_same_request_parts(self):
+        said = self.run_one(raw=request(model="claude-sonnet-5-5", profile="sonnet-coder", images=["data:image/png;base64,AAAA"]))
+        self.assertEqual((said["ok"], said["text"], said["model"], self.profile, self.codex), (True, '{"question": "Which day should change?"}',
+                                                                                             "claude-sonnet-5-5", "sonnet-coder", []))
+        (model, messages, timeout), = self.calls
+        self.assertEqual((model, timeout), ("claude-sonnet-5-5", 12))
+        self.assertEqual(messages, [{"role": "system", "content": SECRET}, {"role": "user", "content": [
+            {"type": "text", "text": "hi"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}])
+
+    def test_every_claude_failure_is_one_short_code(self):
+        def status(code):
+            exc = RuntimeError(SECRET)
+            exc.status_code = code
+            return exc
+        class APITimeoutError(Exception): pass  # noqa: E701,E306 - the SDK's timeout class name
+        cases = {"auth": [status(401), status(403)], "rate": [status(429)], "model": [status(404)], "timeout": [TimeoutError(), APITimeoutError()],
+                 "api": [status(500), RuntimeError(SECRET), ""]}
+        for code, errors in cases.items():
+            for error in errors:
+                with self.subTest(code=code, error=type(error).__name__):
+                    said = self.run_one(said=error)
+                    self.assertEqual((said["ok"], said["code"], set(said)), (False, code, {"ok", "code", "ms"}))
+
+    def test_a_bad_profile_or_request_is_usage_and_nothing_is_called(self):
+        for raw in (request(profile="../default"), request(profile="Sonnet Coder"), request(profile=""), request(profile=7),
+                    request(model="claude-sonnet-5-5", profile="sonnet-coder", timeout=21)):
+            with self.subTest(raw=raw):
+                said = self.run_one(raw=raw)
+                self.assertEqual((said["ok"], said["code"], self.calls), (False, "usage", []))
+
+    def test_a_missing_profile_is_hermes(self):
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(hermes.Path, "home", return_value=Path(tmp)):
+            hermes.main(["x", "/root"], io.StringIO(request(profile="sonnet-coder")), out)
+        self.assertEqual(json.loads(out.getvalue()), {"ok": False, "code": "hermes", "ms": 0})
+
+    def test_bounded_returns_raises_or_times_out(self):
+        self.assertEqual(hermes._bounded(lambda: "x", 1), "x")
+        with self.assertRaises(KeyError): hermes._bounded(lambda: {}["k"], 1)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError): hermes._bounded(lambda: release.wait(30), 0.2)
+        self.assertLess(time.monotonic() - started, 5)
 
 
 class HassSideTests(unittest.TestCase):
@@ -254,6 +322,35 @@ class HassSideTests(unittest.TestCase):
         self.assertEqual(cloud_codex.check(BLOCK_OK, FakeRunner({"ok": False, "code": "<b>"})), {"result": "hermes"})
         self.assertEqual(cloud_codex.Runner(launcher="/nonexistent/hermes")(json.loads(request())), {"ok": False, "code": "hermes"})
 
+    def test_an_anthropic_profile_rides_every_cloud_request_and_the_local_guards_stay(self):
+        # AGE-1713: the Sonnet block keeps the codex route (till/number guard, fallback, budget); only "profile" is added.
+        runner = FakeRunner(OK)
+        sonnet = interpreter_local.LocalInterpreter(None, "claude-sonnet-5-5", SECRET, timeout=12, api="codex",
+                                                    transport=cloud_codex.CodexTransport("low", runner, profile="sonnet-coder"))
+        local = interpreter_local.LocalInterpreter("http://127.0.0.1:8010", "q", "p", api="openai", transport=lambda *a: chat_reply(OK["text"]))
+        itp = interpreter_local.FallbackInterpreter(sonnet, local, lambda r: True)
+        itp.interpret("when?", [])
+        for text in TILL[:3] + NUMBERS[:3]:
+            itp.interpret(text, [])
+            self.assertEqual((len(runner.requests), itp.last_fallback), (1, True))
+        self.assertEqual((runner.requests[0]["profile"], runner.requests[0]["model"]), ("sonnet-coder", "claude-sonnet-5-5"))
+        codex(runner).interpret("when?", [])
+        self.assertNotIn("profile", runner.requests[1])  # the codex block is unchanged
+        check = FakeRunner(OK)
+        cloud_codex.check(SONNET_OK, check)
+        made = cloud_codex.reader(label_reader.LabelReader, SONNET_OK)
+        self.assertEqual((check.requests[0]["profile"], made.transport.profile), ("sonnet-coder", "sonnet-coder"))
+        self.assertIsNone(cloud_codex.reader(label_reader.LabelReader, BLOCK_OK).transport.profile)
+        from hass.skills import intake_llm
+        brain = intake_llm.brain_for(SONNET_OK)
+        brain.runner = FakeRunner({"ok": False, "code": "rate"})
+        brain({"message": "new item"})
+        self.assertEqual((brain.runner.requests[0]["profile"], brain.runner.requests[0]["model"]), ("sonnet-coder", "claude-sonnet-5-5"))
+        plain = intake_llm.brain_for(BLOCK_OK)
+        plain.runner = FakeRunner({"ok": False, "code": "rate"})
+        plain({"message": "new item"})
+        self.assertNotIn("profile", plain.runner.requests[0])
+
 
 class HostConfigTests(unittest.TestCase):
     def test_codex_block_is_closed_and_needs_a_local_fallback(self):
@@ -266,6 +363,10 @@ class HostConfigTests(unittest.TestCase):
             with self.subTest(over=over): self.assertFalse(ok({**BLOCK_OK, **over}))
         self.assertFalse(ok({k: v for k, v in BLOCK_OK.items() if k != "fallback"}))
         self.assertFalse(ok({**LOCAL, "fallback": {"url": "http://127.0.0.1:11434", "model": "q", "api": "ollama"}}))  # loopback rules unchanged
+        self.assertTrue(ok(SONNET_OK))  # AGE-1713
+        for name in ("../default", "Sonnet", "", "a" * 65, 7, None, "sonnet coder"):
+            with self.subTest(profile=name): self.assertFalse(ok({**SONNET_OK, "anthropicProfile": name}))
+        self.assertFalse(ok({**LOCAL, "anthropicProfile": "sonnet-coder"}))  # only a cloud block names a profile
 
     def test_general_skill_prompt_accepts_public_hours_without_exporting_private_context(self):
         # The host used to omit the skills schema and mix general hints into the cloud request, then
@@ -317,6 +418,11 @@ class HostConfigTests(unittest.TestCase):
         self.assertEqual((made.fallback.api, made.fallback.url, made.fallback.timeout), ("openai", "http://127.0.0.1:8010/v1/chat/completions", 60))
         self.assertIsInstance(made.fallback.transport, cloud_codex.Remaining)  # 60 s stays configured; the call gets what is left
         self.assertIs(made.fallback.transport.codex, made.primary.transport)
+        with mock.patch.object(host, "load_registry"), mock.patch.object(host, "load_content"), \
+                mock.patch.object(host.interpreter_prompt, "build", return_value="p"):
+            sonnet = host.interpreter_builder({"interpreter": SONNET_OK}, "/nonexistent")()  # AGE-1713
+        self.assertEqual((sonnet.primary.model, sonnet.primary.transport.profile, made.primary.transport.profile), ("claude-sonnet-5-5", "sonnet-coder", None))
+        self.assertIs(sonnet.fallback.transport.codex, sonnet.primary.transport)
 
 
 class CloverAndTranscriptTests(ConversationTestCase):

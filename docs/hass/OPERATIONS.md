@@ -63,6 +63,13 @@ Hermes. Hass has no key and makes no cloud connection: each call runs `hass/clou
 - Clover till messages are still matched before the interpreter, so till prices and counts never reach the cloud.
 - Check (one tiny fixed prompt): `python3 -B hass/cloud_codex.py check --host <host.json>` prints
   `{"result": "ok", "model": ..., "ms": ...}` or `{"result": "<code>"}`.
+- Claude instead of Codex (AGE-1713, G 12-07 for the Codex gap): add `"anthropicProfile": "<hermes profile>"` and set `model`
+  to a Claude model, e.g. `"model": "claude-sonnet-5-5", "anthropicProfile": "sonnet-coder"` (Sonnet on the bopus account).
+  Everything else above stays: the same guards keep till/price/number texts local, the same fallback and 28 s budget. The
+  Hermes side runs one Anthropic call with `HERMES_HOME` set to that profile, so Hermes resolves the profile's own Anthropic
+  credential; Hass still sees no key. No extended thinking (`effort` is not sent). The transcript backend still reads
+  `codex` (the cloud path); its `model` names Claude. Undo: restore the dated host.json backup (the codex block) and restart
+  `hass-worker`. Photo polish and the NPP steps keep their own Codex pins.
 
 ## Alerts (H19 recommendation)
 

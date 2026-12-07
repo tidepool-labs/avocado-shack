@@ -8,7 +8,9 @@ if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().pa
 from hass.clover import chat  # noqa: E402
 from hass.interpreter_local import _Failed  # noqa: E402
 LOG = logging.getLogger("hass.cloud")
-KEYS, EFFORTS, CODES = {"api", "model", "effort", "timeout", "fallback"}, ("low", "medium"), ("auth", "rate", "model", "timeout", "api", "hermes", "usage")
+# AGE-1713: optional "anthropicProfile" (a Hermes profile name): the same cloud path answered by Claude through that profile
+KEYS, EFFORTS, CODES = {"api", "model", "effort", "timeout", "fallback", "anthropicProfile"}, ("low", "medium"), ("auth", "rate", "model", "timeout", "api", "hermes", "usage")
+PROFILE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 SLACK, _alerted = 3, {}  # SLACK: Hermes start-up on top of the call's own timeout; the cloud costs at most timeout + SLACK
 BUDGET = 28  # s: a codex call AND its local fallback together, inside Hass's 30 s worker deadline (PLAN-v2); 20 + SLACK leaves >= 5 s
 # PLAN-v2 finance-local: price/cost/money, stock/count/qty, sku/barcode, till and item words, "set X to N": local only, till or no till
@@ -54,13 +56,19 @@ def alert(code, clock=time.monotonic):
     LOG.error("ALERTS hass-cloud: %s", code)
 
 def block_ok(itp, nested_ok) -> bool:
-    """No url or keyFile; effort low|medium; timeout 5-20; a required local fallback (api ollama|openai, nested_ok)."""
+    """No url or keyFile; effort low|medium; timeout 5-20; optional anthropicProfile (a Hermes profile name); a required local
+    fallback (api ollama|openai, nested_ok)."""
     if not (isinstance(itp, dict) and {"api", "model", "fallback"} <= set(itp) <= KEYS and isinstance(itp["fallback"], dict)): return False
     fb, timeout = dict(itp["fallback"]), itp.get("timeout", 12)
     api = fb.pop("api", "ollama")
     return (isinstance(itp["model"], str) and 0 < len(itp["model"]) <= 100 and not any(c.isspace() for c in itp["model"])
             and itp.get("effort", "low") in EFFORTS and type(timeout) is int and 5 <= timeout <= 20
+            and ("anthropicProfile" not in itp or (isinstance(itp["anthropicProfile"], str) and PROFILE.fullmatch(itp["anthropicProfile"]) is not None))
             and api in ("ollama", "openai") and not (api == "openai" and "think" in fb) and nested_ok(fb))
+
+def with_profile(request, profile):
+    """AGE-1713: the runner request, plus "profile" when the block names an anthropicProfile (Claude through that Hermes profile)."""
+    return {**request, "profile": profile} if profile else request
 
 class Runner:
     """runner(request) -> the runner's one JSON line as a dict (one subprocess per call; request on stdin, never argv)."""
@@ -80,8 +88,8 @@ class Runner:
 class CodexTransport:
     """The LocalInterpreter transport for api "codex": (url, body, headers, timeout) -> (200, chat-shaped body). A till-like text never
     reaches the runner: it is _Failed("codex-local") with no alert, so the one local fallback answers it."""
-    def __init__(self, effort="low", runner=None):
-        self.effort, self.runner, self.started = effort, runner or Runner(), None
+    def __init__(self, effort="low", runner=None, profile=None):
+        self.effort, self.runner, self.started, self.profile = effort, runner or Runner(), None, profile
     def __call__(self, url, body, headers, timeout):
         self.started = time.monotonic()  # what Remaining counts the fallback's share of BUDGET from
         messages = json.loads(body)["messages"]
@@ -89,8 +97,8 @@ class CodexTransport:
         parts = [p for m in messages if m["role"] == "user" for p in (m["content"] if isinstance(m["content"], list) else [{"type": "text", "text": m["content"]}])]
         text = "\n".join(p["text"] for p in parts if p["type"] == "text")
         if till_like(text): raise _Failed("codex-local")
-        said = self.runner({"model": json.loads(body)["model"], "effort": self.effort, "instructions": system or text, "text": text if system else "",
-                            "images": [p["image_url"]["url"] for p in parts if p["type"] == "image_url"], "timeout": min(timeout, 20)})
+        said = self.runner(with_profile({"model": json.loads(body)["model"], "effort": self.effort, "instructions": system or text, "text": text if system else "",
+                            "images": [p["image_url"]["url"] for p in parts if p["type"] == "image_url"], "timeout": min(timeout, 20)}, self.profile))
         if not (isinstance(said, dict) and said.get("ok") is True and isinstance(said.get("text"), str)):
             code = said.get("code") if isinstance(said, dict) and said.get("code") in CODES else "hermes"
             alert(code)
@@ -124,7 +132,7 @@ def budget(codex, fallback):
 
 def reader(cls, itp, transport=None, **local):
     """An AnswerReader/LabelReader on codex whose one fallback is the same class on the block's local fallback, inside BUDGET."""
-    fb, transport = itp["fallback"], transport or CodexTransport(itp.get("effort", "low"))
+    fb, transport = itp["fallback"], transport or CodexTransport(itp.get("effort", "low"), profile=itp.get("anthropicProfile"))
     return cls(None, itp["model"], timeout=itp.get("timeout", 12), api="codex", transport=transport,
                fallback=budget(transport, cls(fb["url"], fb["model"], timeout=fb.get("timeout", 30), api=fb.get("api", "ollama"), **local)))
 
@@ -135,8 +143,8 @@ def transcript(itp) -> dict:
     return {"backend": backend, "model": getattr(itp, "last_model", None), "ms": round(seconds * 1000) if isinstance(seconds, (int, float)) else None}
 
 def check(itp, runner=None) -> dict:
-    said = (runner or Runner())({"model": itp["model"], "effort": itp.get("effort", "low"), "timeout": itp.get("timeout", 12),
-                                 "instructions": 'Answer only with the JSON object {"ok": true}.', "text": "ok?", "images": []})
+    said = (runner or Runner())(with_profile({"model": itp["model"], "effort": itp.get("effort", "low"), "timeout": itp.get("timeout", 12),
+                                 "instructions": 'Answer only with the JSON object {"ok": true}.', "text": "ok?", "images": []}, itp.get("anthropicProfile")))
     if isinstance(said, dict) and said.get("ok") is True: return {"result": "ok", "model": said.get("model"), "ms": said.get("ms")}
     return {"result": said.get("code") if isinstance(said, dict) and said.get("code") in CODES else "hermes"}
 

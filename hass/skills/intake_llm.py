@@ -91,19 +91,19 @@ def instructions() -> str:
 class Brain:
     """``brain(payload, image_bytes_or_None) -> checked answer dict or None``. One Codex call through Hermes per turn."""
 
-    def __init__(self, model, effort="low", timeout=20, runner=None):
+    def __init__(self, model, effort="low", timeout=20, runner=None, profile=None):
         self.model, self.effort = model, effort if effort in ("low", "medium") else "low"
         self.timeout = max(5, min(20, int(timeout)))
-        self.runner, self.last_error = runner, None
+        self.runner, self.last_error, self.profile = runner, None, profile
 
     def __call__(self, payload, image=None):
         if self.runner is None:
             from hass.cloud_codex import Runner
             self.runner = Runner()
         images = ["data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")] if image else []
-        said = self.runner({"model": self.model, "effort": self.effort, "instructions": instructions(),
-                            "text": json.dumps(payload, ensure_ascii=False, sort_keys=True), "images": images,
-                            "timeout": self.timeout})
+        request = {"model": self.model, "effort": self.effort, "instructions": instructions(),
+                   "text": json.dumps(payload, ensure_ascii=False, sort_keys=True), "images": images, "timeout": self.timeout}
+        said = self.runner({**request, "profile": self.profile} if self.profile else request)  # AGE-1713: Claude via that profile
         if not (isinstance(said, dict) and said.get("ok") is True and isinstance(said.get("text"), str)):
             self.last_error = said.get("code") if isinstance(said, dict) else "hermes"
             return None
@@ -118,7 +118,7 @@ def brain_for(itp):
     """The host's brain for an ``interpreter`` block on api codex; None otherwise (the word-rule intake stays)."""
     if not isinstance(itp, dict) or itp.get("api") != "codex" or not isinstance(itp.get("model"), str):
         return None
-    return Brain(itp["model"], itp.get("effort", "low"))
+    return Brain(itp["model"], itp.get("effort", "low"), profile=itp.get("anthropicProfile"))
 
 
 # -- the model's answer: strict shape, then each value checked ---------------------------------------------------------

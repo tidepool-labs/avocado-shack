@@ -326,6 +326,74 @@ class Simple(unittest.TestCase):
         args = json.loads(self.waiting(chat)[0]["ops_json"])[0]["args"]
         self.assertEqual(args["photo"], first[1])  # photo 1 is the readable second photo, never the unreadable first
 
+    # -- AGE-2149: G's 12-08 handset test (photos of a listed pasta, stock asked twice, then "send me the picture card") ----
+    def listed(self, chat):
+        return next(p for p in self.products(chat) if p.get("status") == "active" and p.get("brand"))
+
+    def till(self, chat, *items):
+        from datetime import timezone
+        from decimal import Decimal
+        from hass.clover import chat as till_chat, reads
+        from hass.clover.mapper import CloverItem
+        snap = reads.Snapshot(tuple(CloverItem(f"i{n}", name, "", "", 100, "FIXED", "", (), (), None if stock is None else Decimal(stock),
+                                               None, False, True, 0) for n, (name, stock) in enumerate(items)),
+                              chat.now.astimezone(timezone.utc))
+        chat.conv.till = till_chat.TillDesk(str(chat.kit.repo.state), {"environment": "production", "merchantId": "FAKEMERCH0001", "tokenFile": "/nowhere/read.token", "liveApproved": False},
+                                            read=lambda state, identity: (snap, True))
+
+    def test_a_till_question_about_a_listed_product_finds_the_till_name_and_a_repeat_is_never_the_same_text(self):
+        chat, _ = self.chat()
+        p = self.listed(chat)
+        ask = act(playbook="till_read", question="how_many", item=p["name"], product=p["id"])
+        chat.conv.simple_brain.raws = [ask, ask]
+        self.till(chat, (f"{p['brand']} {p['name'].split()[-1]}", "-461"), ("Shop towels", "12"))
+        disposition, first = self.say(chat, "How many in stock?")
+        self.assertEqual(disposition, "till-read", first)
+        self.assertIn(f"{p['brand']} {p['name'].split()[-1]}: the till shows -461", first[0])  # found, and never "sold out"
+        self.assertIn("looked in the till", first[0])
+        _, second = self.say(chat, "Can u look in clover?")
+        self.assertNotEqual(second, first)  # two owner questions never get the identical sentence back
+        self.assertTrue(second[0].startswith(route.SAID_AGAIN), second)
+        self.assertEqual(chat.drafts(), [])
+
+    def test_a_till_item_that_is_not_there_says_what_was_searched_and_the_next_step(self):
+        chat, _ = self.chat(act(playbook="till_read", question="how_many", item="Etto Radiatori pasta"))
+        self.till(chat, ("Shop towels", "12"))
+        disposition, said = self.say(chat, "how many radiatori do we have")
+        self.assertEqual(disposition, "till-read")
+        self.assertRegex(said[0], r"looked in the till \(Clover\) for .?Etto Radiatori pasta.? and found nothing.*tell me that name")
+
+    def test_a_new_photo_for_a_listed_product_is_previewed_as_its_own_card_and_asking_again_keeps_the_code(self):
+        chat, brain = self.chat()
+        p = self.listed(chat)
+        card = act(playbook="change_photo", product=p["id"], photo=1, image_alt="Front of the box")
+        brain.raws = [card, card]
+        disposition, said = self.say(chat, "", base.JAR)
+        self.assertEqual(disposition, "proposed", said)
+        (target,) = [t for t in chat.kit.previewer.requests if t.get("id") == p["id"]]
+        self.assertEqual((target.get("cardOnly"), target["kind"]), (True, "product"))  # the product's card, never the grid
+        (waiting,) = self.waiting(chat)
+        disposition, again = self.say(chat, "Can u send me the picture card for the website?")
+        self.assertEqual(disposition, "proposed", again)
+        self.assertEqual([d["code"] for d in self.waiting(chat)], [waiting["code"]])  # the same card, the same code
+        self.assertRegex("\n".join(again), rf"Reply .?yes( {waiting['code']})?")  # the code shows when the site is live
+
+    def test_a_preview_without_the_changed_product_is_never_sent_as_its_picture(self):
+        chat, brain = self.chat()
+        p = self.listed(chat)
+        brain.raws = [act(playbook="change_photo", product=p["id"], photo=1)]
+        grid = {"ok": False, "png": None, "checks": {"productShown": False}, "error": "check failed"}
+
+        def capture(files, target, out_png, assets=None):
+            Path(out_png).parent.mkdir(parents=True, exist_ok=True)
+            Path(out_png).write_bytes(b"\x89PNG\r\n\x1a\n")
+            return {**grid, "png": str(out_png)}
+        with mock.patch.object(chat.kit.previewer, "capture", capture):
+            disposition, said = self.say(chat, "", base.JAR)
+        self.assertEqual(disposition, "proposed", said)
+        self.assertEqual([r for r in chat.out.sent if r.get("attachments")], [])
+        self.assertIn(conversation.PREVIEW_FAILED_HEAD, "\n".join(said))
+
 
 class Playbooks(unittest.TestCase):
     def test_every_playbook_loads_and_names_a_real_executor(self):

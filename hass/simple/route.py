@@ -256,7 +256,7 @@ def take(conv, msg, now, command, last_try=False):
 def _act(conv, msg, now, action, state, content):
     books = conv.simple_brain.playbooks
     if action["action"] == "reply":
-        conv._reply(action["say"], long_ok=True)
+        _say(conv, state, action["say"], long_ok=True)
         return "simple-reply"
     pb = books.get(action["playbook"]) if action["playbook"] else None
     ctx = {"content": content, "photos": state["photos"], "today": shop_today(now),
@@ -267,18 +267,18 @@ def _act(conv, msg, now, action, state, content):
             known, _, _ = pb_mod.check(pb, action["fields"], ctx)
             state.update(playbook=pb.name, fields={**(state.get("fields") or {}), **known} if state.get("playbook") == pb.name else known)
         state["question"] = action["say"]
-        conv._reply(action["say"], long_ok=True)
+        _say(conv, state, action["say"], again=ASK_AGAIN, long_ok=True)
         return "question"
     clean, missing, _bad = pb_mod.check(pb, action["fields"], ctx)
     if missing:
         ask = pb_mod.question(pb, missing) or action["say"] or "Could you tell me a bit more?"
         state.update(playbook=pb.name, fields=clean, question=ask)
-        conv._reply(ask)
+        _say(conv, state, ask, again=ASK_AGAIN)
         return "question"
     plan = executors.EXECUTORS[pb.executor](clean, ctx)
     asked = state.pop("question", None)
     if "reply" in plan:
-        conv._reply(plan["reply"], long_ok=True)
+        _say(conv, state, plan["reply"], long_ok=True)
         return "simple-reply"
     if "command" in plan:
         verb, code = plan["command"]
@@ -286,22 +286,46 @@ def _act(conv, msg, now, action, state, content):
             state.pop(k, None)
         return conv._command(msg, now, verb, code)
     if "till" in plan or "till_read" in plan:
-        return _till(conv, msg, now, plan)
+        return _till(conv, msg, now, plan, state)
     return _draft(conv, msg, now, pb, plan, clean, state, action["say"], asked)
 
 
-def _till(conv, msg, now, plan):
+# AGE-2149 (G 12-08: the same sentence answered two different questions): a reply identical to Hass's last one in this
+# chat says so first, so two owner messages never get the exact same text back.
+SAID_AGAIN = "I checked again and it's the same: "
+ASK_AGAIN = "Sorry, I still need this: "
+SAME_CARD = "Here is that card again, with the same code:"
+
+
+def _same(a, b) -> bool:
+    from hass import voice
+    a, b = " ".join(voice.plain(a).split()), " ".join(voice.plain(b).split())  # as sent: the owner-word marks removed
+    return a == b or (len(a) > 250 and a[:250] == b[:250])  # the kept turn is cut at 300 characters
+
+
+def _say(conv, state, text, again=SAID_AGAIN, **kw):
+    last = next((t["hass"] for t in reversed(state.get("turns", [])) if "hass" in t), None)
+    if last is not None and _same(text, last):
+        text = again + text
+    conv._reply(text, **kw)
+
+
+def _till(conv, msg, now, plan, state):
     from hass import editor as editor_mod
+    from hass.simple import till_look
     till = getattr(conv, "till", None)
     if till is None:
-        conv._reply(TILL_OFF)
+        _say(conv, state, TILL_OFF)
         return "till-read" if "till_read" in plan else "till-write-refused"
-    intent = till.parse(plan.get("till") or plan["till_read"])
-    if intent is None:
-        conv._reply(TILL_OFF if "till" in plan else "I couldn't find that on the till.")
+    if "till_read" in plan:  # AGE-2149: his words AND the website product's brand + name, matched word by word
+        _say(conv, state, till_look.answer(till, plan["till_read"], plan.get("item"), plan.get("also") or [], now), long_ok=True)
         return "till-read"
-    conv._reply(till.answer(intent, now, sender=conv._asker, chat=msg.chat, worktree=lambda: editor_mod._load(str(conv.sdir))[2]),
-                long_ok=True)
+    intent = till.parse(plan["till"])
+    if intent is None:
+        _say(conv, state, TILL_OFF)
+        return "till-read"
+    _say(conv, state, till.answer(intent, now, sender=conv._asker, chat=msg.chat, worktree=lambda: editor_mod._load(str(conv.sdir))[2]),
+         long_ok=True)
     return {"write": "till-write-refused", "till": "till-draft"}.get(intent[0], "till-read")
 
 
@@ -375,6 +399,21 @@ def check_listing(listing, owner_words, confirmed=False, latest=""):
     return None
 
 
+def _same_card(conv, state, pb, plan):
+    """AGE-2149 (Brief 12: the preview code is the request's key): the same change asked again ("send me the card") is the
+    SAME waiting card shown again with its own code, never a second card. (row, draft) or None."""
+    if "listing" in plan or not state.get("card") or state.get("playbook") != pb.name:
+        return None
+    old = conv._by_code(state["card"], ("proposed",))
+    if old is None or json.loads(old["ops_json"] or "[]") != json.loads(json.dumps(plan["ops"])):
+        return None
+    try:
+        draft = (conv.editor.show(old["change_id"]) or {}).get("draft")
+    except Exception:  # noqa: BLE001 - an unreadable draft: a fresh card is drafted as before
+        return None
+    return (old, draft) if draft else None
+
+
 def _draft(conv, msg, now, pb, plan, clean, state, say, asked=None):
     """The executor's ops through the ordinary editor.prepare, then the ordinary proposal: draft row, preview card, exact
     yes code. A waiting card of the same playbook is replaced (a listing keeps its code)."""
@@ -393,6 +432,10 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked=None):
     elif private.change_leak(plan["ops"], "\n".join(t["owner"] for t in state.get("turns", []) if "owner" in t)):
         conv._reply(PRIVATE_LEAK)  # a count or supplier from his words in a description, notice, FAQ or page: fail closed
         return "not-drafted"
+    if (same := _same_card(conv, state, pb, plan)) is not None:
+        conv._proposal_reply(same[0], same[1], prefix=(say + "\n") if say else SAME_CARD + "\n")
+        _save(conv, msg.chat, state, now)
+        return "proposed"
     out = _prepare(conv, plan["ops"])
     if out.get("result") == "ok" and "listing" in plan and (fixed := _drop_claims(plan, out["draft"])) is not None:
         plan, out = fixed, _prepare(conv, fixed["ops"])

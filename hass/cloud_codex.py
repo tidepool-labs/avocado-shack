@@ -11,6 +11,7 @@ LOG = logging.getLogger("hass.cloud")
 # AGE-1713: optional "anthropicProfile" (a Hermes profile name): the same cloud path answered by Claude through that profile
 KEYS, EFFORTS, CODES = {"api", "model", "effort", "timeout", "fallback", "anthropicProfile"}, ("low", "medium"), ("auth", "rate", "model", "timeout", "api", "hermes", "usage")
 PROFILE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+FENCE = re.compile(r"```(?:json)?[ \t]*\n((?:(?!```).)+?)\n?[ \t]*```", re.S)  # AGE-1809: one whole-reply fence, no fence inside
 SLACK, _alerted = 3, {}  # SLACK: Hermes start-up on top of the call's own timeout; the cloud costs at most timeout + SLACK
 BUDGET = 28  # s: a codex call AND its local fallback together, inside Hass's 30 s worker deadline (PLAN-v2); 20 + SLACK leaves >= 5 s
 # PLAN-v2 finance-local: price/cost/money, stock/count/qty, sku/barcode, till and item words, "set X to N": local only, till or no till
@@ -66,6 +67,12 @@ def block_ok(itp, nested_ok) -> bool:
             and ("anthropicProfile" not in itp or (isinstance(itp["anthropicProfile"], str) and PROFILE.fullmatch(itp["anthropicProfile"]) is not None))
             and api in ("ollama", "openai") and not (api == "openai" and "think" in fb) and nested_ok(fb))
 
+def unfenced(text):
+    """AGE-1809: the inside of a reply that is exactly one Markdown code fence (Claude has no JSON reply mode and often answers
+    ```json ... ```), else the reply unchanged; the strict JSON parse still decides."""
+    whole = FENCE.fullmatch(text.strip())
+    return whole[1] if whole else text
+
 def with_profile(request, profile):
     """AGE-1713: the runner request, plus "profile" when the block names an anthropicProfile (Claude through that Hermes profile)."""
     return {**request, "profile": profile} if profile else request
@@ -103,7 +110,8 @@ class CodexTransport:
             code = said.get("code") if isinstance(said, dict) and said.get("code") in CODES else "hermes"
             alert(code)
             raise _Failed(f"codex-{code}")
-        return 200, json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": said["text"]}}]}, ensure_ascii=False).encode()
+        text = unfenced(said["text"]) if self.profile else said["text"]  # AGE-1809: the Claude route only; codex is unchanged
+        return 200, json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": text}}]}, ensure_ascii=False).encode()
 
 class Remaining:
     """A codex call's local fallback transport, given only what is left of BUDGET since that call began (never more than its own

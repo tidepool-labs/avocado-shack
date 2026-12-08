@@ -70,6 +70,9 @@ Hermes. Hass has no key and makes no cloud connection: each call runs `hass/clou
   credential; Hass still sees no key. No extended thinking (`effort` is not sent). The transcript backend still reads
   `codex` (the cloud path); its `model` names Claude. Undo: restore the dated host.json backup (the codex block) and restart
   `hass-worker`. Photo polish and the NPP steps keep their own Codex pins.
+  Claude has no JSON reply mode and often wraps its answer in one ```json fence (AGE-1809); on this route only that one
+  whole-reply fence is taken off before the same strict JSON check, so a label, answer or interpreter read is not lost as
+  `shape`. Any other wrapping (prose around it, two fences, bad JSON inside) still fails as `shape` and the fallback answers.
 
 ## Alerts (H19 recommendation)
 

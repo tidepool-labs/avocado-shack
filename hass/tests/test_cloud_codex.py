@@ -351,6 +351,32 @@ class HassSideTests(unittest.TestCase):
         plain({"message": "new item"})
         self.assertNotIn("profile", plain.runner.requests[0])
 
+    def test_a_fenced_claude_answer_is_read_and_a_malformed_one_still_fails(self):
+        # AGE-1809: Claude has no JSON reply mode, so it often wraps the one JSON object in a ```json fence; only that
+        # whole-text fence is taken off, and the inside must still be the strict JSON object.
+        label = '{"name": "Wood Glue", "brand": "Gorilla"}'
+        for text in (label, f"```json\n{label}\n```", f"```\n{label}\n```", f"  ```json\n{{\n  \"name\": \"Wood Glue\",\n  \"brand\": \"Gorilla\"\n}}\n```\n"):
+            runner = FakeRunner({"ok": True, "text": text, "model": "claude-sonnet-5-5", "ms": 9})
+            labels = cloud_codex.reader(label_reader.LabelReader, SONNET_OK, cloud_codex.CodexTransport("low", runner, profile="sonnet-coder"))
+            with self.subTest(text=text):
+                self.assertEqual(labels.read(b"\x89PNG\r\n\x1a\nxx", []), {"name": "Wood Glue", "brand": "Gorilla"})
+                self.assertEqual((labels.last_error, labels.last_fallback), (None, False))
+        for text in ("```json\n{not json}\n```", f"Here it is:\n```json\n{label}\n```", f"```json\n{label}\n```\nDone.",
+                     f"```json\n{label}\n```\n```json\n{label}\n```", f"```json\n{label}", "```json\n```", '```json\n["Wood Glue"]\n```'):
+            runner = FakeRunner({"ok": True, "text": text, "model": "claude-sonnet-5-5", "ms": 9})
+            labels = cloud_codex.reader(label_reader.LabelReader, SONNET_OK, cloud_codex.CodexTransport("low", runner, profile="sonnet-coder"))
+            labels.fallback.transport = lambda *a: (_ for _ in ()).throw(TimeoutError())
+            with self.subTest(text=text):
+                self.assertEqual(labels.read(b"\x89PNG\r\n\x1a\nxx", []), {})
+                self.assertEqual((labels.last_primary_error, labels.last_fallback), ("shape", True))
+        fenced = {"ok": True, "text": f"```json\n{OK['text']}\n```", "model": "claude-sonnet-5-5", "ms": 9}
+        sonnet = interpreter_local.LocalInterpreter(None, "claude-sonnet-5-5", SECRET, timeout=12, api="codex",
+                                                    transport=cloud_codex.CodexTransport("low", FakeRunner(fenced), profile="sonnet-coder"))
+        self.assertEqual((sonnet.interpret("when?", []), sonnet.last_error), ({"question": "Which day should change?"}, None))
+        answers = cloud_codex.reader(answer_reader.AnswerReader, SONNET_OK, cloud_codex.CodexTransport(
+            "low", FakeRunner({**fenced, "text": '```json\n{"value": true}\n```'}), profile="sonnet-coder"), think=None)
+        self.assertEqual((answers.read("new_badge", "yes it is new", date(2026, 11, 16)), answers.last_fallback), ({"value": True}, False))
+
 
 class HostConfigTests(unittest.TestCase):
     def test_codex_block_is_closed_and_needs_a_local_fallback(self):

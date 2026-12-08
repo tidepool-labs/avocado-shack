@@ -56,11 +56,11 @@ def parse(raw, playbooks):
     fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.S)
     if fence:
         text = fence[1]
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end < start:
+    start = text.find("{")
+    if start < 0:
         return None
     try:
-        got = json.loads(text[start:end + 1])
+        got = json.JSONDecoder().raw_decode(text[start:])[0]  # the first whole JSON object; any text after it is ignored
     except ValueError:
         return None
     if not isinstance(got, dict) or got.get("action") not in ACTIONS:
@@ -83,7 +83,7 @@ class Brain:
 
     def __init__(self, model, playbooks, effort="low", timeout=20, runner=None, profile=None):
         self.model, self.playbooks, self.effort = model, playbooks, effort if effort in ("low", "medium") else "low"
-        self.timeout, self.runner, self.profile, self.last_error, self.last = max(5, min(20, int(timeout))), runner, profile, None, None
+        self.timeout, self.runner, self.profile, self.last_error, self.last, self.last_raw = max(5, min(20, int(timeout))), runner, profile, None, None, None
 
     def __call__(self, payload, images=()):
         if self.runner is None:
@@ -93,10 +93,14 @@ class Brain:
         request = {"model": self.model, "effort": self.effort, "instructions": instructions(self.playbooks),
                    "text": json.dumps(payload, ensure_ascii=False, sort_keys=True), "images": shots, "timeout": self.timeout}
         said = self.runner({**request, "profile": self.profile} if self.profile else request)
+        out = parse(said["text"], self.playbooks) if isinstance(said, dict) and said.get("ok") is True and isinstance(said.get("text"), str) else None
+        if out is None and isinstance(said, dict) and said.get("ok") is True:  # an unusable answer is asked for once more
+            said = self.runner({**request, "profile": self.profile} if self.profile else request)
         if not (isinstance(said, dict) and said.get("ok") is True and isinstance(said.get("text"), str)):
             self.last_error = said.get("code") if isinstance(said, dict) else "runner"
             return None
-        out = parse(said["text"], self.playbooks)
+        out = out or parse(said["text"], self.playbooks)
+        self.last_raw = said["text"][:2000]  # in memory only: what the replay suite shows for an unusable answer
         self.last_error, self.last = (None if out else "invalid"), out  # last: the checked action, for replay logs
         return out
 

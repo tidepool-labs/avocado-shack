@@ -300,6 +300,14 @@ class Playbooks(unittest.TestCase):
             playbooks.parse("# no json block")
         self.assertIsNone(brain_mod.parse('{"action": "playbook", "playbook": "publish_now", "fields": {}}', BOOKS))
         self.assertIsNone(brain_mod.parse('{"action": "reply", "say": ""}', BOOKS))
+        self.assertEqual(brain_mod.parse('Here you go: {"action": "reply", "say": "Hi"} {"extra": 1}', BOOKS)["say"], "Hi")
+        calls = []
+
+        def runner(request):  # an unusable first answer is asked for once more, then used
+            calls.append(request)
+            return {"ok": True, "text": "sorry, no JSON" if len(calls) == 1 else '{"action": "reply", "say": "Hi"}'}
+        self.assertEqual(brain_mod.Brain("m", BOOKS, runner=runner)({"message": {}})["say"], "Hi")
+        self.assertEqual(len(calls), 2)
 
     def test_brain_key_is_optional_and_closed(self):
         tmp = Path(tempfile.mkdtemp(prefix="hass-brain-"))

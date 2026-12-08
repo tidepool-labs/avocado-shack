@@ -213,16 +213,19 @@ def take(conv, msg, now, command, last_try=False):
             return got
         photos = list(dict.fromkeys([*photos, *got]))[-MAX_PHOTOS:]
     summary, content = shop(conv, now)
+    # RETURN 3: the model's photo N must be the Nth image it SAW. A photo whose web copy cannot be read is left out of the
+    # numbering and of the request (never shifted onto a neighbour's number).
+    shown = [(sha, img) for sha, img in ((sha, _web(conv, sha)) for sha in photos) if img]
+    photos = [sha for sha, _ in shown]
     payload = {"message": {"text": text, "new_photos": msg.attachments}, "photos": [f"photo {i}" for i in range(1, len(photos) + 1)],
                "open_request": {"playbook": state.get("playbook"), "fields": state.get("fields"), "waiting_card": state.get("card"),
                                 "last_question": state.get("question"), "recent": state.get("turns", [])[-MAX_TURNS:],
                                 "other_waiting_changes": _waiting(conv, msg.chat, now)},
                "shop": summary}
-    images = [_web(conv, sha) for sha in photos]
     stage = getattr(conv, "stage", None) or (lambda *a: None)
     stage("brain-start", msg.provider_id)
     try:
-        action = conv.simple_brain(payload, [i for i in images if i])
+        action = conv.simple_brain(payload, [img for _, img in shown])
     except Exception:  # noqa: BLE001 - a broken brain is the classic path, never a lost message
         action = None
     finally:
@@ -264,7 +267,7 @@ def _act(conv, msg, now, action, state, content):
         conv._reply(ask)
         return "question"
     plan = executors.EXECUTORS[pb.executor](clean, ctx)
-    state.pop("question", None)
+    asked = state.pop("question", None)
     if "reply" in plan:
         conv._reply(plan["reply"], long_ok=True)
         return "simple-reply"
@@ -275,7 +278,7 @@ def _act(conv, msg, now, action, state, content):
         return conv._command(msg, now, verb, code)
     if "till" in plan or "till_read" in plan:
         return _till(conv, msg, now, plan)
-    return _draft(conv, msg, now, pb, plan, clean, state, action["say"])
+    return _draft(conv, msg, now, pb, plan, clean, state, action["say"], asked)
 
 
 def _till(conv, msg, now, plan):
@@ -315,12 +318,77 @@ def _drop_claims(plan, draft):
     return new
 
 
-def _draft(conv, msg, now, pb, plan, clean, state, say):
+NUMBER_WORDS = {w: i for i, w in enumerate(("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+                                            "fifteen sixteen seventeen eighteen nineteen twenty").split())}
+MONEY_TEXT = re.compile(r"[$€£¢]|\b(?:prices?|costs?|dollars?|bucks?|usd|cents?|paid|bought|wholesale|supplier)\b", re.I)
+PRICE_CHECK = "Just to check, so nothing private goes on the website: what price should it sell for?"
+PRIVATE_LEAK = ("I couldn't write that listing without what you paid, how many you have or who you buy from showing, so nothing "
+                "changed. Please send it again.")
+
+
+def _amounts(words) -> set:
+    """Every money-like amount the owner wrote ("4", "4.00", "2.50", "four", "2 bucks"), as Decimal strings 0.00."""
+    from decimal import Decimal, InvalidOperation
+    out = set()
+    for m in re.finditer(r"(?<![\w.])(\d{1,6}(?:\.\d{1,2})?)(?![\d])", words):
+        try:
+            out.add(str(Decimal(m[1]).quantize(Decimal("0.01"))))
+        except InvalidOperation:
+            continue
+    for w in re.findall(r"[a-z]+", words.lower()):
+        if w in NUMBER_WORDS:
+            out.add(f"{NUMBER_WORDS[w]}.00")
+    return out
+
+
+def check_listing(listing, owner_words, confirmed=False, latest=""):
+    """RETURN 1 (code boundary, never only the prompt) for a model-filled listing. Returns None when it may be drafted, else
+    (reply, keep_asking):
+    - the selling price is one the owner wrote: when the classic caption parser reads a sale price in his LATEST message
+      ("sell at 4", "$4"), the model's price must be that one; in any case the amount must be in his words ("4", "four");
+    - a price equal to what he paid or to his count is asked back once (it may be the private number in the wrong place);
+    - no public text (name, brand, description, picture words) carries the cost, the count, the supplier or money words."""
+    from hass.skills import item_intake
+    got = listing["intake"]
+    price, cost, qty, supplier = got.get("price"), got.get("cost"), got.get("qty"), got.get("supplier_private")
+    try:
+        parsed = item_intake.caption_answers(latest)[1] if latest else {}
+    except Exception:  # noqa: BLE001 - the parser only ever adds a check
+        parsed = {}
+    if parsed.get("price") and parsed["price"] != price:
+        return PRICE_CHECK, True
+    if price not in _amounts(owner_words):
+        return PRICE_CHECK, True
+    if not confirmed and (price == cost or (qty is not None and price == f"{qty}.00")):
+        return PRICE_CHECK, True
+    public = " ".join(str(listing.get(k) or "") for k in ("name", "maker", "description", "image_alt"))
+    if MONEY_TEXT.search(public):
+        return PRIVATE_LEAK, False
+    whole = (lambda v: re.search(rf"(?<![\d.]){re.escape(v)}(?![\d.]\d|\d)", public))  # noqa: E731 - a number token
+    if cost is not None and (cost in public or (cost.endswith(".00") and whole(cost[:-3]))):
+        return PRIVATE_LEAK, False
+    if qty is not None and qty >= 2 and whole(str(qty)):
+        return PRIVATE_LEAK, False
+    if supplier and supplier.casefold() in public.casefold():
+        return PRIVATE_LEAK, False
+    return None
+
+
+def _draft(conv, msg, now, pb, plan, clean, state, say, asked=None):
     """The executor's ops through the ordinary editor.prepare, then the ordinary proposal: draft row, preview card, exact
     yes code. A waiting card of the same playbook is replaced (a listing keeps its code)."""
     from hass import conversation as cmod
     from hass.ops import catalog
     from hass.skills import item_intake
+    if "listing" in plan:
+        owner = [t["owner"] for t in state.get("turns", []) if "owner" in t]
+        if (stop := check_listing(plan["listing"], "\n".join(owner), confirmed=asked == PRICE_CHECK,
+                                  latest=owner[-1] if owner else "")) is not None:
+            reply, keep = stop
+            conv._reply(reply)
+            if keep:
+                state.update(playbook=pb.name, fields={k: v for k, v in clean.items() if k != "price"}, question=reply)
+            return "question" if keep else "not-drafted"
     out = _prepare(conv, plan["ops"])
     if out.get("result") == "ok" and "listing" in plan and (fixed := _drop_claims(plan, out["draft"])) is not None:
         plan, out = fixed, _prepare(conv, fixed["ops"])
@@ -347,11 +415,14 @@ def _draft(conv, msg, now, pb, plan, clean, state, say):
                 conv._audit("refused", old, "replaced")
                 conv._move(old, "rejected", reason="revised", replaced_by=row["code"])
         conv._last_draft_code = row["code"]
-        if listing and (listing["intake"].get("cost") is not None or listing["intake"].get("qty") is not None):
-            intake = {k: listing["intake"].get(k) for k in ("price", "cost", "qty", "sold_by") if listing["intake"].get(k) is not None}
+        got = listing["intake"] if listing else {}
+        if listing and any(got.get(k) is not None for k in ("cost", "qty", "supplier_private")):
+            intake = {k: got.get(k) for k in ("price", "cost", "qty", "sold_by") if got.get(k) is not None}
             if "qty" in intake:
                 intake["qty_unit"] = "each"
             rec = item_intake.record(row["code"], listing["name"], listing.get("maker"), listing["shelf"], None, listing["photo"], intake, now)
+            if got.get("supplier_private"):
+                rec["supplier"] = got["supplier_private"]  # RETURN 2: private, saved with the record when this card is applied
             item_intake.keep_pending(conv.db, row["code"], rec, now)  # private: saved only when this card is applied
         conv._proposal_reply(row, draft, prefix=(say + "\n") if say and not listing else "")
     finally:

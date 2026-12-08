@@ -21,7 +21,7 @@ from unittest import mock
 
 from hass import conversation, host
 from hass.content_model import REPO_ROOT
-from hass.simple import brain as brain_mod, executors, playbooks
+from hass.simple import brain as brain_mod, executors, playbooks, route
 from hass.tests import test_item_add_dispatch as base
 from hass.skills import testkit
 
@@ -195,6 +195,65 @@ class Simple(unittest.TestCase):
         disposition, said = self.say(chat, "change the price of honey on clover to 9")
         self.assertEqual((disposition, said), ("till-write-refused", [__import__("hass.simple.route", fromlist=["x"]).TILL_OFF]))
         self.assertEqual(chat.drafts(), [])
+
+    # -- RETURN at 80d08b0e: private facts are a code boundary, supplier is kept, photo numbers never shift ----------
+    def test_a_model_that_swaps_cost_and_price_gets_a_question_not_a_card(self):
+        swapped = MILK.replace('"price": "4.00"', '"price": "2.00"').replace('"cost": "2.00"', '"cost": "4.00"')
+        chat, _ = self.chat(swapped, MILK)
+        disposition, said = self.say(chat, TWO, base.JAR, base.BAG)
+        self.assertEqual((disposition, said), ("question", [route.PRICE_CHECK]))
+        self.assertEqual(chat.drafts(), [])
+        self.say(chat, "yes")  # nothing to approve: no card exists
+        self.assertEqual(chat.commits(), 0)
+        disposition, said = self.say(chat, "4 each")
+        self.assertEqual(disposition, "proposed", said)
+        self.assertIn('"sellingPrice": "4.00 each"', self.waiting(chat)[0]["ops_json"])
+
+    def test_private_facts_in_public_words_never_make_a_card(self):
+        leaks = {"count": MILK.replace("A fridge staple.", "We have 50 cartons."),
+                 "money": MILK.replace("A fridge staple.", "We paid two dollars each."),
+                 "supplier": MILK.replace('"qty": 50', '"qty": 50, "supplier": "Acme Wholesale"').replace("A fridge staple.", "From Acme Wholesale.")}
+        for label, raw in leaks.items():
+            with self.subTest(label):
+                chat, _ = self.chat(raw)
+                disposition, said = self.say(chat, TWO + " from Acme Wholesale", base.JAR, base.BAG)
+                self.assertEqual((disposition, said), ("not-drafted", [route.PRIVATE_LEAK]))
+                self.assertEqual(chat.drafts(), [])
+                self.assertEqual(chat.commits(), 0)
+
+    def test_supplier_is_kept_privately_alone_or_with_cost_and_qty(self):
+        only = act(playbook="add_product", name="Whole milk", category="dairy", photo=1, price="4.00", supplier="Acme Wholesale",
+                   description="Fresh whole milk for your morning coffee or cereal.")
+        both = MILK.replace('"qty": 50', '"qty": 50, "supplier": "Acme Wholesale"')
+        for label, raw in (("supplier only", only), ("with cost and qty", both)):
+            with self.subTest(label):
+                chat, _ = self.chat(raw)
+                self.say(chat, "from Acme Wholesale, " + TWO, base.JAR, base.BAG)
+                (card,) = self.waiting(chat)
+                self.assertNotIn("Acme", card["ops_json"])
+                self.say(chat, "yes " + card["code"])
+                self.assertEqual(chat.commits(), 1)
+                self.assertNotIn("Acme", json.dumps(self.products(chat)))
+                saved = [json.loads(line) for line in (chat.kit.repo.state / "item-intake.jsonl").read_text().splitlines()]
+                self.assertEqual(saved[-1]["supplier"], "Acme Wholesale")
+                if label == "with cost and qty":
+                    self.assertEqual((saved[-1]["answers"]["cost"], saved[-1]["answers"]["qty"]), ("2.00", 50))
+
+    def test_an_unreadable_first_photo_never_shifts_the_numbering(self):
+        chat, brain = self.chat(MILK)
+        first = []
+        real = route._web
+
+        def web(conv, sha):
+            first.append(sha)
+            return None if sha == first[0] else real(conv, sha)
+        with mock.patch.object(route, "_web", web):
+            disposition, said = self.say(chat, TWO, base.JAR, base.BAG)
+        self.assertEqual(disposition, "proposed", said)
+        payload, images = brain.calls[0]
+        self.assertEqual((payload["photos"], len(images)), (["photo 1"], 1))  # only what the model saw is numbered
+        args = json.loads(self.waiting(chat)[0]["ops_json"])[0]["args"]
+        self.assertEqual(args["photo"], first[1])  # photo 1 is the readable second photo, never the unreadable first
 
 
 class Playbooks(unittest.TestCase):

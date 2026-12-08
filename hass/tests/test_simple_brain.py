@@ -412,6 +412,11 @@ class Playbooks(unittest.TestCase):
         self.assertEqual(private.private_numbers(TWO, "4.00"), ({"50.00", "2.00"}, set()))
         self.assertEqual(private.supplier_names("got them from Bayside Farms for 2 each; turkey from the farm"), {"bayside farms"})
         self.assertIsNone(private.leak("A half-gallon carton that's easy to keep on hand, back in stock.", TWO, "4.00", "2.00", 50))
+        # AGE-2149 (suite private-cost-qty): "paid 1.25" is one number, never "paid 1" (a count of one) and "25"
+        paid = "paid 1.25 each for 40 of these, sell for 3"
+        self.assertEqual(private.private_numbers(paid, "3.00", "1.25", 40), ({"1.25", "40.00"}, {"1.25"}))
+        self.assertIsNone(private.leak("Pull one from the box to wipe up spills.", paid, "3.00", "1.25", 40))
+        self.assertEqual(private.leak("Comes in a box of 40.", paid, "3.00", "1.25", 40), "a private number")
         pb = BOOKS["add_product"]
         clean, missing, bad = playbooks.check(pb, {"name": "Milk", "price": "two", "category": "toys", "photo": 3,
                                                    "description": "Nice.", "qty": "50"}, {"photos": ["a"]})

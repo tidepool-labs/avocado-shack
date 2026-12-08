@@ -40,16 +40,20 @@ def matches(terms, items) -> list:
     return []
 
 
-def count(item) -> str:
+def count(item, short=False) -> str:
     if item.stock is None:
-        return "the till keeps no count for it"
+        return "no count" if short else "the till keeps no count for it"
     if item.stock < 0:
-        return f"the till shows {format_quantity(item.stock)}, below zero, so its count isn't being kept up to date"
+        q = format_quantity(item.stock)
+        return f"{q} (below zero, count not kept)" if short else f"the till shows {q}, below zero, so its count isn't being kept up to date"
     return f"{format_quantity(item.stock)} in the till"
 
 
-def _line(item) -> str:
-    return f"{voice.quote(item.name)}: {count(item)}" + (" (hidden on the till)" if item.hidden else "")
+def _line(item, short=False) -> str:
+    return f"{voice.quote(item.name)}: {count(item, short)}" + (" (hidden on the till)" if item.hidden else "")
+
+
+NEXT = "If that's not it, tell me the name the till uses and I'll look again."
 
 
 def answer(desk, question, item, also, now) -> str:
@@ -71,9 +75,9 @@ def answer(desk, question, item, also, now) -> str:
     elif len(found) == 1 and norm_name(found[0].name) == norm_name(searched):
         body = _line(found[0]) + "."
     elif len(found) == 1:
-        body = f"I looked in the till (Clover) for {voice.quote(searched)}. The closest is {_line(found[0])}."
+        body = f"I looked in the till (Clover) for {voice.quote(searched)}. The closest is {_line(found[0])}. {NEXT}"
     else:
         more = f" And {len(found) - MAX_SHOWN} more." if len(found) > MAX_SHOWN else ""
         body = (f"I looked in the till (Clover) for {voice.quote(searched)}. Closest: "
-                + "; ".join(_line(i) for i in found[:MAX_SHOWN]) + "." + more)
+                + "; ".join(_line(i, short=True) for i in found[:MAX_SHOWN]) + "." + more + " " + NEXT)
     return reads._wrap(state, label, body)

@@ -133,7 +133,7 @@ def till(f, ctx):
 
 def till_read(f, ctx):
     """AGE-2149: the question, his words for the item, and the website product's brand + name when he is talking about a
-    listed product (the till often names it differently: "Etto Pasta" for the site's Etto "Radiatori pasta")."""
+    listed product (the till often names it differently from the website, e.g. a shorter name without the pasta shape)."""
     p = _product(ctx, f["product"]) if f.get("product") else {}
     brand = p.get("brand") if p.get("brand") != PLACEHOLDER else None
     also = [" ".join(x for x in (brand, p.get("name")) if x)] if p.get("name") else []

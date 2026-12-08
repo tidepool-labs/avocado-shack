@@ -1,8 +1,8 @@
 """AGE-2149: the simple path's till lookup, read only, from the till desk's saved copy (never a live call, never a write).
 
-G's 12-08 handset test: "How many in stock?" about Etto Radiatori pasta got "I can't find anything like that in the till."
-twice, because the till desk only matches a name exactly or one holding EVERY word asked ("Etto Radiatori pasta" vs the
-till's "Etto Pasta"). Here the words of what he asked AND of the website product he is talking about (its name and brand)
+G's 12-08 handset test: "How many in stock?" about a listed pasta got "I can't find anything like that in the till."
+twice, because the till desk only matches a name exactly or one holding EVERY word asked, and the till names that item
+more briefly than the website does. Here the words of what he asked AND of the website product he is talking about (its name and brand)
 are matched against the till's item names, and the items sharing the most words are quoted with their counts. A failed
 lookup says what was searched and what he can do next.
 """

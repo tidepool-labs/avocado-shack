@@ -346,10 +346,10 @@ class Simple(unittest.TestCase):
         p = self.listed(chat)
         ask = act(playbook="till_read", question="how_many", item=p["name"], product=p["id"])
         chat.conv.simple_brain.raws = [ask, ask]
-        self.till(chat, (f"{p['brand']} {p['name'].split()[-1]}", "-461"), ("Shop towels", "12"))
+        self.till(chat, (f"{p['brand']} {p['name'].split()[-1]}", "-7"), ("Shop towels", "12"))
         disposition, first = self.say(chat, "How many in stock?")
         self.assertEqual(disposition, "till-read", first)
-        self.assertIn(f"{p['brand']} {p['name'].split()[-1]}: the till shows -461", first[0])  # found, and never "sold out"
+        self.assertIn(f"{p['brand']} {p['name'].split()[-1]}: the till shows -7", first[0])  # found, and never "sold out"
         self.assertIn("looked in the till", first[0])
         _, second = self.say(chat, "Can u look in clover?")
         self.assertNotEqual(second, first)  # two owner questions never get the identical sentence back
@@ -357,11 +357,11 @@ class Simple(unittest.TestCase):
         self.assertEqual(chat.drafts(), [])
 
     def test_a_till_item_that_is_not_there_says_what_was_searched_and_the_next_step(self):
-        chat, _ = self.chat(act(playbook="till_read", question="how_many", item="Etto Radiatori pasta"))
+        chat, _ = self.chat(act(playbook="till_read", question="how_many", item="Radiatori pasta"))
         self.till(chat, ("Shop towels", "12"))
         disposition, said = self.say(chat, "how many radiatori do we have")
         self.assertEqual(disposition, "till-read")
-        self.assertRegex(said[0], r"looked in the till \(Clover\) for .?Etto Radiatori pasta.? and found nothing.*tell me that name")
+        self.assertRegex(said[0], r"looked in the till \(Clover\) for .?Radiatori pasta.? and found nothing.*tell me that name")
 
     def test_a_new_photo_for_a_listed_product_is_previewed_as_its_own_card_and_asking_again_keeps_the_code(self):
         chat, brain = self.chat()

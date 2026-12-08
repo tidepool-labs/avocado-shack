@@ -328,6 +328,7 @@ class Playbooks(unittest.TestCase):
         self.assertEqual(private.numbers("one of our favourites, 12 oz", skip_sizes=True), set())
         self.assertEqual(private.private_numbers(TWO, "4.00"), ({"50.00", "2.00"}, set()))
         self.assertEqual(private.supplier_names("got them from Bayside Farms for 2 each; turkey from the farm"), {"bayside farms"})
+        self.assertIsNone(private.leak("A half-gallon carton that's easy to keep on hand, back in stock.", TWO, "4.00", "2.00", 50))
         pb = BOOKS["add_product"]
         clean, missing, bad = playbooks.check(pb, {"name": "Milk", "price": "two", "category": "toys", "photo": 3,
                                                    "description": "Nice.", "qty": "50"}, {"photos": ["a"]})

@@ -22,7 +22,7 @@ STOP = {"a", "an", "the", "each", "piece", "apiece", "them", "these", "those", "
         "will", "sell", "selling", "dollar", "dollars", "bucks", "price", "cost", "of", "on", "in", "my", "our", "here", "there", "today"}
 SIZE_AFTER = re.compile(r"\s*(?:%|oz\b|ounces?\b|lbs?\b|pounds?\b|g\b|grams?\b|kg\b|ml\b|l\b|liters?\b|litres?\b|fl\b|in\b|inch(?:es)?\b|"
                         r"ft\b|feet\b|cm\b|mm\b|ct\b|count\b|pack\b|pk\b|gal(?:lons?)?\b|quarts?\b|pints?\b|sq\b|ply\b)", re.I)
-MONEY_TEXT = re.compile(r"[$€£¢]|\b(?:prices?|costs?|dollars?|bucks?|usd|cents?|paid|bought|wholesale|supplier|in stock|on hand)\b", re.I)
+MONEY_TEXT = re.compile(r"[$€£¢]|\b(?:prices?|costs?|dollars?|bucks?|usd|cents?|paid|bought|wholesale|supplier)\b", re.I)  # stock words are not money; counts are caught as numbers
 
 
 def _amount(value) -> str | None:

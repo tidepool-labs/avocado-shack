@@ -1,0 +1,236 @@
+"""AGE-2036: the simple, AI-first owner path (host.json "brain": "simple"). The playbooks are hass/playbooks/*.md.
+
+Real Conversation + editor on the throwaway repo (hass.tests.test_item_add_dispatch.Chat). The only stand-in is the brain:
+scripted JSON answers run through the real parser and the real playbook schema. Contracts protected here:
+- rail words (yes/no/cancel/stop/undo/status) never reach the model, and they act on simple-path cards exactly as on others;
+- one model call per owner message, which sees every photo; several photos of one product make ONE card;
+- cost and quantity stay private: never in the draft ops or the published product, but kept beside the card;
+- a missing required field asks the playbook's own question, and the answer completes the same request;
+- an edit keeps the card's code; yes publishes it; undo takes it back;
+- a failed or unusable brain answer falls back to the classic path (nothing lost);
+- every playbook file loads, names a real executor, and an unknown host.json brain value is refused.
+Run: python3 -B -m unittest hass.tests.test_simple_brain -v
+"""
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from hass import conversation, host
+from hass.content_model import REPO_ROOT
+from hass.simple import brain as brain_mod, executors, playbooks
+from hass.tests import test_item_add_dispatch as base
+from hass.skills import testkit
+
+BOOKS = playbooks.load()
+TWO = "Got 50 of these at 2 each, selling them for 4 each"
+
+
+def act(action="playbook", playbook=None, say="", **fields):
+    return json.dumps({"action": action, "playbook": playbook, "fields": fields, "say": say})
+
+
+MILK = act(playbook="add_product", name="Whole milk", brand="Sample Dairy", category="dairy", photo=1, price="4.00",
+           unit="each", cost="2.00", qty=50, image_alt="Carton of whole milk",
+           description="Fresh whole milk for your morning coffee or cereal. A fridge staple.")
+
+
+class Brain:
+    """Scripted model: each call takes the next raw text (None = the call failed) and runs it through the real parser."""
+
+    def __init__(self, *raws):
+        self.raws, self.calls, self.playbooks, self.last_error = list(raws), [], BOOKS, None
+
+    def __call__(self, payload, images=()):
+        self.calls.append((payload, list(images)))
+        raw = self.raws.pop(0) if self.raws else None
+        return None if raw is None else brain_mod.parse(raw, BOOKS)
+
+
+class Photos:
+    def __init__(self):
+        self.files = {}
+
+    def fetch(self, provider_id, count):
+        files = self.files[provider_id]
+        return [(REPO_ROOT / f).read_bytes() for f in files][:count]
+
+
+class Simple(unittest.TestCase):
+    def chat(self, *raws):
+        chat = base.Chat([base.JAR, base.BAG], None, {"itemIntake": True, "approvalNeedsCode": True})  # as live
+        chat.base_commits = int(testkit._git(chat.kit.wt, "rev-list", "--count", "HEAD"))
+        chat.conv.photos = chat.photos = Photos()
+        chat.conv.simple_brain = brain = Brain(*raws)
+        chat.conv.brain_mode = "simple"
+        self.addCleanup(chat.close)
+        return chat, brain
+
+    def say(self, chat, text, *photos):
+        chat.n += 1
+        chat.now += __import__("datetime").timedelta(minutes=1)
+        pid = f"sb-{chat.n}"
+        chat.photos.files[pid] = list(photos)
+        msg = conversation.Inbound(pid, testkit.CHAT, testkit.OWNER, text + "\ufffc" * len(photos), False, "new",
+                                   chat.now.isoformat(), len(photos))
+        before = len(chat.out.sent)
+        disposition = chat.conv.handle(msg)
+        chat.conv.flush(chat.out)
+        return disposition, [row["text"] for row in chat.out.sent[before:]]
+
+    def waiting(self, chat):
+        return [d for d in chat.drafts() if d["state"] == "proposed"]
+
+    def products(self, chat):
+        return json.loads((chat.kit.wt / "hass/content/products.json").read_text())["products"]
+
+    def test_two_sides_of_one_product_make_one_card_with_private_cost_and_qty(self):
+        chat, brain = self.chat(MILK)
+        disposition, said = self.say(chat, TWO, base.JAR, base.BAG)
+        self.assertEqual(disposition, "proposed", said)
+        self.assertEqual(len(brain.calls), 1)
+        payload, images = brain.calls[0]
+        self.assertEqual(len(images), 2)  # the model sees every photo of the message
+        self.assertEqual(payload["message"]["text"], TWO)
+        self.assertIn("add_product", brain_mod.instructions(BOOKS))  # and every playbook
+        (card,) = self.waiting(chat)
+        ops = json.loads(card["ops_json"])
+        self.assertEqual([o["op"] for o in ops], ["product.add"])
+        self.assertEqual(ops[0]["args"]["sellingPrice"], "4.00 each")
+        for private in ("2.00", "cost", "qty", "50"):
+            self.assertNotIn(private, card["ops_json"])
+        rec = json.loads(chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?", (card["code"],)).fetchone()[0])
+        self.assertEqual((rec["answers"]["cost"], rec["answers"]["qty"]), ("2.00", 50))
+        self.assertIn("yes " + card["code"], "\n".join(said))
+        self.assertEqual(chat.commits(), 0)
+
+    def test_yes_publishes_only_public_fields_then_undo(self):
+        chat, brain = self.chat(MILK)
+        self.say(chat, TWO, base.JAR, base.BAG)
+        (card,) = self.waiting(chat)
+        self.say(chat, "yes " + card["code"])
+        self.assertEqual(chat.commits(), 1)
+        product = next(p for p in self.products(chat) if p["name"] == "Whole milk")
+        self.assertEqual(product["sellingPrice"], "4.00 each")
+        for private in ("2.00", "cost", "qty", "quantity"):
+            self.assertNotIn(private, json.dumps(product))
+        self.say(chat, "undo")
+        self.say(chat, "yes " + chat.drafts()[-1]["code"])
+        self.assertEqual(chat.commits(), 2)
+        self.assertNotIn("Whole milk", [p["name"] for p in self.products(chat) if p.get("status") == "active"])
+        self.assertEqual(len(brain.calls), 1)  # yes, undo and yes never reached the model
+
+    def test_rail_words_never_reach_the_model(self):
+        chat, brain = self.chat(MILK)
+        self.say(chat, TWO, base.JAR, base.BAG)
+        (card,) = self.waiting(chat)
+        for text in ("stop", "status", "yes " + card["code"], "resume changes", "cancel"):
+            self.say(chat, text)
+        self.assertEqual(len(brain.calls), 1)
+        self.assertEqual(chat.commits(), 0)  # the yes came while paused: nothing published
+        self.assertEqual(self.waiting(chat), [])  # cancel dropped the card
+
+    def test_missing_price_asks_the_playbook_question_then_the_answer_makes_the_card(self):
+        no_price = act(playbook="add_product", name="Whole milk", category="dairy", photo=1,
+                       description="Fresh whole milk for your morning coffee or cereal.")
+        chat, brain = self.chat(no_price, MILK.replace('"photo": 1', '"photo": 1'))
+        disposition, said = self.say(chat, "", base.JAR)
+        self.assertEqual(disposition, "question", said)
+        self.assertEqual(said[-1], BOOKS["add_product"].fields["price"]["ask"])
+        self.assertEqual(self.waiting(chat), [])
+        disposition, said = self.say(chat, "4 bucks")
+        self.assertEqual(disposition, "proposed", said)
+        self.assertEqual(brain.calls[1][0]["open_request"]["playbook"], "add_product")  # the open request went with it
+        self.assertEqual(len(brain.calls[1][1]), 1)  # and the photo it holds
+
+    def test_an_edit_keeps_the_same_code(self):
+        cheaper = MILK.replace('"price": "4.00"', '"price": "3.50"')
+        chat, brain = self.chat(MILK, cheaper)
+        self.say(chat, TWO, base.JAR, base.BAG)
+        (card,) = self.waiting(chat)
+        disposition, said = self.say(chat, "actually make it 3.50")
+        self.assertEqual(disposition, "proposed", said)
+        (again,) = self.waiting(chat)
+        self.assertEqual(again["code"], card["code"])
+        self.assertIn("3.50 each", again["ops_json"])
+        self.assertEqual(brain.calls[1][0]["open_request"]["waiting_card"], card["code"])
+
+    def test_a_failed_brain_call_falls_back_to_the_classic_path(self):
+        chat, brain = self.chat(None, "not json")
+        chat.script("thanks for checking", {"ops": [], "reply": "You're welcome."})
+        for _ in range(2):
+            disposition, said = self.say(chat, "thanks for checking")
+            self.assertNotIn(disposition, ("proposed", "simple-reply"), said)
+        self.assertEqual(len(brain.calls), 2)
+        self.assertEqual(self.waiting(chat), [])
+
+    def test_hours_playbook_drafts_one_store_change_with_a_yes_code(self):
+        chat, _ = self.chat(act(playbook="hours", hours=["Monday–Friday 9am–6pm", "Saturday 8am–6pm · Closed Sunday"]))
+        disposition, said = self.say(chat, "Change Saturday hours to 8am to 6pm")
+        self.assertEqual(disposition, "proposed", said)
+        (card,) = self.waiting(chat)
+        self.assertEqual([o["op"] for o in json.loads(card["ops_json"])], ["store.set_hours"])
+        self.assertRegex("\n".join(said), rf"Reply .?yes( {card['code']})?")  # the code shows when the site is live
+
+    def test_a_reply_or_question_changes_nothing(self):
+        chat, _ = self.chat(act("reply", say="You're welcome!"), act("ask_owner", "add_product", say="Is this one product or two?"))
+        self.assertEqual(self.say(chat, "thanks!"), ("simple-reply", ["You're welcome!"]))
+        disposition, said = self.say(chat, "new stuff", base.JAR, base.BAG)
+        self.assertEqual((disposition, said), ("question", ["Is this one product or two?"]))
+        self.assertEqual(chat.drafts(), [])
+
+    def test_till_playbook_without_a_till_changes_nothing(self):
+        chat, _ = self.chat(act(playbook="till_price_change", kind="price", item="honey", price="9"))
+        disposition, said = self.say(chat, "change the price of honey on clover to 9")
+        self.assertEqual((disposition, said), ("till-write-refused", [__import__("hass.simple.route", fromlist=["x"]).TILL_OFF]))
+        self.assertEqual(chat.drafts(), [])
+
+
+class Playbooks(unittest.TestCase):
+    def test_every_playbook_loads_and_names_a_real_executor(self):
+        self.assertGreaterEqual(len(BOOKS), 14)
+        for pb in BOOKS.values():
+            self.assertIn(pb.executor, executors.EXECUTORS, pb.name)
+        for name in ("add_product", "remove_product", "change_price", "change_text", "change_photo", "availability", "hours",
+                     "notice", "special", "faq", "page_text", "till_item_add", "till_price_change", "control"):
+            self.assertIn(name, BOOKS)
+
+    def test_fields_are_checked_never_guessed(self):
+        pb = BOOKS["add_product"]
+        clean, missing, bad = playbooks.check(pb, {"name": "Milk", "price": "two", "category": "toys", "photo": 3,
+                                                   "description": "Nice.", "qty": "50"}, {"photos": ["a"]})
+        self.assertEqual(clean, {"name": "Milk", "description": "Nice.", "qty": 50})
+        self.assertEqual(set(missing), {"price", "category", "photo"})
+        self.assertEqual(set(bad), {"price", "category", "photo"})
+        self.assertEqual(playbooks.money("$4"), "4.00")
+        self.assertEqual(playbooks.money("2 bucks"), "2.00")
+        with self.assertRaises(ValueError):
+            playbooks.parse("# no json block")
+        self.assertIsNone(brain_mod.parse('{"action": "playbook", "playbook": "publish_now", "fields": {}}', BOOKS))
+        self.assertIsNone(brain_mod.parse('{"action": "reply", "say": ""}', BOOKS))
+
+    def test_brain_key_is_optional_and_closed(self):
+        tmp = Path(tempfile.mkdtemp(prefix="hass-brain-"))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+
+        def load(**over):
+            cfg = {"state": str(tmp / "state"), "secretFile": str(tmp / "key"), "listen": "127.0.0.1:8795",
+                   "allowedPeers": ["127.0.0.1"], "approvals": "hold", "runtimeCommit": "0" * 40,
+                   "interpreter": {"url": "http://127.0.0.1:11434", "model": "m"}, **over}
+            path = tmp / "host.json"
+            path.write_text(json.dumps(cfg))
+            os.chmod(path, 0o600)
+            return host.load_host(path)
+        self.assertNotIn("brain", load())
+        self.assertEqual(load(brain="simple")["brain"], "simple")
+        for wrong in ({"brain": "smart"}, {"brain": True}):
+            with self.subTest(wrong), self.assertRaises(host.HostConfigError):
+                load(**wrong)
+        self.assertIsNone(brain_mod.brain_for({"api": "ollama", "model": "m"}, BOOKS))  # no cloud route: stays classic
+
+
+if __name__ == "__main__":
+    unittest.main()

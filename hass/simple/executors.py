@@ -1,0 +1,146 @@
+"""AGE-2036: the playbook executors. Each takes a playbook's CHECKED fields and the request context and returns one plan:
+
+  {"ops": [...]}                     editor operations, drafted and previewed by the conversation (same code every time)
+  {"ops": [...], "listing": {...}}   the same, shown as the listing card (product.add)
+  {"reply": "..."}                   nothing to change (a known gap is said plainly)
+  {"till": "<fixed till sentence>"}  handed to the till desk, which keeps its own session, caps and code
+  {"till_read": "<till question>"}   a read of the till's saved copy
+  {"command": ("verb", None)}        a fixed chat command (undo, status, stop, resume, help)
+
+Executors never write, approve or publish anything.
+"""
+from __future__ import annotations
+
+from datetime import timedelta
+
+PLACEHOLDER = "Producer not identified"
+NO_PRICE_EDIT = ("I can't change the website price of a product that is already listed yet, so nothing changed. "
+                 "To change the till price, say: change the price of {name} on the till to {price}.")
+NO_NAME_EDIT = "I can't rename a product that is already on the website yet, so nothing changed."
+
+
+def _product(ctx, pid):
+    return next((p for p in ctx["content"].products if p.get("id") == pid), {})
+
+
+def product_add(f, ctx):
+    sha = ctx["photos"][f["photo"] - 1]
+    unit = f.get("unit", "each")
+    brand = f.get("brand") or PLACEHOLDER
+    alt = f.get("image_alt") or f["name"]
+    args = {"name": f["name"], "brand": brand, "category": f["category"], "description": f["description"],
+            "photo": sha, "imageAlt": alt, "sellingPrice": f["price"] + (" per lb" if unit == "lb" else " each")}
+    listing = {"name": f["name"], "maker": None if brand == PLACEHOLDER else brand, "description": f["description"],
+               "shelf": f["category"], "photo": sha, "image_alt": alt, "availability": f.get("availability"),
+               "intake": {"simple": True, "price": f["price"], "sold_by": "pound" if unit == "lb" else "item",
+                          "cost": f.get("cost"), "qty": f.get("qty"), "supplier_private": f.get("supplier"),
+                          "inventory_requested": bool(f.get("till_too"))}}
+    return {"ops": [{"op": "product.add", "args": args}], "listing": listing}
+
+
+def product_hide(f, ctx):
+    return {"ops": [{"op": "product.hide", "args": {"id": f["product"]}}]}
+
+
+def product_availability(f, ctx):
+    return {"ops": [{"op": "product.set_availability", "args": {"id": f["product"], "available": f["available"]}}]}
+
+
+def price_change(f, ctx):
+    name = _product(ctx, f["product"]).get("name") or "it"
+    return {"reply": NO_PRICE_EDIT.format(name=name, price="$" + f["price"])}
+
+
+def product_text(f, ctx):
+    if f.get("description"):
+        return {"ops": [{"op": "product.edit", "args": {"id": f["product"], "description": f["description"]}}]}
+    return {"reply": NO_NAME_EDIT if f.get("name") else "What should the new description say?"}
+
+
+def product_photo(f, ctx):
+    sha = ctx["photos"][f["photo"] - 1]
+    alt = f.get("image_alt") or _product(ctx, f["product"]).get("name") or "Product photo"
+    return {"ops": [{"op": "product.set_photo", "args": {"id": f["product"], "photo": sha, "imageAlt": alt}}]}
+
+
+def store_hours(f, ctx):
+    return {"ops": [{"op": "store.set_hours", "args": {"hours": f["hours"]}}]}
+
+
+def store_notice(f, ctx):
+    banner = f.get("kind") == "banner"
+    if f["action"] == "clear":
+        return {"ops": [{"op": "store.clear_banner" if banner else "store.clear_notice", "args": {}}]}
+    if not f.get("text"):
+        return {"reply": "What should the notice say?"}
+    today = ctx["today"]
+    until = f.get("until") or (today + timedelta(days=7)).isoformat()
+    if banner:
+        return {"ops": [{"op": "store.set_banner", "args": {"text": f["text"], "start": f.get("start") or today.isoformat(), "end": until}}]}
+    args = {"text": f["text"], "until": until}
+    if f.get("start") and f["start"] > today.isoformat():
+        args["from"] = f["start"]
+    return {"ops": [{"op": "store.set_notice", "args": args}]}
+
+
+def store_special(f, ctx):
+    if f["action"] == "remove":
+        if not f.get("special"):
+            return {"reply": "Which special should I take down?"}
+        return {"ops": [{"op": "specials.remove", "args": {"id": f["special"]}}]}
+    if not (f.get("title") and f.get("deal")):
+        return {"reply": "What is the special? For example: avocados, 3 for $5, until Sunday."}
+    today = ctx["today"]
+    args = {"title": f["title"], "deal": f["deal"], "end": f.get("end") or (today + timedelta(days=7)).isoformat()}
+    if f.get("start") and f["start"] > today.isoformat():
+        args["start"] = f["start"]
+    if f.get("product"):
+        args["product"] = f["product"]
+    return {"ops": [{"op": "specials.add", "args": args}]}
+
+
+def store_faq(f, ctx):
+    if f["action"] == "remove":
+        return {"ops": [{"op": "store.remove_faq", "args": {"question": f["question"]}}]}
+    if not f.get("answer"):
+        return {"reply": "What should the answer say?"}
+    return {"ops": [{"op": "store.set_faq", "args": {"question": f["question"], "answer": f["answer"]}}]}
+
+
+def store_page(f, ctx):
+    target, text = f["target"], f["text"]
+    if target in ("intro", "story"):
+        return {"ops": [{"op": "store.set_" + target, "args": {"text": text}}]}
+    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()] or [text]
+    args = {"page": target, "paragraphs": paragraphs}
+    if f.get("title"):
+        args["title"] = f["title"]
+    return {"ops": [{"op": "store.set_page", "args": args}]}
+
+
+def till(f, ctx):
+    """One of the till desk's own fixed sentences (docs/hass/CLOVER.md section 5): the desk keeps its session, caps and code."""
+    kind, item = f["kind"], f["item"]
+    if kind == "price":
+        return {"till": f"change the price of {item} to {f['price']}"} if f.get("price") else {"reply": "What should the till price be?"}
+    if kind == "received":
+        return {"till": f"received {f['count']} {item}"} if f.get("count") is not None else {"reply": "How many came in?"}
+    if kind == "set":
+        return {"till": f"set {item} to {f['count']}"} if f.get("count") is not None else {"reply": "How many are there now?"}
+    parts = [item, *([f["price"]] if f.get("price") else []), *([f["category"]] if f.get("category") else [])]
+    return {"till": ("new hidden item: " if f.get("hidden") else "new item: ") + ", ".join(parts)}
+
+
+def till_read(f, ctx):
+    q, item = f["question"], f.get("item")
+    if q == "low" or not item:
+        return {"till_read": "what's low"}
+    return {"till_read": f"is {item} in stock" if q == "in_stock" else f"how many {item} do we have"}
+
+
+def control(f, ctx):
+    return {"command": ({"stop": "pause"}.get(f["command"], f["command"]), None)}
+
+
+EXECUTORS = {fn.__name__: fn for fn in (product_add, product_hide, product_availability, price_change, product_text, product_photo,
+                                        store_hours, store_notice, store_special, store_faq, store_page, till, till_read, control)}

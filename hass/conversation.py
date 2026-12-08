@@ -142,6 +142,8 @@ SHELF_CLOCK = "The last shelf check is dated in the future, so the date on this 
 MEET_NO = "Okay. Where should people meet? Tell me the spot, like a trailhead or a parking lot."  # HASS-CHAT-1
 # HASS-CHAT-1 (C): a proposal whose picture could not be drawn is never silent; the picture is tried once more a bit later
 PREVIEW_FAILED_HEAD = "I could not draw the picture right now; here is exactly what will change:"
+# AGE-2149: edits of a listed product previewed as that product's own card (as product.add), never as the product grid.
+CARD_EDIT_OPS = frozenset({"product.set_photo", "product.edit", "product.set_availability", "product.clear_availability"})
 # P1F: a live approval preview that cannot go as its exact tracked card is never sent another way; the owner hears this.
 CARD_NOT_SENT = "I couldn't send the website preview, so nothing was posted. Say '?' to get a fresh preview."
 FRESH_PREVIEW_LINE = "I haven't sent you a preview of this version, so nothing was posted. Say '?' to get a fresh preview."
@@ -952,8 +954,11 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         if record.get("collection") == "products":
             record = next((r for r in reversed(draft["records"]) if r.get("collection") == "products" and r.get("key") == record.get("key")), record)
         target = preview_mod.target_for(record, shop_today(), store=rendered.get("store"))
+        # AGE-2149: a new photo, description or stock word on a listed product is shown as that ONE product's card (the
+        # item view, as a new listing), never the top of the product grid (which showed other products on 12-08).
         if ((candidate or self.settings.get("itemIntake") is True) and target.get("kind") == "product"
-                and any(call.get("op") == "product.add" for call in draft.get("ops", []))):
+                and (any(call.get("op") == "product.add" for call in draft.get("ops", []))
+                     or target.get("status") == "active" and any(call.get("op") in CARD_EDIT_OPS for call in draft.get("ops", [])))):
             target.update(cardOnly=True, image=record["after"].get("image"))
             if price := record["after"].get("sellingPrice"):
                 target["price"] = "$" + price
@@ -989,6 +994,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             finally:
                 if listing: self.stage("card-end", self.outbox.msg_id)
             shots = [shot["png"]] if shot.get("png") else []
+            if not shot["ok"] and shot.get("checks", {}).get("productShown") is False:
+                shots = []  # AGE-2149: a picture without the changed product (other products) is never sent as its preview
             if not shot["ok"]:
                 self._problem("error", "preview-failed", excerpt=preview_mod.failure_kind(shot.get("error")))
                 if shots: tail = "\nThe picture may not show every part of this change; the list above is exactly what will change."

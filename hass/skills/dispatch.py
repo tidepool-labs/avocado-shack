@@ -593,6 +593,8 @@ class Dispatcher:
             if isinstance(done, str):
                 return done
             slots = done
+            if slots.get("photo") and attachments[-1:] != [slots["photo"]] and slots["photo"] in intake_llm.photo_set(slots):
+                attachments = [*(a for a in attachments if a != slots["photo"]), slots["photo"]]  # AGE-2033: the chosen front
         from hass.skills import item_add
         if not brain and item_add.several_products(slots.get("name"), texts):
             conv.requests.put(self._owner(), msg.provider_id, now, request_id=req["request_id"] if req else None,
@@ -742,12 +744,16 @@ class Dispatcher:
         except Exception:  # noqa: BLE001 - a failed call is an unreadable answer, never a crash or a guess
             answer = None
         slots = {**slots, "intake": {**slots["intake"], "brain_read": read}}
-        if answer is not None and answer["intent"] in ("new_listing", "edit_listing"):
-            return intake_llm.apply(slots, answer)  # a question, shelf check or other turn changes nothing: answered below
+        several = answer is not None and intake_llm.different_products(slots, answer)
+        if answer is not None and answer["intent"] in ("new_listing", "edit_listing") and not several:
+            # a question, shelf check or other turn changes nothing: answered below
+            return intake_llm.apply(intake_llm.choose_photo(slots, answer), answer)
         state, code = (req["state"], req["draft_code"]) if req else ("open", None)
         needed = next((k for k in ("name", "price") if not (slots.get(k) if k == "name" else slots["intake"].get(k))), None)
         if answer is None:
             text = intake_llm.NOT_READ + (" " + intake_llm.question_for(needed) if needed and state == "open" else "")
+        elif several and (answer["intent"] in ("new_listing", "edit_listing") or voice.check(answer["reply_text"], long_ok=True)):
+            text = intake_llm.SEVERAL.format(n=len(intake_llm.photo_set(slots)))  # AGE-2033: never one card for several products
         else:
             text = answer["reply_text"] if not voice.check(answer["reply_text"], long_ok=True) else intake_llm.QUESTION_FALLBACK
         # A reply that talks about the card/preview (e.g. "when the card appears") is stale once it was sent; other answers stand.
@@ -1410,9 +1416,10 @@ class Dispatcher:
         return "backlog"
 
     # a photo (spec 2.7) --------------------------------------------------------------------------------------
-    def photo(self, msg, now, sha, caption, intake_answers=None, *, inventory_requested=False, uncaptioned=False):
+    def photo(self, msg, now, sha, caption, intake_answers=None, *, inventory_requested=False, uncaptioned=False, photo_set=None):
         """The stored original joins the owner's request. Returns a disposition, or None when the caption should now be read
-        as an ordinary text of that request (``Conversation._request``)."""
+        as an ordinary text of that request (``Conversation._request``). ``photo_set`` (AGE-2033): every photo of a
+        several-photo message, in the order sent (``sha`` is the first); the listing model sees them all."""
         from hass import photo_polish
         conv = self.conv
         how, req = conv.requests.bind_attachment(self._owner(), msg.provider_id, sha, now, self.registry)
@@ -1421,6 +1428,9 @@ class Dispatcher:
             brain = intake_llm.active(conv)
             slots["intake"] = {**slots.get("intake", {}), **(intake_answers or {}), "simple": not bool(caption) or brain,
                                "reading_photo": conv.labels is not None or photo_polish.enabled(conv.settings)}
+            slots["intake"].pop("photo_reads", None)
+            if brain and photo_set: slots["intake"]["photo_set"] = list(photo_set)
+            else: slots["intake"].pop("photo_set", None)
             # A finance-only caption is stripped before dispatch. Keep only its
             # presence through the label callback, not the private words.
             slots["intake"]["standalone_photo"] = how == "opened" and uncaptioned

@@ -37,6 +37,9 @@ QUESTIONS = {"name": "What should the product be called?",
              "photo": "Please send a product photo for this listing.",
              "price": "What price should it sell for? For example: $2 each."}
 QUESTION_FALLBACK = "I can help with this listing. Tell me what to change, or reply yes with its code to publish it."
+MAX_PHOTOS = 4  # media.MAX_PHOTOS_PER_MESSAGE
+SEVERAL = ("Are these {n} different products? If so, please send each one in its own message with its price, and I'll make "
+           "a card for each. If it's one product, just tell me.")
 
 SYSTEM = (
     "You are Hass, the digital store manager for Avocado Shack, a small shop. The owner (G or Mike) texts you product photos "
@@ -62,12 +65,18 @@ SYSTEM = (
     "{desc_max} characters, with no prices or money words.\n"
     "- reply_text: plain, short and friendly (one or two sentences), no technical words, no codes. If something required is "
     "missing (name, selling price, or a photo when there is none), ask only for that.\n"
+    "- Several photos can arrive together in one message (photos_sent_together > 1; the images come in that order, photo 1 "
+    "first). Decide whether they show ONE product from different sides (front, back, side, nutrition or ingredient panel), "
+    "DIFFERENT products, or something that is not a product (for example the shop itself for the home page). For one "
+    "product make one listing, pick the clearest front photo as listing_photo, and use the other sides only to read label "
+    "facts. Otherwise set same_product false, intent other, and ask one short question in reply_text.\n"
     "Answer ONLY with one JSON object, no other text, with exactly these keys:\n"
     "{{\"reply_text\": string, \"intent\": \"new_listing\"|\"edit_listing\"|\"question\"|\"shelf_check\"|\"other\", "
     "\"listing\": {{\"name\": string|null, \"brand\": string|null, \"category\": string|null, \"description\": string|null, "
     "\"price\": \"2.00\"|null, \"unit\": \"each\"|\"lb\"|null, \"availability\": \"yes\"|\"no\"|\"limited\"|null}}, "
     "\"private\": {{\"cost\": \"1.00\"|null, \"quantity\": integer|null, \"supplier\": string|null}}, "
-    "\"missing_fields\": [string]}}\n"
+    "\"missing_fields\": [string]}}, plus, only when photos_sent_together > 1, "
+    "\"photos\": {{\"same_product\": true|false, \"listing_photo\": integer}} (1 = the first photo).\n"
     "\"listing\" is the whole listing as it should be after the latest message (keep earlier values unless he changed them); "
     "use null for anything unknown.")
 
@@ -100,7 +109,8 @@ class Brain:
         if self.runner is None:
             from hass.cloud_codex import Runner
             self.runner = Runner()
-        images = ["data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")] if image else []
+        shots = image if isinstance(image, list) else [image] if image else []  # AGE-2033: every photo of one message
+        images = ["data:image/jpeg;base64," + base64.b64encode(shot).decode("ascii") for shot in shots if shot]
         request = {"model": self.model, "effort": self.effort, "instructions": instructions(),
                    "text": json.dumps(payload, ensure_ascii=False, sort_keys=True), "images": images, "timeout": self.timeout}
         said = self.runner({**request, "profile": self.profile} if self.profile else request)  # AGE-1713: Claude via that profile
@@ -212,6 +222,11 @@ def parse(raw):
     category = listing.get("category")
     if isinstance(category, str) and category.strip().lower() in CATEGORIES:
         out["listing"]["category"] = category.strip().lower()
+    photos = got.get("photos")
+    if isinstance(photos, dict):  # AGE-2033: several photos of one message; an unusable value is simply unknown
+        same, pick = photos.get("same_product"), photos.get("listing_photo")
+        out["photos"] = {"same_product": same if isinstance(same, bool) else None,
+                         "listing_photo": pick if type(pick) is int and 1 <= pick <= MAX_PHOTOS else None}
     return out
 
 
@@ -230,17 +245,57 @@ def payload(slots, question=None, content=None):
     for product in (getattr(content, "products", None) or []):
         if isinstance(product, dict) and product.get("status") == "active" and isinstance(product.get("name"), str):
             catalog.append({"name": product["name"], "brand": product.get("brand")})
-    return {"conversation": list(got.get("said") or [])[-MAX_TURNS:], "current_draft": draft, "private_now": private,
-            "photo_label_reading": details or None, "last_question_asked": question or None,
-            "shop_catalog_sample": catalog[-MAX_CATALOG:], "categories": list(CATEGORIES)}
+    out = {"conversation": list(got.get("said") or [])[-MAX_TURNS:], "current_draft": draft, "private_now": private,
+           "photo_label_reading": details or None, "last_question_asked": question or None,
+           "shop_catalog_sample": catalog[-MAX_CATALOG:], "categories": list(CATEGORIES)}
+    shots = photo_set(slots)
+    if shots:  # AGE-2033: the images come in this order; each photo's own label reading, and which one is the listing photo
+        reads = got.get("photo_reads") or {}
+        out["photos_sent_together"] = len(shots)
+        out["listing_photo_now"] = shots.index(slots["photo"]) + 1 if slots.get("photo") in shots else None
+        out["photo_label_readings_in_order"] = [reads.get(s) or None for s in shots] if reads else None
+    return out
+
+
+def photo_set(slots):
+    """AGE-2033: the photos of one several-photo message (sent order) when this listing still uses one of them, else []."""
+    shots = (slots.get("intake") or {}).get("photo_set") or []
+    return list(shots) if len(shots) > 1 and slots.get("photo") in shots else []
+
+
+def choose_photo(slots, answer):
+    """AGE-2033: the model's pick of the clearest front photo becomes the listing photo, with that photo's own label read
+    (the card may quote only the read of its own photo). Returns the slots, unchanged without a usable pick."""
+    shots, pick = photo_set(slots), (answer.get("photos") or {}).get("listing_photo")
+    if not shots or not pick or pick > len(shots) or shots[pick - 1] == slots.get("photo"):
+        return slots
+    front = shots[pick - 1]
+    got = dict(slots["intake"])
+    got["photo_details"] = dict((got.get("photo_reads") or {}).get(front) or {})
+    return {**slots, "photo": front, "intake": got}
+
+
+def different_products(slots, answer) -> bool:
+    """AGE-2033: the model says the photos sent together are not all one product."""
+    return bool(photo_set(slots)) and (answer.get("photos") or {}).get("same_product") is False
 
 
 def photo_bytes(media_root, slots):
-    """The metadata-free web copy of the owner's own photo (never a generated picture); None when unreadable."""
+    """The metadata-free web copy of the owner's own photo (never a generated picture); None when unreadable. For a
+    several-photo message (AGE-2033) the list of every photo's copy in the order sent, so the model can compare sides."""
     got = slots.get("intake") or {}
     sha = slots.get("photo")
     if not media_root or not isinstance(sha, str) or got.get("generated_picture"):
         return None
+    shots = photo_set(slots)
+    if shots:
+        sides = [_web(media_root, s) for s in shots]
+        if all(sides):
+            return sides
+    return _web(media_root, sha)
+
+
+def _web(media_root, sha):
     try:
         from hass import media
         from pathlib import Path

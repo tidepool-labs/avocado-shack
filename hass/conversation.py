@@ -2599,7 +2599,12 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             shas = [s["sha256"] for s in stored]
             if (result := self._npp_photo(self.npp, msg, now, shas)) is not None: return result
         if photo_polish.enabled(self.settings): self._polish_jobs += [s["sha256"] for s in stored]  # HASS-IMAGE-1: started after the commit
-        if count > 1: return self._photo_batch(msg, now, [s["sha256"] for s in stored])
+        shas, photo_set = [s["sha256"] for s in stored], None
+        if count > 1:
+            if not self._photo_set_ok(shas): return self._photo_batch(msg, now, shas)
+            photo_set = list(dict.fromkeys(shas))  # AGE-2033: one listing request; the model sees every photo with the caption
+            photo_set = photo_set if len(photo_set) > 1 else None
+            self._polish_jobs = [s for s in self._polish_jobs if s not in shas[1:]]
         sha = stored[0]["sha256"]
         dup = self._drafts("state IN ('proposed', 'needs-details') AND ops_json LIKE ?", f'%"photo": "{sha}"%')
         if dup: return self._reply("I already have that photo, and I'm waiting on you. " + (
@@ -2622,7 +2627,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 caption, intake_answers = item_intake.caption_answers(caption, self._intake_fields)
             as_text = Inbound(**{**vars(msg), "text": caption})
             done = dispatch.photo(as_text, now, sha, caption, intake_answers=intake_answers,
-                                  inventory_requested=inventory_requested, uncaptioned=uncaptioned)
+                                  inventory_requested=inventory_requested, uncaptioned=uncaptioned, photo_set=photo_set)
             done = done if done is not None else self._request(as_text, now)
             req = self.requests.get(msg.chat, now)
             if (req and req["skill"] == "item.add" and req["state"] == "open" and req["attachments"][-1:] == [sha]
@@ -2724,6 +2729,17 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                             json.dumps(["id", "imageAlt"])))  # AV0007-03: set_photo's required args besides the photo
         return code
 
+    def _photo_set_ok(self, shas) -> bool:
+        """AGE-2033: 2 to 4 photos in one message go to the listing model together (it decides one product from several
+        sides, different products, or not a product) when the model reads listings and none of them is already in a waiting
+        draft or on a product; otherwise the per-photo drafts below name each one as before."""
+        dispatch = self.dispatch
+        if not (self.skills_mode != dispatch_mod.DEFAULT_MODE and dispatch is not None and dispatch.photo_skills()
+                and intake_llm.active(self)):
+            return False
+        return not any(self._drafts("state IN ('proposed', 'needs-details') AND ops_json LIKE ?", f'%"photo": "{sha}"%')
+                       or self._photo_on_product(sha) for sha in shas)
+
     def _photo_batch(self, msg, now, shas) -> str:
         """AV2152-04 (H12): 2 to 4 stored photos, in the order sent: each new one opens its own coded needs-details draft and
         question (and, after the commit, its own label job); a photo already in a draft or on a product is named and opens
@@ -2754,19 +2770,30 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 deadline = time.monotonic() + photo_polish.TIMEOUT_S
                 worker = photo_polish.start(self.settings["mediaRoot"], sha, log=self.log, transport=self.polish_transport)
             self.stage("label-start", msg.provider_id)
+        reads, req = None, None
         try:
-            web = Path(media.web_copy(self.settings["mediaRoot"], sha)["path"]).read_bytes()  # metadata-free copy only
             products = load_content(editor_mod._load(str(self.sdir))[2] / "hass" / "content").products
             context = ""
             if job:
                 msg, _, now = job
                 req = self.requests.get(msg.chat, now)
                 context = " ".join(req["texts"]) if req else ""
-            found = (self.labels.read(web, CATEGORIES, owner_text=context)
-                     if context and isinstance(self.labels, label_reader.LabelReader) else self.labels.read(web, CATEGORIES))
-            if found:
-                from hass import product_claims
-                product_claims.remember(self.settings["mediaRoot"], sha, found)
+
+            def read(photo):
+                web = Path(media.web_copy(self.settings["mediaRoot"], photo)["path"]).read_bytes()  # metadata-free copy only
+                got = (self.labels.read(web, CATEGORIES, owner_text=context)
+                       if context and isinstance(self.labels, label_reader.LabelReader) else self.labels.read(web, CATEGORIES))
+                if got:
+                    from hass import product_claims
+                    product_claims.remember(self.settings["mediaRoot"], photo, got)
+                return got
+            found = read(sha)
+            others = [s for s in ((req["slots"].get("intake", {}).get("photo_set") or []) if req else []) if s != sha]
+            if others:  # AGE-2033: each side of a several-photo listing is read too; its own read backs its own card photo
+                reads = {sha: found or {}}
+                for other in others:
+                    try: reads[other] = read(other) or {}
+                    except Exception: reads[other] = {}  # noqa: BLE001 - that side is simply unread
         except Exception: found, products = {}, []  # noqa: BLE001 - one honest missing-detail preview, not a silent reading state
         category = found.get("category")
         if job:
@@ -2787,6 +2814,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 slots = {**req["slots"], "intake": {**req["slots"].get("intake", {}), "photo_details": found,
                                                    "category_choice": category or "general",
                                                    "reading_photo": False, "simple": True}}
+                if reads: slots["intake"]["photo_reads"] = reads  # AGE-2033: by photo, so the chosen front keeps its own read
                 return self.dispatch._advance(Inbound(**{**vars(msg), "text": ""}), now, req,
                                               self.dispatch.registry.get("item.add"), {"intake": slots["intake"]}, None, resolved=True)
             return

@@ -5,6 +5,7 @@ are the photo label reader (a recorded reply) and the brain (scripted JSON answe
 paraphrase the owner's 2026-11-30 test; no private chat text is copied here.
 Run: python3 -B -m unittest hass.tests.test_intake_llm -v
 """
+import hashlib
 import json
 import os
 import unittest
@@ -233,6 +234,81 @@ class LlmIntake(unittest.TestCase):
         self.assertEqual(len(brain.calls), 2)
 
 
+# AGE-2033: G sent the front and the back of one carton in one message with "bought 50 for 2 each, sell at 4 each" and got a
+# per-photo form ("Photo 1 out of 2 ...") with the caption unread. Synthetic stand-ins: BAG is sent first (the back), JAR second.
+SIDES = "Just bought 50 of these for 2 each, I will sell at 4 each"
+BACK = {"name": "Nutrition Facts", "category": "dairy", "description": "The back panel of a carton with nutrition facts."}
+FRONT = {"name": "Whole Milk", "brand": "Sample Dairy", "category": "dairy", "product_type": "Milk",
+         "description": "A half gallon carton of whole milk."}
+MILK = dict(name="Whole Milk", brand="Sample Dairy", category="dairy", description="Whole milk in a half gallon carton.",
+            price="4.00", unit="each", cost="2.00", quantity=50)
+
+
+def with_photos(raw, **photos):
+    return json.dumps({**json.loads(raw), "photos": photos})
+
+
+class Sides:
+    """One recorded label read per photo, in the order read."""
+
+    def __init__(self, *reads):
+        self.reads = list(reads)
+
+    def read(self, image, categories, owner_text=""):
+        return dict(self.reads.pop(0)) if self.reads else {}
+
+
+class SeveralPhotos(unittest.TestCase):
+    setUp, chat, product, assert_card = LlmIntake.setUp, LlmIntake.chat, LlmIntake.product, LlmIntake.assert_card
+
+    def say_photos(self, chat, text, *files):
+        chat.n += 1
+        chat.now += base.timedelta(minutes=1)
+        pid = f"it-{chat.n}"
+        chat.photos.fetch = lambda provider_id, count: [(base.REPO_ROOT / f).read_bytes() for f in files]
+        msg = base.conversation.Inbound(pid, base.testkit.CHAT, base.testkit.OWNER, text, False, "new", chat.now.isoformat(),
+                                        len(files))
+        before = len(chat.out.sent)
+        disposition = chat.conv.handle(msg)
+        chat.conv.flush(chat.out)
+        return disposition, [row["text"] for row in chat.out.sent[before:]]
+
+    def test_two_sides_of_one_product_make_one_card_with_the_front_photo(self):
+        chat, brain = self.chat(with_photos(answer(**MILK), same_product=True, listing_photo=2))
+        chat.conv.labels = Sides(BACK, FRONT)
+        disposition, said = self.say_photos(chat, SIDES, base.BAG, base.JAR)
+        self.assertEqual(disposition, "proposed", said)
+        code = self.assert_card(chat, said, "Whole Milk", "$4.00")
+        self.assertNotIn("out of 2", "\n".join(said))
+        self.assertEqual([r["state"] for r in chat.drafts()], ["proposed"])  # one card, no per-photo drafts
+        payload, images = brain.calls[0]
+        self.assertEqual((len(images), payload["photos_sent_together"], payload["conversation"]), (2, 2, [SIDES]))
+        self.assertEqual([r["name"] for r in payload["photo_label_readings_in_order"]], ["Nutrition Facts", "Whole Milk"])
+        front = hashlib.sha256((base.REPO_ROOT / base.JAR).read_bytes()).hexdigest()
+        args = json.loads(chat.drafts()[-1]["ops_json"])[0]["args"]
+        self.assertEqual(args["photo"], front)
+        self.assertNotIn("Nutrition Facts", json.dumps(args))  # the back's read never backs the front's card
+        got = chat.live()["slots"]["intake"]
+        self.assertEqual((got["price"], got["cost"], got["qty"]), ("4.00", "2.00", 50))
+        chat.say("yes " + code)
+        published = json.dumps(self.product(chat, "Whole Milk"))
+        self.assertIn(front[:16], published)
+        for private in ("2.00", "cost", "qty", "quantity"):
+            self.assertNotIn(private, published)
+
+    def test_different_products_get_one_short_question_and_no_card(self):
+        for raw, want in ((with_photos(answer("other", "Are these two different products?"), same_product=False), None),
+                          (with_photos(answer(**MILK), same_product=False, listing_photo=1), intake_llm.SEVERAL.format(n=2))):
+            with self.subTest(want=want):
+                chat, _ = self.chat(raw)
+                chat.conv.labels = Sides(FRONT, MIX)
+                disposition, said = self.say_photos(chat, "4 each", base.JAR, base.BAG)
+                self.assertEqual(disposition, "question", said)
+                self.assertEqual(said[-1], want or "Are these two different products?")
+                self.assertEqual(chat.drafts(), [])
+                self.assertEqual(chat.live()["state"], "open")
+
+
 class Parse(unittest.TestCase):
     def test_strict_shape_and_values(self):
         good = intake_llm.parse("```json\n" + NEW + "\n```")
@@ -248,6 +324,11 @@ class Parse(unittest.TestCase):
                     answer(price="-1"), answer(quantity=True), answer(name=5), answer(reply="")):
             with self.subTest(bad=bad[:40]):
                 self.assertIsNone(intake_llm.parse(bad))
+        self.assertNotIn("photos", good)  # AGE-2033: only several-photo answers carry the photo pick
+        self.assertEqual(intake_llm.parse(with_photos(NEW, same_product=True, listing_photo=2))["photos"],
+                         {"same_product": True, "listing_photo": 2})
+        self.assertEqual(intake_llm.parse(with_photos(NEW, same_product="yes", listing_photo=9))["photos"],
+                         {"same_product": None, "listing_photo": None})
 
     def test_flag_default_on_and_off_words(self):
         self.assertTrue(intake_llm.flag_on({}))

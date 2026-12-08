@@ -73,6 +73,11 @@ Hermes. Hass has no key and makes no cloud connection: each call runs `hass/clou
   Claude has no JSON reply mode and often wraps its answer in one ```json fence (AGE-1809); on this route only that one
   whole-reply fence is taken off before the same strict JSON check, so a label, answer or interpreter read is not lost as
   `shape`. Any other wrapping (prose around it, two fences, bad JSON inside) still fails as `shape` and the fallback answers.
+- Several photos in one message (AGE-2033): when the listing model reads listings (skills mode on, `HASS_LLM_INTAKE` on) and
+  none of the 2 to 4 photos is already in a waiting draft or on a product, the photos and the caption are one listing
+  request. Each photo gets its own label read; the model sees every photo in the order sent and answers whether they are one
+  product (it picks the clearest front as the listing photo, and the card quotes only that photo's own read) or not (one
+  short question, no card). Otherwise, and with the model switched off, each photo still opens its own coded draft.
 
 ## Alerts (H19 recommendation)
 

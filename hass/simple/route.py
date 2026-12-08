@@ -433,7 +433,7 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked=None):
         conv._reply(PRIVATE_LEAK)  # a count or supplier from his words in a description, notice, FAQ or page: fail closed
         return "not-drafted"
     if (same := _same_card(conv, state, pb, plan)) is not None:
-        conv._proposal_reply(same[0], same[1], prefix=(say + "\n") if say else SAME_CARD + "\n")
+        conv._proposal_reply(same[0], same[1], prefix=SAME_CARD + "\n")  # never the same text as when it was first shown
         _save(conv, msg.chat, state, now)
         return "proposed"
     out = _prepare(conv, plan["ops"])

@@ -82,7 +82,7 @@ class Brain:
 
     def __init__(self, model, playbooks, effort="low", timeout=20, runner=None, profile=None):
         self.model, self.playbooks, self.effort = model, playbooks, effort if effort in ("low", "medium") else "low"
-        self.timeout, self.runner, self.profile, self.last_error = max(5, min(20, int(timeout))), runner, profile, None
+        self.timeout, self.runner, self.profile, self.last_error, self.last = max(5, min(20, int(timeout))), runner, profile, None, None
 
     def __call__(self, payload, images=()):
         if self.runner is None:
@@ -96,7 +96,7 @@ class Brain:
             self.last_error = said.get("code") if isinstance(said, dict) else "runner"
             return None
         out = parse(said["text"], self.playbooks)
-        self.last_error = None if out else "invalid"
+        self.last_error, self.last = (None if out else "invalid"), out  # last: the checked action, for replay logs
         return out
 
 

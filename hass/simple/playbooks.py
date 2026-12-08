@@ -13,10 +13,10 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from hass.content_model import FORBIDDEN_TEXT, INVISIBLE_RE
+from hass.content_model import FORBIDDEN_TEXT, INVISIBLE_RE, special_text_problem
 
 FOLDER = Path(__file__).resolve().parents[1] / "playbooks"
-TYPES = ("text", "money", "int", "enum", "date", "bool", "product", "photo", "text_list", "special")
+TYPES = ("text", "deal", "money", "int", "enum", "date", "bool", "product", "photo", "text_list", "special")
 BLOCK = re.compile(r"```json\s*\n(.*?)\n```", re.S)
 NAME = re.compile(r"[a-z][a-z0-9_]{1,40}")
 
@@ -94,6 +94,11 @@ def _one(f, value, ctx):
     kind = f["type"]
     if kind == "text":
         return plain(value, int(f.get("max", 200)))
+    if kind == "deal":  # a special's deal line: the one public text that may carry a price (content_model rule)
+        value = " ".join(value.split()) if isinstance(value, str) else value
+        if not isinstance(value, str) or len(value) > int(f.get("max", 60)) or special_text_problem(value, deal=True):
+            raise ValueError("deal")
+        return value
     if kind == "money":
         return money(value)
     if kind == "int":

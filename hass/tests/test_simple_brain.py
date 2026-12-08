@@ -29,8 +29,8 @@ BOOKS = playbooks.load()
 TWO = "Got 50 of these at 2 each, selling them for 4 each"
 
 
-def act(action="playbook", playbook=None, say="", **fields):
-    return json.dumps({"action": action, "playbook": playbook, "fields": fields, "say": say})
+def act(what="playbook", playbook=None, say="", **fields):
+    return json.dumps({"action": what, "playbook": playbook, "fields": fields, "say": say})
 
 
 MILK = act(playbook="add_product", name="Whole milk", brand="Sample Dairy", category="dairy", photo=1, price="4.00",
@@ -174,6 +174,14 @@ class Simple(unittest.TestCase):
         (card,) = self.waiting(chat)
         self.assertEqual([o["op"] for o in json.loads(card["ops_json"])], ["store.set_hours"])
         self.assertRegex("\n".join(said), rf"Reply .?yes( {card['code']})?")  # the code shows when the site is live
+
+    def test_a_sentence_starting_with_post_reaches_the_model(self):
+        chat, brain = self.chat(act(playbook="notice", action="set", kind="notice", text="We are closed on Monday.",
+                                    until="2026-11-09"))
+        disposition, said = self.say(chat, "Post a notice: we are closed on Monday")
+        self.assertEqual(len(brain.calls), 1)  # "post ..." is the social-post command only when it names something
+        self.assertEqual(disposition, "proposed", said)
+        self.assertEqual([o["op"] for o in json.loads(self.waiting(chat)[0]["ops_json"])], ["store.set_notice"])
 
     def test_a_reply_or_question_changes_nothing(self):
         chat, _ = self.chat(act("reply", say="You're welcome!"), act("ask_owner", "add_product", say="Is this one product or two?"))

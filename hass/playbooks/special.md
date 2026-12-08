@@ -5,7 +5,7 @@
  "fields": {
   "action": {"type": "enum", "required": true, "choices": ["add", "remove"]},
   "title": {"type": "text", "max": 60, "ask": "What is the special called?"},
-  "deal": {"type": "text", "max": 60, "ask": "What is the deal? For example: 3 for $5."},
+  "deal": {"type": "deal", "max": 60, "ask": "What is the deal? For example: 3 for $5."},
   "start": {"type": "date"},
   "end": {"type": "date"},
   "product": {"type": "product"},

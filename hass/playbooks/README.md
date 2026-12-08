@@ -18,7 +18,7 @@ Each `*.md` file has:
   - `name`: the playbook name the model returns.
   - `executor`: the code step that turns the checked fields into editor operations or a till sentence (`hass/simple/executors.py`).
   - `fields`: a schema for each field:
-    - `type`: `text`, `money`, `int`, `enum`, `date`, `bool`, `product`, `photo`, `text_list` or `special`.
+    - `type`: `text`, `deal`, `money`, `int`, `enum`, `date`, `bool`, `product`, `photo`, `text_list` or `special`.
     - `required` and `max`.
     - `choices` (enum only).
     - `private`: never public.

@@ -45,6 +45,9 @@ def rail_words(conv, msg, command) -> bool:
     if msg.attachments > 0:
         return False
     text = msg.text.replace("\ufffc", "").strip()
+    if command is not None and command[0] in ("post", "listing") and command[1] and len(command[1].split()) >= 2 and not (
+            conv._listing_names_something(command[1]) if command[0] == "listing" else conv._post_names_something(command[1])):
+        command = None  # a sentence ("post a notice: ...") is not the post/listing command: the classic path drops it too
     if not text or command is not None or parse_keyword(text) is not None or parse_unknown_code(text) is not None:
         return True
     till = getattr(conv, "till", None)

@@ -213,6 +213,25 @@ class LlmIntake(unittest.TestCase):
             self.assertEqual(brain.calls, [])
             self.assertFalse(intake_llm.active(chat.conv))
 
+    def test_a_resent_photo_read_in_other_words_still_makes_the_card(self):
+        # AGE-1733: a second read of the same photo must support the new card's label wording.
+        # Use a synthetic caption that contains the quantity, purchase price, and selling price, but no product name.
+        renamed = {**MIX, "name": "Sample Mill Buttermilk Pancake Mix"}
+        chat, brain = self.chat(NEW, answer(name=renamed["name"], brand="Sample Mill Co", category="pantry",
+                                            description="Buttermilk pancake and waffle mix in a 32 oz carton.",
+                                            price="2.00", unit="each", cost="0.65", quantity=24))
+        self.assert_card(chat, chat.say(CAPTION, base.JAR)[1])
+        self.assertEqual(chat.say("cancel")[0], "cancelled")
+        chat.conv.labels, _ = reader(recorded(renamed))
+        disposition, said = chat.say("Picked up two dozen for 65 cents each; I'll sell them for two dollars apiece.", base.JAR)
+        self.assertEqual(disposition, "proposed", said)
+        self.assert_card(chat, said, renamed["name"], "$2.00")
+        args = json.loads(chat.drafts()[-1]["ops_json"])[0]["args"]
+        self.assertIn(renamed["name"], args["labelText"])
+        self.assertNotIn("0.65", json.dumps(args))
+        self.assertTrue(brain.calls[-1][1])  # the re-sent photo reached the intake model
+        self.assertEqual(len(brain.calls), 2)
+
 
 class Parse(unittest.TestCase):
     def test_strict_shape_and_values(self):

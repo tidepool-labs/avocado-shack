@@ -5,6 +5,7 @@ may be quoted, with source=label and the original photo bound into the draft has
 """
 import json
 import hashlib
+import os
 import re
 
 from hass import live_policy, media
@@ -50,14 +51,25 @@ def label_text(details):
                              for v in (value if isinstance(value, list) else [value]) if isinstance(v, str) and v))
 
 
+def _text_key(text):
+    return hashlib.sha256(json.dumps(text, sort_keys=True).encode()).hexdigest()
+
+
 def remember(root, sha, details):
-    """Write-once label-read receipt beside the original, never inside the website."""
+    """Write-once label-read receipt beside the original, never inside the website. A later read of the same photo that
+    words the label differently gets its own write-once receipt keyed by its text (AGE-1733): the card drafted from that
+    read quotes its words, so prepare/apply must find them."""
     folder = media._open_root(root) / 'labels'
     media._private_dir(folder)
+    text = label_text(details)
+    data = json.dumps({'source': 'label', 'photo': sha, 'text': text}, sort_keys=True).encode() + b'\n'
     path = folder / (sha + '.json')
     if media._existing(path) is None:
-        media._write_new(path, json.dumps({'source': 'label', 'photo': sha, 'text': label_text(details)},
-                                        sort_keys=True).encode() + b'\n')
+        media._write_new(path, data)
+    elif text and not set(text) <= set(_receipt_lines(path, 'label', sha) or ()):
+        keyed = folder / (sha + '-' + _text_key(text) + '.json')
+        if media._existing(keyed) is None:
+            media._write_new(keyed, data)
 
 
 def remember_owner(root, sha, texts):
@@ -71,14 +83,9 @@ def remember_owner(root, sha, texts):
     return text
 
 
-def source(root, sha, text, kind='label'):
-    """Revalidate the admitted photo read at prepare/apply, not an interpreter's assertion."""
-    if not root or not isinstance(sha, str) or not media.SHA_RE.fullmatch(sha) or not isinstance(text, list) or not text or len(text) > 100:
-        return None
-    folder = media._open_root(root) / ('labels' if kind == 'label' else 'owner-claims')
-    media._private_dir(folder)
-    suffix = '' if kind == 'label' else '-' + hashlib.sha256(json.dumps(text, sort_keys=True).encode()).hexdigest()
-    raw = media._existing(folder / (sha + suffix + '.json'))
+def _receipt_lines(path, kind, sha):
+    """The text lines of a well-shaped receipt for this photo and kind; None when missing or malformed."""
+    raw = media._existing(path)
     try:
         receipt = json.loads(raw) if raw and len(raw) <= media.SIDECAR_MAX else {}
     except ValueError:
@@ -88,9 +95,26 @@ def source(root, sha, text, kind='label'):
     lines = receipt.get('text')
     if not isinstance(lines, list) or any(not isinstance(line, str) for line in lines):
         return None
-    if any(t not in lines for t in text):
+    return lines
+
+
+def source(root, sha, text, kind='label'):
+    """Revalidate the admitted photo read at prepare/apply, not an interpreter's assertion. A label line counts when one
+    stored read of this photo has every requested line (the first read, or a later read's keyed receipt)."""
+    if not root or not isinstance(sha, str) or not media.SHA_RE.fullmatch(sha) or not isinstance(text, list) or not text or len(text) > 100:
         return None
-    return {'source': kind, 'photo': sha, 'text': text}
+    folder = media._open_root(root) / ('labels' if kind == 'label' else 'owner-claims')
+    media._private_dir(folder)
+    if kind == 'label':
+        keyed = re.compile(re.escape(sha) + r'-[0-9a-f]{64}\.json')
+        paths = [folder / (sha + '.json'), *sorted(folder / n for n in os.listdir(folder) if keyed.fullmatch(n))]
+    else:
+        paths = [folder / (sha + '-' + _text_key(text) + '.json')]
+    for path in paths:
+        lines = _receipt_lines(path, kind, sha)
+        if lines is not None and all(t in lines for t in text):
+            return {'source': kind, 'photo': sha, 'text': text}
+    return None
 
 
 def valid_source(value, kind='label'):

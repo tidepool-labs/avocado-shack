@@ -16,11 +16,11 @@ ONES = {w: i for i, w in enumerate(("zero one two three four five six seven eigh
 TENS = {w: 10 * i for i, w in enumerate("_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()) if i >= 2}
 SCALES = {"hundred": 100, "thousand": 1000}
 BUYING = re.compile(r"\b(?:bought|buy|paid|pay|cost|costs|costing|purchased?|got|have|has|had|stock(?:ed)?|received|ordered|left|"
-                    r"wholesale|wholesaler|supplier|vendor|distributor|inventory|cases?|boxes)\b", re.I)
+                    r"wholesale|wholesaler|supplier|vendor|distributor|inventory|cases?|boxes|on\s+hand|in\s+stock)\b", re.I)
 SUPPLIER_CUE = re.compile(r"\b(from|supplier|vendor|distributor|wholesaler)\s+(?:is\s+)?(?:the\s+)?", re.I)
 STOP = {"a", "an", "the", "each", "piece", "apiece", "them", "these", "those", "it", "per", "for", "and", "at", "to", "i", "we",
         "will", "sell", "selling", "dollar", "dollars", "bucks", "price", "cost", "of", "on", "in", "my", "our", "here", "there", "today"}
-SIZE_AFTER = re.compile(r"\s*(?:%|oz\b|ounces?\b|lbs?\b|pounds?\b|g\b|grams?\b|kg\b|ml\b|l\b|liters?\b|litres?\b|fl\b|in\b|inch(?:es)?\b|"
+SIZE_AFTER = re.compile(r"\s*(?:%|oz\b|ounces?\b|lbs?\b|pounds?\b|g\b|grams?\b|kg\b|ml\b|l\b|liters?\b|litres?\b|fl\b|in\b(?=\s*(?:$|[^\sa-z]|x\b))|inch(?:es)?\b|"
                         r"ft\b|feet\b|cm\b|mm\b|ct\b|count\b|pack\b|pk\b|gal(?:lons?)?\b|quarts?\b|pints?\b|sq\b|ply\b)", re.I)
 MONEY_TEXT = re.compile(r"[$€£¢]|\b(?:prices?|costs?|dollars?|bucks?|usd|cents?|paid|bought|wholesale|supplier)\b", re.I)  # stock words are not money; counts are caught as numbers
 

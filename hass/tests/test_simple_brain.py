@@ -277,6 +277,21 @@ class Simple(unittest.TestCase):
         self.assertEqual((disposition, said), ("not-drafted", [route.PRIVATE_LEAK]))
         self.assertEqual(chat.drafts(), [])
 
+    def test_a_stock_count_the_model_never_labelled_is_never_published(self):
+        unlabelled = MILK.replace(', "cost": "2.00", "qty": 50', "")
+        cases = {"50 in stock": ("50 in stock, selling them for 4 each", "50 in stock and ready to go."),
+                 "5 on hand": ("5 on hand, sell at 4", "Only 5 on hand.")}
+        for label, (owner, description) in cases.items():
+            with self.subTest(label):
+                chat, _ = self.chat(unlabelled.replace("A fridge staple.", description))
+                disposition, said = self.say(chat, owner, base.JAR)
+                self.assertEqual((disposition, said), ("not-drafted", [route.PRIVATE_LEAK]))
+                self.say(chat, "yes")
+                self.assertEqual((chat.drafts(), chat.commits()), ([], 0))
+        from hass.simple import private
+        self.assertEqual(private.numbers("9 in. tall, 8 in x 8 in", skip_sizes=True), set())  # inches stay sizes
+        self.assertEqual(private.numbers("a 12 in pan", skip_sizes=True), {"12.00"})  # an "in" before a word fails closed
+
     def test_supplier_is_kept_privately_alone_or_with_cost_and_qty(self):
         only = act(playbook="add_product", name="Whole milk", category="dairy", photo=1, price="4.00", supplier="Acme Wholesale",
                    description="Fresh whole milk for your morning coffee or cereal.")

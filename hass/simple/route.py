@@ -25,7 +25,7 @@ from datetime import datetime, timedelta
 
 from hass import live_policy, media, photo_polish
 from hass.content_model import active_specials, load_content, shop_today
-from hass.simple import brain as brain_mod, executors, playbooks as pb_mod
+from hass.simple import brain as brain_mod, executors, playbooks as pb_mod, private
 
 STATE = "CREATE TABLE IF NOT EXISTS simple_requests (chat TEXT PRIMARY KEY, state_json TEXT NOT NULL, updated_at TEXT NOT NULL)"
 KEEP_MINUTES = 60   # an open request older than this is forgotten (as the classic open request)
@@ -320,7 +320,6 @@ def _drop_claims(plan, draft):
 
 NUMBER_WORDS = {w: i for i, w in enumerate(("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
                                             "fifteen sixteen seventeen eighteen nineteen twenty").split())}
-MONEY_TEXT = re.compile(r"[$€£¢]|\b(?:prices?|costs?|dollars?|bucks?|usd|cents?|paid|bought|wholesale|supplier)\b", re.I)
 PRICE_CHECK = "Just to check, so nothing private goes on the website: what price should it sell for?"
 PRIVATE_LEAK = ("I couldn't write that listing without what you paid, how many you have or who you buy from showing, so nothing "
                 "changed. Please send it again.")
@@ -357,19 +356,12 @@ def check_listing(listing, owner_words, confirmed=False, latest=""):
         parsed = {}
     if parsed.get("price") and parsed["price"] != price:
         return PRICE_CHECK, True
-    if price not in _amounts(owner_words):
+    if price not in _amounts(owner_words) | private.numbers(owner_words):
         return PRICE_CHECK, True
     if not confirmed and (price == cost or (qty is not None and price == f"{qty}.00")):
         return PRICE_CHECK, True
     public = " ".join(str(listing.get(k) or "") for k in ("name", "maker", "description", "image_alt"))
-    if MONEY_TEXT.search(public):
-        return PRIVATE_LEAK, False
-    whole = (lambda v: re.search(rf"(?<![\d.]){re.escape(v)}(?![\d.]\d|\d)", public))  # noqa: E731 - a number token
-    if cost is not None and (cost in public or (cost.endswith(".00") and whole(cost[:-3]))):
-        return PRIVATE_LEAK, False
-    if qty is not None and qty >= 2 and whole(str(qty)):
-        return PRIVATE_LEAK, False
-    if supplier and supplier.casefold() in public.casefold():
+    if private.leak(public, owner_words, price, cost, qty, supplier):  # RETURN 1: from his words too, not only the model's labels
         return PRIVATE_LEAK, False
     return None
 

@@ -221,6 +221,22 @@ class Simple(unittest.TestCase):
                 self.assertEqual(chat.drafts(), [])
                 self.assertEqual(chat.commits(), 0)
 
+    def test_private_facts_in_words_or_unlabelled_by_the_model_still_never_make_a_card(self):
+        unlabelled = MILK.replace(', "cost": "2.00", "qty": 50', "")  # the model leaves cost/qty/supplier out entirely
+        cases = {"count in words, labelled": (TWO, MILK.replace("A fridge staple.", "We have fifty cartons.")),
+                 "count in words, unlabelled": (TWO, unlabelled.replace("A fridge staple.", "Fifty cartons in the cooler.")),
+                 "supplier unlabelled": ("got these from Bayside Farms, selling them for 4 each",
+                                         unlabelled.replace("A fridge staple.", "Fresh from Bayside Farms."))}
+        for label, (said_text, raw) in cases.items():
+            with self.subTest(label):
+                chat, _ = self.chat(raw)
+                disposition, said = self.say(chat, said_text, base.JAR, base.BAG)
+                self.assertEqual((disposition, said), ("not-drafted", [route.PRIVATE_LEAK]))
+                self.say(chat, "yes")
+                self.assertEqual((chat.drafts(), chat.commits()), ([], 0))
+        chat, _ = self.chat(unlabelled.replace("A fridge staple.", "One half-gallon carton, 64 fl oz."))  # control: label words pass
+        self.assertEqual(self.say(chat, TWO, base.JAR, base.BAG)[0], "proposed")
+
     def test_supplier_is_kept_privately_alone_or_with_cost_and_qty(self):
         only = act(playbook="add_product", name="Whole milk", category="dairy", photo=1, price="4.00", supplier="Acme Wholesale",
                    description="Fresh whole milk for your morning coffee or cereal.")
@@ -266,6 +282,12 @@ class Playbooks(unittest.TestCase):
             self.assertIn(name, BOOKS)
 
     def test_fields_are_checked_never_guessed(self):
+        from hass.simple import private
+        self.assertEqual(private.numbers("fifty-two, a hundred, two hundred fifty, a dozen, 12 oz, 2.50"),
+                         {"52.00", "100.00", "250.00", "12.00", "2.50"})
+        self.assertEqual(private.numbers("one of our favourites, 12 oz", skip_sizes=True), set())
+        self.assertEqual(private.private_numbers(TWO, "4.00"), {"50.00", "2.00"})
+        self.assertEqual(private.supplier_names("got them from Bayside Farms for 2 each; turkey from the farm"), {"bayside farms"})
         pb = BOOKS["add_product"]
         clean, missing, bad = playbooks.check(pb, {"name": "Milk", "price": "two", "category": "toys", "photo": 3,
                                                    "description": "Nice.", "qty": "50"}, {"photos": ["a"]})

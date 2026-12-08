@@ -295,6 +295,11 @@ def _act(conv, msg, now, action, state, content):
 SAID_AGAIN = "I checked again and it's the same: "
 ASK_AGAIN = "Sorry, I still need this: "
 SAME_CARD = "Here is that card again, with the same code:"
+SAME_CARD_ONCE_MORE = "Same card once more, still waiting for your yes:"  # RETURN 1: a re-show right after a re-show
+
+
+def _last(state):
+    return next((t["hass"] for t in reversed(state.get("turns", [])) if "hass" in t), None)
 
 
 def _same(a, b) -> bool:
@@ -304,7 +309,7 @@ def _same(a, b) -> bool:
 
 
 def _say(conv, state, text, again=SAID_AGAIN, **kw):
-    last = next((t["hass"] for t in reversed(state.get("turns", [])) if "hass" in t), None)
+    last = _last(state)
     if last is not None and _same(text, last):
         text = again + text
     conv._reply(text, **kw)
@@ -433,7 +438,10 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked=None):
         conv._reply(PRIVATE_LEAK)  # a count or supplier from his words in a description, notice, FAQ or page: fail closed
         return "not-drafted"
     if (same := _same_card(conv, state, pb, plan)) is not None:
-        conv._proposal_reply(same[0], same[1], prefix=SAME_CARD + "\n")  # never the same text as when it was first shown
+        from hass import voice
+        # never the same text as the reply before it: the first re-show and a re-show right after a re-show differ
+        last = voice.plain(_last(state) or "")
+        conv._proposal_reply(same[0], same[1], prefix=(SAME_CARD_ONCE_MORE if last.startswith(SAME_CARD) else SAME_CARD) + "\n")
         _save(conv, msg.chat, state, now)
         return "proposed"
     out = _prepare(conv, plan["ops"])

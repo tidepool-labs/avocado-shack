@@ -367,16 +367,21 @@ class Simple(unittest.TestCase):
         chat, brain = self.chat()
         p = self.listed(chat)
         card = act(playbook="change_photo", product=p["id"], photo=1, image_alt="Front of the box")
-        brain.raws = [card, card]
+        brain.raws = [card, card, card]
         disposition, said = self.say(chat, "", base.JAR)
         self.assertEqual(disposition, "proposed", said)
         (target,) = [t for t in chat.kit.previewer.requests if t.get("id") == p["id"]]
         self.assertEqual((target.get("cardOnly"), target["kind"]), (True, "product"))  # the product's card, never the grid
         (waiting,) = self.waiting(chat)
-        disposition, again = self.say(chat, "Can u send me the picture card for the website?")
-        self.assertEqual(disposition, "proposed", again)
-        self.assertEqual([d["code"] for d in self.waiting(chat)], [waiting["code"]])  # the same card, the same code
-        self.assertRegex("\n".join(again), rf"Reply .?yes( {waiting['code']})?")  # the code shows when the site is live
+        texts = ["\n".join(said)]
+        for ask in ("Can u send me the picture card for the website?", "send it again please"):  # RETURN 1: three turns
+            disposition, again = self.say(chat, ask)
+            self.assertEqual(disposition, "proposed", again)
+            self.assertEqual([d["code"] for d in self.waiting(chat)], [waiting["code"]])  # the same card, the same code
+            self.assertRegex("\n".join(again), rf"Reply .?yes( {waiting['code']})?")  # the code shows when the site is live
+            texts.append("\n".join(again))
+        self.assertEqual(len(set(texts)), 3, texts)  # never the same text as the reply before it
+        self.assertTrue(texts[1].startswith(route.SAME_CARD) and texts[2].startswith(route.SAME_CARD_ONCE_MORE), texts)
 
     def test_a_preview_without_the_changed_product_is_never_sent_as_its_picture(self):
         chat, brain = self.chat()

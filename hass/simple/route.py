@@ -1,0 +1,436 @@
+"""AGE-2036: the simple, AI-first owner-chat path (host.json "brain": "simple").
+
+G, 2026-12-08: "we should instead focus on just delivering to the LLM and then it knows generally the things that we try to
+do and it could just go ahead and get it done" ... "a standard set of operating rules, frameworks, designs, templates,
+skills, procedures, etc., so we could have consistent changes each time".
+
+How one owner message is handled (``take``):
+ 1. RAILS FIRST, in code, unchanged. Exact words never reach the model, and the classic code answers them the same way
+    every time: yes/no/cancel (with or without a code), stop/resume, undo, status, help, till codes, unknown codes.
+    Duplicates, other people, edits and echoes are settled before this point.
+ 2. Photos are fetched, checked and stored exactly as the classic photo path does.
+ 3. ONE brain call (hass/simple/brain.py) gets the text, every photo, the open request, a shop summary and the
+    playbooks, and answers with one action.
+ 4. Code checks the fields against the playbook's schema (hass/simple/playbooks.py), and the playbook's executor
+    (hass/simple/executors.py) turns them into editor ops. Those ops go through the same editor.prepare, live content
+    gate, preview card, exact `yes <code>`, undo and daily caps as every other change. Cost and quantity are kept in the
+    private intake record only.
+ 5. A failed or unusable brain call returns None: the message then goes the classic way, so nothing is lost.
+"""
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timedelta
+
+from hass import live_policy, media, photo_polish
+from hass.content_model import active_specials, load_content, shop_today
+from hass.simple import brain as brain_mod, executors, playbooks as pb_mod, private
+
+STATE = "CREATE TABLE IF NOT EXISTS simple_requests (chat TEXT PRIMARY KEY, state_json TEXT NOT NULL, updated_at TEXT NOT NULL)"
+KEEP_MINUTES = 60   # an open request older than this is forgotten (as the classic open request)
+MAX_TURNS = 8       # recent owner/Hass lines the model sees
+MAX_PHOTOS = 4
+TILL_OFF = "The till isn't connected here, so nothing was changed on it."
+DRAFTED = ("proposed", "needs-details", "question", "simple-reply", "shelf-question")
+
+
+def enabled(conv) -> bool:
+    return getattr(conv, "brain_mode", "classic") == "simple" and getattr(conv, "simple_brain", None) is not None
+
+
+def rail_words(conv, msg, command) -> bool:
+    """True when the classic code must answer this message exactly (never the model)."""
+    from hass.conversation import parse_keyword, parse_unknown_code
+    if msg.attachments > 0:
+        return False
+    text = msg.text.replace("\ufffc", "").strip()
+    if command is not None and command[0] in ("post", "listing") and command[1] and len(command[1].split()) >= 2 and not (
+            conv._listing_names_something(command[1]) if command[0] == "listing" else conv._post_names_something(command[1])):
+        command = None  # a sentence ("post a notice: ...") is not the post/listing command: the classic path drops it too
+    if not text or command is not None or parse_keyword(text) is not None or parse_unknown_code(text) is not None:
+        return True
+    till = getattr(conv, "till", None)
+    try:
+        return bool(till is not None and till.first(text, conv._asker, msg.chat))
+    except Exception:  # noqa: BLE001 - an unreadable till journal: the classic path decides, as before
+        return True
+
+
+# -- the open request: one small private row per chat ------------------------------------------------------------------
+def _load(conv, chat, now) -> dict:
+    conv.db.execute(STATE)
+    row = conv.db.execute("SELECT state_json, updated_at FROM simple_requests WHERE chat = ?", (chat,)).fetchone()
+    if row is None:
+        return {}
+    try:
+        state = json.loads(row[0])
+        if now - datetime.fromisoformat(row[1]) > timedelta(minutes=KEEP_MINUTES):
+            return {}
+    except (ValueError, TypeError):
+        return {}
+    card = state.get("card")
+    if card and conv._by_code(card, ("proposed",)) is None:  # approved, cancelled or expired: the request is finished
+        state = {"turns": state.get("turns", [])}
+    return state
+
+
+def _save(conv, chat, state, now) -> None:
+    conv.db.execute(STATE)
+    conv.db.execute("INSERT OR REPLACE INTO simple_requests(chat, state_json, updated_at) VALUES (?, ?, ?)",
+                    (chat, json.dumps(state, ensure_ascii=False, sort_keys=True), now.isoformat()))
+
+
+def forget(conv, chat) -> None:
+    """The owner said no/cancel: the open request (question or card) is dropped with it."""
+    try:
+        conv.db.execute(STATE)
+        conv.db.execute("DELETE FROM simple_requests WHERE chat = ?", (chat,))
+    except Exception:  # noqa: BLE001,S110 - the classic cancel still runs
+        pass
+
+
+# -- photos: fetched, checked and stored as the classic photo path does -----------------------------------------------
+def _store_photos(conv, msg, now, last_try):
+    from hass import conversation as cmod
+    count = msg.attachments
+    if not 1 <= count <= media.MAX_PHOTOS_PER_MESSAGE:
+        conv._reply(media.REPLIES["many"])
+        return "attachment-many"
+    try:
+        fetch = getattr(conv.photos, "fetch_for_inbox", conv.photos.fetch)
+        photos = fetch(msg.provider_id, count)
+        if not isinstance(photos, list) or len(photos) != count or not all(isinstance(p, (bytes, bytearray)) for p in photos):
+            raise ValueError("fetch")
+    except media.Refused as exc:
+        return conv._photos_refused([(getattr(exc, "position", 1), exc)], count)
+    except Exception:  # noqa: BLE001 - never read without the photo: retried via the inbox, one reply on the last try
+        if not last_try:
+            raise cmod.AttachmentPending("fetch") from None
+        conv._reply(cmod.FETCH_FAILED)
+        return "attachment-failed"
+    refused = []
+    for position, data in enumerate(photos, 1):
+        try:
+            media.check_photo(data)
+        except media.Refused as exc:
+            refused.append((position, exc))
+    if refused:
+        return conv._photos_refused(refused, count)
+    at = msg.received_at or now.isoformat()
+    try:
+        stored = media.store_originals(conv.settings["mediaRoot"], photos, received_at=at, source="owner-chat") if count > 1 else \
+            [media.store_original(conv.settings["mediaRoot"], photos[0], received_at=at, source="owner-chat")]
+    except media.BatchRefused as exc:
+        return conv._photos_refused([(exc.position, exc)], count)
+    except media.Refused as exc:
+        return conv._photos_refused([(1, exc)], count)
+    shas = list(dict.fromkeys(s["sha256"] for s in stored))
+    if photo_polish.enabled(conv.settings):
+        conv._polish_jobs += shas
+    return shas
+
+
+def _web(conv, sha):
+    try:
+        from pathlib import Path
+        data = Path(media.web_copy(conv.settings["mediaRoot"], sha)["path"]).read_bytes()
+        return data if len(data) <= 8 * 1024 * 1024 else None
+    except Exception:  # noqa: BLE001 - the model then sees fewer photos; the numbering below stays honest
+        return None
+
+
+# -- what the model sees -----------------------------------------------------------------------------------------------
+def shop(conv, now) -> tuple:
+    """(summary for the model, Content). Only public website facts plus product ids; no cost, stock counts or contacts."""
+    from hass import editor as editor_mod
+    content = load_content(editor_mod._load(str(conv.sdir))[2] / "hass" / "content")
+    today = shop_today(now)
+    products = []
+    for p in content.products:
+        if p.get("status") not in ("active", "hidden") or not isinstance(p.get("name"), str):
+            continue
+        row = {"id": p["id"], "name": p["name"]}
+        if p.get("brand") and p["brand"] != executors.PLACEHOLDER:
+            row["brand"] = p["brand"]
+        if p.get("status") == "hidden":
+            row["hidden"] = True
+        if p.get("available"):
+            row["available"] = p["available"]
+        if p.get("sellingPrice"):
+            row["price"] = p["sellingPrice"]
+        products.append(row)
+    store = content.store
+    faq = [e.get("question") for e in ((store.get("pageFaq") or {}).get("entries") or []) if isinstance(e, dict)]
+    summary = {"today": today.isoformat(), "weekday": today.strftime("%A"), "hours": store.get("hours"),
+               "notice": store.get("notice"), "banner": store.get("banner"), "faq": faq,
+               "specials": [{"id": s.get("id"), "title": s.get("title"), "deal": s.get("deal"), "end": s.get("end")}
+                            for s in active_specials(store, today)],
+               "products": products}
+    return summary, content
+
+
+def _waiting(conv, chat, now) -> list:
+    rows = conv._drafts("state = 'proposed' AND chat = ?", chat)
+    return [{"code": r["code"], "summary": r["summary"]} for r in rows if conv._expiry(r) > now][-4:]
+
+
+def _spend(conv, now) -> bool:
+    """H22 for the simple path: one model call is counted in the daily usage before it is made; False at the cap."""
+    from hass import conversation as cmod
+    cap = conv.settings.get("interpreterDailyCap")
+    if cap is None:
+        return True
+    day, calls = conv._calls(now)
+    if calls >= cap:
+        return False
+    conv.db.execute(cmod.USAGE)
+    conv.db.execute("INSERT INTO usage VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET calls = calls + 1", (day,))
+    return True
+
+
+# -- one message -------------------------------------------------------------------------------------------------------
+def take(conv, msg, now, command, last_try=False):
+    """The simple path's disposition for this owner message, or None for the classic path (rail words, or no usable
+    brain answer)."""
+    from hass import conversation as cmod
+    if not enabled(conv) or not conv._is_owner(msg) or msg.from_me or msg.kind != "new":
+        return None
+    if rail_words(conv, msg, command):
+        from hass.conversation import parse_keyword
+        kw = parse_keyword(msg.text.replace("\ufffc", "").strip()) if msg.attachments <= 0 else None
+        if kw is not None and kw[0] == "reject":
+            forget(conv, msg.chat)
+        return None
+    if (busy := conv._writer_busy(now)) is not None:
+        return conv._busy_reply(busy)
+    text = msg.text.replace("\ufffc", "").strip()
+    if len(text) > cmod.MAX_OWNER_TEXT:
+        conv._reply(cmod.TOO_LONG)
+        return "too-long"
+    if cmod.HOSTILE_RE.search(text):
+        conv._reply(cmod.HOSTILE_REPLY)
+        return "unsupported"
+    if not _spend(conv, now):  # H22: every model call is counted (and refused at the cap) before it is made
+        conv._reply(cmod.DAILY_LIMIT)
+        return "daily-limit"
+    state = _load(conv, msg.chat, now)
+    photos = list(state.get("photos") or [])
+    if msg.attachments > 0:
+        got = _store_photos(conv, msg, now, last_try)
+        if isinstance(got, str):
+            return got
+        photos = list(dict.fromkeys([*photos, *got]))[-MAX_PHOTOS:]
+    summary, content = shop(conv, now)
+    # RETURN 3: the model's photo N must be the Nth image it SAW. A photo whose web copy cannot be read is left out of the
+    # numbering and of the request (never shifted onto a neighbour's number).
+    shown = [(sha, img) for sha, img in ((sha, _web(conv, sha)) for sha in photos) if img]
+    photos = [sha for sha, _ in shown]
+    payload = {"message": {"text": text, "new_photos": msg.attachments}, "photos": [f"photo {i}" for i in range(1, len(photos) + 1)],
+               "open_request": {"playbook": state.get("playbook"), "fields": state.get("fields"), "waiting_card": state.get("card"),
+                                "last_question": state.get("question"), "recent": state.get("turns", [])[-MAX_TURNS:],
+                                "other_waiting_changes": _waiting(conv, msg.chat, now)},
+               "shop": summary}
+    stage = getattr(conv, "stage", None) or (lambda *a: None)
+    stage("brain-start", msg.provider_id)
+    try:
+        action = conv.simple_brain(payload, [img for _, img in shown], again=lambda: _spend(conv, now))
+    except Exception:  # noqa: BLE001 - a broken brain is the classic path, never a lost message
+        action = None
+    finally:
+        stage("brain-end", msg.provider_id)
+    if action is None:
+        conv._problem("error", "simple-brain", excerpt=str(getattr(conv.simple_brain, "last_error", ""))[:40])
+        return None
+    prior = conv.db.execute("SELECT COALESCE(MAX(id), 0) FROM outbox").fetchone()[0]
+    state = {**state, "photos": photos, "turns": [*state.get("turns", []), {"owner": text or f"[{msg.attachments} photo(s)]"}][-MAX_TURNS:]}
+    disposition = _act(conv, msg, now, action, state, content)
+    said = [r[0] for r in conv.db.execute("SELECT text FROM outbox WHERE id > ? AND chat = ? ORDER BY id", (prior, msg.chat))]
+    state = _load(conv, msg.chat, now) if disposition == "proposed" else state
+    if said:
+        state["turns"] = [*state.get("turns", []), {"hass": " ".join(said)[:300]}][-MAX_TURNS:]
+    _save(conv, msg.chat, state, now)
+    return disposition
+
+
+def _act(conv, msg, now, action, state, content):
+    books = conv.simple_brain.playbooks
+    if action["action"] == "reply":
+        conv._reply(action["say"], long_ok=True)
+        return "simple-reply"
+    pb = books.get(action["playbook"]) if action["playbook"] else None
+    ctx = {"content": content, "photos": state["photos"], "today": shop_today(now),
+           "product_ids": {p["id"] for p in content.products},
+           "special_ids": {s.get("id") for s in (content.store.get("specials") or []) if isinstance(s, dict)}}
+    if action["action"] == "ask_owner" or pb is None:
+        if pb is not None:
+            known, _, _ = pb_mod.check(pb, action["fields"], ctx)
+            state.update(playbook=pb.name, fields={**(state.get("fields") or {}), **known} if state.get("playbook") == pb.name else known)
+        state["question"] = action["say"]
+        conv._reply(action["say"], long_ok=True)
+        return "question"
+    clean, missing, _bad = pb_mod.check(pb, action["fields"], ctx)
+    if missing:
+        ask = pb_mod.question(pb, missing) or action["say"] or "Could you tell me a bit more?"
+        state.update(playbook=pb.name, fields=clean, question=ask)
+        conv._reply(ask)
+        return "question"
+    plan = executors.EXECUTORS[pb.executor](clean, ctx)
+    asked = state.pop("question", None)
+    if "reply" in plan:
+        conv._reply(plan["reply"], long_ok=True)
+        return "simple-reply"
+    if "command" in plan:
+        verb, code = plan["command"]
+        for k in ("playbook", "fields", "card"):
+            state.pop(k, None)
+        return conv._command(msg, now, verb, code)
+    if "till" in plan or "till_read" in plan:
+        return _till(conv, msg, now, plan)
+    return _draft(conv, msg, now, pb, plan, clean, state, action["say"], asked)
+
+
+def _till(conv, msg, now, plan):
+    from hass import editor as editor_mod
+    till = getattr(conv, "till", None)
+    if till is None:
+        conv._reply(TILL_OFF)
+        return "till-read" if "till_read" in plan else "till-write-refused"
+    intent = till.parse(plan.get("till") or plan["till_read"])
+    if intent is None:
+        conv._reply(TILL_OFF if "till" in plan else "I couldn't find that on the till.")
+        return "till-read"
+    conv._reply(till.answer(intent, now, sender=conv._asker, chat=msg.chat, worktree=lambda: editor_mod._load(str(conv.sdir))[2]),
+                long_ok=True)
+    return {"write": "till-write-refused", "till": "till-draft"}.get(intent[0], "till-read")
+
+
+def _prepare(conv, ops):
+    return conv.editor.prepare(ops, skills=()) if hasattr(conv.editor, "gate") else conv.editor.prepare(ops)
+
+
+def _drop_claims(plan, draft):
+    """A new product's description sentence that trips the live content gate is dropped (rail in code, the model's words
+    are never trusted for claims). Returns the new plan, or None when nothing could be dropped."""
+    from hass import product_claims
+    reasons = live_policy.check(draft)
+    if not reasons or not any(r.startswith("protected sentences") for r in reasons):
+        return None
+    args = plan["ops"][0]["args"]
+    product = {"category": args.get("category")}
+    kept = [s for s in re.split(r"(?<=[.!?])\s+", args["description"]) if s and not product_claims.protected(s, product)[1]]
+    if not kept or " ".join(kept) == args["description"]:
+        return None
+    new = json.loads(json.dumps(plan))
+    new["ops"][0]["args"]["description"] = " ".join(kept)
+    new["listing"]["description"] = " ".join(kept)
+    return new
+
+
+NUMBER_WORDS = {w: i for i, w in enumerate(("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+                                            "fifteen sixteen seventeen eighteen nineteen twenty").split())}
+PRICE_CHECK = "Just to check, so nothing private goes on the website: what price should it sell for?"
+PRIVATE_LEAK = ("I couldn't write that listing without what you paid, how many you have or who you buy from showing, so nothing "
+                "changed. Please send it again.")
+
+
+def _amounts(words) -> set:
+    """Every money-like amount the owner wrote ("4", "4.00", "2.50", "four", "2 bucks"), as Decimal strings 0.00."""
+    from decimal import Decimal, InvalidOperation
+    out = set()
+    for m in re.finditer(r"(?<![\w.])(\d{1,6}(?:\.\d{1,2})?)(?![\d])", words):
+        try:
+            out.add(str(Decimal(m[1]).quantize(Decimal("0.01"))))
+        except InvalidOperation:
+            continue
+    for w in re.findall(r"[a-z]+", words.lower()):
+        if w in NUMBER_WORDS:
+            out.add(f"{NUMBER_WORDS[w]}.00")
+    return out
+
+
+def check_listing(listing, owner_words, confirmed=False, latest=""):
+    """RETURN 1 (code boundary, never only the prompt) for a model-filled listing. Returns None when it may be drafted, else
+    (reply, keep_asking):
+    - the selling price is one the owner wrote: when the classic caption parser reads a sale price in his LATEST message
+      ("sell at 4", "$4"), the model's price must be that one; in any case the amount must be in his words ("4", "four");
+    - a price equal to what he paid or to his count is asked back once (it may be the private number in the wrong place);
+    - no public text (name, brand, description, picture words) carries the cost, the count, the supplier or money words."""
+    from hass.skills import item_intake
+    got = listing["intake"]
+    price, cost, qty, supplier = got.get("price"), got.get("cost"), got.get("qty"), got.get("supplier_private")
+    try:
+        parsed = item_intake.caption_answers(latest)[1] if latest else {}
+    except Exception:  # noqa: BLE001 - the parser only ever adds a check
+        parsed = {}
+    if parsed.get("price") and parsed["price"] != price:
+        return PRICE_CHECK, True
+    if price not in _amounts(owner_words) | private.numbers(owner_words):
+        return PRICE_CHECK, True
+    if not confirmed and (price == cost or (qty is not None and price == f"{qty}.00")):
+        return PRICE_CHECK, True
+    public = " ".join(str(listing.get(k) or "") for k in ("name", "maker", "description", "image_alt"))
+    if private.leak(public, owner_words, price, cost, qty, supplier):  # RETURN 1: from his words too, not only the model's labels
+        return PRIVATE_LEAK, False
+    return None
+
+
+def _draft(conv, msg, now, pb, plan, clean, state, say, asked=None):
+    """The executor's ops through the ordinary editor.prepare, then the ordinary proposal: draft row, preview card, exact
+    yes code. A waiting card of the same playbook is replaced (a listing keeps its code)."""
+    from hass import conversation as cmod
+    from hass.ops import catalog
+    from hass.skills import item_intake
+    if "listing" in plan:
+        owner = [t["owner"] for t in state.get("turns", []) if "owner" in t]
+        if (stop := check_listing(plan["listing"], "\n".join(owner), confirmed=asked == PRICE_CHECK,
+                                  latest=owner[-1] if owner else "")) is not None:
+            reply, keep = stop
+            conv._reply(reply)
+            if keep:
+                state.update(playbook=pb.name, fields={k: v for k, v in clean.items() if k != "price"}, question=reply)
+            return "question" if keep else "not-drafted"
+    elif private.change_leak(plan["ops"], "\n".join(t["owner"] for t in state.get("turns", []) if "owner" in t)):
+        conv._reply(PRIVATE_LEAK)  # a count or supplier from his words in a description, notice, FAQ or page: fail closed
+        return "not-drafted"
+    out = _prepare(conv, plan["ops"])
+    if out.get("result") == "ok" and "listing" in plan and (fixed := _drop_claims(plan, out["draft"])) is not None:
+        plan, out = fixed, _prepare(conv, fixed["ops"])
+    if out.get("result") == "needs-details":
+        conv._reply(out.get("question") or "Could you tell me a bit more?")
+        state.update(playbook=pb.name, fields=clean, question=out.get("question"))
+        return "question"
+    if out.get("result") == "refused" and out.get("reason") == catalog.NOT_CHECKED_TODAY:
+        return conv._ask_shelf(msg, now, {"ops": plan["ops"]}, [])  # the shelf question first, as on the classic path
+    if out.get("result") != "ok":
+        conv._reply(conv._plain(cmod._reason(out)))
+        return "not-drafted"
+    draft = out["draft"]
+    old = conv._by_code(state["card"], ("proposed",)) if state.get("card") and state.get("playbook") == pb.name else None
+    listing = plan.get("listing")
+    conv._intake_listing = listing
+    try:
+        if old is not None and listing:
+            conv._audit("refused", old, "replaced")
+            row = conv._propose(draft, msg.sender, now, row=old)  # same code, fresh hash, base and expiry
+        else:
+            row = conv._propose(draft, msg.sender, now, like=old)
+            if old is not None:
+                conv._audit("refused", old, "replaced")
+                conv._move(old, "rejected", reason="revised", replaced_by=row["code"])
+        conv._last_draft_code = row["code"]
+        got = listing["intake"] if listing else {}
+        if listing and any(got.get(k) is not None for k in ("cost", "qty", "supplier_private")):
+            intake = {k: got.get(k) for k in ("price", "cost", "qty", "sold_by") if got.get(k) is not None}
+            if "qty" in intake:
+                intake["qty_unit"] = "each"
+            rec = item_intake.record(row["code"], listing["name"], listing.get("maker"), listing["shelf"], None, listing["photo"], intake, now)
+            if got.get("supplier_private"):
+                rec["supplier"] = got["supplier_private"]  # RETURN 2: private, saved with the record when this card is applied
+            item_intake.keep_pending(conv.db, row["code"], rec, now)  # private: saved only when this card is applied
+        conv._proposal_reply(row, draft, prefix=(say + "\n") if say and not listing else "")
+    finally:
+        conv._intake_listing = None
+    state.update(playbook=pb.name, fields=clean, card=row["code"])
+    _save(conv, msg.chat, state, now)
+    return "proposed"

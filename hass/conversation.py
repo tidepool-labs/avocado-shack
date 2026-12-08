@@ -23,6 +23,7 @@ from hass import audit as audit_mod, corrlog, hike_chat, hike_lookup, live_polic
 from hass import capabilities, photo_polish, stagelog, transcript  # noqa: E402
 from hass.stagelog import short as _short  # noqa: E402
 from hass.skills import dispatch as dispatch_mod, intake_llm, intake_simple, item_intake, openreq  # noqa: E402
+from hass.simple import route as simple_route  # noqa: E402  AGE-2036: the simple, playbook-driven owner path
 from hass.clover import approvals as till_approvals  # noqa: E402
 from hass import npp as npp_package  # noqa: E402
 from hass.npp import job as listing_jobs, reply as npp_reply  # noqa: E402
@@ -1276,6 +1277,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
 
     # -- message handling ----------------------------------------------------------------------------------------
     _answering = None  # AV0022-10 (H16): received_at of the message handle() is running; replies are tagged with it
+    brain_mode = "classic"  # AGE-2036: host.json "brain"; "simple" sends owner messages to simple_brain and the playbooks
+    simple_brain: object = None  # AGE-2036: a hass.simple.brain.Brain (host.make_worker sets it); None keeps the classic path
     _till = None
 
     @property
@@ -1315,6 +1318,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         keep an ordinary photo exactly as it was."""
         try:
             if (self.dispatch is None or self.photos is None or self.settings.get("itemIntake") is not True or msg.attachments != 1
+                    or simple_route.enabled(self)  # AGE-2036: the simple path asks its own one question
                     or msg.from_me or msg.kind != "new" or self.skills_mode == dispatch_mod.DEFAULT_MODE
                     or msg.chat not in self._owner_chats or not self._is_owner(msg)
                     or msg.text.replace("\ufffc", "").strip() or not self.dispatch.intake_ready()):
@@ -1367,6 +1371,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         """Bounded owner-text read before the write lock, never on photo output or approval commands."""
         photo = msg.attachments > 0
         empty = {"photo_fields": None} if photo else {}
+        if simple_route.enabled(self): return empty  # AGE-2036: the one brain call reads the money words
         if (not self.dispatch or not getattr(self.dispatch, "simple_intake", lambda: False)() or not self.answer_reader
                 or msg.from_me or msg.kind != "new" or not self._is_owner(msg)
                 or not msg.text or len(msg.text) > MAX_OWNER_TEXT): return empty
@@ -1493,6 +1498,9 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             self._record(msg, "attachment-unsupported")
             return "attachment-unsupported", None
         now, command = self._now(), None if msg.attachments > 0 else read_command(msg.text, listing_names=True)
+        if (simple := simple_route.take(self, msg, now, command, last_try)) is not None:  # AGE-2036: host.json "brain": "simple"
+            self._record(msg, simple)
+            return simple, None
         if self.npp is not None and msg.attachments <= 0 and (result := self._npp_turn(self.npp, msg, now, command)) is not None:
             return result
         if msg.text.strip() == "?" and self.dispatch is not None:

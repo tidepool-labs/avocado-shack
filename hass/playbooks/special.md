@@ -24,7 +24,9 @@ How to fill:
 - `product` is the matching id from `shop.products`, when there is one.
 - To remove a special, set `action` to "remove" and set `special` to its id from `shop.specials`.
 
-Preview: the list of changes and `Reply yes <code>`.
+Preview: the list of changes. A special whose deal names a price (for example "3 for $5") cannot go on the website from
+chat: by G's live rules, prices in website text are not published from chat. Hass shows the change and says so
+plainly, and nothing is published. A special without a price ("free samples Saturday") gets `Reply yes <code>`.
 Apply: `specials.add` or `specials.remove`.
 Readback: the served specials section shows (or no longer shows) the deal.
 Undo: `undo <code>`.

@@ -53,5 +53,6 @@ Known gaps:
 
 - changing the website price or the name of a product that is already listed. There is no live operation for these yet,
   so Hass says so plainly.
+- a special whose deal names a price stays off the live site from chat (G's live table). Hass says so plainly.
 - a new maker profile for a new brand.
 - the brain call runs inside the conversation's write transaction, as the classic listing brain does.

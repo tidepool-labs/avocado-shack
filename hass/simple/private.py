@@ -133,3 +133,30 @@ def leak(public, owner_words, price, cost=None, qty=None, supplier=None) -> str 
     if any(re.search(r"(?<!\w)" + re.escape(n) + r"(?!\w)", low) for n in supplier_names(owner_words, supplier)):
         return "the supplier"
     return None
+
+
+ID_ARGS = {"id", "photo", "page", "product", "special", "changeId", "key", "available", "category"}
+
+
+def op_text(ops) -> str:
+    """The public words of a non-listing change: every text argument of its ops (ids and fixed choices left out)."""
+    out = []
+    for op in ops:
+        for key, value in (op.get("args") or {}).items():
+            if key in ID_ARGS:
+                continue
+            out += [v for v in (value if isinstance(value, list) else [value]) if isinstance(v, str)]
+    return "\n".join(out)
+
+
+def change_leak(ops, owner_words) -> str | None:
+    """Any other change (a description edit, notice, FAQ, page words): a count from his buying/stock words or a supplier name
+    in its public words fails closed too. Prices in public words are the live content gate's (protected sentences)."""
+    public = op_text(ops)
+    counts, _ = private_numbers(owner_words, None)
+    if numbers(public, lone_one=True) & counts:
+        return "a private number"
+    low = public.casefold()
+    if any(re.search(r"(?<!\w)" + re.escape(n) + r"(?!\w)", low) for n in supplier_names(owner_words)):
+        return "the supplier"
+    return None

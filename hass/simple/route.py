@@ -390,6 +390,9 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked=None):
             if keep:
                 state.update(playbook=pb.name, fields={k: v for k, v in clean.items() if k != "price"}, question=reply)
             return "question" if keep else "not-drafted"
+    elif private.change_leak(plan["ops"], "\n".join(t["owner"] for t in state.get("turns", []) if "owner" in t)):
+        conv._reply(PRIVATE_LEAK)  # a count or supplier from his words in a description, notice, FAQ or page: fail closed
+        return "not-drafted"
     out = _prepare(conv, plan["ops"])
     if out.get("result") == "ok" and "listing" in plan and (fixed := _drop_claims(plan, out["draft"])) is not None:
         plan, out = fixed, _prepare(conv, fixed["ops"])

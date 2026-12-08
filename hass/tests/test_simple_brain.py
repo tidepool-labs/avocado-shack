@@ -268,6 +268,15 @@ class Simple(unittest.TestCase):
         disposition, said = self.say(chat, "and the jam")
         self.assertEqual((len(calls), disposition), (1, "daily-limit"))
 
+    def test_a_description_edit_never_carries_his_count_or_supplier(self):
+        leaky = act(playbook="change_text", product="photo-product-001", description="We have thirty left from Bayside Farms.")
+        chat, _ = self.chat(leaky)
+        product = next(p for p in self.products(chat) if p.get("status") == "active")["id"]
+        chat.conv.simple_brain.raws = [leaky.replace("photo-product-001", product)]
+        disposition, said = self.say(chat, "we have 30 left, got them from Bayside Farms. update the description")
+        self.assertEqual((disposition, said), ("not-drafted", [route.PRIVATE_LEAK]))
+        self.assertEqual(chat.drafts(), [])
+
     def test_supplier_is_kept_privately_alone_or_with_cost_and_qty(self):
         only = act(playbook="add_product", name="Whole milk", category="dairy", photo=1, price="4.00", supplier="Acme Wholesale",
                    description="Fresh whole milk for your morning coffee or cereal.")

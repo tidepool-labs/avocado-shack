@@ -85,7 +85,8 @@ class Brain:
         self.model, self.playbooks, self.effort = model, playbooks, effort if effort in ("low", "medium") else "low"
         self.timeout, self.runner, self.profile, self.last_error, self.last, self.last_raw = max(5, min(20, int(timeout))), runner, profile, None, None, None
 
-    def __call__(self, payload, images=()):
+    def __call__(self, payload, images=(), again=None):
+        """``again()`` is asked before a second call (an unusable first answer); False = no second call (the daily cap)."""
         if self.runner is None:
             from hass.cloud_codex import Runner
             self.runner = Runner()
@@ -94,7 +95,7 @@ class Brain:
                    "text": json.dumps(payload, ensure_ascii=False, sort_keys=True), "images": shots, "timeout": self.timeout}
         said = self.runner({**request, "profile": self.profile} if self.profile else request)
         out = parse(said["text"], self.playbooks) if isinstance(said, dict) and said.get("ok") is True and isinstance(said.get("text"), str) else None
-        if out is None and isinstance(said, dict) and said.get("ok") is True:  # an unusable answer is asked for once more
+        if out is None and isinstance(said, dict) and said.get("ok") is True and (again is None or again()):  # asked once more
             said = self.runner({**request, "profile": self.profile} if self.profile else request)
         if not (isinstance(said, dict) and said.get("ok") is True and isinstance(said.get("text"), str)):
             self.last_error = said.get("code") if isinstance(said, dict) else "runner"

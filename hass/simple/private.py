@@ -32,7 +32,7 @@ def _amount(value) -> str | None:
         return None
 
 
-def numbers(text, skip_sizes=False) -> set:
+def numbers(text, skip_sizes=False, lone_one=False) -> set:
     """Every number written in ``text``, in digits or words ("50", "2.50", "fifty", "fifty-two", "a hundred", "a dozen"), as
     "N.NN" strings. ``skip_sizes``: a number followed by a size unit ("12 oz", "2%") is not counted."""
     out, low = set(), (text or "").lower()
@@ -42,18 +42,18 @@ def numbers(text, skip_sizes=False) -> set:
         if (a := _amount(m[1])) is not None:
             out.add(a)
     for segment in re.split(r"[,.;:!?()\n]+", low):
-        _words(re.findall(r"[a-z]+", segment), out)
+        _words(re.findall(r"[a-z]+", segment), out, lone_one)
     out.discard(None)
     return out
 
 
-def _words(words, out):
+def _words(words, out, lone_one=False):
     """Number words of one punctuation-free segment ("two hundred fifty", "fifty-two", "a dozen") into ``out``."""
     value, current, any_word, said = 0, 0, False, []
 
     def flush():
         nonlocal value, current, any_word, said
-        if any_word and said not in (["one"], ["zero"]):  # a lone "one" is ordinary prose ("one of our favourites")
+        if any_word and (lone_one or said not in (["one"], ["zero"])):  # a lone "one" is prose ("one of our favourites"), except for a count
             out.add(_amount(value + current))
         value, current, any_word, said = 0, 0, False, []
     for i, w in enumerate(words):
@@ -89,17 +89,20 @@ def clauses(text):
     return [c for c in re.split(r"[,.;!?\n]+|\band\b|\bbut\b", text or "", flags=re.I) if c.strip()]
 
 
-def private_numbers(owner_words, price, cost=None, qty=None) -> set:
-    found = {_amount(cost) if cost is not None else None, _amount(qty) if qty is not None else None}
+def private_numbers(owner_words, price, cost=None, qty=None) -> tuple:
+    """(counts, amounts). Counts: the model's qty and every number in a buying/stock clause, a lone "one" included; they stay
+    private even when one equals the sale price. Amounts: the cost and any other number of 10 or more he wrote that is not a
+    size or the sale price."""
+    counts = {_amount(qty) if qty is not None else None}
+    amounts = {_amount(cost) if cost is not None else None}
     for clause in clauses(owner_words):
-        got = numbers(clause, skip_sizes=True)
         if BUYING.search(clause):
-            found |= got
+            counts |= numbers(clause, skip_sizes=True, lone_one=True)
         else:
-            found |= {n for n in got if Decimal(n) >= 10}
-    found.discard(None)
-    found.discard(_amount(price) if price is not None else None)  # the sale price is the one public number
-    return found
+            amounts |= {n for n in numbers(clause, skip_sizes=True) if Decimal(n) >= 10 and n != _amount(price)}
+    counts.discard(None)
+    amounts.discard(None)
+    return counts, amounts
 
 
 def supplier_names(owner_words, supplier=None) -> set:
@@ -123,7 +126,8 @@ def leak(public, owner_words, price, cost=None, qty=None, supplier=None) -> str 
     """Why ``public`` (the listing's public words) would carry a private fact, or None."""
     if MONEY_TEXT.search(public or ""):
         return "money words"
-    if numbers(public) & private_numbers(owner_words, price, cost, qty):
+    counts, amounts = private_numbers(owner_words, price, cost, qty)
+    if numbers(public, lone_one=True) & counts or numbers(public) & amounts:
         return "a private number"
     low = (public or "").casefold()
     if any(re.search(r"(?<!\w)" + re.escape(n) + r"(?!\w)", low) for n in supplier_names(owner_words, supplier)):

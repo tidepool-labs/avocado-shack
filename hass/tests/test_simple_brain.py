@@ -44,7 +44,7 @@ class Brain:
     def __init__(self, *raws):
         self.raws, self.calls, self.playbooks, self.last_error = list(raws), [], BOOKS, None
 
-    def __call__(self, payload, images=()):
+    def __call__(self, payload, images=(), again=None):
         self.calls.append((payload, list(images)))
         raw = self.raws.pop(0) if self.raws else None
         return None if raw is None else brain_mod.parse(raw, BOOKS)
@@ -237,6 +237,37 @@ class Simple(unittest.TestCase):
         chat, _ = self.chat(unlabelled.replace("A fridge staple.", "One half-gallon carton, 64 fl oz."))  # control: label words pass
         self.assertEqual(self.say(chat, TWO, base.JAR, base.BAG)[0], "proposed")
 
+    def test_a_count_stays_private_written_as_one_or_equal_to_the_price(self):
+        one = MILK.replace('"qty": 50', '"qty": 1').replace('"cost": "2.00", ', "").replace("A fridge staple.", "One carton in the cooler.")
+        chat, _ = self.chat(one)
+        disposition, said = self.say(chat, "I have one carton, sell it for 4", base.JAR)
+        self.assertEqual((disposition, said), ("not-drafted", [route.PRIVATE_LEAK]))
+        self.say(chat, "yes")
+        self.assertEqual((chat.drafts(), chat.commits()), ([], 0))
+        four = MILK.replace('"qty": 50', '"qty": 4').replace('"cost": "2.00", ', "")
+        chat, _ = self.chat(four, four.replace("A fridge staple.", "4 cartons left."), four)
+        disposition, said = self.say(chat, "I have 4 of these, sell them at 4 each", base.JAR)
+        self.assertEqual((disposition, said), ("question", [route.PRICE_CHECK]))  # price == count: asked back
+        disposition, said = self.say(chat, "4")
+        self.assertEqual((disposition, said), ("not-drafted", [route.PRIVATE_LEAK]))  # confirmed, but the count stays private
+        self.say(chat, "yes")
+        self.assertEqual((chat.drafts(), chat.commits()), ([], 0))
+
+    def test_every_model_call_counts_against_the_daily_cap(self):
+        chat, _ = self.chat()
+        calls = []
+        chat.conv.simple_brain = brain_mod.Brain("m", BOOKS, runner=lambda r: calls.append(r) or {"ok": True, "text": "no JSON"})
+        chat.conv.settings["interpreterDailyCap"] = 2
+        day, _ = chat.conv._calls(chat.now + __import__("datetime").timedelta(minutes=1))
+        chat.conv.db.execute(conversation.USAGE)
+        chat.conv.db.execute("INSERT INTO usage VALUES (?, 1)", (day,))
+        disposition, said = self.say(chat, "please add the new honey")
+        self.assertEqual(len(calls), 1)  # one call left at the cap: the unusable answer is NOT asked for again
+        self.assertEqual(chat.conv._calls(chat.now)[1], 2)
+        self.assertEqual((disposition, said), ("daily-limit", [conversation.DAILY_LIMIT]))  # the classic path then stops at the cap
+        disposition, said = self.say(chat, "and the jam")
+        self.assertEqual((len(calls), disposition), (1, "daily-limit"))
+
     def test_supplier_is_kept_privately_alone_or_with_cost_and_qty(self):
         only = act(playbook="add_product", name="Whole milk", category="dairy", photo=1, price="4.00", supplier="Acme Wholesale",
                    description="Fresh whole milk for your morning coffee or cereal.")
@@ -286,7 +317,7 @@ class Playbooks(unittest.TestCase):
         self.assertEqual(private.numbers("fifty-two, a hundred, two hundred fifty, a dozen, 12 oz, 2.50"),
                          {"52.00", "100.00", "250.00", "12.00", "2.50"})
         self.assertEqual(private.numbers("one of our favourites, 12 oz", skip_sizes=True), set())
-        self.assertEqual(private.private_numbers(TWO, "4.00"), {"50.00", "2.00"})
+        self.assertEqual(private.private_numbers(TWO, "4.00"), ({"50.00", "2.00"}, set()))
         self.assertEqual(private.supplier_names("got them from Bayside Farms for 2 each; turkey from the farm"), {"bayside farms"})
         pb = BOOKS["add_product"]
         clean, missing, bad = playbooks.check(pb, {"name": "Milk", "price": "two", "category": "toys", "photo": 3,

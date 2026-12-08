@@ -175,6 +175,20 @@ def _waiting(conv, chat, now) -> list:
     return [{"code": r["code"], "summary": r["summary"]} for r in rows if conv._expiry(r) > now][-4:]
 
 
+def _spend(conv, now) -> bool:
+    """H22 for the simple path: one model call is counted in the daily usage before it is made; False at the cap."""
+    from hass import conversation as cmod
+    cap = conv.settings.get("interpreterDailyCap")
+    if cap is None:
+        return True
+    day, calls = conv._calls(now)
+    if calls >= cap:
+        return False
+    conv.db.execute(cmod.USAGE)
+    conv.db.execute("INSERT INTO usage VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET calls = calls + 1", (day,))
+    return True
+
+
 # -- one message -------------------------------------------------------------------------------------------------------
 def take(conv, msg, now, command, last_try=False):
     """The simple path's disposition for this owner message, or None for the classic path (rail words, or no usable
@@ -197,14 +211,9 @@ def take(conv, msg, now, command, last_try=False):
     if cmod.HOSTILE_RE.search(text):
         conv._reply(cmod.HOSTILE_REPLY)
         return "unsupported"
-    cap = conv.settings.get("interpreterDailyCap")
-    if cap is not None:  # H22: one brain call counts like one interpreter call, counted before the call
-        day, calls = conv._calls(now)
-        if calls >= cap:
-            conv._reply(cmod.DAILY_LIMIT)
-            return "daily-limit"
-        conv.db.execute(cmod.USAGE)
-        conv.db.execute("INSERT INTO usage VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET calls = calls + 1", (day,))
+    if not _spend(conv, now):  # H22: every model call is counted (and refused at the cap) before it is made
+        conv._reply(cmod.DAILY_LIMIT)
+        return "daily-limit"
     state = _load(conv, msg.chat, now)
     photos = list(state.get("photos") or [])
     if msg.attachments > 0:
@@ -225,7 +234,7 @@ def take(conv, msg, now, command, last_try=False):
     stage = getattr(conv, "stage", None) or (lambda *a: None)
     stage("brain-start", msg.provider_id)
     try:
-        action = conv.simple_brain(payload, [img for _, img in shown])
+        action = conv.simple_brain(payload, [img for _, img in shown], again=lambda: _spend(conv, now))
     except Exception:  # noqa: BLE001 - a broken brain is the classic path, never a lost message
         action = None
     finally:

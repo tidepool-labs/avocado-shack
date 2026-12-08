@@ -213,6 +213,24 @@ class LlmIntake(unittest.TestCase):
             self.assertEqual(brain.calls, [])
             self.assertFalse(intake_llm.active(chat.conv))
 
+    def test_a_resent_photo_read_in_other_words_still_makes_the_card(self):
+        # AGE-1733 (owner phone test 12-07): the same photo sent again with "bought 100 at a dollar, sell at two" was read
+        # under another name; the card quoting that name was refused against the first read's receipt and he got the
+        # generic "I couldn't make that change". Paraphrased message shape; no private chat text.
+        renamed = {**MIX, "name": "Sample Mill Buttermilk Pancake Mix"}
+        chat, brain = self.chat(NEW, answer(name=renamed["name"], brand="Sample Mill Co", category="pantry",
+                                            description="Buttermilk pancake and waffle mix in a 32 oz carton.",
+                                            price="2.00", unit="each", cost="1.00", quantity=100))
+        self.assert_card(chat, chat.say(CAPTION, base.JAR)[1])
+        self.assertEqual(chat.say("cancel")[0], "cancelled")
+        chat.conv.labels, _ = reader(recorded(renamed))
+        disposition, said = chat.say("I just bought 100 of these at a dollar piece, and I will sell them at two dollars",
+                                     base.JAR)
+        self.assertEqual(disposition, "proposed", said)
+        self.assert_card(chat, said, renamed["name"], "$2.00")
+        self.assertIn(renamed["name"], json.loads(chat.drafts()[-1]["ops_json"])[0]["args"]["labelText"])
+        self.assertEqual(len(brain.calls), 2)
+
 
 class Parse(unittest.TestCase):
     def test_strict_shape_and_values(self):

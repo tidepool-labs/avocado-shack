@@ -32,7 +32,8 @@ Rules:
   it: keep every earlier field he did not change.
 - Fill only what he said, what the photos clearly show, or what the shop data holds. Never invent facts or prices.
 - Cost, quantity and supplier are private: only in the private fields, never in names, descriptions or "say".
-- Photos are numbered 1..n in the order given in "photos" (the open request's photos first, then this message's).
+- Photos are numbered 1..n in the order given in "photos" (the open request's photos first, then this message's). The
+  images are attached in that same order: the first image is photo 1.
 - Product ids must come from shop.products; special ids from shop.specials. Dates are YYYY-MM-DD; today is shop.today.
 - "say" is plain, short and friendly (one or two sentences), with no codes and no technical words. For "playbook" it may be
   empty.

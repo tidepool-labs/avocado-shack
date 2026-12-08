@@ -86,7 +86,9 @@ def _words(words, out, lone_one=False):
 
 
 def clauses(text):
-    return [c for c in re.split(r"[,.;!?\n]+|\band\b|\bbut\b", text or "", flags=re.I) if c.strip()]
+    # AGE-2149: a point or comma between digits is part of the number ("paid 1.25 each", "1,000"), never a clause break: the
+    # break made "paid 1" a count of one, so "pull one from the box" in a description was refused as a private number.
+    return [c for c in re.split(r"[;!?\n]+|(?<!\d)[.,]|[.,](?!\d)|\band\b|\bbut\b", text or "", flags=re.I) if c.strip()]
 
 
 def private_numbers(owner_words, price, cost=None, qty=None) -> tuple:

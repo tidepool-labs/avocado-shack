@@ -427,7 +427,9 @@ def unsaid(draft, owner_text) -> list[str]:
             elif record.get("collection") == "makers" and "maker.add" in names:
                 values = [after.get("name"), _town(after.get("place"))]
             else: continue
-            found += [v for v in values if isinstance(v, str) and v.strip() and not _owner_said(v, lines)]
+            # A value ending in a period ("Stater Bros.") is looked for without it: clauses end at a period, so the whole
+            # value could never be found in his words (AGE-2033).
+            found += [v for v in values if isinstance(v, str) and v.strip() and not _owner_said(v.strip().rstrip("."), lines)]
         return list(dict.fromkeys(found))
     except Exception:  # an unreadable draft is refused by check(); this helper only ever asks
         return []

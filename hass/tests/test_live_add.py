@@ -281,6 +281,17 @@ class TheBrandMustBeInHisWords(LiveAddBase):
         self.assertEqual(policy.unsaid(draft, "Test Orchards in Paso Robles"), ["Test Orchard"])  # whole words only
         self.assertEqual(policy.unsaid(draft, "TEST  ORCHARD, in paso robles."), [])  # case and spacing are ignored
 
+    def test_a_brand_ending_in_a_period_counts_when_he_said_it(self):
+        # AGE-2033: clauses end at a period, so "Stater Bros." style brands were never found in his words.
+        args = {k: v for k, v in product_op(self.sha)["args"].items() if k != "producerKey"} | {"brand": "Test Bros."}
+        draft = self.draft(op("product.add", **args))
+        for text in ("New salt from Test Bros. for the pantry", "test bros salt, 2 bucks", "Test Bros."):
+            with self.subTest(text=text):
+                self.assertEqual(policy.unsaid(draft, text), [], text)
+        for text in ("New salt for the pantry", "not from Test Bros.", "Test Brothers salt"):
+            with self.subTest(text=text):
+                self.assertEqual(policy.unsaid(draft, text), ["Test Bros."], text)
+
     def test_the_owner_denying_the_brand_or_town_is_not_the_owner_saying_it(self):
         draft = self.draft(*self.new_product())
         for text in ("New quince jam, not made by the people at Test Orchard in Paso Robles.",  # the negator is far from the name

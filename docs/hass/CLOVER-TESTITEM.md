@@ -61,7 +61,13 @@ inventory writes. Require a clean read-only day and a clear target first.
   `hass/clover/cli.py item --host <host> --code <code> --hidden yes`. Keep IDs,
   codes and receipts private. On a 401/403 close the session and stop: the key
   did not authorize the write. On ambiguity close and reconcile; do not resend.
-- Close the sender and verify FENCE is present. Removing the trial artifact (AGE-2237): in an attended session
+- Close the sender and verify FENCE is present. Till undo proof (AGE-2389, G 12-09: "Yes: allow the price-change
+  and undo test on TESTITEM only, then delete it"), in the same attended session, BEFORE the delete: the owner sends
+  `change the price of TESTITEM to 1.24`, checks the preview ($1.23 -> $1.24, TESTITEM and its generated SKU) and
+  replies `yes <code>`; the read-back must say $1.24. Then `undo <code>` (that change's code), checks the preview
+  ($1.24 -> $1.23) and replies `yes <code2>`; the read-back must say $1.23. The shared key may do each once, only on
+  the item its own create added (journalled item ID and SKU), price only, one call each; the undo must reverse that
+  applied change exactly. Removing the trial artifact (AGE-2237): in an attended session
   like the one above, the owner sends `delete TESTITEM from the till permanently` in the private owner chat,
   checks the preview names TESTITEM, its generated SKU and "for good", and replies `yes <code>`. The shared key
   may do this once, only for the item its own create added (matched by the journalled item ID and SKU, not by

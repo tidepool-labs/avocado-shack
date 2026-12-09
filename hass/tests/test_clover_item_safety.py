@@ -341,6 +341,68 @@ class SharedKeyTestitemDelete(Admitted):
         self.assertEqual(self.writes(), [("POST", "/items"), ("DELETE", "/items/NEWITEM")])   # never resent
 
 
+class SharedKeyTestitemPriceUndo(SharedKeyTestitemDelete):
+    """AGE-2389 (G 12-09, verbatim: "Yes: allow the price-change and undo test on TESTITEM only, then delete it"): the
+    shared key may change its own TESTITEM $1.23 -> $1.24 and undo exactly that back to $1.23, once each, then delete it."""
+
+    def item(self):
+        return parse_item(self.till.items["NEWITEM"])
+
+    def price_draft(self, cents=124):
+        return d.build_set_price(self.item(), cents, self.cfg)
+
+    def undo_draft(self, code):
+        return d.build_undo(json.loads(self.rows()[code]["result"]), self.item(), self.cfg)
+
+    def test_price_then_undo_then_delete_each_once(self):
+        price = self.offer(self.price_draft())
+        self.assertEqual(self.yes(price), "applied")
+        self.assertEqual(self.till.items["NEWITEM"]["price"], 124)
+        with self.assertRaisesRegex(d.DraftRefused, "price test was already attempted"):
+            self.offer(replace(self.price_draft(125), after={"price": 124}, before={"price": 123}))
+        back = self.undo_draft(price)
+        undo = self.offer(back)
+        self.assertEqual(self.yes(undo), "applied")
+        self.assertEqual(self.till.items["NEWITEM"]["price"], 123)
+        with self.assertRaisesRegex(d.DraftRefused, "undo was already attempted"):
+            self.offer(back)   # the very same undo again
+        self.assertEqual(self.writes(), [("POST", "/items"), ("POST", "/items/NEWITEM"), ("POST", "/items/NEWITEM")])
+        self.assertEqual(self.yes(self.offer(self.delete_draft())), "applied")   # then the delete, as G said
+        self.assertNotIn("NEWITEM", self.till.items)
+
+    def test_nothing_but_that_price_move_and_its_undo(self):
+        draft = self.price_draft()
+        for forged in (self.price_draft(125), self.price_draft(99),
+                       replace(draft, label="Real item"),
+                       replace(draft, item_id="FAKEITEM00001",
+                               requests=({"method": "POST", "path": "/items/FAKEITEM00001", "json": {"price": 124}},)),
+                       replace(draft, requests=({"method": "POST", "path": "/items/NEWITEM", "json": {"price": 124, "hidden": False}},)),
+                       replace(draft, undo_of="clv-000000000000")):   # an undo of nothing applied
+            with self.subTest(forged=forged.requests), self.assertRaisesRegex(d.DraftRefused, "only change the TESTITEM"):
+                self.offer(forged)
+        with self.assertRaisesRegex(d.DraftRefused, "site bundles"):   # a website op never rides a till price draft
+            self.offer(replace(draft, site_ops=({"op": "product.set_availability"},)))
+        self.assertEqual(self.writes(), [("POST", "/items")])
+
+    def test_the_undo_must_reverse_the_applied_price_change(self):
+        price = self.offer(self.price_draft())
+        self.assertEqual(self.yes(price), "applied")
+        undo = self.undo_draft(price)
+        for forged in (replace(undo, undo_of="clv-000000000000"),
+                       replace(undo, after={"price": 120}, requests=({"method": "POST", "path": "/items/NEWITEM", "json": {"price": 120}},))):
+            with self.subTest(forged=forged.undo_of), self.assertRaisesRegex(d.DraftRefused, "only change the TESTITEM"):
+                self.offer(forged)
+        self.assertEqual(self.writes(), [("POST", "/items"), ("POST", "/items/NEWITEM")])
+
+    def test_a_stop_before_the_price_change_sends_nothing(self):
+        code = self.offer(self.price_draft())
+        self.stop()
+        with self.assertRaises(d.DraftRefused):
+            self.yes(code)
+        self.assertEqual(self.writes(), [("POST", "/items")])
+        self.assertEqual(self.till.items["NEWITEM"]["price"], 123)
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

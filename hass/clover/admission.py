@@ -280,10 +280,13 @@ def bound_settings(config):
 
 
 def check_testitem(db, entry):
-    """Check the values AND actual request, both at preview and after the owner's yes. The shared key may do exactly two
-    things, once each: add the hidden TESTITEM, and (AGE-2237) delete for good the very TESTITEM that create added."""
+    """Check the values AND actual request, both at preview and after the owner's yes. The shared key may do exactly these
+    things, once each: add the hidden TESTITEM, (AGE-2389, G 12-09) change that TESTITEM's price $1.23 -> $1.24 and undo
+    it back to $1.23, and (AGE-2237) delete for good the very TESTITEM that create added."""
     if entry.get("kind") == "delete_item":
         return _check_testitem_delete(db, entry)
+    if entry.get("kind") == "set_price":
+        return _check_testitem_price(db, entry)
     if db.execute("SELECT 1 FROM meta WHERE k='singleKeyTestitemAttempt'").fetchone():
         raise d.DraftRefused(TESTITEM_USED)
     sku = entry.get("after", {}).get("sku")
@@ -304,16 +307,62 @@ def _check_testitem_delete(db, entry):
     and AS-GEN-TESTITEM- SKU), never anything else, attempted at most once (its own marker, set at spend)."""
     if db.execute("SELECT 1 FROM meta WHERE k='singleKeyTestitemDelete'").fetchone():
         raise d.DraftRefused(TESTITEM_DELETE_USED)
-    made = db.execute("SELECT result FROM changes WHERE status='applied' AND json_extract(result,'$.kind')='create_item'"
-                      " AND json_extract(result,'$.label')='TESTITEM'").fetchall()
-    made = json.loads(made[0][0]) if len(made) == 1 else {}
-    item_id, sku = made.get("result_item_id"), (made.get("after") or {}).get("sku")
+    item_id, sku = _testitem_made(db)
     if (not isinstance(item_id, str) or not item_id or not isinstance(sku, str) or not sku.startswith("AS-GEN-TESTITEM-")
             or entry.get("item_id") != item_id or entry.get("label") != "TESTITEM" or entry.get("undo_of") is not None
             or entry.get("site_ops") or "image_sha256" in entry or entry.get("after") != {"deleted": True}
             or (entry.get("before") or {}).get("sku") != sku
             or entry.get("requests") != [{"method": "DELETE", "path": f"/items/{item_id}", "json": None}]):
         raise d.DraftRefused(TESTITEM_DELETE_ONLY)
+
+
+def _testitem_made(db):
+    """(item id, SKU) of the one TESTITEM the shared key's own applied create added, or (None, None)."""
+    made = db.execute("SELECT result FROM changes WHERE status='applied' AND json_extract(result,'$.kind')='create_item'"
+                      " AND json_extract(result,'$.label')='TESTITEM'").fetchall()
+    made = json.loads(made[0][0]) if len(made) == 1 else {}
+    return made.get("result_item_id"), (made.get("after") or {}).get("sku")
+
+
+TESTITEM_PRICE_USED = "The shared-key TESTITEM price test was already attempted. Check the till; don't retry."
+TESTITEM_UNDO_USED = "The shared-key TESTITEM price undo was already attempted. Check the till; don't retry."
+TESTITEM_PRICE_ONLY = ("The shared Clover key can only change the TESTITEM I added from $1.23 to $1.24, and undo that "
+                       "back to $1.23, once each.")
+TESTITEM_PRICES = (123, 124)  # AGE-2389 (G 12-09): the only price move, and its undo is the reverse
+
+
+def testitem_marker(entry):
+    """The meta key set at spend for a shared-key write: each allowed write is attempted at most once."""
+    kind = entry.get("kind")
+    if kind == "delete_item":
+        return "singleKeyTestitemDelete"
+    if kind == "set_price":
+        return "singleKeyTestitemPriceUndo" if entry.get("undo_of") else "singleKeyTestitemPrice"
+    return "singleKeyTestitemAttempt"
+
+
+def _check_testitem_price(db, entry):
+    """AGE-2389 (G 12-09, verbatim: "Yes: allow the price-change and undo test on TESTITEM only, then delete it"): the
+    shared key's own TESTITEM (journalled item id + AS-GEN-TESTITEM- SKU) from $1.23 to $1.24, then the undo of exactly
+    that applied change back to $1.23. Price only, one call each, each attempted at most once (own markers, set at spend)."""
+    undo = entry.get("undo_of")
+    if db.execute("SELECT 1 FROM meta WHERE k=?", (testitem_marker(entry),)).fetchone():
+        raise d.DraftRefused(TESTITEM_UNDO_USED if undo else TESTITEM_PRICE_USED)
+    item_id, sku = _testitem_made(db)
+    old, new = TESTITEM_PRICES[::-1] if undo else TESTITEM_PRICES
+    reverses = True
+    if undo:  # the undo reverses exactly the applied $1.23 -> $1.24 change on this item
+        done = db.execute("SELECT result FROM changes WHERE status='applied' AND json_extract(result,'$.kind')='set_price'"
+                          " AND json_extract(result,'$.label')='TESTITEM' AND json_extract(result,'$.undo_of') IS NULL").fetchall()
+        done = json.loads(done[0][0]) if len(done) == 1 else {}
+        reverses = (done.get("change_id") == undo and done.get("result_item_id") == item_id
+                    and done.get("after") == {"price": TESTITEM_PRICES[1]})
+    if (not reverses or not isinstance(item_id, str) or not item_id or not isinstance(sku, str)
+            or not sku.startswith("AS-GEN-TESTITEM-") or entry.get("item_id") != item_id or entry.get("label") != "TESTITEM"
+            or entry.get("site_ops") or "image_sha256" in entry or entry.get("second_confirmation")
+            or entry.get("before") != {"price": old} or entry.get("after") != {"price": new}
+            or entry.get("requests") != [{"method": "POST", "path": f"/items/{item_id}", "json": {"price": new}}]):
+        raise d.DraftRefused(TESTITEM_PRICE_ONLY)
 
 
 def sha(text):
@@ -529,18 +578,18 @@ class SessionGate:
         expires = min(sess["until"], now + ADMISSION_SECONDS)
         db.execute("INSERT INTO admissions(code,session,draft_sha,admitted_at,expires,state) VALUES(?,?,?,?,?,'admitted')",
                    (code, sess["id"], sha(stored_draft), now, expires))
-        return Admission(self, db, code, sess, sha(stored_draft), now, expires, legs, token, mono_end, entry.get("kind"))
+        return Admission(self, db, code, sess, sha(stored_draft), now, expires, legs, token, mono_end, testitem_marker(entry))
 
 
 class Admission:
-    def __init__(self, gate, db, code, sess, draft_sha, admitted_at, expires, legs, token, mono_end, kind=None):
+    def __init__(self, gate, db, code, sess, draft_sha, admitted_at, expires, legs, token, mono_end, marker=None):
         self.gate, self.db, self.code, self.session_id, self.draft_sha = gate, db, code, sess["id"], draft_sha
         self.admitted_at, self.deadline, self.legs = admitted_at, min(expires, sess["until"]), legs
         # 699 RETURN item 3 + 699-R2 item 2: the wall clock may only move forward from the last accepted sample, and the
         # approval also ends by the monotonic bound taken at admission entry (and never after this process's session bound).
         self.last, self.mono_end = admitted_at, mono_end
         self.client = gate.factory(token, check=self.check)
-        self.kind = kind
+        self.marker = marker  # the shared-key once-only meta key (testitem_marker)
 
     def spend(self):
         """admitted -> spent, once, right before the first write. Refused (nothing sent) when it is no longer admitted or live."""
@@ -551,7 +600,7 @@ class Admission:
         self._guard()
         if self.gate.config.single_key_testitem:
             # Commit the only attempt before sending, including when the result is uncertain or the process crashes.
-            key = "singleKeyTestitemDelete" if self.kind == "delete_item" else "singleKeyTestitemAttempt"   # AGE-2237: one each
+            key = self.marker or "singleKeyTestitemAttempt"   # AGE-2237, AGE-2389: one attempt for each allowed write
             self.db.execute("INSERT INTO meta VALUES(?,?)", (key, self.code))
 
     def void(self):

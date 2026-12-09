@@ -1,6 +1,6 @@
 """HASS-SVC-1 (H19): host health checks (--host-dir) and the --alert-log line. Temp dirs and fixtures only; the real host,
 relay, journals and secret are never read."""
-import builtins, contextlib, io, json, os, shutil, sqlite3, tempfile, unittest  # noqa: E401
+import builtins, contextlib, hashlib, io, json, os, shutil, sqlite3, tempfile, unittest  # noqa: E401
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -105,6 +105,35 @@ class HostHealthTest(unittest.TestCase):
         self.assertEqual(self.problems(), {})
         (self.host / "relay.sqlite3").write_bytes(b"not a database" * 50)
         self.assertEqual(self.problems(), {"relay-stuck": "relay store unreadable"})
+
+    def test_card_row_an_old_mac_cannot_pull_is_never_left_without_an_alert(self):
+        """AGE-2252 replay (12-08 milk card, relay row 135): the Mac pulls every few seconds but without card receipts,
+        so the card is never handed. Health must name it (relay-stuck + mac-forwarder-old) and write the ALERTS line;
+        a forwarder that takes cards clears both."""
+        store, png = relay.RelayStore(self.host), b"\x89PNG\r\n\x1a\n" + b"x" * 64
+        digest = hashlib.sha256(png).hexdigest()
+        created = secs(20)
+        rid = store.add("chat@example.invalid", "Reply yes 2f51 to post it.", 0, created, (png,), card=(7, digest))
+        for minutes in range(19, 0, -1):  # the old Mac, every minute since the card was queued
+            self.assertEqual(store.pull(5, secs(minutes)), [])
+        log, seen = self.tmp / "ALERTS.log", self.tmp / "seen"
+        code, doc = self.run_health("--seen", str(seen), "--alert-log", str(log))
+        self.assertEqual((code, {p["check"]: p["detail"] for p in doc["problems"]}),
+                         (1, {"relay-stuck": "1", "mac-forwarder-old": "1 card(s) the Mac cannot take"}))
+        self.assertEqual(log.read_text().split()[3:], ["mac-forwarder-old", "relay-stuck"])
+        [item] = store.pull(5, secs(0), card_receipts=True)  # the current forwarder (mac/hass_forwarder.py) takes it
+        self.assertEqual((item["id"], item.get("card")), (rid, True))
+        self.assertEqual(self.problems(), {"relay-stuck": "1"})  # handed, not yet confirmed: still waiting
+        store.acknowledge_receipt(rid, {"outcome": "sent", "png_sha256": digest, "provider_guid": "g1"}, NOW)
+        self.assertEqual((self.problems(), store.receipt_for(7)["state"]), ({}, "confirmed"))
+        store.db.close()
+
+    def test_old_mac_with_only_text_rows_is_not_mac_forwarder_old(self):
+        store = relay.RelayStore(self.host)
+        store.add("chat@example.invalid", "Hours changed.", 0, secs(30))
+        self.assertEqual([i["id"] for i in store.pull(5, secs(1))], [1])  # text rows still go to an old Mac
+        self.assertEqual(self.problems(), {"relay-stuck": "1"})
+        store.db.close()
 
     # releases ---------------------------------------------------------------------------------------------
     def test_release_open_reports_the_state_only(self):

@@ -25,6 +25,7 @@ read today, cap <CAP>`; only received_at is read, never text, sender, chat or id
 today` from the usage table; a missing table counts 0). Problems carry a
 check id and short detail only (no message text, sender or number). One JSON line: ok, problems, info, fingerprint
 (sha256 of sorted problems), notify. --host-dir DIR (HASS-SVC-1, read-only, no secret opened): relay-stuck,
+mac-forwarder-old (AGE-2252: product cards the Mac's puller, older than card receipts, can never take),
 mac-silent, release-open, release-books, live-unconfirmed, host-config, publishing-stopped / stopped-long; with a host.json `clover` block
 (HASS-CLOVER-2) also clover-token (one problem word for the token file, lstat only, never opened) and clover-sync (no good till pull for
 over 2 h). --alert-log FILE
@@ -227,6 +228,11 @@ def _relay_checks(hdir: Path, now: datetime, problems: list) -> None:
             secs = int(now.timestamp())
             if n := db.execute("SELECT COUNT(*) FROM relay WHERE acked_at IS NULL AND created_at < ?",
                                (secs - RELAY_MIN * 60,)).fetchone()[0]: problems.append(_problem("relay-stuck", str(n)))
+            # AGE-2252: card rows the Mac's puller can never take (it pulls without card receipts): only a Mac update helps
+            if (row := db.execute("SELECT value FROM meta WHERE name = 'last_pull_cards'").fetchone()) and row[0] == "0" and \
+                    (n := db.execute("SELECT COUNT(*) FROM relay r JOIN card_receipt c ON c.relay_id = r.id WHERE r.acked_at IS NULL"
+                                     " AND r.handed_at IS NULL AND r.created_at < ?", (secs - RELAY_MIN * 60,)).fetchone()[0]):
+                problems.append(_problem("mac-forwarder-old", f"{n} card(s) the Mac cannot take"))
             if row := db.execute("SELECT value FROM meta WHERE name = 'last_pull_at'").fetchone():
                 if (age := (secs - int(row[0])) // 60) > MAC_MIN:
                     problems.append(_problem("mac-silent", "over 2 h" if age > 120 else f"over {age // 10 * 10} min"))

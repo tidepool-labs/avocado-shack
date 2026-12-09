@@ -394,10 +394,16 @@ def _owner_said(phrase, lines: str) -> bool:
     in its clause (clauses end at . ! ? ; : , a newline or "but"), however many words away: "not made by the people at X" denies
     X; and by a negated or wrong verb straight after it: "X is not the maker", "X didn't make it". A later denial or correction
     beats an earlier affirmative mention; a later plain mention beats an earlier denial. HASS-SEC-2 (L4): a hedged mention
-    (a question, "X-ish", "X maybe", "X? no idea", "not sure") counts as not said, like a denied one. Pure."""
+    (a question, "X-ish", "X maybe", "X? no idea", "not sure") counts as not said, like a denied one. AGE-2033: a phrase ending
+    in a period ("Test Bros.") is said with or without that period, and a period inside a mention is part of the mention, not the
+    end of its clause, so the words after it still deny or question it ("Test Bros. is not the brand", "Test Bros.?"). Pure."""
     if not (isinstance(phrase, str) and phrase.strip()): return False
     rx, last, start = claims._pattern(phrase), None, 0
-    for cut in [*_BREAK.finditer(lines), None]:
+    if phrase.strip().endswith("."):
+        if not (base := phrase.strip().rstrip(".")).strip(): return False
+        rx = re.compile(claims._pattern(base).pattern + r"\.?")
+    held = {m.start() + i for m in rx.finditer(lines) if "\n" not in m.group() for i, c in enumerate(m.group()) if c == "."}
+    for cut in [*(c for c in _BREAK.finditer(lines) if c.start() not in held), None]:
         end = cut.start() if cut else len(lines)
         clause = lines[start:end]
         for m in rx.finditer(clause):
@@ -427,9 +433,7 @@ def unsaid(draft, owner_text) -> list[str]:
             elif record.get("collection") == "makers" and "maker.add" in names:
                 values = [after.get("name"), _town(after.get("place"))]
             else: continue
-            # A value ending in a period ("Stater Bros.") is looked for without it: clauses end at a period, so the whole
-            # value could never be found in his words (AGE-2033).
-            found += [v for v in values if isinstance(v, str) and v.strip() and not _owner_said(v.strip().rstrip("."), lines)]
+            found += [v for v in values if isinstance(v, str) and v.strip() and not _owner_said(v, lines)]
         return list(dict.fromkeys(found))
     except Exception:  # an unreadable draft is refused by check(); this helper only ever asks
         return []

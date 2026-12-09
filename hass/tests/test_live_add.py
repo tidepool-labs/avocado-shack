@@ -281,16 +281,31 @@ class TheBrandMustBeInHisWords(LiveAddBase):
         self.assertEqual(policy.unsaid(draft, "Test Orchards in Paso Robles"), ["Test Orchard"])  # whole words only
         self.assertEqual(policy.unsaid(draft, "TEST  ORCHARD, in paso robles."), [])  # case and spacing are ignored
 
-    def test_a_brand_ending_in_a_period_counts_when_he_said_it(self):
-        # AGE-2033: clauses end at a period, so "Stater Bros." style brands were never found in his words.
+    def test_a_brand_ending_in_a_period_counts_only_when_he_said_it_plainly(self):
+        # AGE-2033: clauses end at a period, so a "Stater Bros." style brand was never found in his words; its last period is
+        # part of the mention, so a denial or a question after it still asks.
         args = {k: v for k, v in product_op(self.sha)["args"].items() if k != "producerKey"} | {"brand": "Test Bros."}
         draft = self.draft(op("product.add", **args))
-        for text in ("New salt from Test Bros. for the pantry", "test bros salt, 2 bucks", "Test Bros."):
-            with self.subTest(text=text):
+        for text in ("New salt from Test Bros. for the pantry", "test bros salt, 2 bucks", "Test Bros.", "Test Bros. salt. $2",
+                     "Not from Acme. From Test Bros."):
+            with self.subTest(said=text):
                 self.assertEqual(policy.unsaid(draft, text), [], text)
-        for text in ("New salt for the pantry", "not from Test Bros.", "Test Brothers salt"):
-            with self.subTest(text=text):
+        for text in ("New salt for the pantry", "not from Test Bros.", "Test Brothers salt",  # unsaid, a preceding denial
+                     "Test Bros. is not the brand", "Test Bros. isn't it", "Test Bros. didn't make it", "Test Bros. is wrong",
+                     "New salt. Test Bros. is definitely not the maker",  # a denial after the brand-final period
+                     "Test Bros.?", "New salt from Test Bros.?", "Test Bros. maybe", "Test Bros. (I think)",  # unsure
+                     "From Test Bros. Wait, Test Bros. is not it"):  # the last mention wins
+            with self.subTest(unsaid=text):
                 self.assertEqual(policy.unsaid(draft, text), ["Test Bros."], text)
+
+    def test_a_town_with_a_period_inside_counts_only_when_he_said_it_plainly(self):
+        draft = self.draft(op("maker.add", key=KEY, name="Test Orchard", place="St. Helena, CA",
+                              story="Test Orchard is based in St. Helena, California."), product_op(self.sha))
+        self.assertEqual(policy.unsaid(draft, "New quince jam from Test Orchard in St. Helena"), [])
+        for text in ("New quince jam from Test Orchard, not St. Helena", "From Test Orchard in St. Helena?",
+                     "From Test Orchard. St. Helena is wrong"):
+            with self.subTest(unsaid=text):
+                self.assertEqual(policy.unsaid(draft, text), ["St. Helena"], text)
 
     def test_the_owner_denying_the_brand_or_town_is_not_the_owner_saying_it(self):
         draft = self.draft(*self.new_product())

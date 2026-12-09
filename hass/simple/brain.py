@@ -105,9 +105,11 @@ def _quoted_in(quoted, message) -> bool:
 # RETURN 2 at 06939bf9, RETURN 3 at e2f12dab: a message that only ASKS for information ("What are the store hours",
 # "what does this label say? thanks") never backs a change, whatever words it shares with a playbook, with or without a
 # question mark. Each sentence is read on its own; pleasantries ("thanks", "ok") are not a request. Fail closed: a sentence
-# that starts like a question and names no change counts as asking. "Can you change / do you mind changing ...?" stays a
-# request; "can you tell me / check ...?" is asking.
-ASKING = frozenset("what when where which who why how is isn are aren was wasn were weren does doesn did didn".split())
+# that starts with what/when/where/which/who/why/how always asks, even about a change ("What did we change the hours
+# to?"); "is/did/do you ..." asks unless it politely asks for a change ("is it possible to add", "do you mind changing");
+# "can you change ..." is a request, "can you tell me / check ..." asks.
+WH = frozenset("what whats when where which who why how".split())  # a sentence that starts with one of these always asks
+ASKING = frozenset("is isn are aren was wasn were weren does doesn did didn".split())
 SUBJECT = frozenset("you u ya we i they he she the my our your".split())  # "do you ...?" asks; "do it" is a command
 MODAL = frozenset("can could would will".split())
 INFO = ("tell", "show", "check", "look", "see", "find", "know", "remind", "read", "give")
@@ -119,14 +121,20 @@ FILLER = frozenset("thanks thank thx ty please pls plz ok okay cool great cheers
 
 
 def _asks(sentence) -> bool:
-    if any(w in CHANGE for w in sentence):
-        return False
+    """RETURN 4 at 41aeb525: a change word does not make a question a request ("What did we change the hours to?").
+    Only these polite forms with a change word are requests: "do you mind changing ...", "is it possible to add ...",
+    "can/could/would/will you change ..." (but "can you tell me / check ..." asks)."""
     first, rest = sentence[0], sentence[1:]
+    changes = any(w in CHANGE for w in sentence)
+    if first in WH:
+        return True
     if first == "do":
-        return bool(rest) and rest[0] in SUBJECT
+        return bool(rest) and rest[0] in SUBJECT and not (changes and "mind" in rest)
+    if first in ASKING:
+        return not (changes and ("possible" in rest or "mind" in rest))
     if first in MODAL:
         return any(w.startswith(INFO) for w in rest)
-    return first in ASKING
+    return False
 
 
 def only_asks(message) -> bool:

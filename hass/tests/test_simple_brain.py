@@ -457,6 +457,7 @@ class Simple(unittest.TestCase):
     def test_a_question_quoted_word_for_word_never_drafts_a_change(self):
         cases = {"hours question": ("What are the store hours?", ()), "no question mark": ("What are the store hours", ()),
                  "with thanks": ("What are the store hours? Thanks.", ()), "can you tell me": ("can you tell me the hours", ()),
+                 "about a past change": ("What did we change the store hours to?", ()),
                  "label question": ("what does this label say?", (base.JAR,))}
         for label, (text, photos) in cases.items():
             with self.subTest(label):
@@ -470,7 +471,8 @@ class Simple(unittest.TestCase):
                 self.assertEqual((chat.drafts(), chat.commits()), ([], 0))
 
     def test_a_question_about_a_waiting_card_never_edits_it(self):
-        for text in ("what shelf will it go on?", "what shelf will it go on", "what shelf will it go on? ok thanks"):
+        for text in ("what shelf will it go on?", "what shelf will it go on", "what shelf will it go on? ok thanks",
+                     "what did we change the price to?"):
             with self.subTest(text):
                 cheaper = json.loads(MILK.replace('"price": "4.00"', '"price": "3.00"'))
                 cheaper["evidence"] = text
@@ -482,12 +484,14 @@ class Simple(unittest.TestCase):
                 (again,) = self.waiting(chat)
                 self.assertEqual((again["code"], again["ops_json"]), (card["code"], card["ops_json"]))  # unchanged, same code
         for asking in ("What are the store hours?", "what are the store hours thanks", "is there parking", "do you take cards",
-                       "how many do we have left?", "could you check the hours please"):
+                       "how many do we have left?", "could you check the hours please", "What did we change the store hours to?",
+                       "did we change the hours?", "could you tell me what we changed"):
             self.assertTrue(brain_mod.only_asks(asking), asking)
         for request in ("do you mind changing saturday hours to 8am to 6pm?", "Can u send me the picture card for the website?",
                         "What are the store hours? Change Saturday to 8 to 6.", "we're closed on christmas day",
                         "figs are sold out for today", "do it", "FAQ: do you take EBT? not yet", "$4", "make it 7",
-                        "Change Saturday hours to 8am to 6pm", "from now on we close at 4 on saturdays"):
+                        "Change Saturday hours to 8am to 6pm", "from now on we close at 4 on saturdays",
+                        "is it possible to add this for $4?", "can you change the hours to 8 to 6"):
             self.assertFalse(brain_mod.only_asks(request), request)
         chat, _ = self.chat(act(playbook="hours", hours=["Monday–Friday 9am–6pm", "Saturday 8am–6pm · Closed Sunday"]))
         self.assertEqual(self.say(chat, "Change Saturday hours to 8am to 6pm")[0], "proposed")  # a real request still works

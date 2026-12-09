@@ -27,6 +27,25 @@ class Playbook:
     executor: str
     fields: dict
     text: str  # the whole file: what the model reads
+    version: str = "0.0.0"
+    tests: tuple = ()  # the owner-chat suite case ids that exercise this playbook (Brief 12 7.1 "Tests")
+
+
+# Brief 12 (7.1, 7.4 item 1): every playbook file has these sections; a file without them never loads.
+SECTIONS = ("Use when", "Does NOT do", "Examples")
+MIN_EXAMPLES = 4
+VERSION = re.compile(r"\d+\.\d+\.\d+")
+ROUTED = re.compile(r"`([a-z][a-z0-9_]{1,40})`")
+
+
+def section(text: str, title: str) -> str:
+    """The body of one '## <title>' section ('' when absent)."""
+    m = re.search(rf"^## {re.escape(title)}[^\n]*\n(.*?)(?=^## |\Z)", text, re.S | re.M)
+    return m[1].strip() if m else ""
+
+
+def items(body: str) -> list:
+    return [line for line in body.splitlines() if re.match(r"\s*(?:-|\d+\.)\s+\S", line)]
 
 
 def parse(text: str) -> Playbook:
@@ -35,10 +54,21 @@ def parse(text: str) -> Playbook:
     if not m:
         raise ValueError("no json block")
     spec = json.loads(m[1])
-    if not isinstance(spec, dict) or set(spec) != {"name", "executor", "fields"}:
-        raise ValueError("json block keys must be name, executor, fields")
+    if not isinstance(spec, dict) or set(spec) != {"name", "version", "tests", "executor", "fields"}:
+        raise ValueError("json block keys must be name, version, tests, executor, fields")
     if not NAME.fullmatch(str(spec["name"])) or not NAME.fullmatch(str(spec["executor"])):
         raise ValueError("bad name or executor")
+    if not VERSION.fullmatch(str(spec["version"])):
+        raise ValueError("version must be MAJOR.MINOR.PATCH")
+    if not (isinstance(spec["tests"], list) and spec["tests"] and all(isinstance(t, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{1,60}", t) for t in spec["tests"])):
+        raise ValueError("tests must list the suite case ids")
+    for title in SECTIONS:
+        if not section(text, title):
+            raise ValueError(f"missing section: {title}")
+    if len(items(section(text, "Examples"))) < MIN_EXAMPLES:
+        raise ValueError(f"fewer than {MIN_EXAMPLES} examples")
+    if not items(section(text, "Does NOT do")):
+        raise ValueError("Does NOT do lists no case")
     fields = spec["fields"]
     if not isinstance(fields, dict):
         raise ValueError("fields must be an object")
@@ -51,7 +81,7 @@ def parse(text: str) -> Playbook:
             raise ValueError(f"field {key}: enum needs choices")
         if set(f) - {"type", "required", "max", "choices", "private", "ask"}:
             raise ValueError(f"field {key}: unknown keys")
-    return Playbook(spec["name"], spec["executor"], fields, text.strip())
+    return Playbook(spec["name"], spec["executor"], fields, text.strip(), spec["version"], tuple(spec["tests"]))
 
 
 def load(folder=FOLDER) -> dict:
@@ -63,6 +93,10 @@ def load(folder=FOLDER) -> dict:
         if pb.name in out:
             raise ValueError(f"duplicate playbook {pb.name}")
         out[pb.name] = pb
+    for pb in out.values():  # "Does NOT do" routes elsewhere only to playbooks that exist
+        for other in ROUTED.findall(section(pb.text, "Does NOT do")):
+            if other not in out or other == pb.name:
+                raise ValueError(f"{pb.name}: Does NOT do names {other!r}, not another playbook")
     return out
 
 

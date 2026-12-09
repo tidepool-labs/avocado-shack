@@ -242,6 +242,7 @@ def take(conv, msg, now, command, last_try=False):
     if action is None:
         conv._problem("error", "simple-brain", excerpt=str(getattr(conv.simple_brain, "last_error", ""))[:40])
         return None
+    action = _evidenced(conv, now, action, payload, [img for _, img in shown], state, text, msg.attachments)
     prior = conv.db.execute("SELECT COALESCE(MAX(id), 0) FROM outbox").fetchone()[0]
     state = {**state, "photos": photos, "turns": [*state.get("turns", []), {"owner": text or f"[{msg.attachments} photo(s)]"}][-MAX_TURNS:]}
     disposition = _act(conv, msg, now, action, state, content)
@@ -251,6 +252,31 @@ def take(conv, msg, now, command, last_try=False):
         state["turns"] = [*state.get("turns", []), {"hass": " ".join(said)[:300]}][-MAX_TURNS:]
     _save(conv, msg.chat, state, now)
     return disposition
+
+
+PHOTO_TURN = re.compile(r"\[\d+ photo\(s\)\]")
+
+
+def _evidenced(conv, now, action, payload, images, state, text, attachments):
+    """Brief 12 check 6: a change action whose evidence is not in the owner's own words is sent back to the model once
+    with the reason; a second miss (or no second call) becomes one short question, so nothing is drafted from words he
+    never wrote (a label, a product text, the model's own idea)."""
+    owner = [t["owner"] for t in state.get("turns", []) if "owner" in t and not PHOTO_TURN.fullmatch(t["owner"])] + ([text] if text else [])
+    photos_only = attachments > 0 and not text
+    problem = brain_mod.evidence_problem(action, owner, state.get("playbook"), photos_only)
+    if problem is None:
+        return action
+    conv._problem("error", "simple-evidence", excerpt=problem[:40])
+    again = None
+    if _spend(conv, now):
+        try:
+            again = conv.simple_brain({**payload, "refused": f"Your last answer was refused: {problem}. Answer again."},
+                                      images, again=lambda: False)
+        except Exception:  # noqa: BLE001 - a broken second call is the safe question below
+            again = None
+    if again is not None and brain_mod.evidence_problem(again, owner, state.get("playbook"), photos_only) is None:
+        return again
+    return {"action": "ask_owner", "playbook": None, "fields": {}, "say": brain_mod.EVIDENCE_ASK, "evidence": None}
 
 
 def _act(conv, msg, now, action, state, content):

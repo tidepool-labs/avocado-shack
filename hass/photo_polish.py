@@ -52,6 +52,7 @@ from hass import house_style as hs, media, newitem_render
 MODEL = "openai-codex:gpt-image-2-high"  # THE model line: <Hermes image plugin>:<model id> (gpt-image-2, quality high)
 SETTING = "photo_polish"  # settings key; only the JSON value true turns the polish on (with houseRender true)
 TIMEOUT_S = 90  # the whole Hermes call; after this the fallback is used
+GATE_S = 60  # AGE-2408: time allowed for the fidelity gate after the answer (match + OCR: ~20 s on a real phone photo)
 FOLDER = "polish"
 MAX_OUTPUT_BYTES = 25 * 1024 * 1024  # the plugin's own input cap; a bigger answer is refused unread
 SIDE = (512, 4096)  # the edited picture's smallest and largest side in px

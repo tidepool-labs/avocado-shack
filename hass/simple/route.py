@@ -135,6 +135,12 @@ def _store_photos(conv, msg, now, last_try):
 _POLISH = {}  # sha -> (worker thread, monotonic deadline) for the house-style pictures this process started
 
 
+def _budget():
+    """Seconds one styled picture may take: the image call (photo_polish.TIMEOUT_S), then the fidelity gate that runs
+    after it (photo_polish.GATE_S: match + OCR), plus 5 s for the store. RETURN 1 (#784): the gate is not in TIMEOUT_S."""
+    return photo_polish.TIMEOUT_S + photo_polish.GATE_S + 5
+
+
 def _polish_start(conv, shas):
     """Start the house-style picture (photo_polish) for each photo that has none settled yet; never waits, never raises."""
     if not photo_polish.enabled(conv.settings):
@@ -142,7 +148,7 @@ def _polish_start(conv, shas):
     for sha in shas:
         worker = photo_polish.start(conv.settings["mediaRoot"], sha, log=conv.log, transport=conv.polish_transport)
         if worker is not None:
-            _POLISH[sha] = (worker, time.monotonic() + photo_polish.TIMEOUT_S + 5)
+            _POLISH[sha] = (worker, time.monotonic() + _budget())
 
 
 def _polish_wait(conv, ops):
@@ -160,7 +166,7 @@ def _polish_wait(conv, ops):
         except Exception:  # noqa: BLE001 - an unusable polish store means the fallback, as install decides
             continue
     for sha in shas:
-        worker, deadline = _POLISH.pop(sha, (None, time.monotonic() + photo_polish.TIMEOUT_S + 5))
+        worker, deadline = _POLISH.pop(sha, (None, time.monotonic() + _budget()))
         if worker is not None:
             worker.join(max(0.0, deadline - time.monotonic()))
         while sha in photo_polish._running and time.monotonic() < deadline:  # started by another path of this process

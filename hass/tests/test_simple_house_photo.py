@@ -15,6 +15,7 @@ import io
 import json
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from hass import photo_polish
@@ -125,6 +126,46 @@ class HousePhoto(unittest.TestCase):
         self.say(chat, "undo")
         self.say(chat, "yes " + chat.drafts()[-1]["code"])
         self.assertEqual(self.product(chat, "Whole milk")["image"], before["image"])
+
+
+@unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
+class SlowGate(unittest.TestCase):
+    """RETURN 1 (#784): the wait covers the image call AND the real fidelity gate after it. The edit is a faithful one
+    (hass.tests.test_photo_polish.edit_of), the label reader finds no words (as there), and the gate is the real one
+    made slower than the image call's own timeout + 5 s (the budget at d7ad2bc1)."""
+
+    def test_a_passing_edit_whose_gate_ends_after_the_image_timeout_is_still_published(self):
+        from hass.tests import test_photo_polish as tpp
+        real_gate = photo_polish.gate
+
+        def slow_gate(original, edited):
+            time.sleep(6.5)  # with TIMEOUT_S 1 below: past the old 6 s budget, inside the new one
+            return real_gate(original, edited)
+
+        class FaithfulEdit:
+            calls = 0
+
+            def __call__(self, src, out, timeout=None):
+                FaithfulEdit.calls += 1
+                time.sleep(0.5)
+                with open(out, "wb") as fh:
+                    fh.write(tpp.edit_of(Path(src).read_bytes()))
+                return {"ok": True, "code": "ok"}
+
+        with mock.patch.object(photo_polish, "TIMEOUT_S", 1), mock.patch.object(photo_polish, "gate", slow_gate), \
+                mock.patch.object(photo_polish, "words", tpp.NO_LABEL):
+            chat = base.Chat([base.JAR, base.BAG], None, {"itemIntake": True, "approvalNeedsCode": True, **ON})
+            self.addCleanup(chat.close)
+            chat.base_commits = int(testkit._git(chat.kit.wt, "rev-list", "--count", "HEAD"))
+            chat.conv.photos = chat.photos = Photos()
+            chat.conv.simple_brain = Brain(MILK)
+            chat.conv.brain_mode = "simple"
+            chat.conv.polish_transport = FaithfulEdit()
+            from hass.tests.test_simple_brain import Simple
+            disposition, said = Simple.say(self, chat, TWO, base.JAR)
+        self.assertEqual(disposition, "proposed", said)
+        self.assertEqual(FaithfulEdit.calls, 1)
+        self.assertIn("Picture: styled from your photo.", "\n".join(said))
 
 
 if __name__ == "__main__":

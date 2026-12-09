@@ -7,7 +7,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from hass.clover import admission, drafts as d
-from hass.clover.client import CloverError, SessionEnded
+from hass.clover.client import CloverError, CloverNotFound, SessionEnded
 from hass.clover.credential import load_token, load_write_token
 from hass.clover.journal import Journal
 from hass.clover.mapper import norm_name, parse_item, format_quantity
@@ -40,7 +40,8 @@ class CreateUnverified(Exception):
 def _compared_values(entry, raw):
     item = parse_item(raw)
     values = {"price": item.price_cents, "stock": None if item.stock is None else format_quantity(item.stock),
-              "sku": item.sku, "hidden": item.hidden, "name": item.name}
+              "sku": item.sku, "hidden": item.hidden, "name": item.name, "available": item.available,
+              "autoManage": item.auto_manage}
     if entry.get("kind") == "create_item" and entry["after"].get("priceType") == "PER_UNIT":
         values.update(priceType=raw.get("priceType"), unitName=raw.get("unitName"))
     return values
@@ -149,6 +150,8 @@ class ApplyEngine:
                     if path == "/items":
                         item_id = None   # until verified, a dependent write has no target
                         item_id = self._verified_create(client, entry, result, before)
+                if draft.kind == "delete_item":   # AGE-2237: proof is the single-item read finding nothing (or Clover's deleted flag)
+                    return self._deleted(db, row["code"], entry, client)
                 raw = client.get_item(item_id)
                 if not entry["item_id"] and not self._new_item(raw, item_id, before):
                     return self._unproved_create(db, row["code"], entry, raw, before)   # C-FIX-S item 1: never trust the reply id
@@ -195,6 +198,8 @@ class ApplyEngine:
         #691 RETURN 2 item 1: for a create, an item found by the drafted SKU counts only if its id was NOT in the pre-write
         listing (`before`). Any other find - a pre-existing id, or no listing at all - settles uncertain with NO result, so it is
         never applied and never an undo/reverse target; what was read goes to a separate diagnostic meta row only."""
+        if entry.get("kind") == "delete_item":
+            return self._deleted(db, code, entry, client)
         try:
             found = [client.get_item(item_id)] if item_id else client.find_by_sku(entry["after"].get("sku") or "")
         except Exception:  # noqa: BLE001 - the till can't be read now: stays uncertain, nothing resent
@@ -207,6 +212,22 @@ class ApplyEngine:
             return "applied"
         self.journal.settle(db, code, "uncertain", None if raw is None else self._result(entry, raw, mismatch=True))
         return "uncertain"
+
+    def _deleted(self, db, code, entry, client):
+        """AGE-2237: a permanent delete is applied only when a single-item read (never the list call, which can lag) of
+        exactly that id answers not-found, or answers the item with Clover's `deleted` flag set. Anything else - the item
+        still there, or no answer - is uncertain: nothing is resent. The journal keeps the snapshot (`before`) either way."""
+        try:
+            raw = client.get_item(entry["item_id"])
+            gone = isinstance(raw, dict) and raw.get("deleted") is True
+        except CloverNotFound:
+            gone = True
+        except Exception:  # noqa: BLE001 - the till can't be read now: uncertain, never resent
+            gone = None
+        status = "applied" if gone else "uncertain"
+        self.journal.settle(db, code, status, {**entry, "result_item_id": entry["item_id"], "result_base": None,
+                                               "read_back": "not-found" if gone else "still-there" if gone is False else "unread"})
+        return status
 
     @staticmethod
     def _new_item(raw, verified, before):
@@ -301,12 +322,31 @@ class ApplyEngine:
             client = self._client()
             for row in db.execute("SELECT * FROM changes WHERE status='intent'").fetchall():
                 entry = json.loads(row["draft"])
+                if entry.get("kind") == "delete_item":   # AGE-2237: settled by the single-item read, never resent
+                    self._deleted(db, row["code"], entry, client)
+                    continue
                 # #691 RETURN 2 item 1: an interrupted create has no pre-write listing here, so a SKU find can't prove the item is
                 # new; it stays uncertain with no result (never an undo target) for the attended check by hand.
                 candidates = [client.get_item(entry["item_id"])] if entry["item_id"] else []
                 raw = candidates[0] if len(candidates) == 1 else None
                 applied = raw is not None and self._matches(entry, raw)
                 self.journal.settle(db, row["code"], "applied" if applied else "uncertain", self._result(entry, raw) if applied else None)
+
+    def settle_deletes(self):
+        """AGE-2237 RETURN 2: a delete interrupted by STOP, close or a dead sender is left `uncertain` by the supervisor's
+        reconcile (sender._reconcile). The next attended sender settles each such delete that was never read back with ONE
+        single-item read (`_deleted`): applied when that id is gone, else uncertain with what was read. Nothing is resent.
+        Returns the number of rows read."""
+        with self.journal.locked() as db:
+            rows = db.execute("SELECT code, draft FROM changes WHERE status='uncertain'"
+                              " AND json_extract(draft,'$.kind')='delete_item'"
+                              " AND (result IS NULL OR result='null' OR json_extract(result,'$.read_back')='unread')").fetchall()
+            if not rows:
+                return 0
+            client = self._client()
+            for row in rows:
+                self._deleted(db, row["code"], json.loads(row["draft"]), client)
+        return len(rows)
 
     def undo(self, code, *, sender, chat):
         if (sender, chat) not in self.owners:
@@ -316,5 +356,6 @@ class ApplyEngine:
             if not row:
                 raise d.DraftRefused("No applied till change to undo.")
             entry = json.loads(row[0])
-            draft = d.build_undo(entry, parse_item(self._client().get_item(entry["result_item_id"])), self.config)
+            current = None if entry["kind"] == "delete_item" else parse_item(self._client().get_item(entry["result_item_id"]))
+            draft = d.build_undo(entry, current, self.config)
         return self.offer(draft, sender=sender, chat=chat)

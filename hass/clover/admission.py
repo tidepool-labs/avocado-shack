@@ -280,7 +280,10 @@ def bound_settings(config):
 
 
 def check_testitem(db, entry):
-    """Check the values AND actual request, both at preview and after the owner's yes."""
+    """Check the values AND actual request, both at preview and after the owner's yes. The shared key may do exactly two
+    things, once each: add the hidden TESTITEM, and (AGE-2237) delete for good the very TESTITEM that create added."""
+    if entry.get("kind") == "delete_item":
+        return _check_testitem_delete(db, entry)
     if db.execute("SELECT 1 FROM meta WHERE k='singleKeyTestitemAttempt'").fetchone():
         raise d.DraftRefused(TESTITEM_USED)
     sku = entry.get("after", {}).get("sku")
@@ -290,6 +293,27 @@ def check_testitem(db, entry):
             or entry.get("after") != {"name": "TESTITEM", "sku": sku, "price": 123, "hidden": True}
             or entry.get("requests") != [{"method": "POST", "path": "/items", "json": create_payload("TESTITEM", 123, sku, True)}]):
         raise d.DraftRefused(TESTITEM_ONLY)
+
+
+TESTITEM_DELETE_USED = "The shared-key TESTITEM delete was already attempted. Check the till; don't retry."
+TESTITEM_DELETE_ONLY = "The shared Clover key can only delete the hidden TESTITEM that I added with it, once."
+
+
+def _check_testitem_delete(db, entry):
+    """AGE-2237: one single-item DELETE of the TESTITEM the shared key's own applied create added (its journalled item id
+    and AS-GEN-TESTITEM- SKU), never anything else, attempted at most once (its own marker, set at spend)."""
+    if db.execute("SELECT 1 FROM meta WHERE k='singleKeyTestitemDelete'").fetchone():
+        raise d.DraftRefused(TESTITEM_DELETE_USED)
+    made = db.execute("SELECT result FROM changes WHERE status='applied' AND json_extract(result,'$.kind')='create_item'"
+                      " AND json_extract(result,'$.label')='TESTITEM'").fetchall()
+    made = json.loads(made[0][0]) if len(made) == 1 else {}
+    item_id, sku = made.get("result_item_id"), (made.get("after") or {}).get("sku")
+    if (not isinstance(item_id, str) or not item_id or not isinstance(sku, str) or not sku.startswith("AS-GEN-TESTITEM-")
+            or entry.get("item_id") != item_id or entry.get("label") != "TESTITEM" or entry.get("undo_of") is not None
+            or entry.get("site_ops") or "image_sha256" in entry or entry.get("after") != {"deleted": True}
+            or (entry.get("before") or {}).get("sku") != sku
+            or entry.get("requests") != [{"method": "DELETE", "path": f"/items/{item_id}", "json": None}]):
+        raise d.DraftRefused(TESTITEM_DELETE_ONLY)
 
 
 def sha(text):
@@ -505,17 +529,18 @@ class SessionGate:
         expires = min(sess["until"], now + ADMISSION_SECONDS)
         db.execute("INSERT INTO admissions(code,session,draft_sha,admitted_at,expires,state) VALUES(?,?,?,?,?,'admitted')",
                    (code, sess["id"], sha(stored_draft), now, expires))
-        return Admission(self, db, code, sess, sha(stored_draft), now, expires, legs, token, mono_end)
+        return Admission(self, db, code, sess, sha(stored_draft), now, expires, legs, token, mono_end, entry.get("kind"))
 
 
 class Admission:
-    def __init__(self, gate, db, code, sess, draft_sha, admitted_at, expires, legs, token, mono_end):
+    def __init__(self, gate, db, code, sess, draft_sha, admitted_at, expires, legs, token, mono_end, kind=None):
         self.gate, self.db, self.code, self.session_id, self.draft_sha = gate, db, code, sess["id"], draft_sha
         self.admitted_at, self.deadline, self.legs = admitted_at, min(expires, sess["until"]), legs
         # 699 RETURN item 3 + 699-R2 item 2: the wall clock may only move forward from the last accepted sample, and the
         # approval also ends by the monotonic bound taken at admission entry (and never after this process's session bound).
         self.last, self.mono_end = admitted_at, mono_end
         self.client = gate.factory(token, check=self.check)
+        self.kind = kind
 
     def spend(self):
         """admitted -> spent, once, right before the first write. Refused (nothing sent) when it is no longer admitted or live."""
@@ -526,7 +551,8 @@ class Admission:
         self._guard()
         if self.gate.config.single_key_testitem:
             # Commit the only attempt before sending, including when the result is uncertain or the process crashes.
-            self.db.execute("INSERT INTO meta VALUES('singleKeyTestitemAttempt',?)", (self.code,))
+            key = "singleKeyTestitemDelete" if self.kind == "delete_item" else "singleKeyTestitemAttempt"   # AGE-2237: one each
+            self.db.execute("INSERT INTO meta VALUES(?,?)", (key, self.code))
 
     def void(self):
         """Refused before any write (stale item, SKU taken, ...): the admission can never be spent later."""

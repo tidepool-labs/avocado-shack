@@ -78,6 +78,12 @@ def serve(journal, engine, config, minutes, clock, report):
     report({"event": "open", **out})
     if out["result"] != "ok":
         return 2
+    try:   # AGE-2237: deletes an earlier session left uncertain are read back once (never resent)
+        settled = getattr(engine, "settle_deletes", lambda: 0)()
+    except Exception:  # noqa: BLE001 - the till can't be read now: those rows stay uncertain
+        settled = "unread"
+    if settled:
+        report({"event": "settled-deletes", "rows": settled})
     while True:
         with journal.locked() as db:
             if not admission.authorized(admission.session(db)):

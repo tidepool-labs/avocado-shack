@@ -61,10 +61,13 @@ inventory writes. Require a clean read-only day and a clear target first.
   `hass/clover/cli.py item --host <host> --code <code> --hidden yes`. Keep IDs,
   codes and receipts private. On a 401/403 close the session and stop: the key
   did not authorize the write. On ambiguity close and reconcile; do not resend.
-- Close the sender and verify FENCE is present. Only G removes the trial artifact
-  in Clover: match the created item by receipt ID and SKU, not name, and leave it
-  alone if it has changed. Hass has no delete route. Run the same receipt-bound
-  item read again: only `read: not-found` verifies removal; a transport or auth
-  failure does not. Restore the prior host settings and verify the read-only path.
+- Close the sender and verify FENCE is present. Removing the trial artifact (AGE-2237): in an attended session
+  like the one above, the owner sends `delete TESTITEM from the till permanently` in the private owner chat,
+  checks the preview names TESTITEM, its generated SKU and "for good", and replies `yes <code>`. The shared key
+  may do this once, only for the item its own create added (matched by the journalled item ID and SKU, not by
+  name); Hass sends one single-item DELETE and settles it applied only when its read of that ID finds nothing.
+  G may instead remove it natively in Clover (match by receipt ID and SKU; leave it alone if it has changed).
+  Either way, run the same receipt-bound item read again: only `read: not-found` verifies removal; a transport
+  or auth failure does not. Restore the prior host settings and verify the read-only path.
   Never reset the journal's one-attempt record. A passed trial does not authorize
   edits to existing inventory or publication of the salt listing.

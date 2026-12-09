@@ -403,6 +403,59 @@ class SharedKeyTestitemPriceUndo(SharedKeyTestitemDelete):
         self.assertEqual(self.till.items["NEWITEM"]["price"], 123)
 
 
+class SharedKeyTestitemChat(Admitted):
+    """RETURN 1 (#787): G's documented chat sentences, end to end through the TillDesk with the shared key in an attended
+    session: create the hidden TESTITEM, change its price by name, approve, undo, approve, delete permanently, approve."""
+
+    def token_settings(self):
+        return {"environment": "production", "tokenFile": str(self.token), "singleKeyTestitem": True}
+
+    def setUp(self):
+        super().setUp()
+        self.till = DeletingTill()
+        self.engine = chat.BundleEngine(self.state, self.cfg, self.make().factory, mike=("mike", "private"), clock=self.clock,
+                                        attended=True)   # the engine the host gives the till desk
+        self.open()
+        self.desk = chat.TillDesk(str(self.state), self.settings, engine=self.engine)
+
+    def say(self, text, intent=None):
+        intent = intent or self.desk.parse(text)
+        self.assertEqual(intent[0] if text else "undo", "till" if text else "undo", (text, intent))
+        return voice.plain(self.desk.answer(intent, NOW, sender="mike", chat="private", worktree=None))
+
+    def yes(self, code, engine=None):
+        return voice.plain(self.desk.approve(code, sender="mike", chat="private")[0])
+
+    def test_create_price_undo_delete_by_the_documented_sentences(self):
+        code = TillRemove.code(self.say("new hidden till item: TESTITEM, 1.23"))
+        self.assertIn("read the till back", self.yes(code))
+        reply = self.say("change the price of TESTITEM to 1.24")
+        self.assertIn("$1.23 -> $1.24", reply)
+        price = TillRemove.code(reply)
+        self.assertIn("$1.24", self.yes(price))
+        self.assertEqual(self.till.items["NEWITEM"]["price"], 124)
+        reply = self.say("", ("undo", price))
+        self.assertIn("$1.24 -> $1.23", reply)
+        self.assertIn("$1.23", self.yes(TillRemove.code(reply)))
+        self.assertEqual(self.till.items["NEWITEM"]["price"], 123)
+        self.yes(TillRemove.code(self.say("delete TESTITEM from the till permanently")))
+        self.assertNotIn("NEWITEM", self.till.items)
+        self.assertEqual(self.writes(), [("POST", "/items"), ("POST", "/items/NEWITEM"), ("POST", "/items/NEWITEM"),
+                                         ("DELETE", "/items/NEWITEM")])
+
+    def test_another_hidden_item_named_testitem_is_never_the_target(self):
+        code = TillRemove.code(self.say("new hidden till item: TESTITEM, 1.23"))
+        self.yes(code)
+        sku = self.till.items["NEWITEM"]["sku"]
+        self.till.items["FAKEITEM77777"] = {**self.till.items["NEWITEM"], "id": "FAKEITEM77777", "sku": "AS-GEN-TESTITEM-99"}
+        reply = self.say("change the price of TESTITEM to 1.24")
+        self.assertIn(f"TESTITEM (SKU {sku})", reply)   # the journalled item, by id, not a same-named one
+        self.assertNotIn("AS-GEN-TESTITEM-99", reply)
+        self.till.items["NEWITEM"]["name"] = "Something else"   # renamed since: never changed under the TESTITEM allowance
+        self.assertIn("only change the TESTITEM", self.say("change the price of TESTITEM to 1.24"))
+        self.assertEqual(self.writes(), [("POST", "/items")])
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

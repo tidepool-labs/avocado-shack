@@ -260,6 +260,8 @@ def _installation_picture(settings, sha, *, style, owner_fallback):
     if polish:
         try:
             cleaned = photo_polish.polished(root, sha)
+            if cleaned is None and settings.get(photo_polish.OWNER_CHECK_SETTING) is True:
+                cleaned = photo_polish.to_check(root, sha)  # AGE-2408 (G: A): the owner checks the label on the card
         except (OSError, media.Refused, editor.UnsafeState):  # the polish store is unusable: today's behaviour
             cleaned = None
     chosen = select_variant(sha, found, house=house, polish=polish, cleaned=cleaned, owner_fallback=owner_fallback)

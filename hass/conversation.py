@@ -540,6 +540,9 @@ def load_settings(sdir, photos=False) -> dict:
     if type(house) is not bool: problems.append("houseRender must be true or false")
     polish = settings.get("photo_polish", False)  # HASS-IMAGE-1: background photo clean-up via Hermes; default off
     if type(polish) is not bool or polish and house is not True: problems.append("photo_polish must be true or false, and true needs houseRender")
+    owner_check = settings.get(photo_polish.OWNER_CHECK_SETTING, False)  # AGE-2408 (G: A): owner checks an unconfirmed label
+    if type(owner_check) is not bool or owner_check and polish is not True:
+        problems.append("photoOwnerCheck must be true or false, and true needs photo_polish")
     intake = settings.get("itemIntake", False)  # HASS-INTAKE-2: the full intake interview for a new item; default off, like houseRender
     if type(intake) is not bool: problems.append("itemIntake must be true or false")
     npp = settings.get("npp", False)
@@ -556,6 +559,7 @@ def load_settings(sdir, photos=False) -> dict:
             "mediaRoot": root, "guestCountsDb": settings.get("guestCountsDb"),  # guestCountsDb: H17, unchecked
             "interpreterDailyCap": cap, "skillsMode": mode, "houseRender": house,  # SKILLS-FW-3
             **({"photo_polish": True} if polish is True else {}),  # HASS-IMAGE-1: only when on
+            **({"photoOwnerCheck": True} if owner_check is True else {}),  # AGE-2408: only when on
             **({"hikeLookupContact": contact} if contact is not None else {}),  # HIKE-LOOKUP-2: only when set
             **({"itemIntake": True} if intake is True else {}),  # HASS-INTAKE-2: only when on
             **({"npp": True} if npp is True else {}),
@@ -1200,6 +1204,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 if photo_polish.enabled(self.settings):
                     if decision and decision.get("use") == "polished" and photo_polish.polished(root, sha) is not None:
                         lines.append("Picture: styled from your photo.")
+                    elif (self.settings.get(photo_polish.OWNER_CHECK_SETTING) is True
+                          and photo_polish.to_check(root, sha) is not None):  # AGE-2408 (G: A)
+                        lines.append("Picture: styled from your photo. Please check the label on the picture matches "
+                                     "your product before you say yes.")
                     else:
                         lines.append("Picture: your photo (styled picture failed: " + photo_polish.plain_reason((decision or {}).get("code")) + ")")
                 else:

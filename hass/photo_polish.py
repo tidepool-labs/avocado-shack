@@ -53,6 +53,8 @@ MODEL = "openai-codex:gpt-image-2-high"  # THE model line: <Hermes image plugin>
 SETTING = "photo_polish"  # settings key; only the JSON value true turns the polish on (with houseRender true)
 TIMEOUT_S = 90  # the whole Hermes call; after this the fallback is used
 GATE_S = 60  # AGE-2408: time allowed for the fidelity gate after the answer (match + OCR: ~20 s on a real phone photo)
+OWNER_CHECK = ("text", "ocr")  # AGE-2408: gate codes where only the label words were unconfirmed (photoOwnerCheck)
+OWNER_CHECK_SETTING = "photoOwnerCheck"  # settings key; JSON true (with photo_polish) lets the owner check such a picture
 FOLDER = "polish"
 MAX_OUTPUT_BYTES = 25 * 1024 * 1024  # the plugin's own input cap; a bigger answer is refused unread
 SIDE = (512, 4096)  # the edited picture's smallest and largest side in px
@@ -339,7 +341,22 @@ def _attempt(root, sha, transport, timeout):
         except OSError:
             return "empty", None
     result = gate(original, edited)
+    if not result["ok"] and result.get("check_jpeg"):
+        try:  # AGE-2408: the framed edit whose label the gate could not confirm, for an owner check by eye only
+            media._write_new(_folder(root, sha) / f"{sha}.check.jpg", result["check_jpeg"])
+        except (OSError, media.Refused):
+            pass
     return ("ok", result["jpeg"]) if result["ok"] else (result["code"], None)
+
+
+def to_check(root, sha):
+    """AGE-2408 (G decision A, setting ``photoOwnerCheck``): the styled picture the gate rejected ONLY because the label
+    words could not be confirmed (``OWNER_CHECK`` codes; product match and colour passed), or None. The card then shows
+    it and asks the owner to check the label; his exact yes publishes it. Nothing else ever uses this file."""
+    got = decision(root, sha)
+    if not got or got.get("use") != "house" or got.get("code") not in OWNER_CHECK:
+        return None
+    return media._existing(_folder(root, sha) / f"{sha}.check.jpg")
 
 
 # ---------------------------------------------------------------- the fidelity gate
@@ -386,7 +403,10 @@ def gate(original, edited) -> dict:
     code = ("match" if m["match"] < MATCH_MIN else "colour" if colour_off else "ocr" if m.get("ocr")
             else "text" if m["text_changed"] or m["text_removed"] else "ok")
     if code != "ok":
-        return fail(code, **m)
+        out = fail(code, **m)
+        if code in OWNER_CHECK:  # AGE-2408: kept for the owner to check by eye (photoOwnerCheck), never used otherwise
+            out["check_jpeg"] = made["jpeg"]
+        return out
     return {"ok": True, "code": "ok", "jpeg": made["jpeg"], "metrics": m}
 
 

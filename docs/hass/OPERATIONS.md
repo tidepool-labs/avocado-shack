@@ -84,7 +84,7 @@ repeat. Exit 1 (problems) is not a failed unit; exit 2 (unsafe state, bad `--see
 | --- | --- |
 | `mac-silent` with `over 2 h` | a G card, `G-REASON: hardware` |
 | `release-open`, `release-books`, `live-unconfirmed` | a G card, `G-REASON: admin` |
-| everything else (`relay-stuck`, `host-config`, `inbox-stuck`, `backup-age`, `stopped-long`, ...) | an ALERTS line only |
+| every id (`relay-stuck`, `mac-forwarder-old`, `host-config`, `inbox-stuck`, `backup-age`, `stopped-long`, ...) | the orchestrator: the no-AI HEALTH CHECK (agent-work `astra-scratch/health_check.py`, every 15 min) turns each new ALERTS line into a HEALTH.md red line and one `INTERVENTION:` comment on the Astra captain's issue (AGE-2252; before it, relay-stuck sat silent for 21 h) |
 
 Each live publish is an info line, never a page. What to check for each id is in `SUPPORT.md`.
 

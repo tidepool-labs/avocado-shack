@@ -174,7 +174,11 @@ The host checks below run with `--host-dir` (the HASS-SVC-1 health timer). They 
 
 ### `relay-stuck`
 - **Means:** reply rows older than 15 min the Mac has not acknowledged (detail: count), or `relay.sqlite3` is a link, not a regular file or unreadable.
-- **Check first:** `mac-silent`; `systemctl --user status hass-worker hass-receiver`. **Stop and ask:** the Mac is on but rows stay (tell the operator).
+- **Check first:** `mac-silent`, `mac-forwarder-old`; `systemctl --user status hass-worker hass-receiver`. **Stop and ask:** the Mac is on but rows stay (tell the operator).
+
+### `mac-forwarder-old`
+- **Means:** product cards (approval previews) older than 15 min were never handed to the Mac because its last pull asked without card receipts: the Mac runs a forwarder older than card receipts (11-18). The owner gets no card and cannot say yes (AGE-2252). Detail: card count.
+- **Next step:** G only, on the farm Mac: `git pull --ff-only` in the avocado-shack checkout, then `launchctl kickstart -k "gui/$(id -u)/com.avocadoshack.hass-forwarder"` (mac/README.md). The waiting cards go out on the next pull.
 
 ### `mac-silent`
 - **Means:** the forwarder's last pull is over 10 min old (detail: 10-minute step, `over 2 h` past 2 h). Mac sleep, logout and reboot are unmeasured (H07).

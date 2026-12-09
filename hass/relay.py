@@ -267,6 +267,8 @@ class RelayStore:
                                    (card_receipts, now, HAND_AFTER_S, n)).fetchall()
             self.db.executemany("UPDATE relay SET handed_at = ? WHERE id = ?", [(now, r[0]) for r in rows])
             self.db.execute("INSERT OR REPLACE INTO meta(name, value) VALUES ('last_pull_at', ?)", (str(now),))
+            # AGE-2252: whether that puller takes product cards; a Mac forwarder older than card receipts never gets them
+            self.db.execute("INSERT OR REPLACE INTO meta(name, value) VALUES ('last_pull_cards', ?)", ("1" if card_receipts else "0",))
         except BaseException:
             self.db.execute("ROLLBACK")
             raise

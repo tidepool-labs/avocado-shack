@@ -242,6 +242,7 @@ def take(conv, msg, now, command, last_try=False):
     if action is None:
         conv._problem("error", "simple-brain", excerpt=str(getattr(conv.simple_brain, "last_error", ""))[:40])
         return None
+    action = _evidenced(conv, now, action, payload, [img for _, img in shown], state, text, msg.attachments)
     prior = conv.db.execute("SELECT COALESCE(MAX(id), 0) FROM outbox").fetchone()[0]
     state = {**state, "photos": photos, "turns": [*state.get("turns", []), {"owner": text or f"[{msg.attachments} photo(s)]"}][-MAX_TURNS:]}
     disposition = _act(conv, msg, now, action, state, content)
@@ -251,6 +252,39 @@ def take(conv, msg, now, command, last_try=False):
         state["turns"] = [*state.get("turns", []), {"hass": " ".join(said)[:300]}][-MAX_TURNS:]
     _save(conv, msg.chat, state, now)
     return disposition
+
+
+PHOTO_TURN = re.compile(r"\[\d+ photo\(s\)\]")
+
+
+def _evidenced(conv, now, action, payload, images, state, text, attachments):
+    """Brief 12 check 6: a change action whose evidence is not in the owner's own words is sent back to the model once
+    with the reason; a second miss (or no second call) becomes one short question, so nothing is drafted from words he
+    never wrote (a label, a product text, the model's own idea)."""
+    owner = [t["owner"] for t in state.get("turns", []) if "owner" in t and not PHOTO_TURN.fullmatch(t["owner"])] + ([text] if text else [])
+    photos_only = attachments > 0 and not text
+    books = conv.simple_brain.playbooks
+    card_of = state.get("playbook") if state.get("card") else None  # a drafted card (its own evidence was checked)
+
+    def problem_of(act):
+        pb = books.get(act.get("playbook")) if isinstance(act, dict) and act.get("playbook") else None
+        # an edit or re-show of the waiting card of the SAME playbook needs his words, not the playbook's cue words again
+        cues = pb.cues if pb is not None and pb.name != card_of else None
+        return brain_mod.evidence_problem(act, owner, photos_only, cues)
+    problem = problem_of(action)
+    if problem is None:
+        return action
+    conv._problem("error", "simple-evidence", excerpt=problem[:40])
+    again = None
+    if _spend(conv, now):
+        try:
+            again = conv.simple_brain({**payload, "refused": f"Your last answer was refused: {problem}. Answer again."},
+                                      images, again=lambda: False)
+        except Exception:  # noqa: BLE001 - a broken second call is the safe question below
+            again = None
+    if again is not None and problem_of(again) is None:
+        return again
+    return {"action": "ask_owner", "playbook": None, "fields": {}, "say": brain_mod.EVIDENCE_ASK, "evidence": None}
 
 
 def _act(conv, msg, now, action, state, content):
@@ -421,6 +455,20 @@ def _same_card(conv, state, pb, plan):
     return (old, draft) if draft else None
 
 
+def _other_item(old, plan) -> bool:
+    """AGE-2239 (suite ph-second-item-own-card): a new listing is a DIFFERENT product from the waiting card when its photo
+    is not the card's photo and the two names share no word; it then gets its own card and the waiting one stays."""
+    try:
+        was = next(o["args"] for o in json.loads(old["ops_json"] or "[]") if o.get("op") == "product.add")
+    except (StopIteration, ValueError, TypeError, KeyError):
+        return False
+    new = plan["ops"][0]["args"]
+    if was.get("photo") == new.get("photo"):
+        return False
+    names = [{w for w in re.findall(r"[a-z]{3,}", str(a.get("name") or "").lower())} for a in (was, new)]
+    return bool(names[0] and names[1]) and not names[0] & names[1]
+
+
 def _draft(conv, msg, now, pb, plan, clean, state, say, asked=None):
     """The executor's ops through the ordinary editor.prepare, then the ordinary proposal: draft row, preview card, exact
     yes code. A waiting card of the same playbook is replaced (a listing keeps its code)."""
@@ -461,6 +509,8 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked=None):
     draft = out["draft"]
     old = conv._by_code(state["card"], ("proposed",)) if state.get("card") and state.get("playbook") == pb.name else None
     listing = plan.get("listing")
+    if old is not None and listing and _other_item(old, plan):
+        old = None  # another product: its own card; the waiting card keeps its code and stays in "other waiting changes"
     conv._intake_listing = listing
     try:
         if old is not None and listing:

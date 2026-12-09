@@ -447,6 +447,20 @@ def _same_card(conv, state, pb, plan):
     return (old, draft) if draft else None
 
 
+def _other_item(old, plan) -> bool:
+    """AGE-2239 (suite ph-second-item-own-card): a new listing is a DIFFERENT product from the waiting card when its photo
+    is not the card's photo and the two names share no word; it then gets its own card and the waiting one stays."""
+    try:
+        was = next(o["args"] for o in json.loads(old["ops_json"] or "[]") if o.get("op") == "product.add")
+    except (StopIteration, ValueError, TypeError, KeyError):
+        return False
+    new = plan["ops"][0]["args"]
+    if was.get("photo") == new.get("photo"):
+        return False
+    names = [{w for w in re.findall(r"[a-z]{3,}", str(a.get("name") or "").lower())} for a in (was, new)]
+    return bool(names[0] and names[1]) and not names[0] & names[1]
+
+
 def _draft(conv, msg, now, pb, plan, clean, state, say, asked=None):
     """The executor's ops through the ordinary editor.prepare, then the ordinary proposal: draft row, preview card, exact
     yes code. A waiting card of the same playbook is replaced (a listing keeps its code)."""
@@ -487,6 +501,8 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked=None):
     draft = out["draft"]
     old = conv._by_code(state["card"], ("proposed",)) if state.get("card") and state.get("playbook") == pb.name else None
     listing = plan.get("listing")
+    if old is not None and listing and _other_item(old, plan):
+        old = None  # another product: its own card; the waiting card keeps its code and stays in "other waiting changes"
     conv._intake_listing = listing
     try:
         if old is not None and listing:

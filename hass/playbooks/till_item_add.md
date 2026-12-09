@@ -17,7 +17,7 @@
   Sunshine olive oil", "set the honey count to 7", "new till item: Sunshine olive oil, 12.50, pantry".
 
 ## Does NOT do
-- A photo with a selling price for the website: `add_product` (with its till_too field set).
+- A photo with a selling price, even when he says "inventory" or "Clover": `add_product` (with its till_too field set).
 - A till price change: `till_price_change`.
 - Take an item off the till: `till_remove`.
 - Answer "how many do we have?": `till_read`.

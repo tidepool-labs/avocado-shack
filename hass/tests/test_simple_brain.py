@@ -483,6 +483,19 @@ class Simple(unittest.TestCase):
         self.assertNotIn("Saturday 8am–6pm", store)
         self.assertEqual([d["code"] for d in self.waiting(chat)], [by_op["store.set_hours"]])
 
+    def test_a_second_product_gets_its_own_card_and_the_first_card_stays(self):
+        bag = act(playbook="add_product", name="Paper bag", category="general", photo=2, price="1.00",
+                  description="A sturdy paper bag for your groceries.")
+        chat, _ = self.chat(MILK, bag)
+        self.say(chat, TWO, base.JAR)
+        (milk,) = self.waiting(chat)
+        disposition, said = self.say(chat, "and this one is 1 each", base.BAG)
+        self.assertEqual(disposition, "proposed", said)
+        codes = [d["code"] for d in self.waiting(chat)]
+        self.assertEqual(len(codes), 2)  # never the milk card silently replaced by the bag
+        self.assertIn(milk["code"], codes)
+        self.assertIn('"name": "Whole milk"', next(d for d in self.waiting(chat) if d["code"] == milk["code"])["ops_json"])
+
 
 class Playbooks(unittest.TestCase):
     def test_every_playbook_file_has_the_brief_12_parts(self):

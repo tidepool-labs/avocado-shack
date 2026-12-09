@@ -56,7 +56,8 @@ question).
 3. Photo + "slat for 3 dollers pls put it on the sight" -> price 3.00 (typos are fine).
 4. A photo with no words -> ask_owner: the selling price. Then "5 bucks" -> this playbook with price 5.00.
 5. Two different products in one message -> ask_owner (one card each?), never one card for both.
-6. "figs are $6 now" (figs are listed) -> NOT this playbook: `change_price`.
+6. Photo + "add 100 of these to the inventory, sell at 2" -> this playbook: price 2.00, qty 100 private, till_too true.
+7. "figs are $6 now" (figs are listed) -> NOT this playbook: `change_price`.
 
 ## Preview, apply, readback, undo, status
 Preview: the listing card. It is the real product page rendered privately, with the photo, name, brand, description and

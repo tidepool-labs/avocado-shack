@@ -102,20 +102,39 @@ def _quoted_in(quoted, message) -> bool:
     return any(said[i:i + len(quoted)] == quoted for i in range(len(said) - len(quoted) + 1))
 
 
-# RETURN 2 at 06939bf9: a message that only ASKS for information ("What are the store hours?", "what does this label say?")
-# never backs a change, whatever words it shares with a playbook. "Can you / could you ...?" stays a request.
-ASKING = frozenset("what whats when where which who whos why how hows is isnt are arent was were do does did dont doesnt "
-                   "have has".split())
-CHANGE = ("chang", "set", "updat", "add", "remov", "take", "put", "post", "make", "delet", "hide", "mark", "drop", "rais",
-          "lower", "switch", "pull", "replac", "send")  # "do you mind changing ...?" is still a request
+# RETURN 2 at 06939bf9, RETURN 3 at e2f12dab: a message that only ASKS for information ("What are the store hours",
+# "what does this label say? thanks") never backs a change, whatever words it shares with a playbook, with or without a
+# question mark. Each sentence is read on its own; pleasantries ("thanks", "ok") are not a request. Fail closed: a sentence
+# that starts like a question and names no change counts as asking. "Can you change / do you mind changing ...?" stays a
+# request; "can you tell me / check ...?" is asking.
+ASKING = frozenset("what when where which who why how is isn are aren was wasn were weren does doesn did didn".split())
+SUBJECT = frozenset("you u ya we i they he she the my our your".split())  # "do you ...?" asks; "do it" is a command
+MODAL = frozenset("can could would will".split())
+INFO = ("tell", "show", "check", "look", "see", "find", "know", "remind", "read", "give")
+CHANGE = frozenset("change changes changed changing set setting update updated updating add adding added remove removing removed "
+                   "put putting post posting make making delete deleting hide hiding mark drop raise raising lower "
+                   "lowering switch pull replace send".split())
+FILLER = frozenset("thanks thank thx ty please pls plz ok okay cool great cheers hi hey hello lol appreciate it you so much "
+                   "a lot the".split())
+
+
+def _asks(sentence) -> bool:
+    if any(w in CHANGE for w in sentence):
+        return False
+    first, rest = sentence[0], sentence[1:]
+    if first == "do":
+        return bool(rest) and rest[0] in SUBJECT
+    if first in MODAL:
+        return any(w.startswith(INFO) for w in rest)
+    return first in ASKING
 
 
 def only_asks(message) -> bool:
-    """True when every sentence of the message is a question that starts with a question word and names no change
-    (an information question)."""
-    parts = [p.strip() for p in re.split(r"(?<=[.!?\n])\s+", str(message or "").strip()) if p.strip()]
-    return bool(parts) and all(p.endswith("?") and (words(p) or [""])[0] in ASKING
-                               and not any(w.startswith(CHANGE) for w in words(p)) for p in parts)
+    """True when every sentence of the message (pleasantries aside) asks for information and none names a change."""
+    text = str(message or "").lower().replace("\u2019", "'").replace("'", " ")
+    sentences = [re.findall(r"[a-z0-9]+", part) for part in re.split(r"[.!?;\n]+", text)]
+    sentences = [s for s in sentences if s and not all(w in FILLER for w in s)]
+    return bool(sentences) and all(_asks(s) for s in sentences)
 
 
 def evidence_problem(action, owner_texts, photos_only=False, cues=None) -> str | None:

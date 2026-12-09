@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import hashlib
 import os
 import re
 import stat
@@ -281,20 +282,28 @@ def install(ctx, sha, alt, *, style=True, owner_fallback=False):
     if isinstance(chosen, Refused):
         return chosen
     target, data = chosen.path, chosen.data
-    path, have, link = Path(ctx.site_dir) / target, ctx.assets.get(target), False
-    try:  # read the site file only when not already queued; lstat first so a FIFO is never opened
-        if target not in ctx.assets:
-            if _folder_unusable(ctx.site_dir):
-                return Refused(FOLDER_REPLY)
-            mode = os.lstat(path).st_mode
-            link = stat.S_ISLNK(mode)
-            if not (link or stat.S_ISREG(mode)):
-                return Refused("the website photo file cannot be read")
-            have = None if link else path.read_bytes()
-    except FileNotFoundError:
-        pass
-    except OSError:  # fixed reply: no path or exception text
-        return Refused("the website photo file cannot be read")
+    for _ in range(2):  # AGE-2408: at most one rename (below)
+        path, have, link = Path(ctx.site_dir) / target, ctx.assets.get(target), False
+        try:  # read the site file only when not already queued; lstat first so a FIFO is never opened
+            if target not in ctx.assets:
+                if _folder_unusable(ctx.site_dir):
+                    return Refused(FOLDER_REPLY)
+                mode = os.lstat(path).st_mode
+                link = stat.S_ISLNK(mode)
+                if not (link or stat.S_ISREG(mode)):
+                    return Refused("the website photo file cannot be read")
+                have = None if link else path.read_bytes()
+        except FileNotFoundError:
+            pass
+        except OSError:  # fixed reply: no path or exception text
+            return Refused("the website photo file cannot be read")
+        if house and not link and have == web and target == chosen.path and chosen.variant != "raw":
+            # AGE-2408: the photo went up as it came before the house style was on; the styled picture gets its own
+            # name (the first 16 hex of its own sha256, so every photo-<16 hex> pattern still holds) and the raw file
+            # stays where it is, so prepare, apply and verify pick the same name.
+            target = f"assets/products/photo-{hashlib.sha256(data).hexdigest()[:16]}.jpg"
+            continue
+        break
     if link or (have is not None and have != data):
         if house and not link and have == web:  # flag turned on after the photo went up as it came
             return Refused(ALREADY_RAW)

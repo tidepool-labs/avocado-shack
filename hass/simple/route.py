@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import datetime, timedelta
 
 from hass import live_policy, media, photo_polish
@@ -126,9 +127,44 @@ def _store_photos(conv, msg, now, last_try):
     except media.Refused as exc:
         return conv._photos_refused([(1, exc)], count)
     shas = list(dict.fromkeys(s["sha256"] for s in stored))
-    if photo_polish.enabled(conv.settings):
-        conv._polish_jobs += shas
+    _polish_start(conv, shas)  # AGE-2408: runs while the brain reads the message
     return shas
+
+
+# -- AGE-2408: the house-style picture is made before a card that puts a photo on the site -----------------------------
+_POLISH = {}  # sha -> (worker thread, monotonic deadline) for the house-style pictures this process started
+
+
+def _polish_start(conv, shas):
+    """Start the house-style picture (photo_polish) for each photo that has none settled yet; never waits, never raises."""
+    if not photo_polish.enabled(conv.settings):
+        return
+    for sha in shas:
+        worker = photo_polish.start(conv.settings["mediaRoot"], sha, log=conv.log, transport=conv.polish_transport)
+        if worker is not None:
+            _POLISH[sha] = (worker, time.monotonic() + photo_polish.TIMEOUT_S + 5)
+
+
+def _polish_wait(conv, ops):
+    """Before a card that installs a photo is prepared, wait (bounded by the polish timeout) for that photo's
+    house-style picture, so photos.install publishes it instead of settling the fallback while it is still running.
+    A photo stored before the switch was on (a change-photo card for an older photo) is started here."""
+    if not photo_polish.enabled(conv.settings):
+        return
+    shas = [op["args"]["photo"] for op in ops if isinstance(op.get("args"), dict) and isinstance(op["args"].get("photo"), str)]
+    root = conv.settings["mediaRoot"]
+    for sha in shas:
+        try:
+            if photo_polish.decision(root, sha) is None:
+                _polish_start(conv, [sha])
+        except Exception:  # noqa: BLE001 - an unusable polish store means the fallback, as install decides
+            continue
+    for sha in shas:
+        worker, deadline = _POLISH.pop(sha, (None, time.monotonic() + photo_polish.TIMEOUT_S + 5))
+        if worker is not None:
+            worker.join(max(0.0, deadline - time.monotonic()))
+        while sha in photo_polish._running and time.monotonic() < deadline:  # started by another path of this process
+            time.sleep(0.25)
 
 
 def _web(conv, sha):
@@ -371,6 +407,7 @@ def _till(conv, msg, now, plan, state):
 
 
 def _prepare(conv, ops):
+    _polish_wait(conv, ops)  # AGE-2408
     return conv.editor.prepare(ops, skills=()) if hasattr(conv.editor, "gate") else conv.editor.prepare(ops)
 
 

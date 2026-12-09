@@ -212,7 +212,7 @@ class ErrorTests(NoNetwork):
                 sent = []
                 writer = cl.CloverWriteClient(MID, Token(FAKE_TOKEN), lambda r: sent.append(r) or cl.Response(507), min_interval=0, sleep=clock.sleep)
                 with self.assertRaises(cl.CloverUnavailable):
-                    writer.write(method, path, {})
+                    writer.write(method, path, {"name": "x"} if method == "POST" else {"quantity": 1})
                 self.assertEqual(len(sent), 1)
 
     def test_a_dead_transport_is_reported_with_a_fixed_phrase(self):

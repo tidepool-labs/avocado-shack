@@ -71,7 +71,7 @@ class DryRunTests(NoNetwork):
         requests = [
             ("POST", "/items", {"name": "Fixture item"}),
             ("POST", f"/items/{ITEM_ID}", {"hidden": True}),
-            ("POST", "/category_items", {"elements": []}),
+            ("POST", "/category_items", {"elements": [{"category": {"id": "FAKECAT00001"}, "item": {"id": ITEM_ID}}]}),
             ("PUT", f"/item_stocks/{ITEM_ID}", {"quantity": 7}),
         ]
         for method, path, body in requests:
@@ -188,7 +188,7 @@ class DryRunTests(NoNetwork):
             default = make_client_factory(live, loader)()
             self.assertIsInstance(default, DryRunWriteClient)
             loader.assert_called_once_with(str(self.read_path))
-            self.assertRegex(default.write("POST", "/items", {})["id"], r"^DRYRUN[0-9]{6}$")
+            self.assertRegex(default.write("POST", "/items", {"name": "Fixture item"})["id"], r"^DRYRUN[0-9]{6}$")
             for config in (replace(live, writes=False), replace(live, live_approved=False),
                            replace(live, write_token_file=""), replace(live, write_token_file=live.token_file)):
                 with self.subTest(config=config.writes_allowed), self.assertRaises(drafts.DraftRefused) as refused:

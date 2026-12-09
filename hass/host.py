@@ -33,8 +33,9 @@ ROOT = Path(__file__).resolve().parents[1]
 LOG = logging.getLogger("hass.host")
 MAX_HOST_JSON, MAX_BODY, ROUTES = 64 * 1024, 64 * 1024, ("/v1/inbound", "/v1/relay", "/v1/photo")
 METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"})  # a logged method is one of these, never client text
-KEYS = {"state", "secretFile", "listen", "allowedPeers", "approvals", "interpreter", "previewer", "runtimeCommit", "pictures", "photos", "release", "clover", "live", "off", "mode_gen", "looks", "demoLock"}
-OPTIONAL = {"previewer", "pictures", "photos", "release", "clover", "live", "off", "mode_gen", "looks", "demoLock"}  # HASS-CLOVER-2: `clover` absent = Clover not configured; nothing else changes
+KEYS = {"state", "secretFile", "listen", "allowedPeers", "approvals", "interpreter", "previewer", "runtimeCommit", "pictures", "photos", "release", "clover", "live", "off", "mode_gen", "looks", "demoLock", "brain"}
+OPTIONAL = {"previewer", "pictures", "photos", "release", "clover", "live", "off", "mode_gen", "looks", "demoLock", "brain"}  # HASS-CLOVER-2: `clover` absent = Clover not configured; nothing else changes
+BRAINS = ("classic", "simple")  # AGE-2036: `brain` absent = classic; "simple" = one model call + playbooks (hass/simple)
 PHOTO_BODY, PHOTOS_PER_MIN = 12 * 1024 * 1024, 8
 PICTURES_PER_MIN = 10  # HASS-ATTACH-1: more picture requests in a minute get `gone` with no data
 TAILSCALE = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
@@ -113,6 +114,7 @@ def load_host(path, allow_port_zero=False) -> dict:
     peers = raw.get("allowedPeers")
     checks = {"photos": type(raw.get("photos", False)) is bool, "pictures": type(raw.get("pictures", False)) is bool, "state": text(raw.get("state")), "secretFile": text(raw.get("secretFile")),
               "looks": type(raw.get("looks", False)) is bool,  # HASS-SITE-LOOK-1b: website look changes by text, default off
+              "brain": raw.get("brain", "classic") in BRAINS,  # AGE-2036
               "approvals": raw.get("approvals") in ("hold", "private", "live"),
               "previewer": type(raw.get("previewer", False)) is bool,
               "runtimeCommit": isinstance(raw.get("runtimeCommit"), str) and len(raw["runtimeCommit"]) == 40
@@ -521,6 +523,10 @@ def make_worker(cfg, store, *, editor=None, build=None, clock=_now, stage=stagel
         except (KeyError, ValueError): conv.answer_reader = None  # none set up: an odd answer is asked again, never guessed
         from hass.skills import intake_llm  # HASS-LLM-INTAKE-1: the listing brain on the same Codex model (HASS_LLM_INTAKE=0: off)
         conv.intake_brain = intake_llm.brain_for(cfg["interpreter"])
+    if cfg.get("brain") == "simple":  # AGE-2036: one model call + playbooks; no cloud route -> stays classic
+        from hass.simple import brain as simple_brain, playbooks
+        conv.simple_brain = simple_brain.brain_for(cfg["interpreter"], playbooks.load())
+        conv.brain_mode = "simple" if conv.simple_brain is not None else "classic"
     if (settings := cfg.get("clover")) is not None:
         from hass.clover.chat import TillDesk
         engine = None

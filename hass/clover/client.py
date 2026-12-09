@@ -260,6 +260,41 @@ class CloverClient:
         raise CloverError(f"clover answered {status}", status)
 
 
+# AGE-2237 (Clover item-safety research, sections 3.1 and 8): a write carries ONLY the fields it changes. Clover's own sample
+# update body also sets defaultTaxRates and isRevenue, so a copied body would silently change tax and revenue; server-set
+# fields (id, modifiedTime, deleted, stockCount, itemStock) are never written. Hass writes no cost, tax or revenue field at all.
+ITEM_WRITE_FIELDS = frozenset({"name", "price", "priceType", "unitName", "sku", "hidden", "available", "autoManage"})
+
+
+def check_write(method, path, payload):
+    """Refuse (CloverRefused, nothing sent) any write outside Hass's few shapes:
+    POST /items or /items/{id} with only ITEM_WRITE_FIELDS; PUT /item_stocks/{id} with only `quantity`;
+    POST /category_items whose every link names BOTH a category id and an item id (Clover reads a link call with one side
+    missing as "remove ALL links on the other side", and the `?delete=true` form is never built); and DELETE of exactly one
+    item, /items/{id} with no body (the bulk `?itemIds=` form can't match the path)."""
+    if method == "DELETE":
+        if not re.fullmatch(rf"/items/{ID}", path) or payload is not None:
+            raise CloverRefused("write path not allowed")
+        return
+    if not isinstance(payload, dict) or not payload:
+        raise CloverRefused("write body not allowed")
+    if method == "POST" and re.fullmatch(rf"/items(?:/{ID})?", path):
+        if set(payload) - ITEM_WRITE_FIELDS:
+            raise CloverRefused("write field not allowed")
+    elif method == "PUT" and re.fullmatch(rf"/item_stocks/{ID}", path):
+        if set(payload) != {"quantity"}:
+            raise CloverRefused("write field not allowed")
+    elif method == "POST" and path == "/category_items":
+        links = payload.get("elements")
+        if set(payload) != {"elements"} or not isinstance(links, list) or not links or not all(
+                isinstance(e, dict) and set(e) == {"category", "item"}
+                and all(isinstance(e[k], dict) and set(e[k]) == {"id"} and isinstance(e[k]["id"], str)
+                        and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", e[k]["id"]) for k in ("category", "item")) for e in links):
+            raise CloverRefused("a link call must name both a category and an item")
+    else:
+        raise CloverRefused("write path not allowed")
+
+
 class SessionEnded(CloverRefused):
     """STOP, expiry or a changed admission (hass/clover/admission.py) refused this write before any of it was sent."""
 
@@ -274,14 +309,12 @@ class CloverWriteClient(CloverClient):
 
     def write(self, method, path, payload):
         """One attempt only: an ambiguous write must be recovered by read-back, never retried."""
-        allowed = (method == "POST" and re.fullmatch(rf"/items(?:/{ID})?|/category_items", path)
-                   or method == "PUT" and re.fullmatch(rf"/item_stocks/{ID}", path))
-        if not allowed:
-            raise CloverRefused("write path not allowed")
+        check_write(method, path, payload)
         request = self.build("GET", "/items", {})
-        request.headers["Content-Type"] = "application/json"
+        if payload is not None:
+            request.headers["Content-Type"] = "application/json"
         request = Request(method, request.url.removesuffix("/items") + path, request.headers,
-                          json.dumps(payload, allow_nan=False).encode())
+                          None if payload is None else json.dumps(payload, allow_nan=False).encode())
         with self._lock:
             self._pace()
             failure, response = self._send(request, self._check)

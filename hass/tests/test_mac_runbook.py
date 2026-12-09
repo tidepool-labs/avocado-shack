@@ -104,7 +104,9 @@ class MacRunbookTests(unittest.TestCase):
         sandbox_keys = {'live', 'off', 'mode_gen', 'demoLock'}  # optional switch keys: documented in SANDBOX.md, absent from the first-install example
         for key in sandbox_keys:
             self.assertIn('\"' + key + '\"', sandbox_doc)
-        self.assertEqual(names(blocks[1]) - {'url', 'model'}, host.KEYS - {'release', 'clover'} - sandbox_keys)
+        optional = {'brain'}  # AGE-2036: the optional brain switch is documented in SIMPLE-BRAIN.md, absent from the first-install example
+        self.assertIn('"brain"', (ROOT / 'docs/hass/SIMPLE-BRAIN.md').read_text(encoding='utf-8'))
+        self.assertEqual(names(blocks[1]) - {'url', 'model'}, host.KEYS - {'release', 'clover'} - sandbox_keys - optional)
         tree = ast.parse(inspect.getsource(publish_live.release_config))
         release_keys = next(n.value for n in ast.walk(tree) if isinstance(n, ast.Assign)
                             and any(isinstance(t, ast.Name) and t.id == 'keys' for t in n.targets))

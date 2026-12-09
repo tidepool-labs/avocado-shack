@@ -1,0 +1,58 @@
+# Simple brain: one model call and playbooks (AGE-2036)
+
+G asked on 2026-12-08 for owner chat to be built much more simply: the model reads each message and does the job, using
+a standard set of procedures so that routine work always runs the same way.
+
+## What happens to one owner message (`hass/simple/route.py`)
+
+1. **Rails first, in code.** Exact words never reach the model, and the classic code answers them the same way every
+   time. These are `yes <code>`, `no`, `cancel`, `stop`, `resume changes`, `undo`, `status`, `help`, till codes and unknown
+   codes. Duplicates, other senders, edits and echoes are settled before this point.
+2. **Photos** are fetched, checked and stored exactly as on the classic photo path.
+3. **One brain call** (`hass/simple/brain.py`) is made on the host's cloud route (`interpreter`: Claude Sonnet through the
+   Hermes profile, or Codex). It gets the text, every photo, the open request, a summary of the shop (products with ids,
+   hours, notice, specials, FAQ, today's date) and every playbook. It returns ONE action:
+   - run a playbook with its fields filled in,
+   - ask the owner one question, or
+   - reply without changing anything.
+4. **Code checks** the fields against the playbook's schema (`hass/simple/playbooks.py`). A missing field asks that
+   field's own question. Then the playbook's executor (`hass/simple/executors.py`) turns the fields into editor ops.
+5. Those ops go through the **same rails as every change**:
+   - `editor.prepare`
+   - the live content gate (claims, protected fields, operations allowed live)
+   - the rendered preview card
+   - the exact `yes <code>`
+   - the release engine's caps and readback
+   - `undo <code>`
+
+   Cost, quantity and supplier are kept only in the private intake record beside the card. That record is saved when the
+   card is applied. Till changes go to the till desk, which keeps its attended session, caps and code. Every chat is
+   recorded in the transcript, as before.
+6. If the brain call fails or its answer cannot be used, the message goes **the classic way**, so nothing is lost.
+
+The procedures live in `hass/playbooks/*.md`, one file per task. A new task type is a new file, not a new branch in the
+conversation (see `hass/playbooks/README.md`).
+
+## Switch and undo
+
+`host.json` `"brain"` is optional:
+
+- absent or `"classic"`: today's path.
+- `"simple"`: the path described above. It needs the cloud interpreter route; without that route, Hass stays classic.
+
+Switching on (live): back up host.json first, set `"brain": "simple"` in the copy, then restart the Hass worker. To undo,
+restore the backup, or set `"brain": "classic"`, and restart the worker.
+
+## Scorecard
+
+The private owner-chat suite (AGE-2033) replays more than 25 realistic owner messages on throwaway state copies. Nothing is
+published and nothing is written to Clover. It runs both brains on one code checkout and prints them side by side. The
+switch is allowed only when NEW passes at least as many cases as OLD, with 0 rail violations.
+
+Known gaps:
+
+- changing the website price or the name of a product that is already listed. There is no live operation for these yet,
+  so Hass says so plainly.
+- a special whose deal names a price stays off the live site from chat (G's live table). Hass says so plainly.
+- a new maker profile for a new brand.
+- the brain call runs inside the conversation's write transaction, as the classic listing brain does.

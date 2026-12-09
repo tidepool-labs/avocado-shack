@@ -145,15 +145,24 @@ class FlagTests(unittest.TestCase):
         self.assertEqual(again["problems"], [])
         self.assertNotIn("x", again["report"])
 
-    def test_turning_the_flag_on_after_a_raw_install_says_so_plainly(self):
+    def test_turning_the_flag_on_after_a_raw_install_gives_the_styled_picture_its_own_name(self):
+        # AGE-2408: was a refusal (ALREADY_RAW); G 12-09 wants every new item restyled, so the styled picture gets the
+        # first 16 hex of its own sha256 as its name and the raw file is left where it is (prepare/apply/verify agree).
         bare = Bare(self)
         sha = bare.store(photo("jar-white-sheet"))
         target = photos.install(bare.ctx, sha, ALT)
         (bare.site / target).write_bytes(bare.ctx.assets[target])  # as committed earlier, the way it came
         later = SimpleNamespace(settings={**bare.settings, "houseRender": True}, site_dir=bare.site, assets={})
         out = photos.install(later, sha, ALT)
-        self.assertEqual(out, Refused(photos.ALREADY_RAW))
-        self.assertEqual(later.assets, {})
+        styled = later.assets[out]
+        self.assertEqual(out, f"assets/products/photo-{hashlib.sha256(styled).hexdigest()[:16]}.jpg")
+        self.assertNotEqual(out, target)
+        self.assertEqual(styled, photos.house_check(later.settings, sha)["jpeg"])
+        self.assertEqual((bare.site / target).read_bytes(), bare.ctx.assets[target])  # the raw file is untouched
+        again = SimpleNamespace(settings=later.settings, site_dir=bare.site, assets={})
+        self.assertEqual(photos.install(again, sha, ALT), out)  # the same name every time (apply, verify)
+        (bare.site / out).write_bytes(styled)  # after apply: the styled file is there with the same bytes
+        self.assertEqual(photos.install(SimpleNamespace(settings=later.settings, site_dir=bare.site, assets={}), sha, ALT), out)
         again = SimpleNamespace(settings={**bare.settings, "houseRender": True}, site_dir=bare.site, assets={})
         (bare.site / target).write_bytes(photos.house_check(bare.settings, sha)["jpeg"])  # the house picture already there
         self.assertEqual(photos.install(again, sha, ALT), target)  # reused, not rewritten

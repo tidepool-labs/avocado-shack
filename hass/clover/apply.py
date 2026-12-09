@@ -332,6 +332,22 @@ class ApplyEngine:
                 applied = raw is not None and self._matches(entry, raw)
                 self.journal.settle(db, row["code"], "applied" if applied else "uncertain", self._result(entry, raw) if applied else None)
 
+    def settle_deletes(self):
+        """AGE-2237 RETURN 2: a delete interrupted by STOP, close or a dead sender is left `uncertain` by the supervisor's
+        reconcile (sender._reconcile). The next attended sender settles each such delete that was never read back with ONE
+        single-item read (`_deleted`): applied when that id is gone, else uncertain with what was read. Nothing is resent.
+        Returns the number of rows read."""
+        with self.journal.locked() as db:
+            rows = db.execute("SELECT code, draft FROM changes WHERE status='uncertain'"
+                              " AND json_extract(draft,'$.kind')='delete_item'"
+                              " AND (result IS NULL OR result='null' OR json_extract(result,'$.read_back')='unread')").fetchall()
+            if not rows:
+                return 0
+            client = self._client()
+            for row in rows:
+                self._deleted(db, row["code"], json.loads(row["draft"]), client)
+        return len(rows)
+
     def undo(self, code, *, sender, chat):
         if (sender, chat) not in self.owners:
             raise d.DraftRefused("Owner only.")

@@ -18,7 +18,7 @@ from hass import voice
 from hass.clover import cache, drafts as d, links as linkmod, reads, reports
 from hass.clover.apply import ApplyEngine
 from hass.clover.config import from_settings
-from hass.clover.mapper import (CATEGORIES, MapError, cents_from_text, format_money, norm_name, parse_item, parse_items,
+from hass.clover.mapper import (CATEGORIES, MapError, NotExact, cents_from_text, format_money, norm_name, parse_item, parse_items,
                                 parse_site_product, resolve_exact)
 
 WRITE_REPLY = "I can read the till but I can't change it yet."
@@ -137,6 +137,21 @@ STOCK_WRITE = re.compile(r"^(?:we )?received \d|^new (?:hidden )?(?:till )?item 
 SITE_WORDS = re.compile(r"\b(?:description|headline|website|web site|site|page|photo|picture|hikes?|makers?|notice|banner|specials?|post)\b")
 VAGUE = frozenset({"is", "are", "was", "were", "it", "its", "that", "this", "they", "them", "does", "do", "did", "you", "we", "can", "will",
                    "would", "should", "much", "many", "more", "time", "long", "far", "cost", "costs", "price", "money"})
+
+
+def _one_named(query, items):
+    """AGE-2237 RETURN 1: the one till item a take-off or delete names, hidden or not (a hidden item can still be for sale):
+    an exact SKU first, else the one item with exactly that name. Two with that name: NotExact listing their SKUs (never a
+    pick); none: resolve_exact's own refusal with its suggestions."""
+    q = norm_name(query)
+    by_sku = [i for i in items if i.sku and i.sku.casefold() == q]
+    named = by_sku if len(by_sku) == 1 else [i for i in items if norm_name(i.name) == q]
+    if len(named) == 1:
+        return named[0]
+    if named:
+        raise NotExact("More than one item in the till is called that. Which one? Send its SKU: "
+                       + ", ".join(i.sku or i.id for i in named[:5]), named[:5])
+    return resolve_exact(query, items)
 
 
 def _clean(text):
@@ -340,14 +355,13 @@ class TillDesk:
             if len(parts) < 2: raise MapError("Send a new item like this: new item: Sunshine olive oil, 12.50, pantry")  # noqa: E701
             cents, cats = cents_from_text(parts.pop(), cfg.max_price_cents), [(c.get("id"), c.get("name")) for c in client.list_categories()]
             return d.build_create_item(", ".join(parts), cents, category, items, cfg, categories=cats, hidden=value == "hidden")
-        if kind == "delete":   # the item Hass added hidden is not "visible", so its exact name (or SKU) is enough here
-            named = [i for i in items if norm_name(i.name) == norm_name(query)]
-            item = named[0] if len(named) == 1 else resolve_exact(query, items)
+        if kind in ("delete", "take_off"):   # AGE-2237: a hidden item may still be for sale, so any visibility counts here
+            item = _one_named(query, items)
+            if kind == "take_off":
+                return d.build_take_off(item, cfg)
             return d.build_delete_item(item, self._created_hidden(item), cfg)
         hidden = [i for i in items if i.hidden and norm_name(i.name) == norm_name(query)]
         item = hidden[0] if value == "show" and len(hidden) == 1 else resolve_exact(query, items)
-        if kind == "take_off":
-            return d.build_take_off(item, cfg)
         if kind in ("price", "hide"):
             return d.build_set_price(item, cents_from_text(value, cfg.max_price_cents), cfg) if kind == "price" else d.build_set_hidden(item, value == "hide", cfg)
         site = self._site(item.id, worktree)

@@ -225,6 +225,19 @@ class TillRemove(NoNetwork):
         self.assertEqual(self.journal(code)[0], "applied")
         self.assertNotIn("DELETE", [m for m, *_ in self.till.log])
 
+    def test_a_hidden_item_still_for_sale_is_taken_off_by_name_and_the_delete_fallback_works(self):
+        refusal = self.ask("delete Old jam from the till permanently")
+        self.assertIn("say take Old jam off the till", refusal)
+        reply = self.ask("take Old jam off the till")              # the fallback sentence, as offered
+        self.assertIn("Now: on the register: hidden; for sale: yes", reply)
+        self.yes(self.code(reply))
+        self.assertEqual(self.till.log[-2][2], {"available": False})
+        self.assertFalse(self.till._items["FAKEITEM90002"]["available"])
+        self.till._items["FAKEITEM90003"] = {**KOMBUCHA, "id": "FAKEITEM90003", "name": "Old jam", "sku": "JAM2",
+                                             "itemStock": None}
+        self.assertIn("More than one item in the till is called that", self.ask("take Old jam off the till"))
+        self.assertIn("Take Old jam (SKU JAM2) off the till?", self.ask("take JAM2 off the till"))
+
     def test_fixed_sentences(self):
         for text, kind in (("take Kombucha off the till", "take_off"), ("remove kombucha from the till", "take_off"),
                            ("delete TESTITEM from the till permanently", "delete"),
@@ -249,11 +262,16 @@ class PlaybookExecutor(NoNetwork):
 
 
 class DeletingTill(NewItemTill):
+    crash_delete = False
+
     def __call__(self, req):
         item_id = urlsplit(req.url).path.rsplit("/", 1)[-1]
         if req.method == "DELETE":
             self.seen.append(req)
-            return Response(200, {}, b"") if self.items.pop(item_id, None) else Response(404, {}, b"")
+            gone = self.items.pop(item_id, None)
+            if self.crash_delete:
+                raise KeyboardInterrupt("simulated sender death after the delete went out")
+            return Response(200, {}, b"") if gone else Response(404, {}, b"")
         if req.method == "GET" and "/items/" in urlsplit(req.url).path and item_id not in self.items:
             self.seen.append(req)
             return Response(404, {}, b"")
@@ -301,6 +319,26 @@ class SharedKeyTestitemDelete(Admitted):
             self.yes(code)
         self.assertEqual(self.writes(), [("POST", "/items")])
         self.assertIn("NEWITEM", self.till.items)
+
+    def test_a_delete_cut_off_mid_call_is_settled_by_the_next_sender_by_reading_never_resent(self):
+        from unittest.mock import patch
+        from hass.clover import sender
+        code = self.offer(self.delete_draft())
+        self.till.crash_delete = True
+        with self.assertRaises(KeyboardInterrupt):
+            self.yes(code)                                         # the sender died after the DELETE went out
+        self.assertEqual(self.rows()[code]["status"], "intent")
+        sender._reconcile(self.engine.journal)                     # the supervisor's own step after the kill
+        self.assertEqual(self.rows()[code]["status"], "uncertain")
+        self.assertEqual(admission.close_session(self.engine.journal, self.clock)["result"], "ok")
+        self.till.crash_delete = False
+        events = []
+        with patch.object(admission, "authorized", return_value=False):   # end serve() right after its start-up
+            self.assertEqual(sender.serve(self.engine.journal, self.make(), self.cfg, 5, self.clock, events.append), 0)
+        self.assertIn({"event": "settled-deletes", "rows": 1}, events)
+        row = self.rows()[code]
+        self.assertEqual((row["status"], json.loads(row["result"])["read_back"]), ("applied", "not-found"))
+        self.assertEqual(self.writes(), [("POST", "/items"), ("DELETE", "/items/NEWITEM")])   # never resent
 
 
 if __name__ == "__main__":

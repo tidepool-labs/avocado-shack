@@ -1,7 +1,7 @@
 # Change page text
 
 ```json
-{"name": "page_text", "version": "1.1.0", "executor": "store_page",
+{"name": "page_text", "version": "1.1.0", "cues": "page|intro|about|story|home|getting here|polic|text|say|word|site", "executor": "store_page",
  "tests": ["intro-text", "hp-about", "cx-page-not-faq"],
  "fields": {
   "target": {"type": "enum", "required": true, "choices": ["intro", "story", "about", "getting-here", "policies", "faq"]},

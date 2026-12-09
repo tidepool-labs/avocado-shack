@@ -1,7 +1,7 @@
 # Add or remove a weekly special
 
 ```json
-{"name": "special", "version": "1.1.0", "executor": "store_special",
+{"name": "special", "version": "1.1.0", "cues": "special|deal|off|sale|discount|for [0-9]|[0-9] for|half|bogo|free|promo|price|week", "executor": "store_special",
  "tests": ["special-edit", "cx-special-not-product", "ms-special-no-deal"],
  "fields": {
   "action": {"type": "enum", "required": true, "choices": ["add", "remove"]},

@@ -1,7 +1,7 @@
 # Change a product's description (or name)
 
 ```json
-{"name": "change_text", "version": "1.1.0", "executor": "product_text",
+{"name": "change_text", "version": "1.1.0", "cues": "descri|text|say|word|mention|name|call|blurb|tell", "executor": "product_text",
  "tests": ["hp-text-figs", "cx-text-not-notice"],
  "fields": {
   "product": {"type": "product", "required": true, "ask": "Which product should I change?"},

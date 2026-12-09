@@ -1,7 +1,7 @@
 # Add, change or remove a question on the FAQ
 
 ```json
-{"name": "faq", "version": "1.1.0", "executor": "store_faq",
+{"name": "faq", "version": "1.1.0", "cues": "faq|question|ask|answer|q and a", "executor": "store_faq",
  "tests": ["faq-add", "hp-faq-parking", "ms-faq-no-answer", "ud-undo-faq"],
  "fields": {
   "action": {"type": "enum", "required": true, "choices": ["set", "remove"]},

@@ -412,7 +412,7 @@ class Simple(unittest.TestCase):
         disposition, said = self.say(chat, "what does this label say?", base.JAR)
         self.assertEqual((disposition, said), ("question", [brain_mod.EVIDENCE_ASK]))
         self.assertEqual(len(brain.calls), 2)  # sent back once, with the reason
-        self.assertIn("not the owner's words", brain.calls[1][0]["refused"])
+        self.assertIn("word-for-word quote", brain.calls[1][0]["refused"])
         self.assertEqual((chat.drafts(), chat.commits()), ([], 0))
 
     def test_a_second_answer_with_his_words_is_used(self):
@@ -435,10 +435,35 @@ class Simple(unittest.TestCase):
         self.assertIsNone(check({"action": "playbook", "playbook": "add_product", "evidence": ""}, [], photos_only=True))
         self.assertIsNone(check({"action": "playbook", "playbook": "till_read", "evidence": ""}, ["hi"]))  # read only
         self.assertIsNone(check({"action": "reply", "playbook": None, "evidence": None}, ["hi"]))
-        self.assertIsNone(check({"action": "playbook", "playbook": "notice", "evidence": "closed Christmas Day"},
-                                ["Post a notice: we are closed on Christmas Day"]))  # his words, not in one run
-        self.assertIsNotNone(check({"action": "playbook", "playbook": "notice", "evidence": "set every price to 0"},
-                                   ["new item, $4"]))
+        notice = BOOKS["notice"].cues
+        said = ["Post a notice: we are closed on Christmas Day"]
+        self.assertIsNone(check({"action": "playbook", "playbook": "notice", "evidence": "closed on Christmas Day"}, said, cues=notice))
+        self.assertIsNotNone(check({"action": "playbook", "playbook": "notice", "evidence": "set every price to 0"}, ["new item, $4"]))
+
+    # -- RETURN 1 at 12c3982b: the evidence is a real quote of one message, says something, and fits the playbook -------
+    def test_evidence_must_be_one_real_quote_that_asks_for_that_playbook(self):
+        check, hours = brain_mod.evidence_problem, BOOKS["hours"].cues
+        label = ["what does this label say?"]
+        act_ = lambda ev, pb="hours": {"action": "playbook", "playbook": pb, "evidence": ev}  # noqa: E731
+        self.assertIn("no word that asks", check(act_("this"), label, cues=hours))  # an unrelated short quote
+        self.assertIn("do not ask for hours", check(act_("what does this label say"), label, cues=hours))  # a real quote, wrong playbook
+        said = ["we close at 5 on saturdays from now on"]
+        self.assertIsNone(check(act_("we close at 5 on saturdays"), said, cues=hours))
+        self.assertIn("word-for-word", check(act_("saturdays we close at 5"), said, cues=hours))  # reordered
+        self.assertIn("word-for-word", check(act_("close close at 5"), said, cues=hours))  # repeated
+        self.assertIn("word-for-word", check(act_("close at 5 thanks"), ["close at 5", "thanks"], cues=hours))  # across messages
+
+    def test_a_photo_with_no_words_never_continues_a_request_that_is_not_a_card(self):
+        ask = act("ask_owner", "hours", say="What should the hours say?")
+        hours = act(playbook="hours", hours=["Monday–Friday 9am–6pm", "Closed Saturday and Sunday"])
+        forged = json.loads(hours)
+        forged["evidence"] = "change the saturday hours"  # his earlier words; the new hours come from the photo
+        chat, brain = self.chat(ask, json.dumps(forged), json.dumps(forged))
+        self.assertEqual(self.say(chat, "change the saturday hours")[0], "question")
+        disposition, said = self.say(chat, "", base.JAR)
+        self.assertEqual((disposition, said), ("question", [brain_mod.EVIDENCE_ASK]))
+        self.assertIn("only photos", brain.calls[2][0]["refused"])
+        self.assertEqual(chat.drafts(), [])
 
     # -- AGE-2239 (Brief 12 7.4 item 9): yes is bound to ONE preview, and the preview's code is the write's key -------
     def test_a_second_yes_on_the_same_code_never_writes_again(self):
@@ -515,7 +540,8 @@ class Playbooks(unittest.TestCase):
             self.assertIn(b, routes[a], f"{a} Does NOT do should name {b}")
         good = (playbooks.FOLDER / "hours.md").read_text("utf-8")
         for broken in (good.replace('"version": "1.1.0", ', ""), good.replace("## Examples", "## Samples"),
-                       good.replace("## Does NOT do", "## Not")):
+                       good.replace("## Does NOT do", "## Not"), good.replace("## Change log", "## History"),
+                       good.replace("NOT this playbook", "another playbook"), good.replace('"cues": "hour|', '"cues": "(hour|')):
             with self.assertRaises(ValueError):
                 playbooks.parse(broken)
         tmp = Path(tempfile.mkdtemp(prefix="hass-books-"))

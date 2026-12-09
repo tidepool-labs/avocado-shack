@@ -1,7 +1,7 @@
 # Take a product off the website
 
 ```json
-{"name": "remove_product", "version": "1.1.0", "executor": "product_hide",
+{"name": "remove_product", "version": "1.1.0", "cues": "off|remov|delet|pull|take|drop|gone|carry|discontinu|listing|hide|stop", "executor": "product_hide",
  "tests": ["remove-product", "hp-rm-watermelon", "hp-rm-romaine", "cx-takeoff-site", "ud-undo-remove"],
  "fields": {
   "product": {"type": "product", "required": true, "ask": "Which product should I take off the website?"}}}

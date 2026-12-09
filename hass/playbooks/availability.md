@@ -1,7 +1,7 @@
 # Mark a product sold out, low, or back in stock
 
 ```json
-{"name": "availability", "version": "1.1.0", "executor": "product_availability",
+{"name": "availability", "version": "1.1.0", "cues": "out|sold|back|stock|left|few|low|gone|none|more|availab|empty|restock|plenty|short", "executor": "product_availability",
  "tests": ["sold-out", "hp-av-strawberries-back", "hp-av-mango-low", "cx-soldout-not-remove"],
  "fields": {
   "product": {"type": "product", "required": true, "ask": "Which product do you mean?"},

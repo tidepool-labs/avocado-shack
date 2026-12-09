@@ -1,7 +1,7 @@
 # Change a product's photo
 
 ```json
-{"name": "change_photo", "version": "1.1.0", "executor": "product_photo",
+{"name": "change_photo", "version": "1.1.0", "cues": "photo|pic|image|card|shot|use this|this one", "executor": "product_photo",
  "tests": ["pasta-picture-card", "pasta-handset-1208", "ms-photo-change-no-photo"],
  "fields": {
   "product": {"type": "product", "required": true, "ask": "Which product is this photo for?"},

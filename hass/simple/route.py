@@ -263,7 +263,15 @@ def _evidenced(conv, now, action, payload, images, state, text, attachments):
     never wrote (a label, a product text, the model's own idea)."""
     owner = [t["owner"] for t in state.get("turns", []) if "owner" in t and not PHOTO_TURN.fullmatch(t["owner"])] + ([text] if text else [])
     photos_only = attachments > 0 and not text
-    problem = brain_mod.evidence_problem(action, owner, state.get("playbook"), photos_only)
+    books = conv.simple_brain.playbooks
+    card_of = state.get("playbook") if state.get("card") else None  # a drafted card (its own evidence was checked)
+
+    def problem_of(act):
+        pb = books.get(act.get("playbook")) if isinstance(act, dict) and act.get("playbook") else None
+        # an edit or re-show of the waiting card of the SAME playbook needs his words, not the playbook's cue words again
+        cues = pb.cues if pb is not None and pb.name != card_of else None
+        return brain_mod.evidence_problem(act, owner, photos_only, cues)
+    problem = problem_of(action)
     if problem is None:
         return action
     conv._problem("error", "simple-evidence", excerpt=problem[:40])
@@ -274,7 +282,7 @@ def _evidenced(conv, now, action, payload, images, state, text, attachments):
                                       images, again=lambda: False)
         except Exception:  # noqa: BLE001 - a broken second call is the safe question below
             again = None
-    if again is not None and brain_mod.evidence_problem(again, owner, state.get("playbook"), photos_only) is None:
+    if again is not None and problem_of(again) is None:
         return again
     return {"action": "ask_owner", "playbook": None, "fields": {}, "say": brain_mod.EVIDENCE_ASK, "evidence": None}
 

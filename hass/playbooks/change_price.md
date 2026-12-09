@@ -1,7 +1,7 @@
 # Change a product's price
 
 ```json
-{"name": "change_price", "version": "1.1.0", "executor": "price_change",
+{"name": "change_price", "version": "1.1.0", "cues": "[0-9]|price|cost|dollar|buck|cheap|raise|lower|drop|charge|half|one|two|three|four|five|six|seven|eight|nine|ten", "executor": "price_change",
  "tests": ["listed-price", "cx-price-listed-mango"],
  "fields": {
   "product": {"type": "product", "required": true, "ask": "Which product's price should change?"},

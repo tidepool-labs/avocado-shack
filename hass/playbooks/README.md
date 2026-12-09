@@ -35,8 +35,10 @@ Each `*.md` file has (Duet Brief 12, section 7.1; `hass/simple/playbooks.py` ref
 
 ## Rails that no playbook can change (code)
 
-- The model must quote the owner's own words that ask for a change (`evidence`). Code checks the quote against his
-  messages, never against photo or product text; a miss is sent back once, then Hass asks one short question.
+- The model must quote the owner's own words that ask for a change (`evidence`). Code checks that the quote is a
+  word-for-word run of one of his messages (never photo or product text), says something beyond "this" or "the", and
+  matches the playbook's optional `cues` regex in the JSON block (an hours change needs an hours word). A miss is sent
+  back once, then Hass asks one short question. A photo with no words can only start a new card.
 - Every change is a preview card with a code. Only `yes <code>` approves it, and the code is the change's one key: a
   second yes, a yes to a replaced or cancelled card, or a code that matches nothing never writes again.
 

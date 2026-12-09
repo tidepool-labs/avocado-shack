@@ -1,7 +1,7 @@
 # Change a price on the till (Clover)
 
 ```json
-{"name": "till_price_change", "version": "1.1.0", "executor": "till",
+{"name": "till_price_change", "version": "1.1.0", "cues": "till|clover|register|pos|price", "executor": "till",
  "tests": ["till-price-ask", "cx-price-till"],
  "fields": {
   "kind": {"type": "enum", "required": true, "choices": ["price"]},

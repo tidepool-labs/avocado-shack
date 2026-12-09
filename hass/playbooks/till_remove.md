@@ -1,7 +1,7 @@
 # Take an item off the till, or delete it for good (Clover)
 
 ```json
-{"name": "till_remove", "version": "1.1.0", "executor": "till",
+{"name": "till_remove", "version": "1.1.0", "cues": "till|clover|register|pos|inventory", "executor": "till",
  "tests": ["till-take-off-ask", "till-delete-permanent-ask", "till-delete-not-permanent"],
  "fields": {
   "kind": {"type": "enum", "required": true, "choices": ["take_off", "delete"]},

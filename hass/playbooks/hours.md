@@ -1,7 +1,7 @@
 # Change the opening hours
 
 ```json
-{"name": "hours", "version": "1.1.0", "executor": "store_hours",
+{"name": "hours", "version": "1.1.0", "cues": "hour|open|clos|(^| )(am|pm)( |$)|[0-9]|mon|tue|wed|thu|fri|sat|sun|week|daily|noon|midnight", "executor": "store_hours",
  "tests": ["hours-edit", "hp-hours-weekday-10", "cx-hours-not-notice", "cf-yes-hours"],
  "fields": {
   "hours": {"type": "text_list", "required": true, "max": 8, "ask": "What should the hours say?"}}}

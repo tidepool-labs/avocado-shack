@@ -1,7 +1,7 @@
 # Add an item to the till (Clover)
 
 ```json
-{"name": "till_item_add", "version": "1.1.0", "executor": "till",
+{"name": "till_item_add", "version": "1.1.0", "cues": "till|clover|register|inventory|pos|stock|count|receiv|got|item", "executor": "till",
  "tests": ["till-write-ask", "cx-till-not-product", "inventory-add-photo"],
  "fields": {
   "kind": {"type": "enum", "required": true, "choices": ["new", "received", "set"]},

@@ -1,7 +1,7 @@
 # Undo, status, stop
 
 ```json
-{"name": "control", "version": "1.1.0", "executor": "control",
+{"name": "control", "version": "1.1.0", "cues": "undo|back|revert|stop|hold|pause|resum|start|status|wait|go up|went|live|help|happen|cancel|put it|how it was|done", "executor": "control",
  "tests": ["undo-last", "ud-undo-words", "cx-status-words", "cx-stop-words"],
  "fields": {
   "command": {"type": "enum", "required": true, "choices": ["undo", "status", "stop", "resume", "help"]}}}

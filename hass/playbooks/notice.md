@@ -1,7 +1,7 @@
 # Post or clear a notice or banner
 
 ```json
-{"name": "notice", "version": "1.1.0", "executor": "store_notice",
+{"name": "notice", "version": "1.1.0", "cues": "notice|banner|clos|open|heads|announce|sign|post|message|today|tomorrow|holiday|christmas|xmas|eve|year|thanksgiving|back|late|early|day", "executor": "store_notice",
  "tests": ["notice-edit", "banner", "cx-holiday-notice", "nw-christmas", "nw-tomorrow-late"],
  "fields": {
   "action": {"type": "enum", "required": true, "choices": ["set", "clear"]},

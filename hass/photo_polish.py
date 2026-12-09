@@ -117,7 +117,7 @@ class HermesTransport:
 
     def _locate(self):
         if not (self.python and self.root):
-            found = find_hermes(self.launcher or shutil.which("hermes"))
+            found = find_hermes(self.launcher or shutil.which("hermes") or user_launcher())
             if found is None:
                 return None, None
             self.python, self.root = found
@@ -196,6 +196,13 @@ def generate_product(root, slots, transport=None):
 _EXEC_RE = re.compile(r"exec (/\S*/python3[\w.]*) ")
 _ROOT_RE = re.compile(r"sys\.path\.insert\(0, '\"'\"'(/[^'\"]+)'\"'\"'\)")
 _RELEASE_RE = re.compile(r"release_root=\$\(readlink -f (/\S+)\)")
+
+
+def user_launcher():
+    """AGE-2408: the user's own ``~/.local/bin/hermes`` launcher, or None. The Hass worker runs under systemd --user,
+    whose PATH has no ~/.local/bin, so ``shutil.which`` alone never found Hermes there (every polish: no-hermes)."""
+    path = Path.home() / ".local" / "bin" / "hermes"
+    return str(path) if path.is_file() else None
 
 
 def find_hermes(launcher, _hops=2):

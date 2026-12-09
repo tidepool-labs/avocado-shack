@@ -596,6 +596,23 @@ class SettingTests(unittest.TestCase):
             self.assertEqual(photo_polish.find_hermes(str(outer)), (str(py), str(root)))
             self.assertIsNone(photo_polish.find_hermes(str(Path(tmp) / "missing")))
 
+    def test_transport_finds_the_users_own_launcher_without_it_on_path(self):
+        # AGE-2408: the worker runs under systemd --user (PATH without ~/.local/bin): which() finds nothing there
+        with tempfile.TemporaryDirectory() as tmp:
+            root, py = Path(tmp) / "release", Path(tmp) / "python3"
+            (root / ".hermes" / "bin").mkdir(parents=True)
+            py.write_text("")
+            (root / ".hermes" / "bin" / "hermes").write_text(
+                f"#!/bin/sh\nexec {py} -I -c 'import os\nsys.path.insert(0, '\"'\"'{root}'\"'\"')\n'\n")
+            (Path(tmp) / ".local" / "bin").mkdir(parents=True)
+            (Path(tmp) / ".local" / "bin" / "hermes").write_text(f"#!/usr/bin/env bash\nrelease_root=$(readlink -f {root})\nexec x\n")
+            with mock.patch.object(photo_polish.shutil, "which", return_value=None), \
+                    mock.patch.object(photo_polish.Path, "home", return_value=Path(tmp)):
+                self.assertEqual(photo_polish.HermesTransport()._locate(), (str(py), str(root)))
+            with mock.patch.object(photo_polish.shutil, "which", return_value=None), \
+                    mock.patch.object(photo_polish.Path, "home", return_value=Path(tmp) / "nobody"):
+                self.assertEqual(photo_polish.HermesTransport()._locate(), (None, None))
+
     def test_transport_timeout_is_a_short_code(self):
         with tempfile.TemporaryDirectory() as tmp:
             sleeper = Path(tmp) / "sleep.py"

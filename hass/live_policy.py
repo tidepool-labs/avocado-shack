@@ -380,12 +380,13 @@ _HEDGE_BEFORE = re.compile(r"\b(?:maybe|perhaps|probably|possibly|might be|could
 _REQUEST = re.compile(r"\s*(?:(?:hey|hi|ok|okay|so)\s+)?(?:(?:can|could|would|will) (?:you|we|u)|please)\b")
 
 
-def _hedged(lines, end, clause, m, stop) -> bool:
+def _hedged(lines, end, clause, at, stop) -> bool:
     """HASS-SEC-2 (L4): a mention the owner is not sure of: in a clause that ends with a question mark (unless the clause is a
     request: "can you add ... ?", "could you ... ?", "please ... ?"), followed by -ish, maybe, no idea, not sure (and the like),
-    or after maybe, perhaps, probably in its clause. `end` is where the mention ends in lines, `stop` the clause's end mark."""
+    or after maybe, perhaps, probably in its clause. `end` is where the mention ends in lines, `at` where it starts in the clause,
+    `stop` the clause's end mark."""
     question = stop is not None and stop.group() == "?" and not _REQUEST.match(clause)
-    return bool(question or _HEDGE_AFTER.match(lines, end) or _HEDGE_BEFORE.search(clause[:m.start()]))
+    return bool(question or _HEDGE_AFTER.match(lines, end) or _HEDGE_BEFORE.search(clause[:at]))
 
 
 def _owner_said(phrase, lines: str) -> bool:
@@ -396,7 +397,9 @@ def _owner_said(phrase, lines: str) -> bool:
     beats an earlier affirmative mention; a later plain mention beats an earlier denial. HASS-SEC-2 (L4): a hedged mention
     (a question, "X-ish", "X maybe", "X? no idea", "not sure") counts as not said, like a denied one. AGE-2033: a phrase ending
     in a period ("Test Bros.") is said with or without that period, and a period inside a mention is part of the mention, not the
-    end of its clause, so the words after it still deny or question it ("Test Bros. is not the brand", "Test Bros.?"). Pure."""
+    end of its clause, so the words after it still deny or question it ("Test Bros. is not the brand", "Test Bros.?"); the period
+    of another mention still ends the clause, so a later plain mention beats an earlier denied one ("not Test Bros. Test Bros.").
+    Pure."""
     if not (isinstance(phrase, str) and phrase.strip()): return False
     rx, last, start = claims._pattern(phrase), None, 0
     if phrase.strip().endswith("."):
@@ -407,8 +410,12 @@ def _owner_said(phrase, lines: str) -> bool:
         end = cut.start() if cut else len(lines)
         clause = lines[start:end]
         for m in rx.finditer(clause):
-            last = not (_denied(clause[:m.start()].split()) or _denied_after(clause[m.end():].split())
-                        or _hedged(lines, start + m.end(), clause, m, cut))
+            # The held periods outside this mention (those of the other mentions) end its clause as any period does.
+            a = max((i + 1 - start for i in held if start <= i < start + m.start()), default=0)
+            b = min((i - start for i in held if start + m.end() <= i < end), default=len(clause))
+            part, at = clause[a:b], m.start() - a
+            last = not (_denied(part[:at].split()) or _denied_after(part[m.end() - a:].split())
+                        or _hedged(lines, start + m.end(), part, at, cut if b == len(clause) else None))
         start = cut.end() if cut else end
     return bool(last)
 

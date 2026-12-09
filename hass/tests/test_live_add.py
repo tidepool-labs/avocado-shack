@@ -287,14 +287,18 @@ class TheBrandMustBeInHisWords(LiveAddBase):
         args = {k: v for k, v in product_op(self.sha)["args"].items() if k != "producerKey"} | {"brand": "Test Bros."}
         draft = self.draft(op("product.add", **args))
         for text in ("New salt from Test Bros. for the pantry", "test bros salt, 2 bucks", "Test Bros.", "Test Bros. salt. $2",
-                     "Not from Acme. From Test Bros."):
+                     "Not from Acme. From Test Bros.",
+                     # the last mention wins: a later plain mention after a denied one (RETURN at 7bf1f6ff)
+                     "not Test Bros. Test Bros.", "Not from Test Bros. From Test Bros.", "Test Bros. is not the brand. Test Bros.",
+                     "Test Bros.? Yes, Test Bros."):
             with self.subTest(said=text):
                 self.assertEqual(policy.unsaid(draft, text), [], text)
         for text in ("New salt for the pantry", "not from Test Bros.", "Test Brothers salt",  # unsaid, a preceding denial
                      "Test Bros. is not the brand", "Test Bros. isn't it", "Test Bros. didn't make it", "Test Bros. is wrong",
                      "New salt. Test Bros. is definitely not the maker",  # a denial after the brand-final period
                      "Test Bros.?", "New salt from Test Bros.?", "Test Bros. maybe", "Test Bros. (I think)",  # unsure
-                     "From Test Bros. Wait, Test Bros. is not it"):  # the last mention wins
+                     "From Test Bros. Wait, Test Bros. is not it",  # the last mention wins, in both orders
+                     "Test Bros. Test Bros. is not it", "Test Bros. not Test Bros.", "Test Bros. Test Bros.?"):
             with self.subTest(unsaid=text):
                 self.assertEqual(policy.unsaid(draft, text), ["Test Bros."], text)
 

@@ -341,6 +341,121 @@ class SharedKeyTestitemDelete(Admitted):
         self.assertEqual(self.writes(), [("POST", "/items"), ("DELETE", "/items/NEWITEM")])   # never resent
 
 
+class SharedKeyTestitemPriceUndo(SharedKeyTestitemDelete):
+    """AGE-2389 (G 12-09, verbatim: "Yes: allow the price-change and undo test on TESTITEM only, then delete it"): the
+    shared key may change its own TESTITEM $1.23 -> $1.24 and undo exactly that back to $1.23, once each, then delete it."""
+
+    def item(self):
+        return parse_item(self.till.items["NEWITEM"])
+
+    def price_draft(self, cents=124):
+        return d.build_set_price(self.item(), cents, self.cfg)
+
+    def undo_draft(self, code):
+        return d.build_undo(json.loads(self.rows()[code]["result"]), self.item(), self.cfg)
+
+    def test_price_then_undo_then_delete_each_once(self):
+        price = self.offer(self.price_draft())
+        self.assertEqual(self.yes(price), "applied")
+        self.assertEqual(self.till.items["NEWITEM"]["price"], 124)
+        with self.assertRaisesRegex(d.DraftRefused, "price test was already attempted"):
+            self.offer(replace(self.price_draft(125), after={"price": 124}, before={"price": 123}))
+        back = self.undo_draft(price)
+        undo = self.offer(back)
+        self.assertEqual(self.yes(undo), "applied")
+        self.assertEqual(self.till.items["NEWITEM"]["price"], 123)
+        with self.assertRaisesRegex(d.DraftRefused, "undo was already attempted"):
+            self.offer(back)   # the very same undo again
+        self.assertEqual(self.writes(), [("POST", "/items"), ("POST", "/items/NEWITEM"), ("POST", "/items/NEWITEM")])
+        self.assertEqual(self.yes(self.offer(self.delete_draft())), "applied")   # then the delete, as G said
+        self.assertNotIn("NEWITEM", self.till.items)
+
+    def test_nothing_but_that_price_move_and_its_undo(self):
+        draft = self.price_draft()
+        for forged in (self.price_draft(125), self.price_draft(99),
+                       replace(draft, label="Real item"),
+                       replace(draft, item_id="FAKEITEM00001",
+                               requests=({"method": "POST", "path": "/items/FAKEITEM00001", "json": {"price": 124}},)),
+                       replace(draft, requests=({"method": "POST", "path": "/items/NEWITEM", "json": {"price": 124, "hidden": False}},)),
+                       replace(draft, undo_of="clv-000000000000")):   # an undo of nothing applied
+            with self.subTest(forged=forged.requests), self.assertRaisesRegex(d.DraftRefused, "only change the TESTITEM"):
+                self.offer(forged)
+        with self.assertRaisesRegex(d.DraftRefused, "site bundles"):   # a website op never rides a till price draft
+            self.offer(replace(draft, site_ops=({"op": "product.set_availability"},)))
+        self.assertEqual(self.writes(), [("POST", "/items")])
+
+    def test_the_undo_must_reverse_the_applied_price_change(self):
+        price = self.offer(self.price_draft())
+        self.assertEqual(self.yes(price), "applied")
+        undo = self.undo_draft(price)
+        for forged in (replace(undo, undo_of="clv-000000000000"),
+                       replace(undo, after={"price": 120}, requests=({"method": "POST", "path": "/items/NEWITEM", "json": {"price": 120}},))):
+            with self.subTest(forged=forged.undo_of), self.assertRaisesRegex(d.DraftRefused, "only change the TESTITEM"):
+                self.offer(forged)
+        self.assertEqual(self.writes(), [("POST", "/items"), ("POST", "/items/NEWITEM")])
+
+    def test_a_stop_before_the_price_change_sends_nothing(self):
+        code = self.offer(self.price_draft())
+        self.stop()
+        with self.assertRaises(d.DraftRefused):
+            self.yes(code)
+        self.assertEqual(self.writes(), [("POST", "/items")])
+        self.assertEqual(self.till.items["NEWITEM"]["price"], 123)
+
+
+class SharedKeyTestitemChat(Admitted):
+    """RETURN 1 (#787): G's documented chat sentences, end to end through the TillDesk with the shared key in an attended
+    session: create the hidden TESTITEM, change its price by name, approve, undo, approve, delete permanently, approve."""
+
+    def token_settings(self):
+        return {"environment": "production", "tokenFile": str(self.token), "singleKeyTestitem": True}
+
+    def setUp(self):
+        super().setUp()
+        self.till = DeletingTill()
+        self.engine = chat.BundleEngine(self.state, self.cfg, self.make().factory, mike=("mike", "private"), clock=self.clock,
+                                        attended=True)   # the engine the host gives the till desk
+        self.open()
+        self.desk = chat.TillDesk(str(self.state), self.settings, engine=self.engine)
+
+    def say(self, text, intent=None):
+        intent = intent or self.desk.parse(text)
+        self.assertEqual(intent[0] if text else "undo", "till" if text else "undo", (text, intent))
+        return voice.plain(self.desk.answer(intent, NOW, sender="mike", chat="private", worktree=None))
+
+    def yes(self, code, engine=None):
+        return voice.plain(self.desk.approve(code, sender="mike", chat="private")[0])
+
+    def test_create_price_undo_delete_by_the_documented_sentences(self):
+        code = TillRemove.code(self.say("new hidden till item: TESTITEM, 1.23"))
+        self.assertIn("read the till back", self.yes(code))
+        reply = self.say("change the price of TESTITEM to 1.24")
+        self.assertIn("$1.23 -> $1.24", reply)
+        price = TillRemove.code(reply)
+        self.assertIn("$1.24", self.yes(price))
+        self.assertEqual(self.till.items["NEWITEM"]["price"], 124)
+        reply = self.say("", ("undo", price))
+        self.assertIn("$1.24 -> $1.23", reply)
+        self.assertIn("$1.23", self.yes(TillRemove.code(reply)))
+        self.assertEqual(self.till.items["NEWITEM"]["price"], 123)
+        self.yes(TillRemove.code(self.say("delete TESTITEM from the till permanently")))
+        self.assertNotIn("NEWITEM", self.till.items)
+        self.assertEqual(self.writes(), [("POST", "/items"), ("POST", "/items/NEWITEM"), ("POST", "/items/NEWITEM"),
+                                         ("DELETE", "/items/NEWITEM")])
+
+    def test_another_hidden_item_named_testitem_is_never_the_target(self):
+        code = TillRemove.code(self.say("new hidden till item: TESTITEM, 1.23"))
+        self.yes(code)
+        sku = self.till.items["NEWITEM"]["sku"]
+        self.till.items["FAKEITEM77777"] = {**self.till.items["NEWITEM"], "id": "FAKEITEM77777", "sku": "AS-GEN-TESTITEM-99"}
+        reply = self.say("change the price of TESTITEM to 1.24")
+        self.assertIn(f"TESTITEM (SKU {sku})", reply)   # the journalled item, by id, not a same-named one
+        self.assertNotIn("AS-GEN-TESTITEM-99", reply)
+        self.till.items["NEWITEM"]["name"] = "Something else"   # renamed since: never changed under the TESTITEM allowance
+        self.assertIn("only change the TESTITEM", self.say("change the price of TESTITEM to 1.24"))
+        self.assertEqual(self.writes(), [("POST", "/items")])
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

@@ -360,6 +360,10 @@ class TillDesk:
             if kind == "take_off":
                 return d.build_take_off(item, cfg)
             return d.build_delete_item(item, self._created_hidden(item), cfg)
+        if kind == "price" and cfg.single_key_testitem and norm_name(query) == "testitem":
+            # AGE-2389: the shared key's own TESTITEM is hidden, so a by-name write would not find it; it is named by the
+            # journal (the applied create's item id), never by the till's name list. Admission still checks the change.
+            return d.build_set_price(self._shared_testitem(items), cents_from_text(value, cfg.max_price_cents), cfg)
         hidden = [i for i in items if i.hidden and norm_name(i.name) == norm_name(query)]
         item = hidden[0] if value == "show" and len(hidden) == 1 else resolve_exact(query, items)
         if kind in ("price", "hide"):
@@ -367,6 +371,17 @@ class TillDesk:
         site = self._site(item.id, worktree)
         return (d.build_received(item, Decimal(value), cfg, site_product=site) if kind == "received" else
                 d.build_set_stock(item, Decimal(value) if kind == "set" else 0, cfg, site_product=site))
+
+    def _shared_testitem(self, items):
+        """AGE-2389: the till item the shared key's one applied TESTITEM create added (its journalled item id), or NotExact."""
+        with self.engine.journal.locked() as db:
+            made = db.execute("SELECT result FROM changes WHERE status='applied' AND json_extract(result,'$.kind')='create_item'"
+                              " AND json_extract(result,'$.label')='TESTITEM'").fetchall()
+        ids = {json.loads(row[0]).get("result_item_id") for row in made}
+        found = [i for i in items if i.id in ids]
+        if len(made) != 1 or len(found) != 1:
+            raise NotExact("I can't find the TESTITEM I added in the till, so nothing was prepared.")
+        return found[0]
 
     def _created_hidden(self, item):
         """AGE-2237: the applied journal result of the create that added `item` hidden (same item id), or None when there is

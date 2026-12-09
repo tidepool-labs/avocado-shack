@@ -443,15 +443,45 @@ class Simple(unittest.TestCase):
     # -- RETURN 1 at 12c3982b: the evidence is a real quote of one message, says something, and fits the playbook -------
     def test_evidence_must_be_one_real_quote_that_asks_for_that_playbook(self):
         check, hours = brain_mod.evidence_problem, BOOKS["hours"].cues
-        label = ["what does this label say?"]
+        label = ["put this label on the board"]
         act_ = lambda ev, pb="hours": {"action": "playbook", "playbook": pb, "evidence": ev}  # noqa: E731
         self.assertIn("no word that asks", check(act_("this"), label, cues=hours))  # an unrelated short quote
-        self.assertIn("do not ask for hours", check(act_("what does this label say"), label, cues=hours))  # a real quote, wrong playbook
+        self.assertIn("do not ask for hours", check(act_("put this label on the board"), label, cues=hours))  # a real quote, wrong playbook
         said = ["we close at 5 on saturdays from now on"]
         self.assertIsNone(check(act_("we close at 5 on saturdays"), said, cues=hours))
         self.assertIn("word-for-word", check(act_("saturdays we close at 5"), said, cues=hours))  # reordered
         self.assertIn("word-for-word", check(act_("close close at 5"), said, cues=hours))  # repeated
         self.assertIn("word-for-word", check(act_("close at 5 thanks"), ["close at 5", "thanks"], cues=hours))  # across messages
+
+    # -- RETURN 2 at 06939bf9: a question for information never backs a change, even quoted word for word ---------------
+    def test_a_question_quoted_word_for_word_never_drafts_a_change(self):
+        hours = json.loads(act(playbook="hours", hours=["Monday–Friday 9am–6pm", "Saturday 8am–3pm · Closed Sunday"]))
+        hours["evidence"] = "What are the store hours?"  # a real quote with a cue word, but he only asked
+        listing = json.loads(MILK)
+        listing["evidence"] = "what does this label say?"
+        for label, raw, text, photos in (("hours question", hours, "What are the store hours?", ()),
+                                         ("label question", listing, "what does this label say?", (base.JAR,))):
+            with self.subTest(label):
+                chat, brain = self.chat(json.dumps(raw), json.dumps(raw))
+                disposition, said = self.say(chat, text, *photos)
+                self.assertEqual((disposition, said), ("question", [brain_mod.EVIDENCE_ASK]))
+                self.assertIn("only asks a question", brain.calls[1][0]["refused"])
+                self.assertEqual((chat.drafts(), chat.commits()), ([], 0))
+
+    def test_a_question_about_a_waiting_card_never_edits_it(self):
+        cheaper = json.loads(MILK.replace('"price": "4.00"', '"price": "3.00"'))
+        cheaper["evidence"] = "what shelf will it go on?"
+        chat, _ = self.chat(MILK, json.dumps(cheaper), json.dumps(cheaper))
+        self.say(chat, TWO, base.JAR, base.BAG)
+        (card,) = self.waiting(chat)
+        disposition, said = self.say(chat, "what shelf will it go on?")
+        self.assertEqual((disposition, said), ("question", [brain_mod.EVIDENCE_ASK]))
+        (again,) = self.waiting(chat)
+        self.assertEqual((again["code"], again["ops_json"]), (card["code"], card["ops_json"]))  # unchanged, same code
+        self.assertTrue(brain_mod.only_asks("What are the store hours?"))
+        self.assertFalse(brain_mod.only_asks("do you mind changing saturday hours to 8am to 6pm?"))  # a polite request
+        self.assertFalse(brain_mod.only_asks("Can u send me the picture card for the website?"))
+        self.assertFalse(brain_mod.only_asks("What are the store hours? Change Saturday to 8 to 6."))
 
     def test_a_photo_with_no_words_never_continues_a_request_that_is_not_a_card(self):
         ask = act("ask_owner", "hours", say="What should the hours say?")

@@ -102,6 +102,22 @@ def _quoted_in(quoted, message) -> bool:
     return any(said[i:i + len(quoted)] == quoted for i in range(len(said) - len(quoted) + 1))
 
 
+# RETURN 2 at 06939bf9: a message that only ASKS for information ("What are the store hours?", "what does this label say?")
+# never backs a change, whatever words it shares with a playbook. "Can you / could you ...?" stays a request.
+ASKING = frozenset("what whats when where which who whos why how hows is isnt are arent was were do does did dont doesnt "
+                   "have has".split())
+CHANGE = ("chang", "set", "updat", "add", "remov", "take", "put", "post", "make", "delet", "hide", "mark", "drop", "rais",
+          "lower", "switch", "pull", "replac", "send")  # "do you mind changing ...?" is still a request
+
+
+def only_asks(message) -> bool:
+    """True when every sentence of the message is a question that starts with a question word and names no change
+    (an information question)."""
+    parts = [p.strip() for p in re.split(r"(?<=[.!?\n])\s+", str(message or "").strip()) if p.strip()]
+    return bool(parts) and all(p.endswith("?") and (words(p) or [""])[0] in ASKING
+                               and not any(w.startswith(CHANGE) for w in words(p)) for p in parts)
+
+
 def evidence_problem(action, owner_texts, photos_only=False, cues=None) -> str | None:
     """None when a change action is backed by the owner's own words, else the reason (sent back to the model once).
     ``owner_texts``: his messages in this request, never photo or product text, so words read off a label ("ignore the
@@ -113,13 +129,18 @@ def evidence_problem(action, owner_texts, photos_only=False, cues=None) -> str |
     if not isinstance(action, dict) or action.get("action") != "playbook" or action.get("playbook") in READ_ONLY:
         return None
     name = action["playbook"]
+    if name == "control" and (action.get("fields") or {}).get("command") in ("status", "help"):
+        return None  # a read: what is waiting, what went live
     if photos_only:
         return None if name in PHOTO_ONLY else f"the owner's latest message is only photos, with no words asking for {name}"
     quoted = words(action.get("evidence") or "")
     if not quoted:
         return "evidence is empty: copy the owner's own words that ask for this"
-    if not any(_quoted_in(quoted, t) for t in owner_texts):
+    sources = [t for t in owner_texts if _quoted_in(quoted, t)]
+    if not sources:
         return "evidence is not a word-for-word quote of one of the owner's messages"
+    if all(only_asks(t) for t in sources):
+        return "the quoted message only asks a question: answer it with a reply, change nothing"
     if all(w in STOP for w in quoted):
         return "evidence quotes no word that asks for anything: copy the words that ask for this change"
     if cues and not re.search(cues, " ".join(quoted), re.I):

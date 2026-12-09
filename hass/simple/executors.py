@@ -11,12 +11,18 @@ Executors never write, approve or publish anything.
 """
 from __future__ import annotations
 
+import re
 from datetime import timedelta
 
 PLACEHOLDER = "Producer not identified"
 NO_PRICE_EDIT = ("I can't change the website price of a product that is already listed yet, so nothing changed. "
                  "To change the till price, say: change the price of {name} on the till to {price}.")
 NO_NAME_EDIT = "I can't rename a product that is already on the website yet, so nothing changed."
+# AGE-2237: Clover can't bring a deleted item back, so a till delete needs the owner's own word for "permanently".
+PERMANENT = re.compile(r"\b(?:permanent(?:ly)?|for good|forever|for ever)\b", re.I)
+NOT_PERMANENT = ("Clover can't bring back a deleted item. I can take {item} off the till instead: hidden and not for sale, "
+                 "and undo brings it back. Say take {item} off the till. To delete it for good, say delete {item} from the "
+                 "till permanently.")
 
 
 def _product(ctx, pid):
@@ -121,6 +127,12 @@ def store_page(f, ctx):
 def till(f, ctx):
     """One of the till desk's own fixed sentences (docs/hass/CLOVER.md section 5): the desk keeps its session, caps and code."""
     kind, item = f["kind"], f["item"]
+    if kind == "take_off":
+        return {"till": f"take {item} off the till"}
+    if kind == "delete":   # AGE-2237: a permanent delete only on his own word for it; otherwise offer the undoable take-off
+        if PERMANENT.search(ctx.get("said") or ""):
+            return {"till": f"delete {item} from the till permanently"}
+        return {"reply": NOT_PERMANENT.format(item=item)}
     if kind == "price":
         return {"till": f"change the price of {item} to {f['price']}"} if f.get("price") else {"reply": "What should the till price be?"}
     if kind == "received":

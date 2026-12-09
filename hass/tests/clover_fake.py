@@ -60,6 +60,10 @@ class FakeClover:
             if not isinstance(body, dict):
                 return self._reply(400)
             return self._write(route, item_id, deepcopy(body))
+        if request.method == "DELETE" and resource == "items" and request.body is None:   # AGE-2237: single-item delete
+            if self._items.pop(item_id, None) is None:
+                return self._reply(404)
+            return Response(200, body=b"")
         return self._reply(405)
 
     @staticmethod

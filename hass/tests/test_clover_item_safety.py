@@ -1,0 +1,308 @@
+"""AGE-2237: Clover item safety (reports/pilot/hass/research/CLOVER-ITEM-SAFETY.md sections 3 and 8).
+
+- every write carries only the fields it changes; no tax/revenue/server field; a link call must name both sides; DELETE is one
+  item, no body, never the bulk form (client.check_write, used by the live and the dry-run client alike);
+- "take X off the till" is a soft delete: hidden + not for sale + autoManage off in ONE call, read back, and undo writes the
+  saved values back;
+- "delete X from the till permanently" deletes only an item Hass added hidden and never showed since; the read-back must find
+  no such item; there is no undo; the shared-key TESTITEM may be deleted once.
+Synthetic tills only (hass.tests.clover_fake.FakeClover and the admission harness's till), fake token files, sockets patched.
+Run: python3 -B -m unittest hass.tests.test_clover_item_safety -v
+"""
+import json
+import os
+import tempfile
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from hass import voice
+from hass.clover import admission, chat, drafts as d
+from hass.clover.client import CloverRefused, CloverWriteClient, Response, check_write
+from hass.clover.config import from_settings
+from hass.clover.mapper import parse_item
+from hass.simple import executors
+from hass.tests.clover_fake import FakeClover
+from hass.tests.test_clover_admission import Admitted
+from hass.tests.test_clover_client import FAKE_TOKEN, NoNetwork
+from hass.tests.test_clover_one_item import NewItemTill
+
+OWNER = ("fixture-owner", "fixture-private-chat")
+NOW = datetime(2032, 3, 4, 18, 0, tzinfo=timezone.utc)
+KOMBUCHA = {"id": "FAKEITEM90001", "name": "Kombucha", "sku": "KOMB1", "price": 450, "priceType": "FIXED",
+            "hidden": False, "available": True, "autoManage": True, "modifiedTime": 5,
+            "itemStock": {"item": {"id": "FAKEITEM90001"}, "quantity": 9, "modifiedTime": 5}}
+SHOP_ITEM = {"id": "FAKEITEM90002", "name": "Old jam", "sku": "JAM1", "price": 600, "priceType": "FIXED",
+             "hidden": True, "available": True, "modifiedTime": 6}
+
+
+class WriteShapes(NoNetwork):
+    def test_only_hass_shapes_are_sent(self):
+        ok = (("POST", "/items", {"name": "Blue mug", "price": 1400, "priceType": "FIXED", "sku": "AS-1", "hidden": True}),
+              ("POST", "/items/ABC123", {"hidden": True, "available": False, "autoManage": False}),
+              ("PUT", "/item_stocks/ABC123", {"quantity": 3}),
+              ("POST", "/category_items", {"elements": [{"category": {"id": "CAT1"}, "item": {"id": "ABC123"}}]}),
+              ("DELETE", "/items/ABC123", None))
+        for method, path, body in ok:
+            with self.subTest(method=method, path=path):
+                check_write(method, path, body)
+
+    def test_copied_sample_bodies_one_sided_links_and_bulk_deletes_are_refused(self):
+        bad = (("POST", "/items/ABC123", {"hidden": False, "available": True, "autoManage": False, "defaultTaxRates": True,
+                                          "isRevenue": False}),                       # Clover's own sample update body
+               ("POST", "/items/ABC123", {"price": 100, "cost": 50}),                # cost is never written
+               ("POST", "/items/ABC123", {"itemStock": {"quantity": 1}}),
+               ("POST", "/items/ABC123", {"id": "OTHER", "hidden": True}),
+               ("POST", "/items/ABC123", {}),
+               ("PUT", "/item_stocks/ABC123", {"quantity": 1, "stockAlertThreshold": 2}),
+               ("POST", "/category_items", {"elements": [{"item": {"id": "ABC123"}}]}),   # = remove ALL its categories
+               ("POST", "/category_items", {"elements": [{"category": {"id": "CAT1"}}]}),
+               ("POST", "/category_items", {"elements": []}),
+               ("POST", "/category_items", {"elements": [{"category": {"id": "CAT1"}, "item": {"id": "{newItemId}"}}]}),
+               ("POST", "/category_items?delete=true", {"elements": [{"category": {"id": "C"}, "item": {"id": "I"}}]}),
+               ("DELETE", "/items", None), ("DELETE", "/items?itemIds=A,B", None), ("DELETE", "/items/A,B", None),
+               ("DELETE", "/items/ABC123", {}), ("DELETE", "/item_stocks/ABC123", None), ("DELETE", "/categories/C1", None))
+        for method, path, body in bad:
+            with self.subTest(method=method, path=path, body=body), self.assertRaises(CloverRefused):
+                check_write(method, path, body)
+
+    def test_a_refused_write_sends_nothing(self):
+        sent = []
+        writer = CloverWriteClient("FAKEMERCH0001", _Token(), lambda r: sent.append(r) or Response(200), min_interval=0)
+        with self.assertRaises(CloverRefused):
+            writer.write("POST", "/items/ABC123", {"hidden": True, "defaultTaxRates": True})
+        self.assertEqual(sent, [])
+
+    def test_every_builder_sends_only_allowed_shapes(self):
+        cfg = from_settings({"environment": "sandbox", "merchantId": "FAKEMERCH0001", "tokenFile": "/nowhere/read"})
+        item = parse_item({**KOMBUCHA})
+        made = d.build_create_counted("Blue mug", "14.00", None, "5", [], cfg)
+        drafts = (d.build_create_item("Blue mug", 1400, None, [], cfg, hidden=True), made, d.build_set_price(item, 500, cfg),
+                  d.build_set_stock(item, 3, cfg), d.build_set_hidden(item, True, cfg), d.build_take_off(item, cfg),
+                  d.build_delete_item(parse_item({**SHOP_ITEM, "sku": "AS-GEN-X-01"}),
+                                      {"kind": "create_item", "result_item_id": "FAKEITEM90002",
+                                       "after": {"sku": "AS-GEN-X-01", "hidden": True}}, cfg))
+        for draft in drafts:
+            for request in draft.requests:
+                with self.subTest(kind=draft.kind, path=request["path"]):
+                    path = request["path"].replace("{newItemId}", "NEW1")
+                    body = json.loads(json.dumps(request["json"]).replace("{newItemId}", "NEW1"))
+                    check_write(request["method"], path, body)
+
+
+class _Token:
+    def authorization(self):
+        return "Bearer " + FAKE_TOKEN
+
+
+class TillRemove(NoNetwork):
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)
+        os.chmod(self.state, 0o700)
+        token = self.state / "fake-write"
+        token.write_text(FAKE_TOKEN)
+        token.chmod(0o600)
+        self.block = {"environment": "sandbox", "merchantId": "FAKEMERCH0001", "tokenFile": str(self.state / "fake-read"),
+                      "writeTokenFile": str(token), "writes": True, "liveApproved": True}
+        self.till = FakeClover(items=[KOMBUCHA, SHOP_ITEM])
+        engine = chat.BundleEngine(self.state, from_settings(self.block),
+                                   lambda t: CloverWriteClient("FAKEMERCH0001", t, self.till, min_interval=0), mike=OWNER)
+        self.desk = chat.TillDesk(str(self.state), self.block, engine=engine)
+
+    def ask(self, text):
+        intent = self.desk.parse(text)
+        self.assertEqual(intent[0], "till", (text, intent))
+        return voice.plain(self.desk.answer(intent, NOW, sender=OWNER[0], chat=OWNER[1], worktree=None))
+
+    @staticmethod
+    def code(reply):
+        import re
+        found = re.search(r"yes ([0-9a-f]{8}) to do this", reply)
+        assert found, reply
+        return found[1]
+
+    def yes(self, code):
+        return voice.plain(self.desk.approve(code, sender=OWNER[0], chat=OWNER[1])[0])
+
+    def undo(self, code):
+        return voice.plain(self.desk.answer(("undo", code), NOW, sender=OWNER[0], chat=OWNER[1], worktree=None))
+
+    def writes(self):
+        return [(m, t.split("/")[-2] if t.count("/") > 4 else t.rsplit("/", 1)[-1], b) for m, t, b in self.till.log if m != "GET"]
+
+    def journal(self, code):
+        with self.desk.engine.journal.locked() as db:
+            row = db.execute("SELECT status, draft, result FROM changes WHERE code=?", (code,)).fetchone()
+        return row["status"], json.loads(row["draft"]), json.loads(row["result"]) if row["result"] else None
+
+    def test_take_off_is_one_call_of_three_fields_read_back_and_undone_exactly(self):
+        reply = self.ask("take Kombucha off the till")
+        self.assertIn("Take Kombucha (SKU KOMB1) off the till?", reply)
+        self.assertIn("After: on the register: hidden; for sale: no", reply)
+        self.assertIn("Nothing is deleted", reply)
+        self.assertIn("Show online", reply)
+        code = self.code(reply)
+        self.assertEqual(self.till.log[-1][0], "GET")   # a draft only reads
+        done = self.yes(code)
+        self.assertIn("Kombucha is off the till: hidden and not for sale", done)
+        self.assertIn(f"undo {code}", done)
+        item = self.till._items["FAKEITEM90001"]
+        self.assertEqual((item["hidden"], item["available"], item["autoManage"]), (True, False, False))
+        self.assertEqual(item["itemStock"]["quantity"], 9)                       # the count is untouched
+        self.assertEqual([w for w in self.till.log if w[0] != "GET"],
+                         [("POST", "/v3/merchants/{id}/items/{id}", {"hidden": True, "available": False, "autoManage": False})])
+        status, draft, result = self.journal(code)
+        self.assertEqual((status, draft["before"]), ("applied", {"hidden": False, "available": True, "autoManage": True}))
+        back = self.undo(code)
+        self.assertIn("Undo: put Kombucha (SKU KOMB1) back on the till as it was?", back)
+        self.assertIn("is back as it was", self.yes(self.code(back)))
+        self.assertEqual((item["hidden"], item["available"], item["autoManage"]), (False, True, True))
+        self.assertEqual(self.till.log[-2][2], {"hidden": False, "available": True, "autoManage": True})
+
+    def test_remove_from_the_till_is_a_take_off_and_only_changed_fields_are_sent(self):
+        self.till._items["FAKEITEM90001"].update(autoManage=False, available=False)
+        code = self.code(self.ask("remove kombucha from the till"))
+        self.yes(code)
+        self.assertEqual(self.till.log[-2][2], {"hidden": True})
+        self.assertEqual(self.journal(code)[1]["before"], {"hidden": False})
+
+    def test_take_off_undo_refuses_a_newer_value(self):
+        code = self.code(self.ask("take Kombucha off the till"))
+        self.yes(code)
+        self.till._items["FAKEITEM90001"].update(hidden=False)
+        self.till._touch(self.till._items["FAKEITEM90001"])
+        self.assertIn("changed again", self.undo(code))
+        self.assertFalse(self.till._items["FAKEITEM90001"]["hidden"])
+
+    def test_delete_needs_permanently_and_only_takes_an_item_hass_added_hidden(self):
+        made = self.code(self.ask("new hidden item: TESTITEM, 1.23"))
+        self.assertIn("is in it", self.yes(made))
+        new_id = self.journal(made)[2]["result_item_id"]
+        reply = self.ask("delete TESTITEM from the till permanently")
+        self.assertIn("for good", reply)
+        self.assertIn("Clover can't undo a delete", reply)
+        code = self.code(reply)
+        self.assertEqual(self.journal(code)[1]["before"]["sku"], self.journal(made)[2]["after"]["sku"])   # snapshot kept
+        done = self.yes(code)
+        self.assertIn("TESTITEM is gone", done)
+        self.assertNotIn("undo", done)
+        self.assertNotIn(new_id, self.till._items)
+        self.assertEqual([(m, b) for m, t, b in self.till.log if m == "DELETE"], [("DELETE", None)])
+        self.assertEqual(self.till.log[-1][0], "GET")                             # read back by the single-item call
+        status, _, result = self.journal(code)
+        self.assertEqual((status, result["read_back"]), ("applied", "not-found"))
+        self.assertIn("can't bring a deleted item back", self.undo(code))
+        self.assertEqual([m for m, *_ in self.till.log].count("DELETE"), 1)
+
+    def test_delete_refuses_items_hass_did_not_add_hidden_or_that_were_shown(self):
+        for text in ("delete Old jam from the till permanently", "delete Kombucha from the till permanently"):
+            with self.subTest(text=text):
+                self.assertIn("I only delete a till item for good when I added it myself", self.ask(text))
+        shown = self.code(self.ask("new hidden item: Shown thing, 2.00"))
+        self.yes(shown)
+        self.yes(self.code(self.ask("show Shown thing on the till")))
+        self.yes(self.code(self.ask("hide Shown thing on the till")))
+        self.assertIn("I only delete a till item for good when I added it myself", self.ask("delete Shown thing from the till permanently"))
+        visible = self.code(self.ask("new item: Visible thing, 2.00"))
+        self.yes(visible)
+        self.yes(self.code(self.ask("hide Visible thing on the till")))
+        self.assertIn("I only delete", self.ask("delete Visible thing from the till permanently"))
+        self.assertNotIn("DELETE", [m for m, *_ in self.till.log])
+
+    def test_an_interrupted_delete_is_settled_by_reading_never_resent(self):
+        made = self.code(self.ask("new hidden item: TESTITEM, 1.23"))
+        self.yes(made)
+        code = self.code(self.ask("delete TESTITEM from the till permanently"))
+        new_id = self.journal(made)[2]["result_item_id"]
+        with self.desk.engine.journal.locked() as db:
+            db.execute("UPDATE changes SET status='intent' WHERE code=?", (code,))
+        self.till._items.pop(new_id)          # the call went out; the reply was lost
+        self.desk.engine.recover()
+        self.assertEqual(self.journal(code)[0], "applied")
+        self.assertNotIn("DELETE", [m for m, *_ in self.till.log])
+
+    def test_fixed_sentences(self):
+        for text, kind in (("take Kombucha off the till", "take_off"), ("remove kombucha from the till", "take_off"),
+                           ("delete TESTITEM from the till permanently", "delete"),
+                           ("permanently delete TESTITEM from the till", "delete"),
+                           ("remove TESTITEM from the till for good", "delete")):
+            with self.subTest(text=text):
+                self.assertEqual(self.desk.parse(text)[1], kind)
+        read_only = chat.TillDesk(str(self.state), self.block)
+        self.assertEqual(read_only.answer(read_only.parse("take Kombucha off the till"), NOW), chat.WRITE_REPLY)
+
+
+class PlaybookExecutor(NoNetwork):
+    def test_delete_only_on_his_own_word_permanently(self):
+        fields = {"kind": "delete", "item": "TESTITEM"}
+        self.assertEqual(executors.till(fields, {"said": "please delete the TESTITEM from clover permanently"}),
+                         {"till": "delete TESTITEM from the till permanently"})
+        for said in ("delete the TESTITEM from clover", ""):
+            with self.subTest(said=said):
+                plan = executors.till(fields, {"said": said})
+                self.assertIn("take TESTITEM off the till", plan["reply"])
+        self.assertEqual(executors.till({"kind": "take_off", "item": "figs"}, {}), {"till": "take figs off the till"})
+
+
+class DeletingTill(NewItemTill):
+    def __call__(self, req):
+        item_id = urlsplit(req.url).path.rsplit("/", 1)[-1]
+        if req.method == "DELETE":
+            self.seen.append(req)
+            return Response(200, {}, b"") if self.items.pop(item_id, None) else Response(404, {}, b"")
+        if req.method == "GET" and "/items/" in urlsplit(req.url).path and item_id not in self.items:
+            self.seen.append(req)
+            return Response(404, {}, b"")
+        return super().__call__(req)
+
+
+class SharedKeyTestitemDelete(Admitted):
+    def token_settings(self):
+        return {"environment": "production", "tokenFile": str(self.token), "singleKeyTestitem": True}
+
+    def setUp(self):
+        super().setUp()
+        self.till = DeletingTill()
+        self.open()
+        self.made = self.offer(d.build_create_item("TESTITEM", 123, None, [], self.cfg, hidden=True))
+        self.assertEqual(self.yes(self.made), "applied")
+
+    def delete_draft(self):
+        created = json.loads(self.rows()[self.made]["result"])
+        return d.build_delete_item(parse_item(self.till.items["NEWITEM"]), created, self.cfg)
+
+    def test_the_shared_key_deletes_its_own_testitem_once(self):
+        draft = self.delete_draft()
+        for forged in (replace(draft, item_id="FAKEITEM00001",
+                               requests=({"method": "DELETE", "path": "/items/FAKEITEM00001", "json": None},)),
+                       replace(draft, requests=({"method": "POST", "path": "/items/NEWITEM", "json": {"hidden": True}},)),
+                       replace(draft, label="Real item")):
+            with self.subTest(forged=forged.requests), self.assertRaisesRegex(d.DraftRefused, "only delete the hidden TESTITEM"):
+                self.offer(forged)
+        code, again = self.offer(draft), self.offer(draft)
+        self.assertEqual(self.yes(code), "applied")
+        self.assertEqual(self.writes(), [("POST", "/items"), ("DELETE", "/items/NEWITEM")])
+        self.assertNotIn("NEWITEM", self.till.items)
+        self.assertEqual(json.loads(self.rows()[code]["result"])["read_back"], "not-found")
+        with self.assertRaisesRegex(d.DraftRefused, "delete was already attempted"):
+            self.yes(again)
+        with self.assertRaisesRegex(d.DraftRefused, "already attempted"):
+            self.offer(d.build_create_item("TESTITEM", 123, None, [], self.cfg, hidden=True))
+        self.assertEqual(len(self.writes()), 2)
+
+    def test_a_stop_before_the_delete_sends_nothing(self):
+        code = self.offer(self.delete_draft())
+        self.stop()
+        with self.assertRaises(d.DraftRefused):
+            self.yes(code)
+        self.assertEqual(self.writes(), [("POST", "/items")])
+        self.assertIn("NEWITEM", self.till.items)
+
+
+if __name__ == "__main__":
+    import unittest
+    unittest.main()

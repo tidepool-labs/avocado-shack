@@ -104,6 +104,7 @@ class CloverItem:
     hidden: bool
     available: bool
     modified_time: int          # ms since the epoch
+    auto_manage: bool = False   # AGE-2237: Clover turns `available` on/off by stock when true; a take-off saves it and turns it off
 
 
 def _text(raw, key, limit=200):
@@ -148,7 +149,7 @@ def parse_item(raw):
         stock=_decimal(stock_obj.get("quantity")) if stock_obj else None,
         stock_modified=_int(stock_obj, "modifiedTime") if stock_obj else None,
         hidden=raw.get("hidden") is True, available=raw.get("available") is not False,
-        modified_time=_int(raw, "modifiedTime") or 0)
+        modified_time=_int(raw, "modifiedTime") or 0, auto_manage=raw.get("autoManage") is True)
 
 
 def parse_items(elements):

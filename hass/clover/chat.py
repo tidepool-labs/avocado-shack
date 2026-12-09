@@ -28,7 +28,11 @@ TILL_WRITES = (("received", re.compile(r"(?:we )?received (?P<n>\d+(?:\.\d+)?) (
                ("set", re.compile(r"set (?!(?:the )?price\b)(?:the count of )?(?P<q>.+?) to (?P<n>\d+(?:\.\d+)?)", re.I)),
                ("sold_out", re.compile(r"(?P<q>.+?) (?:is |are )?(?:now )?sold out", re.I)),
                ("new", re.compile(r"new (?:(?P<v>hidden) )?(?:till )?item ?: ?(?P<q>.+)", re.I)),
-               ("hide", re.compile(r"(?P<v>hide|show) (?P<q>.+?) on the till", re.I)))
+               ("hide", re.compile(r"(?P<v>hide|show) (?P<q>.+?) on the till", re.I)),
+               # AGE-2237: take off = hidden + not for sale (undo puts it back); delete = gone for good, only with "permanently"
+               ("delete", re.compile(r"(?:delete|remove) (?P<q>.+?) (?:from|off) the till (?:permanently|for good|forever)", re.I)),
+               ("delete", re.compile(r"permanently (?:delete|remove) (?P<q>.+?) (?:from|off) the till", re.I)),
+               ("take_off", re.compile(r"(?:take|remove) (?P<q>.+?) (?:off|from) the till", re.I)))
 CODED, SITE_OPS = re.compile(r"(yes|no|undo) ([0-9a-f]{8})"), frozenset({"product.set_availability", "product.clear_availability"})
 HOW = "I change the till only with a few fixed sentences, like " + voice.quote("set Sunshine olive oil to 7") + ". Say help to see them all."
 NOT_OWNER = "I only change the till for the owner, in his own chat. Nothing was changed."
@@ -45,7 +49,8 @@ HELP = "Till (each needs your yes and its code): " + "; ".join(map(voice.quote, 
     "received 12 Sunshine olive oil", "set Sunshine olive oil to 7", "Sunshine olive oil is sold out", "new item: Sunshine olive oil, 12.50, pantry",
     "new hidden item: Sunshine olive oil, 12.50, pantry", "change price of Sunshine olive oil to 14.00",
     "new counted till item: Sunshine olive oil, 12.50, stock 7",
-    "hide Sunshine olive oil on the till", "show Sunshine olive oil on the till", "undo <code>"))) + "." \
+    "hide Sunshine olive oil on the till", "show Sunshine olive oil on the till", "take Sunshine olive oil off the till",
+    "delete Sunshine olive oil from the till permanently", "undo <code>"))) + "." \
        + " Website links (owner only): " + "; ".join(map(voice.quote, ("link all <code>", "link Sunshine olive oil to <SKU>", "unlink Sunshine olive oil",
                                                                        "stock yes <code>", "stock no <code>"))) + "."
 LINKS = re.compile(r"(?:link all (?P<all>\S+)|link (?P<x>.+) to (?P<sku>\S+)|unlink (?P<u>.+)|stock (?P<w>yes|no) (?P<c>\S+))")
@@ -73,7 +78,7 @@ class BundleEngine(ApplyEngine):
             if not row:
                 raise d.DraftRefused("That code is not a till change I made, so there is nothing to undo.")
             e = json.loads(row[0])
-            current = parse_item(self._client().get_item(e["result_item_id"]))
+            current = None if e["kind"] == "delete_item" else parse_item(self._client().get_item(e["result_item_id"]))
             try:
                 draft = d.build_undo(e, current, self.config, site_product=site(e["result_item_id"]))
             except d.DraftRefused as exc:
@@ -124,7 +129,7 @@ IN_STOCK = re.compile(r"(?:is|are) (?:there )?(?:any )?(?P<q>.+?) (?P<pred>in st
                       r"|(?:do we have|have we got|we got) (?:any )?(?P<q2>.+?) (?:in stock|left)(?: in the till| on the till)?")
 PRICE_WRITE = re.compile(r"\b(?:change|set|update|raise|lower|increase|decrease|drop|cut|bump|adjust|edit|fix|mark (?:up|down))\b(?: \S+){0,4}? prices?\b"
                          r"|\bprices? (?:of|for|on) .+? (?:to|=) ?\$?\d|\bnew prices?\b")
-TILL_WRITE = re.compile(r"\b(?:add|put|create|change|update|set|edit|rename|remove|delete|hide|unhide|mark|enter|ring up)\b.*"
+TILL_WRITE = re.compile(r"\b(?:add|put|create|change|update|set|edit|rename|remove|delete|hide|unhide|take|mark|enter|ring up)\b.*"
                         r"\b(?:the till|clover|cash register|pos|point of sale)\b")
 STOCK_WRITE = re.compile(r"^(?:we )?received \d|^new (?:hidden )?(?:till )?item ?:|\bgive .+ an? sku\b"
                          r"|\b(?:set|change|update|fix|adjust) (?:the )?(?:count|stock count|stock level|quantity|inventory)\b"
@@ -335,13 +340,30 @@ class TillDesk:
             if len(parts) < 2: raise MapError("Send a new item like this: new item: Sunshine olive oil, 12.50, pantry")  # noqa: E701
             cents, cats = cents_from_text(parts.pop(), cfg.max_price_cents), [(c.get("id"), c.get("name")) for c in client.list_categories()]
             return d.build_create_item(", ".join(parts), cents, category, items, cfg, categories=cats, hidden=value == "hidden")
+        if kind == "delete":   # the item Hass added hidden is not "visible", so its exact name (or SKU) is enough here
+            named = [i for i in items if norm_name(i.name) == norm_name(query)]
+            item = named[0] if len(named) == 1 else resolve_exact(query, items)
+            return d.build_delete_item(item, self._created_hidden(item), cfg)
         hidden = [i for i in items if i.hidden and norm_name(i.name) == norm_name(query)]
         item = hidden[0] if value == "show" and len(hidden) == 1 else resolve_exact(query, items)
+        if kind == "take_off":
+            return d.build_take_off(item, cfg)
         if kind in ("price", "hide"):
             return d.build_set_price(item, cents_from_text(value, cfg.max_price_cents), cfg) if kind == "price" else d.build_set_hidden(item, value == "hide", cfg)
         site = self._site(item.id, worktree)
         return (d.build_received(item, Decimal(value), cfg, site_product=site) if kind == "received" else
                 d.build_set_stock(item, Decimal(value) if kind == "set" else 0, cfg, site_product=site))
+
+    def _created_hidden(self, item):
+        """AGE-2237: the applied journal result of the create that added `item` hidden (same item id), or None when there is
+        none or when an applied change of this till ever showed it again (then it could have been sold)."""
+        with self.engine.journal.locked() as db:
+            made = db.execute("SELECT result FROM changes WHERE status='applied' AND json_extract(result,'$.kind')='create_item'"
+                              " AND json_extract(result,'$.result_item_id')=?", (item.id,)).fetchone()
+            shown = db.execute("SELECT 1 FROM changes WHERE status IN ('applied','uncertain','intent')"
+                               " AND (json_extract(draft,'$.item_id')=? OR json_extract(result,'$.result_item_id')=?)"
+                               " AND json_extract(draft,'$.after.hidden')=0", (item.id, item.id)).fetchone()
+        return None if made is None or shown else json.loads(made[0])
 
     def _site(self, item_id, worktree):
         """The website product explicitly linked to this till item (the private links table), or None."""
@@ -390,5 +412,9 @@ class TillDesk:
             return NOT_DONE[status], ()
         with self.engine.journal.locked() as db: e = json.loads(db.execute("SELECT result FROM changes WHERE code=?", (code,)).fetchone()[0])  # noqa: E701
         now = {"set_price": lambda a: f"now costs {format_money(a['price'])}", "set_stock": lambda a: f"now shows {a['stock']}",
-               "create_item": lambda a: f"is in it, SKU {a['sku']}", "set_hidden": lambda a: "is hidden" if a["hidden"] else "is showing"}[e["kind"]](e["after"])
+               "create_item": lambda a: f"is in it, SKU {a['sku']}", "set_hidden": lambda a: "is hidden" if a["hidden"] else "is showing",
+               "take_off": lambda a: "is off the till: hidden and not for sale" if True in (a.get("hidden"), a.get("available") is False, a.get("autoManage") is False) else "is back as it was",
+               "delete_item": lambda a: "is gone: the till answers that it has no such item"}[e["kind"]](e["after"])
+        if e["kind"] == "delete_item":   # AGE-2237: nothing to undo; the journal keeps what it was
+            return voice.till(f"Done, and I read the till back: {e['label']} {now}. I kept a copy of what it was in my notes."), ()
         return voice.till(f"Done, and I read the till back: {e['label']} {now}. To put it back, say undo {code}."), tuple(e["site_ops"])

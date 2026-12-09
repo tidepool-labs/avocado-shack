@@ -294,8 +294,11 @@ negative or over $1,000.00 is refused with a plain sentence), checks `pantry` is
 * **Daily cap:** at most `dailyWriteCap` Clover changes per Pacific day (default 20). Over the cap: "I have already made 20 changes to the till today, which is my daily limit. Nothing was changed. The count starts again at
   midnight Pacific." Checked when the draft is made and again at apply. `undo` is exempt (it only puts back what was there) but still needs its own yes.
 * **One owner yes for every kind, including prices.** G amended this on 2026-11-16: `priceConfirmPct` never requires a second yes (the legacy setting only affects warnings). A price must stay between $0.01 and `maxPriceCents` (default $1,000.00) as a typo guard.
-* **No deletes, hide only.** There is no DELETE call anywhere in the code (a test checks every draft's methods are POST or PUT on `/items`, `/item_stocks` or `/category_items`). Taking an item off is `hidden: true`;
-  "show it again" is `hidden: false`. A count record is never deleted either.
+* **Take off, not delete (AGE-2237, `docs/hass/CLOVER-ITEM-SAFETY.md`).** Clover's DELETE is permanent and a re-created item gets a new id, so taking an item off the till is one call that sets only
+  `hidden: true`, `available: false` and `autoManage: false` (whichever differ), with the values before journalled; its `undo` writes exactly those back. `hide X on the till` still sets only `hidden`.
+  A real `DELETE /items/{id}` (one item, no body, never the bulk form) exists only for `delete X from the till permanently`, and only for an item a Hass create added hidden and no Hass change has shown
+  since; the full item is journalled first and the read-back must find no such item. Every write body is checked by `client.check_write`: only Hass's own fields, never tax, revenue, cost or a server field,
+  and a category link call must name both the category and the item. A count record is never deleted.
 * **Journal and undo.** Before a call, the apply step writes an *intent* row (draft, before, after) to `<state>/clover/journal.sqlite3` (0600); after the call it reads the item back from Clover, compares, and settles
   the row `applied` or `failed`. A restart settles rows left `intent` by reading the item (the same idea as the editor's `recover`): it never applies twice. `undo` drafts the inverse (`build_undo`): old price,
   old count, old SKU, hidden flag back, or hide a created item. It **refuses to overwrite a newer value**: if the price, count or SKU changed again after the draft, Hass says so and asks what Mike wants.
@@ -326,6 +329,8 @@ Clover commands are exact patterns; anything else still goes to the interpreter 
 | `new hidden item: Sunshine olive oil, 12.50, pantry` | write (create hidden + category link) | same approval, with the draft explicitly saying the item starts hidden. Use its SKU to count it while hidden. Undo while still hidden changes nothing and keeps its count. | no |
 | `change price of Sunshine olive oil to 14.00` | write (set price) | `Change the price of ...? Price: $12.50 -> $14.00 each (+12.0%)`; one yes even for a big move | **never** (the site shows no price) |
 | `give X a SKU`, `hide X on the till`, `show X on the till` | write | the plain draft for that change | no |
+| `take X off the till` / `remove X from the till` | write (hidden + not for sale + autoManage off) | `Take X off the till?` with the register and for-sale state now and after, and the Show online reminder; `undo <code>` puts it back exactly | no |
+| `delete X from the till permanently` | write (one single-item DELETE) | only for an item Hass added hidden and never showed: `Delete X from the till for good?` (no undo); any other item gets the take-off offer | no |
 | `undo` / `undo <code>` | write (inverse) | the restoring draft, or the reason it cannot | the site part is reversed in the same draft when the original had one |
 
 Every write ends `Reply yes <code> to do this, or no <code> to drop it. Nothing changes until you say yes.` Reads work while paused and change nothing.

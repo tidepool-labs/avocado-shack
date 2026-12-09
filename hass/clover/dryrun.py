@@ -1,9 +1,8 @@
 """Rehearse an approved Clover change with real reads and a local request receipt."""
 import json
-import re
 
 from hass.clover import chat, credential, drafts
-from hass.clover.client import ID, CloverClient, CloverRefused, CloverWriteClient
+from hass.clover.client import CloverClient, CloverRefused, CloverWriteClient, check_write
 from hass.clover.mapper import parse_item
 from hass.clover.transport import UrllibTransport
 
@@ -22,12 +21,9 @@ class DryRunWriteClient:
         return getattr(self._read_client, name)
 
     def write(self, method, path, payload):
-        # Match CloverWriteClient.write's method/path and JSON checks. Neither
+        # Match CloverWriteClient.write's checks (client.check_write: path, method and the minimal-field body). Neither
         # building a credential-bearing request nor invoking its sender is needed.
-        allowed = (method == "POST" and re.fullmatch(rf"/items(?:/{ID})?|/category_items", path)
-                   or method == "PUT" and re.fullmatch(rf"/item_stocks/{ID}", path))
-        if not allowed:
-            raise CloverRefused("write path not allowed")
+        check_write(method, path, payload)
         body = json.loads(json.dumps(payload, allow_nan=False))
         self.requests.append({"method": method, "path": path, "json": body})
         if path == "/items":

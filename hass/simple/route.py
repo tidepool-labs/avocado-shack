@@ -261,7 +261,9 @@ def _act(conv, msg, now, action, state, content):
     pb = books.get(action["playbook"]) if action["playbook"] else None
     ctx = {"content": content, "photos": state["photos"], "today": shop_today(now),
            "product_ids": {p["id"] for p in content.products},
-           "special_ids": {s.get("id") for s in (content.store.get("specials") or []) if isinstance(s, dict)}}
+           "special_ids": {s.get("id") for s in (content.store.get("specials") or []) if isinstance(s, dict)},
+           # AGE-2237: his own words this turn (a till delete needs his word "permanently", never the model's)
+           "said": next((t["owner"] for t in reversed(state.get("turns", [])) if "owner" in t), "")}
     if action["action"] == "ask_owner" or pb is None:
         if pb is not None:
             known, _, _ = pb_mod.check(pb, action["fields"], ctx)

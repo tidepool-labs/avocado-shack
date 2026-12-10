@@ -991,8 +991,9 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             req = self.requests.get(self._chat(), self._now())
             if req and req["draft_code"] == row["code"] and req["slots"].get("intake", {}).get("simple"):
                 listing = req["slots"]
+        rebuilt = False
         if retry_listing and not listing:
-            listing = {"name": "this item"}  # fields below come from the original frozen draft
+            listing, rebuilt = {"name": "this item"}, True  # fields below come from the original frozen draft
         shot, shots, head, tail = None, [], "", ""
         if self.previewer is not None:
             if listing: self.stage("card-start", self.outbox.msg_id)
@@ -1015,7 +1016,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         text = prefix + proposal_text(row["code"], draft, row["expires_at"], coded, head=head, undo=undo,
                                       live_site=self.settings.get("liveSite") if draft.get("environment", {}).get("env") != "sandbox" else None,
                                       now=self._now(), notes=notes, routes=self._routes(), reasons=reasons) + tail
-        can_approve, preview_retry, card_sha = False, None, None
+        can_approve, preview_retry, card_sha, check = False, None, None, False
         if listing:
             from hass.skills import intake_simple
             if shot is not None and not shot.get("ok"):
@@ -1043,6 +1044,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                     check = not listing.get("intake", {}).get("generated_picture") and self._owner_check_picture(listing)
                 except (OSError, media.Refused, editor_mod.UnsafeState):
                     check = True
+                if rebuilt and not check:  # 'again': the rebuilt listing has no photo; the first card's check stands
+                    check = self._owner_checked(row)
                 if check:
                     text = OWNER_CHECK_LINE + "\n" + approval  # AGE-2408 (G: A): the live item card asks for the label check too
                 if live_bound:
@@ -1075,10 +1078,24 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             if preview_retry is not None:  # exact PNG bound separately from the outbox delivery requirement
                 self.db.execute(self.LISTING_CARD)
                 self.db.execute("INSERT OR REPLACE INTO listing_card(outbox_id, png_sha256) VALUES (?, ?)", (outbox_id, card_sha))
+            if check and not rebuilt:  # AGE-2408: kept for an 'again' of this exact draft (Terra RETURN at c5261268)
+                self.db.execute(self.LISTING_CHECK)
+                self.db.execute("INSERT OR REPLACE INTO listing_check(row_id, draft_hash) VALUES (?, ?)",
+                                (row["row_id"], draft["draft_hash"]))
 
     LISTING_PREVIEW = ("CREATE TABLE IF NOT EXISTS listing_preview (row_id INTEGER PRIMARY KEY,"
                        " draft_hash TEXT NOT NULL, outbox_id INTEGER)")
     LISTING_CARD = "CREATE TABLE IF NOT EXISTS listing_card (outbox_id INTEGER PRIMARY KEY, png_sha256 TEXT NOT NULL)"
+    LISTING_CHECK = "CREATE TABLE IF NOT EXISTS listing_check (row_id INTEGER PRIMARY KEY, draft_hash TEXT NOT NULL)"
+
+    def _owner_checked(self, row) -> bool:
+        """AGE-2408: this draft's card asked the owner to check the label (an owner-check picture). Unreadable -> True."""
+        try:
+            self.db.execute(self.LISTING_CHECK)
+            return self.db.execute("SELECT 1 FROM listing_check WHERE row_id = ? AND draft_hash = ?",
+                                   (row["row_id"], row["draft_hash"])).fetchone() is not None
+        except sqlite3.Error:
+            return True
 
     def _live_listing(self, row) -> bool:
         """P1F: this draft row is a listing bound for the live website (draft environment live and made by item.add, or it

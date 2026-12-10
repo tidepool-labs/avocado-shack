@@ -140,6 +140,41 @@ class OwnerCheck(unittest.TestCase):
         self.assertEqual(chat.out.sent[-1]["attachments"], [str(shot)])
         self.assertEqual(chat.commits(), 0)
 
+    def live_relay_chat(self):
+        """The real live listing wiring of test_publish_gate (live-bound sandbox editor, tracked card relay, fixture Mac
+        that confirms each card), around this class's simple-brain chat with the owner-check settings."""
+        from hass.tests.test_publish_gate import PublishGate
+        owner = self
+
+        class Shim:
+            ReachedLiveExecutor = PublishGate.ReachedLiveExecutor
+            addCleanup, assertEqual = owner.addCleanup, owner.assertEqual
+
+            def chat(self, settings):
+                return owner.chat(MILK, settings={**CHECK, **settings})[0]
+        chat = PublishGate.live_preview_chat(Shim())
+        chat.conv.settings["liveSite"] = {"url": "https://example.invalid"}
+        return chat, PublishGate.fixture_item_view(self, chat)
+
+    def test_live_item_page_card_retried_after_a_failed_delivery_still_asks_for_the_label_check(self):
+        # Terra RETURN at c5261268: 'again <code>' rebuilds the card from the frozen draft; the label line must stay.
+        chat, shot = self.live_relay_chat()
+        chat.card_error = True  # the relay refuses the first card: the owner gets the retry notice instead
+        disposition, said = self.say(chat, TWO, base.JAR)
+        self.assertEqual(disposition, "proposed", said)
+        code = self.card(chat)["code"]
+        self.assertEqual(said, [f"I couldn't show the preview for Whole milk. Reply 'again {code}' to retry."])
+        chat.card_error = False
+        disposition, said = self.say(chat, "again " + code)
+        self.assertEqual(disposition, "proposed", said)
+        self.assertEqual("\n".join(said).splitlines(), [
+            "Picture: styled from your photo. Please check the label on the picture matches your product before you say yes.",
+            f"Reply yes {code} to post it."])
+        (card,) = chat.cards
+        self.assertEqual(chat.store.receipt_for(card["outbox_id"])["state"], "confirmed")
+        self.assertEqual(chat.out.sent[-1]["attachments"], [str(shot)])
+        self.assertEqual(chat.commits(), 0)
+
     def test_live_item_page_card_with_a_passing_edit_stays_the_approval_line(self):
         styled = jpeg((245, 240, 230))
         with mock.patch.object(photo_polish, "gate", return_value={"ok": True, "code": "ok", "jpeg": styled}):

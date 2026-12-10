@@ -118,6 +118,37 @@ class OwnerCheck(unittest.TestCase):
         self.say(chat, "yes " + self.card(chat)["code"])
         self.assertEqual(self.picture(chat, self.product(chat, "Whole milk")), self.unconfirmed)
 
+    def live_item_view(self, chat):
+        """The live website path: liveSite set and the previewer returns a checked item-page PNG (the card G sees)."""
+        chat.conv.settings["liveSite"] = {"url": "https://example.invalid"}
+        shot = chat.conv.sdir / "screenshots" / "fixture-item.png"
+        shot.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (390, 400), (240, 230, 210)).save(shot)
+        chat.conv.previewer.capture = mock.Mock(return_value={"ok": True, "png": str(shot), "checks": {"itemPage": True}})
+        return shot
+
+    def test_live_item_page_card_asks_for_the_label_check(self):
+        # Terra RETURN at e7760826/b3eb25be: the successful item-page card (text = the approval line only) must carry it too.
+        chat, _ = self.chat(MILK, settings=CHECK)
+        shot = self.live_item_view(chat)
+        disposition, said = self.say(chat, TWO, base.JAR)
+        self.assertEqual(disposition, "proposed", said)
+        code = self.card(chat)["code"]
+        self.assertEqual("\n".join(said).splitlines(), [
+            "Picture: styled from your photo. Please check the label on the picture matches your product before you say yes.",
+            f"Reply yes {code} to post it."])
+        self.assertEqual(chat.out.sent[-1]["attachments"], [str(shot)])
+        self.assertEqual(chat.commits(), 0)
+
+    def test_live_item_page_card_with_a_passing_edit_stays_the_approval_line(self):
+        styled = jpeg((245, 240, 230))
+        with mock.patch.object(photo_polish, "gate", return_value={"ok": True, "code": "ok", "jpeg": styled}):
+            chat, _ = self.chat(MILK, settings=CHECK)
+            self.live_item_view(chat)
+            disposition, said = self.say(chat, TWO, base.JAR)
+        self.assertEqual(disposition, "proposed", said)
+        self.assertEqual("\n".join(said).splitlines(), [f"Reply yes {self.card(chat)['code']} to post it."])
+
 
 @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
 class Retake(unittest.TestCase):

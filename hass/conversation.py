@@ -142,6 +142,8 @@ SHELF_CLOCK = "The last shelf check is dated in the future, so the date on this 
 MEET_NO = "Okay. Where should people meet? Tell me the spot, like a trailhead or a parking lot."  # HASS-CHAT-1
 # HASS-CHAT-1 (C): a proposal whose picture could not be drawn is never silent; the picture is tried once more a bit later
 PREVIEW_FAILED_HEAD = "I could not draw the picture right now; here is exactly what will change:"
+OWNER_CHECK_LINE = ("Picture: styled from your photo. Please check the label on the picture matches your product before "
+                    "you say yes.")  # AGE-2408 (G: A): an owner-check picture (photoOwnerCheck), on every new product card
 # AGE-2149: edits of a listed product previewed as that product's own card (as product.add), never as the product grid.
 CARD_EDIT_OPS = frozenset({"product.set_photo", "product.edit", "product.set_availability", "product.clear_availability"})
 # P1F: a live approval preview that cannot go as its exact tracked card is never sent another way; the owner hears this.
@@ -1037,6 +1039,12 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             approval = f"Reply yes {row['code']} to post it."
             if item_page and can_approve:
                 text = approval
+                try:  # an unreadable picture record asks for the check too (fail closed: the owner looks before yes)
+                    check = not listing.get("intake", {}).get("generated_picture") and self._owner_check_picture(listing)
+                except (OSError, media.Refused, editor_mod.UnsafeState):
+                    check = True
+                if check:
+                    text = OWNER_CHECK_LINE + "\n" + approval  # AGE-2408 (G: A): the live item card asks for the label check too
                 if live_bound:
                     name = " ".join((listing["name"] or "this item").split())
                     notice = f"I couldn't show the preview for {name}. Reply 'again {row['code']}' to retry."
@@ -1204,10 +1212,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 if photo_polish.enabled(self.settings):
                     if decision and decision.get("use") == "polished" and photo_polish.polished(root, sha) is not None:
                         lines.append("Picture: styled from your photo.")
-                    elif (self.settings.get(photo_polish.OWNER_CHECK_SETTING) is True
-                          and photo_polish.to_check(root, sha) is not None):  # AGE-2408 (G: A)
-                        lines.append("Picture: styled from your photo. Please check the label on the picture matches "
-                                     "your product before you say yes.")
+                    elif self._owner_check_picture(listing):  # AGE-2408 (G: A)
+                        lines.append(OWNER_CHECK_LINE)
                     else:
                         lines.append("Picture: your photo (styled picture failed: " + photo_polish.plain_reason((decision or {}).get("code")) + ")")
                 else:
@@ -1215,6 +1221,18 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             except (OSError, media.Refused, editor_mod.UnsafeState):
                 lines.append("Picture: your photo (styled picture failed: image tool unavailable)")
         return "\n" + "\n".join(lines)
+
+    def _owner_check_picture(self, listing) -> bool:
+        """AGE-2408 (G: A): this listing's picture is the styled edit whose label the gate could not confirm (no passing
+        edit, ``photoOwnerCheck`` on, kept owner-check picture), so the card must ask the owner to check the label."""
+        sha, root = listing.get("photo"), self.settings.get("mediaRoot")
+        if not (sha and root and photo_polish.enabled(self.settings)
+                and self.settings.get(photo_polish.OWNER_CHECK_SETTING) is True):
+            return False
+        decision = photo_polish.decision(root, sha)
+        if decision and decision.get("use") == "polished" and photo_polish.polished(root, sha) is not None:
+            return False
+        return photo_polish.to_check(root, sha) is not None
 
     PREVIEW_RETRY = ("CREATE TABLE IF NOT EXISTS preview_retry (row_id INTEGER PRIMARY KEY, change_id TEXT NOT NULL, chat TEXT NOT NULL,"
                      " due_at TEXT NOT NULL)")

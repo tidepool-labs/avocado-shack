@@ -200,7 +200,7 @@ class SingleKeyTestitem(Admitted):
                 return Response(403, {}, b"{}")
             return self.till(req)
 
-        with self.assertRaisesRegex(d.DraftRefused, r"\(403\).*Don't retry"):
+        with self.assertRaisesRegex(d.DraftRefused, "Don't send it again"):
             self.yes(code, self.make(transport=forbidden))
         self.assertEqual(self.rows()[code]["status"], "failed")
         with self.assertRaisesRegex(d.DraftRefused, "already attempted"):

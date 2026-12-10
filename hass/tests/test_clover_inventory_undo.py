@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
+from hass import voice
 from hass.clover import bundle, drafts, inventory_undo as undo, links
 from hass.clover.apply import ApplyEngine
 from hass.clover.client import CloverClient, CloverWriteClient
@@ -281,7 +282,7 @@ class InventoryUndoTests(NoNetwork):
         self.assertEqual(len(rev.parts), 3)
         for part in rev.parts:
             self.assertIn(part, text)
-        self.assertIn("Register: Blue mug (SKU AS-GEN-BLUE-MUG-01) goes from showing to hidden", text)
+        self.assertIn("Register: Blue mug (SKU AS-GEN-BLUE-MUG-01) goes from showing to hidden", voice.plain(text))
         self.assertIn("Link: removes the link between website product blue-mug and this till item", text)
         self.assertIn("Website: products blue-mug (Blue mug) goes back as it was: available \"yes\" -> no word; available_on \"2026-11-24\" -> not set", text)
         self.assertNotIn(row["change_id"], text)   # the owner sees the product and values, not an opaque change id

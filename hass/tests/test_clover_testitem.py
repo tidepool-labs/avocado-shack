@@ -152,7 +152,7 @@ class TestitemTests(NoNetwork):
                     ("Hide TESTITEM", "is hidden"))
         for line, (preview_word, readback_word) in zip(self.sentences(), expected, strict=True):
             preview = desk.answer(desk.parse(line), NOW, **OWNER)
-            self.assertIn(preview_word, preview)
+            self.assertIn(preview_word, voice.plain(preview))
             approvals = re.findall(r"Reply yes ([0-9a-f]{8})", voice.plain(preview))
             self.assertEqual(len(approvals), 1, preview)
             (code,) = approvals

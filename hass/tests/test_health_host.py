@@ -123,9 +123,15 @@ class HostHealthTest(unittest.TestCase):
         self.assertEqual(log.read_text().split()[3:], ["mac-forwarder-old", "relay-stuck"])
         [item] = store.pull(5, secs(0), card_receipts=True)  # the current forwarder (mac/hass_forwarder.py) takes it
         self.assertEqual((item["id"], item.get("card")), (rid, True))
-        self.assertEqual(self.problems(), {"relay-stuck": "1"})  # handed, not yet confirmed: still waiting
+        code, doc = self.run_health("--seen", str(seen), "--alert-log", str(log))
+        self.assertEqual((code, [p["check"] for p in doc["problems"]]), (1, ["relay-stuck"]))
+        self.assertEqual(log.read_text().splitlines()[-1].split()[3:], ["relay-stuck"])
         store.acknowledge_receipt(rid, {"outcome": "sent", "png_sha256": digest, "provider_guid": "g1"}, NOW)
-        self.assertEqual((self.problems(), store.receipt_for(7)["state"]), ({}, "confirmed"))
+        code, doc = self.run_health("--seen", str(seen), "--alert-log", str(log))
+        self.assertEqual((code, doc["problems"], store.receipt_for(7)["state"]), (0, [], "confirmed"))
+        self.assertEqual(log.read_text().splitlines()[-1].split()[3:], ["ok"])
+        self.run_health("--seen", str(seen), "--alert-log", str(log))
+        self.assertEqual(log.read_text().splitlines()[-1].split()[3:], ["ok"])
         store.db.close()
 
     def test_old_mac_with_only_text_rows_is_not_mac_forwarder_old(self):
@@ -237,10 +243,13 @@ class HostHealthTest(unittest.TestCase):
         self.assertEqual(len(log.read_text().splitlines()), 2)
         self.assertEqual(oct(log.stat().st_mode & 0o777), "0o600")
 
-    def test_no_line_when_healthy(self):
+    def test_healthy_snapshot_is_recorded_even_when_seen_is_unchanged(self):
         log = self.tmp / "ALERTS.log"
-        self.run_health("--seen", str(self.tmp / "seen"), "--alert-log", str(log))
-        self.assertFalse(log.exists())
+        args = ("--seen", str(self.tmp / "seen"), "--alert-log", str(log))
+        self.run_health(*args)
+        self.run_health(*args)
+        lines = log.read_text().splitlines()
+        self.assertEqual([line.split()[3:] for line in lines], [["ok"], ["ok"]])
 
     def test_alert_log_path_rules(self):
         real = self.tmp / "real.log"

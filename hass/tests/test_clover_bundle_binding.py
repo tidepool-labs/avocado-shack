@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
+from hass import voice
 from hass.clover import bundle as b, drafts as d
 from hass.clover.apply import ApplyEngine
 from hass.clover.client import CloverClient, CloverWriteClient
@@ -25,6 +26,14 @@ PREVIEW = "Add Blue mug to the till, 30 in stock. Reply yes <code>."
 LINK = {"product_id": "photo-product-175", "sku": "AS-PAN-BLUE-MUG-01"}
 OPS = [{"op": "product.add", "args": {"name": "Blue mug"}}]
 YES = "yes "
+
+
+def voiced(exc):
+    """AGE-2596 (RETURN 7578421051): a refusal as the owner gets it. A broken voice rule fails here, not a substring match."""
+    delivered, broken = voice.guard(voice.till(str(exc)), long_ok=True)
+    if broken:
+        raise AssertionError(f"voice rules broken: {broken}: {str(exc)!r}")
+    return delivered
 
 
 class BindingTests(NoNetwork):
@@ -168,8 +177,9 @@ class BindingTests(NoNetwork):
         # C3b: a preview that promises a till change is never shown when the engine refuses that draft. Bug caught:
         # dropping the till but still returning the supplied text, so one yes runs a website-only change.
         with mock.patch.object(self.engine, "offer", side_effect=d.DraftRefused("no")):
-            with self.assertRaisesRegex(d.DraftRefused, "nothing was prepared"):
+            with self.assertRaises(d.DraftRefused) as caught:
                 self.propose()
+            self.assertEqual(voiced(caught.exception), "The till refused this change, so nothing was prepared.")
             self.assertEqual((self.journal.open_rows(), self.site.drafts, self.site.calls), ([], {}, []))
             code, text = self.propose(preview=None)  # no supplied promise: the honest website-only text stays
             self.assertIn("I can't add it to the till yet", text)
@@ -200,8 +210,9 @@ class BindingTests(NoNetwork):
         self.assertEqual(self.journal.get(code), row)
         self.assertEqual(self.yes(code), ("dry-run", reply))  # a second yes repeats nothing
         self.assertEqual((self.links, self.site.calls, self.writes(), self.site.drafts), ([], [], [], {}))
-        with self.assertRaisesRegex(d.DraftRefused, "There is no change here that I can undo"):
+        with self.assertRaises(d.DraftRefused) as caught:
             b.undo(code, sender=OWNER, chat=CHAT, journal=self.journal, engine=dry, site=self.site)
+        self.assertEqual(voiced(caught.exception), "There is no change here that I can undo.")
         code, _ = self.propose(site_ops=[], till_draft=None)  # nothing for the till at all: still a clean dry run
         self.assertEqual(self.yes(code), ("dry-run", reply))
         self.assertIn("dry-run", b.STATES)

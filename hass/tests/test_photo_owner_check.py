@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from hass import conversation, photo_polish
+from hass.ops import photos
 from hass.tests import test_item_add_dispatch as base
 from hass.tests import test_simple_house_photo as shp
 from hass.tests.test_simple_brain import MILK, TWO, act
@@ -116,6 +117,37 @@ class OwnerCheck(unittest.TestCase):
         self.assertTrue("\n".join(said).startswith("The new picture is styled from your photo. Please check the label"), said)
         self.say(chat, "yes " + self.card(chat)["code"])
         self.assertEqual(self.picture(chat, self.product(chat, "Whole milk")), self.unconfirmed)
+
+
+@unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
+class Retake(unittest.TestCase):
+    """G 12-09 answer 1 ("Ask for a retake"), with photoOwnerCheck: a new item whose photo cannot be styled (the edit is
+    not the same product and the house render refuses the busy background) gets the plain retake sentence, no card and
+    no raw photo. Without the setting the new item goes up as it came, as before (itemIntake owner fallback)."""
+    chat, say = OwnerCheck.chat, OwnerCheck.say
+
+    def setUp(self):
+        for target, name, result in (
+                (photo_polish, "gate", {"ok": False, "code": "match", "jpeg": None, "metrics": {}}),
+                (photos, "_verdict", {"ok": False, "reason": photos.RETAKE["busy"], "problems": ["busy"]})):
+            patcher = mock.patch.object(target, name, return_value=result)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_with_the_setting_a_photo_that_cannot_be_styled_asks_for_a_retake(self):
+        chat, _ = self.chat(MILK, settings=CHECK)
+        disposition, said = self.say(chat, TWO, base.JAR)
+        self.assertNotEqual(disposition, "proposed", said)
+        self.assertIn(photos.RETAKE["busy"], "\n".join(said))
+        self.assertNotIn("Picture: your photo", "\n".join(said))
+        self.assertEqual([d for d in chat.drafts() if d["state"] == "proposed"], [])
+        self.assertEqual(chat.commits(), 0)
+
+    def test_without_the_setting_the_photo_goes_up_as_it_came(self):
+        chat, _ = self.chat(MILK, settings=ON)
+        disposition, said = self.say(chat, TWO, base.JAR)
+        self.assertEqual(disposition, "proposed", said)
+        self.assertIn("Picture: your photo (styled picture failed", "\n".join(said))
 
 
 if __name__ == "__main__":

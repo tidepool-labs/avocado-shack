@@ -171,6 +171,7 @@ When Hass could not reach the model or got no usable answer, it replies "I could
 - **Stop and ask:** the owner undid that photo because it showed a person, a receipt or a private place (it stays in Git history; tell the operator).
 
 The host checks below run with `--host-dir` (the HASS-SVC-1 health timer). They are read-only, never open the secret file and print no path, text or sender.
+When the complete problem set is empty, each health run appends a `HASS-HEALTH <fingerprint> ok` snapshot to the alert log: this records the resolution even if the seen fingerprint was already healthy before an upgrade or a previous append failed. A nonempty changed set still names its current checks, so one cleared check cannot hide another active problem. The HEALTH reader must support `ok` before this producer is installed (agentorange-config #217).
 
 ### `relay-stuck`
 - **Means:** reply rows older than 15 min the Mac has not acknowledged (detail: count), or `relay.sqlite3` is a link, not a regular file or unreadable.

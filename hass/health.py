@@ -29,7 +29,7 @@ mac-forwarder-old (AGE-2252: product cards the Mac's puller, older than card rec
 mac-silent, release-open, release-books, live-unconfirmed, host-config, publishing-stopped / stopped-long; with a host.json `clover` block
 (HASS-CLOVER-2) also clover-token (one problem word for the token file, lstat only, never opened) and clover-sync (no good till pull for
 over 2 h). --alert-log FILE
-appends `<UTC> HASS-HEALTH <fp12> <check ids>` when notify and problems. --seen FILE (outside the repo and state dir, not a symlink) keeps the last
+appends `<UTC> HASS-HEALTH <fp12> <check ids>` when notify and problems; healthy runs append `ok` so the reader can clear old alerts even if --seen was already healthy. --seen FILE (outside the repo and state dir, not a symlink) keeps the last
 fingerprint; notify only when it changed (else notify = not ok). No send; the only network use is --model's loopback
 GET. Exit 0 ok, 1 problems, 2 unsafe.
 """
@@ -305,7 +305,7 @@ def _host_config(hdir: Path, now: datetime, problems: list, info: list) -> None:
         else: info.append(_problem("publishing-stopped", "stop file set"))
 
 def _alert(path: Path, problems, digest: str, now: datetime) -> None:  # ids only: no detail, text or path
-    ids = " ".join(sorted({p["check"] for p in problems}))
+    ids = " ".join(sorted({p["check"] for p in problems})) or "ok"
     line = f"{now.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} HASS-HEALTH {digest[:12]} {ids}\n"
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
@@ -501,7 +501,7 @@ def main(argv=None, now=None, transport=None) -> int:
     except OSError:  # fail open: an unrecorded fingerprint must not silence an alert; the detail names no path
         notify = True
         info.append(_problem("seen", "seen file not updated"))
-    if alert_log and notify and problems:
+    if alert_log and (notify or not problems):
         try: _alert(alert_log, problems, fingerprint(problems), now or datetime.now(timezone.utc))
         except OSError: info.append(_problem("alert-log", "alert log not written"))
     _emit(problems, info, notify)

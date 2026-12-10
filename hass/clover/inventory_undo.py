@@ -23,7 +23,7 @@ from hass.clover.mapper import format_quantity
 
 APPLIED = ("done", "partial", "split")   # bundle states that left something applied (the same set bundle.undo accepts)
 CHANGED_AGAIN = "The item was changed again; I will not undo over a newer value."   # the wording drafts.build_undo already uses
-NOTHING = "There is no applied change here that I can undo. Nothing was changed."
+NOTHING = "There is no change here that I can undo. Nothing was changed."
 
 
 @dataclass(frozen=True)

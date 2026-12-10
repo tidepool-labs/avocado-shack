@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from hass import content_model
+from hass import content_model, voice
 from hass.clover import bundle, config, drafts, mapper, sku
 from hass.clover.apply import ApplyEngine
 from hass.tests.test_clover_client import FAKE_TOKEN, NoNetwork
@@ -55,7 +55,7 @@ class CountedCreateTests(NoNetwork):
         body = bundle._first(weighed).requests[0]["json"]
         self.assertEqual((body["price"], body["priceType"], body["unitName"]), (800, "PER_UNIT", "lb"))
         self.assertIs(type(body["price"]), int)
-        self.assertIn("  Price: $8.00 per lb", weighed.lines)
+        self.assertIn("  Price: $8.00 per lb", tuple(map(voice.plain, weighed.lines)))
         self.assertEqual(weighed.after["stock"], "2.375")
         self.assertEqual(weighed.requests[-1]["json"], {"quantity": 2.375})
         for text in (None, 14, "14", "$14.00", "14.00 per kg", "14.00 each\n", "08.00", "8.000"):
@@ -77,7 +77,7 @@ class CountedCreateTests(NoNetwork):
             self.assertEqual(cfg.category_map, {"general": "Goods"})
             counted = drafts.build_create_counted(NAME, "14.00", "general", 30, [], cfg,
                                                   categories=(("FAKEGOODS001", "Goods"),))
-        self.assertIn("  Category: Goods", counted.lines)
+        self.assertIn("  Category: Goods", tuple(map(voice.plain, counted.lines)))
         self.assertEqual(counted.requests[1]["json"]["elements"][0]["category"], {"id": "FAKEGOODS001"})
 
     def test_c4_lines(self):
@@ -85,11 +85,11 @@ class CountedCreateTests(NoNetwork):
         for categories, display in ((CATS, "Pantry"), ((), "none")):
             with self.subTest(categories=categories):
                 counted = drafts.build_create_counted(NAME, "14.00 each", "pantry", 30, [], CFG, categories=categories)
-                self.assertEqual(counted.lines, ("Did you mean to add this to the till?", "  Item: Blue mug",
+                self.assertEqual(tuple(map(voice.plain, counted.lines)), ("Did you mean to add this to the till?", "  Item: Blue mug",
                                                 "  SKU: AS-PAN-BLUE-MUG-01 (made up by me, the next free number)",
                                                 "  Price: $14.00 each", f"  Category: {display}", "  Count: 30",
                                                 "  On the register: showing"))
-                self.assertEqual(counted.warnings, () if categories else (
+                self.assertEqual(tuple(map(voice.plain, counted.warnings)), () if categories else (
                     "the till has no category called Pantry, so the item is added with no category",))
                 body = counted.requests[0]["json"]
                 self.assertEqual(set(body), {"name", "sku", "price", "priceType", "hidden"})
@@ -101,7 +101,7 @@ class CountedCreateTests(NoNetwork):
         self.assertEqual(legacy.after, {"name": NAME, "sku": "AS-GEN-BLUE-MUG-01", "price": 1400, "hidden": False})
         self.assertEqual(legacy.requests, ({"method": "POST", "path": "/items",
                                            "json": {**legacy.after, "priceType": "FIXED"}},))
-        self.assertEqual(legacy.lines[-3:], ("  Count: not counted yet (say 'received 12 Blue mug' to start counting)",
+        self.assertEqual(tuple(map(voice.plain, legacy.lines[-3:])), ("  Count: not counted yet (say 'received 12 Blue mug' to start counting)",
                                              "  Tax: your till's usual setting; I set none", "Nothing goes on the website."))
 
 

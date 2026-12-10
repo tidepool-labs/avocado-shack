@@ -168,7 +168,7 @@ class BindingTests(NoNetwork):
         # C3b: a preview that promises a till change is never shown when the engine refuses that draft. Bug caught:
         # dropping the till but still returning the supplied text, so one yes runs a website-only change.
         with mock.patch.object(self.engine, "offer", side_effect=d.DraftRefused("no")):
-            with self.assertRaisesRegex(d.DraftRefused, "nothing was proposed"):
+            with self.assertRaisesRegex(d.DraftRefused, "nothing was prepared"):
                 self.propose()
             self.assertEqual((self.journal.open_rows(), self.site.drafts, self.site.calls), ([], {}, []))
             code, text = self.propose(preview=None)  # no supplied promise: the honest website-only text stays
@@ -200,7 +200,7 @@ class BindingTests(NoNetwork):
         self.assertEqual(self.journal.get(code), row)
         self.assertEqual(self.yes(code), ("dry-run", reply))  # a second yes repeats nothing
         self.assertEqual((self.links, self.site.calls, self.writes(), self.site.drafts), ([], [], [], {}))
-        with self.assertRaisesRegex(d.DraftRefused, "No applied bundle to undo"):
+        with self.assertRaisesRegex(d.DraftRefused, "There is no change here that I can undo"):
             b.undo(code, sender=OWNER, chat=CHAT, journal=self.journal, engine=dry, site=self.site)
         code, _ = self.propose(site_ops=[], till_draft=None)  # nothing for the till at all: still a clean dry run
         self.assertEqual(self.yes(code), ("dry-run", reply))

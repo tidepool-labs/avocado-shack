@@ -69,7 +69,7 @@ def quote(text) -> str:
     return OPEN + text + CLOSE if text else text
 
 
-_TILL_RE = re.compile(r"(?<=SKU )[^\s),;]+|(?<=SKU: )[^\s),;]+|\b(?:yes|no|undo) [0-9a-f]{8}\b| -> ")
+_TILL_RE = re.compile(r"(?<=SKU )[^\s),;\ue000\ue001]+|(?<=SKU: )[^\s),;\ue000\ue001]+|\b(?:yes|no|undo) [0-9a-f]{8}\b| -> ")
 
 
 def till(text) -> str:

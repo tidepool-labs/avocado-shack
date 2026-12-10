@@ -142,6 +142,8 @@ SHELF_CLOCK = "The last shelf check is dated in the future, so the date on this 
 MEET_NO = "Okay. Where should people meet? Tell me the spot, like a trailhead or a parking lot."  # HASS-CHAT-1
 # HASS-CHAT-1 (C): a proposal whose picture could not be drawn is never silent; the picture is tried once more a bit later
 PREVIEW_FAILED_HEAD = "I could not draw the picture right now; here is exactly what will change:"
+OWNER_CHECK_LINE = ("Picture: styled from your photo. Please check the label on the picture matches your product before "
+                    "you say yes.")  # AGE-2408 (G: A): an owner-check picture (photoOwnerCheck), on every new product card
 # AGE-2149: edits of a listed product previewed as that product's own card (as product.add), never as the product grid.
 CARD_EDIT_OPS = frozenset({"product.set_photo", "product.edit", "product.set_availability", "product.clear_availability"})
 # P1F: a live approval preview that cannot go as its exact tracked card is never sent another way; the owner hears this.
@@ -540,6 +542,9 @@ def load_settings(sdir, photos=False) -> dict:
     if type(house) is not bool: problems.append("houseRender must be true or false")
     polish = settings.get("photo_polish", False)  # HASS-IMAGE-1: background photo clean-up via Hermes; default off
     if type(polish) is not bool or polish and house is not True: problems.append("photo_polish must be true or false, and true needs houseRender")
+    owner_check = settings.get(photo_polish.OWNER_CHECK_SETTING, False)  # AGE-2408 (G: A): owner checks an unconfirmed label
+    if type(owner_check) is not bool or owner_check and polish is not True:
+        problems.append("photoOwnerCheck must be true or false, and true needs photo_polish")
     intake = settings.get("itemIntake", False)  # HASS-INTAKE-2: the full intake interview for a new item; default off, like houseRender
     if type(intake) is not bool: problems.append("itemIntake must be true or false")
     npp = settings.get("npp", False)
@@ -556,6 +561,7 @@ def load_settings(sdir, photos=False) -> dict:
             "mediaRoot": root, "guestCountsDb": settings.get("guestCountsDb"),  # guestCountsDb: H17, unchecked
             "interpreterDailyCap": cap, "skillsMode": mode, "houseRender": house,  # SKILLS-FW-3
             **({"photo_polish": True} if polish is True else {}),  # HASS-IMAGE-1: only when on
+            **({"photoOwnerCheck": True} if owner_check is True else {}),  # AGE-2408: only when on
             **({"hikeLookupContact": contact} if contact is not None else {}),  # HIKE-LOOKUP-2: only when set
             **({"itemIntake": True} if intake is True else {}),  # HASS-INTAKE-2: only when on
             **({"npp": True} if npp is True else {}),
@@ -985,8 +991,9 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             req = self.requests.get(self._chat(), self._now())
             if req and req["draft_code"] == row["code"] and req["slots"].get("intake", {}).get("simple"):
                 listing = req["slots"]
+        rebuilt = False
         if retry_listing and not listing:
-            listing = {"name": "this item"}  # fields below come from the original frozen draft
+            listing, rebuilt = {"name": "this item"}, True  # fields below come from the original frozen draft
         shot, shots, head, tail = None, [], "", ""
         if self.previewer is not None:
             if listing: self.stage("card-start", self.outbox.msg_id)
@@ -1009,7 +1016,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         text = prefix + proposal_text(row["code"], draft, row["expires_at"], coded, head=head, undo=undo,
                                       live_site=self.settings.get("liveSite") if draft.get("environment", {}).get("env") != "sandbox" else None,
                                       now=self._now(), notes=notes, routes=self._routes(), reasons=reasons) + tail
-        can_approve, preview_retry, card_sha = False, None, None
+        can_approve, preview_retry, card_sha, check = False, None, None, False
         if listing:
             from hass.skills import intake_simple
             if shot is not None and not shot.get("ok"):
@@ -1033,6 +1040,14 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             approval = f"Reply yes {row['code']} to post it."
             if item_page and can_approve:
                 text = approval
+                try:  # an unreadable picture record asks for the check too (fail closed: the owner looks before yes)
+                    check = not listing.get("intake", {}).get("generated_picture") and self._owner_check_picture(listing)
+                except (OSError, media.Refused, editor_mod.UnsafeState):
+                    check = True
+                if rebuilt and not check:  # 'again': the rebuilt listing has no photo; the first card's check stands
+                    check = self._owner_checked(row)
+                if check:
+                    text = OWNER_CHECK_LINE + "\n" + approval  # AGE-2408 (G: A): the live item card asks for the label check too
                 if live_bound:
                     name = " ".join((listing["name"] or "this item").split())
                     notice = f"I couldn't show the preview for {name}. Reply 'again {row['code']}' to retry."
@@ -1063,10 +1078,24 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             if preview_retry is not None:  # exact PNG bound separately from the outbox delivery requirement
                 self.db.execute(self.LISTING_CARD)
                 self.db.execute("INSERT OR REPLACE INTO listing_card(outbox_id, png_sha256) VALUES (?, ?)", (outbox_id, card_sha))
+            if check and not rebuilt:  # AGE-2408: kept for an 'again' of this exact draft (Terra RETURN at c5261268)
+                self.db.execute(self.LISTING_CHECK)
+                self.db.execute("INSERT OR REPLACE INTO listing_check(row_id, draft_hash) VALUES (?, ?)",
+                                (row["row_id"], draft["draft_hash"]))
 
     LISTING_PREVIEW = ("CREATE TABLE IF NOT EXISTS listing_preview (row_id INTEGER PRIMARY KEY,"
                        " draft_hash TEXT NOT NULL, outbox_id INTEGER)")
     LISTING_CARD = "CREATE TABLE IF NOT EXISTS listing_card (outbox_id INTEGER PRIMARY KEY, png_sha256 TEXT NOT NULL)"
+    LISTING_CHECK = "CREATE TABLE IF NOT EXISTS listing_check (row_id INTEGER PRIMARY KEY, draft_hash TEXT NOT NULL)"
+
+    def _owner_checked(self, row) -> bool:
+        """AGE-2408: this draft's card asked the owner to check the label (an owner-check picture). Unreadable -> True."""
+        try:
+            self.db.execute(self.LISTING_CHECK)
+            return self.db.execute("SELECT 1 FROM listing_check WHERE row_id = ? AND draft_hash = ?",
+                                   (row["row_id"], row["draft_hash"])).fetchone() is not None
+        except sqlite3.Error:
+            return True
 
     def _live_listing(self, row) -> bool:
         """P1F: this draft row is a listing bound for the live website (draft environment live and made by item.add, or it
@@ -1200,6 +1229,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 if photo_polish.enabled(self.settings):
                     if decision and decision.get("use") == "polished" and photo_polish.polished(root, sha) is not None:
                         lines.append("Picture: styled from your photo.")
+                    elif self._owner_check_picture(listing):  # AGE-2408 (G: A)
+                        lines.append(OWNER_CHECK_LINE)
                     else:
                         lines.append("Picture: your photo (styled picture failed: " + photo_polish.plain_reason((decision or {}).get("code")) + ")")
                 else:
@@ -1207,6 +1238,18 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             except (OSError, media.Refused, editor_mod.UnsafeState):
                 lines.append("Picture: your photo (styled picture failed: image tool unavailable)")
         return "\n" + "\n".join(lines)
+
+    def _owner_check_picture(self, listing) -> bool:
+        """AGE-2408 (G: A): this listing's picture is the styled edit whose label the gate could not confirm (no passing
+        edit, ``photoOwnerCheck`` on, kept owner-check picture), so the card must ask the owner to check the label."""
+        sha, root = listing.get("photo"), self.settings.get("mediaRoot")
+        if not (sha and root and photo_polish.enabled(self.settings)
+                and self.settings.get(photo_polish.OWNER_CHECK_SETTING) is True):
+            return False
+        decision = photo_polish.decision(root, sha)
+        if decision and decision.get("use") == "polished" and photo_polish.polished(root, sha) is not None:
+            return False
+        return photo_polish.to_check(root, sha) is not None
 
     PREVIEW_RETRY = ("CREATE TABLE IF NOT EXISTS preview_retry (row_id INTEGER PRIMARY KEY, change_id TEXT NOT NULL, chat TEXT NOT NULL,"
                      " due_at TEXT NOT NULL)")

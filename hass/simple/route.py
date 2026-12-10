@@ -412,6 +412,26 @@ def _till(conv, msg, now, plan, state):
     return {"write": "till-write-refused", "till": "till-draft"}.get(intent[0], "till-read")
 
 
+CHECK_LABEL = ("The new picture is styled from your photo. Please check the label on it matches your product before "
+               "you say yes.\n")
+
+
+def _check_note(conv, plan):
+    """AGE-2408 (G: A): a change-photo card whose styled picture the label check could not confirm says so first (a new
+    product's listing card says it in its own Picture line)."""
+    if "listing" in plan or conv.settings.get(photo_polish.OWNER_CHECK_SETTING) is not True:
+        return ""
+    for op in plan.get("ops", []):
+        sha = (op.get("args") or {}).get("photo") if op.get("op") == "product.set_photo" else None
+        try:
+            if isinstance(sha, str) and photo_polish.polished(conv.settings["mediaRoot"], sha) is None \
+                    and photo_polish.to_check(conv.settings["mediaRoot"], sha) is not None:
+                return CHECK_LABEL
+        except Exception:  # noqa: BLE001 - no note is the card as before
+            continue
+    return ""
+
+
 def _prepare(conv, ops):
     _polish_wait(conv, ops)  # AGE-2408
     return conv.editor.prepare(ops, skills=()) if hasattr(conv.editor, "gate") else conv.editor.prepare(ops)
@@ -574,7 +594,7 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked=None):
             if got.get("supplier_private"):
                 rec["supplier"] = got["supplier_private"]  # RETURN 2: private, saved with the record when this card is applied
             item_intake.keep_pending(conv.db, row["code"], rec, now)  # private: saved only when this card is applied
-        conv._proposal_reply(row, draft, prefix=(say + "\n") if say and not listing else "")
+        conv._proposal_reply(row, draft, prefix=_check_note(conv, plan) + ((say + "\n") if say and not listing else ""))
     finally:
         conv._intake_listing = None
     state.update(playbook=pb.name, fields=clean, card=row["code"])

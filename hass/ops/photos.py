@@ -227,10 +227,14 @@ class PictureVariant:
     data: bytes
 
 
-def select_variant(sha, web, *, house, polish, cleaned, owner_fallback):
-    """Pure selection from supplied web bytes and settled polish bytes; no site/store access."""
+def select_variant(sha, web, *, house, polish, cleaned, owner_fallback, retake=False):
+    """Pure selection from supplied web bytes and settled polish bytes; no site/store access.
+    ``retake`` (AGE-2408, G 12-09 "Ask for a retake", setting ``photoOwnerCheck``): a photo that cannot be styled is never
+    used as it came; the house render is tried and its Retake is the answer, whatever ``owner_fallback`` says."""
     data, ext = web
     variant = "raw"
+    if retake:
+        owner_fallback = False
     if cleaned is not None:
         variant, data, ext = "polished", cleaned, "jpg"
     elif house and not (owner_fallback and polish):
@@ -257,12 +261,16 @@ def _installation_picture(settings, sha, *, style, owner_fallback):
     house = style and settings.get(HOUSE_FLAG) is True
     polish = house and photo_polish.enabled(settings)
     cleaned = None
+    owner_check = polish and settings.get(photo_polish.OWNER_CHECK_SETTING) is True
     if polish:
         try:
             cleaned = photo_polish.polished(root, sha)
+            if cleaned is None and owner_check:
+                cleaned = photo_polish.to_check(root, sha)  # AGE-2408 (G: A): the owner checks the label on the card
         except (OSError, media.Refused, editor.UnsafeState):  # the polish store is unusable: today's behaviour
             cleaned = None
-    chosen = select_variant(sha, found, house=house, polish=polish, cleaned=cleaned, owner_fallback=owner_fallback)
+    chosen = select_variant(sha, found, house=house, polish=polish, cleaned=cleaned, owner_fallback=owner_fallback,
+                            retake=owner_check)
     return chosen, found[0], house
 
 

@@ -18,7 +18,7 @@ from hass import voice
 from hass.clover import cache, drafts as d, links as linkmod, reads, reports
 from hass.clover.apply import ApplyEngine
 from hass.clover.config import from_settings
-from hass.clover.mapper import (CATEGORIES, MapError, NotExact, cents_from_text, format_money, norm_name, parse_item, parse_items,
+from hass.clover.mapper import (CATEGORIES, MapError, NotExact, ambiguous_reply, cents_from_text, format_money, norm_name, parse_item, parse_items,
                                 parse_site_product, resolve_exact)
 
 WRITE_REPLY = "I can read the till but I can't change it yet."
@@ -100,11 +100,11 @@ class BundleEngine(ApplyEngine):
             raise d.DraftRefused("I can't find the item that change added in the till any more, so I changed nothing. Check the till.")
         if entry["after"].get("hidden") is True:
             if current.hidden:
-                raise d.DraftRefused(f"{current.name} was added hidden, so it is not on the register and there is nothing to take off. "
+                raise d.DraftRefused(f"{voice.quote(current.name)} was added hidden, so it is not on the register and there is nothing to take off. "
                                      "Nothing is deleted and its count stays.")
-            raise d.DraftRefused(f"{current.name} was changed again after that, so I will not undo over the newer value.")
+            raise d.DraftRefused(f"{voice.quote(current.name)} was changed again after that, so I will not undo over the newer value.")
         if current.hidden:
-            raise d.DraftRefused(f"{current.name} is already hidden on the till. Nothing to change.")
+            raise d.DraftRefused(f"{voice.quote(current.name)} is already hidden on the till. Nothing to change.")
         hide = d.build_set_hidden(current, True, self.config, undo_of=entry["change_id"])
         return replace(hide, lines=(f"Undo: take {d._label(current)} off the register?", *hide.lines[1:2],
                                     "  Its count stays as it is; nothing is deleted. Only this item, by its SKU."))
@@ -149,8 +149,7 @@ def _one_named(query, items):
     if len(named) == 1:
         return named[0]
     if named:
-        raise NotExact("More than one item in the till is called that. Which one? Send its SKU: "
-                       + ", ".join(i.sku or i.id for i in named[:5]), named[:5])
+        raise NotExact(ambiguous_reply(named), named[:5])
     return resolve_exact(query, items)
 
 
@@ -307,7 +306,7 @@ class TillDesk:
         if len(items) != 1 or pids[0] in links or items[0].id in linkmod.reserved(snapshot.items, links):
             return "That needs one website item and one till SKU, both not linked yet, so nothing was changed. Say unlink first to move a link."
         linkmod.write(linkmod.table(self.state), {**links, pids[0]: {"cloverId": items[0].id, "sku": items[0].sku}})
-        return f"Linked {voice.quote(a)} to SKU {items[0].sku}. No website word was changed."
+        return f"Linked {voice.quote(a)} to SKU {voice.quote(items[0].sku)}. No website word was changed."
 
     def _stock(self, yes, code):
         """The website stock words waiting for his yes (STOCK-SITE): one approve or decline call, only for a code that is open now."""
@@ -436,14 +435,14 @@ class TillDesk:
         if status == "dry-run":   # the rehearsal journal row (draft + recorded calls) is the receipt; no website word, nothing to undo
             with self.engine.journal.locked() as db: row = db.execute("SELECT draft, result FROM changes WHERE code=?", (code,)).fetchone()  # noqa: E701
             n = len(json.loads(row["result"]))
-            return voice.till(PRACTICE.format(n=n, s="" if n == 1 else "s", label=json.loads(row["draft"])["label"])), ()
+            return voice.till(PRACTICE.format(n=n, s="" if n == 1 else "s", label=voice.quote(json.loads(row["draft"])["label"]))), ()
         if status != "applied":
             return NOT_DONE[status], ()
         with self.engine.journal.locked() as db: e = json.loads(db.execute("SELECT result FROM changes WHERE code=?", (code,)).fetchone()[0])  # noqa: E701
         now = {"set_price": lambda a: f"now costs {format_money(a['price'])}", "set_stock": lambda a: f"now shows {a['stock']}",
-               "create_item": lambda a: f"is in it, SKU {a['sku']}", "set_hidden": lambda a: "is hidden" if a["hidden"] else "is showing",
+               "create_item": lambda a: f"is in it, SKU {voice.quote(a['sku'])}", "set_hidden": lambda a: "is hidden" if a["hidden"] else "is showing",
                "take_off": lambda a: "is off the till: hidden and not for sale" if True in (a.get("hidden"), a.get("available") is False, a.get("autoManage") is False) else "is back as it was",
                "delete_item": lambda a: "is gone: the till answers that it has no such item"}[e["kind"]](e["after"])
         if e["kind"] == "delete_item":   # AGE-2237: nothing to undo; the journal keeps what it was
-            return voice.till(f"Done, and I read the till back: {e['label']} {now}. I kept a copy of what it was in my notes."), ()
-        return voice.till(f"Done, and I read the till back: {e['label']} {now}. To put it back, say undo {code}."), tuple(e["site_ops"])
+            return voice.till(f"Done, and I read the till back: {voice.quote(e['label'])} {now}. I kept a copy of what it was in my notes."), ()
+        return voice.till(f"Done, and I read the till back: {voice.quote(e['label'])} {now}. To put it back, say undo {code}."), tuple(e["site_ops"])

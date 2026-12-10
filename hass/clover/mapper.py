@@ -14,6 +14,7 @@ import unicodedata
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
+from hass import voice
 from hass.content_model import SELLING_PRICE_RE
 
 CATEGORIES = ("fruit", "vegetables", "dairy", "eggs", "meat", "pantry", "drinks", "bread", "flowers", "general")  # hass.content_model.CATEGORIES
@@ -136,7 +137,7 @@ def _decimal(v):
 def parse_item(raw):
     """A Clover item object -> CloverItem, by whitelist. Raises MapError when it has no usable id or name."""
     if not isinstance(raw, dict) or not isinstance(raw.get("id"), str) or not re.fullmatch(r"[A-Za-z0-9]{1,32}", raw["id"]) or not _text(raw, "name"):
-        raise MapError("an item from the till has no id or name")
+        raise MapError("I couldn't read that item from the till, so nothing was changed.")
     price_type = raw.get("priceType")
     if price_type not in PRICE_TYPES:
         price_type = "FIXED"
@@ -286,6 +287,14 @@ class NotExact(MapError):
         self.candidates = tuple(candidates)
 
 
+def ambiguous_reply(items):
+    skus = [voice.quote(i.sku) for i in items[:5] if i.sku]
+    missing = any(not i.sku for i in items[:5])
+    return ("More than one item in the till is called that. Which one? "
+            + ("Send its SKU: " + ", ".join(skus) + ". " if skus else "")
+            + ("At least one has no SKU yet. " if missing else "")).rstrip()
+
+
 def resolve_exact(query, items):
     """The one till item an owner phrase names, for a WRITE: an exact SKU (any visibility), else an exact name among visible items.
     Raises NotExact otherwise, listing at most five items by SKU."""
@@ -297,8 +306,7 @@ def resolve_exact(query, items):
     if len(hits) == 1:
         return hits[0]
     if hits:
-        raise NotExact("More than one item in the till is called that. Which one? Send its SKU: "
-                       + ", ".join(i.sku or i.id for i in hits[:5]), hits[:5])
+        raise NotExact(ambiguous_reply(hits), hits[:5])
     raise NotExact("I can't find an item with exactly that name in the till. I only change an exact match.",
                    suggest(query, items))
 

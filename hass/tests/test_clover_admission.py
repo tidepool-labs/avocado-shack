@@ -200,7 +200,7 @@ class SingleKeyTestitem(Admitted):
                 return Response(403, {}, b"{}")
             return self.till(req)
 
-        with self.assertRaisesRegex(d.DraftRefused, r"\(403\).*Don't retry"):
+        with self.assertRaisesRegex(d.DraftRefused, "Don't send it again"):
             self.yes(code, self.make(transport=forbidden))
         self.assertEqual(self.rows()[code]["status"], "failed")
         with self.assertRaisesRegex(d.DraftRefused, "already attempted"):
@@ -480,7 +480,7 @@ class CreateReceipt(Admitted):
         self.assertEqual((row["status"], json.loads(row["result"] or "null")), ("uncertain", None))   # no undo target
         observed = json.loads(self.rows("meta")["observed:" + code]["v"])
         self.assertEqual((observed["item_id"], observed["preexisting"]), (neighbour, True))
-        with self.assertRaisesRegex(d.DraftRefused, "No applied till change"):
+        with self.assertRaisesRegex(d.DraftRefused, "There is no till change here that I can undo"):
             engine.undo(code, sender="mike", chat="private")
         self.assertFalse(self.till.items[neighbour]["hidden"])
         self.assertEqual(len(self.writes()), 1)
@@ -547,7 +547,7 @@ class CreateReceipt(Admitted):
         self.assertEqual((row["status"], json.loads(row["result"] or "null")), ("uncertain", None))
         observed = json.loads(self.rows("meta")["observed:" + code]["v"])
         self.assertEqual((observed["item_id"], observed["preexisting"]), ("FAKEITEM00001", True))
-        with self.assertRaisesRegex(d.DraftRefused, "No applied till change"):
+        with self.assertRaisesRegex(d.DraftRefused, "There is no till change here that I can undo"):
             engine.undo(code, sender="mike", chat="private")
         self.assertFalse(self.till.items["FAKEITEM00001"]["hidden"])
         self.assertEqual(len(self.writes()), 2)
@@ -573,7 +573,7 @@ class CreateReceipt(Admitted):
         self.assertEqual(len(reads), 1)
         self.assertEqual(self.writes(), [("POST", "/items"), ("PUT", "/item_stocks/NEWITEM")])
         self.assertIsNone(json.loads(self.rows()[code]["result"] or "null"))
-        with self.assertRaisesRegex(d.DraftRefused, "No applied till change"):
+        with self.assertRaisesRegex(d.DraftRefused, "There is no till change here that I can undo"):
             engine.undo(code, sender="mike", chat="private")
         self.assertFalse(self.till.items["FAKEITEM00001"]["hidden"])
 

@@ -116,7 +116,12 @@ class TillRemove(NoNetwork):
     def ask(self, text):
         intent = self.desk.parse(text)
         self.assertEqual(intent[0], "till", (text, intent))
-        return voice.plain(self.desk.answer(intent, NOW, sender=OWNER[0], chat=OWNER[1], worktree=None))
+        return self.strict(self.desk.answer(intent, NOW, sender=OWNER[0], chat=OWNER[1], worktree=None))
+
+    def strict(self, text):
+        delivered, broken = voice.guard(text, long_ok=True)
+        self.assertEqual(broken, [], voice.plain(text))
+        return delivered
 
     @staticmethod
     def code(reply):
@@ -126,10 +131,10 @@ class TillRemove(NoNetwork):
         return found[1]
 
     def yes(self, code):
-        return voice.plain(self.desk.approve(code, sender=OWNER[0], chat=OWNER[1])[0])
+        return self.strict(self.desk.approve(code, sender=OWNER[0], chat=OWNER[1])[0])
 
     def undo(self, code):
-        return voice.plain(self.desk.answer(("undo", code), NOW, sender=OWNER[0], chat=OWNER[1], worktree=None))
+        return self.strict(self.desk.answer(("undo", code), NOW, sender=OWNER[0], chat=OWNER[1], worktree=None))
 
     def writes(self):
         return [(m, t.split("/")[-2] if t.count("/") > 4 else t.rsplit("/", 1)[-1], b) for m, t, b in self.till.log if m != "GET"]

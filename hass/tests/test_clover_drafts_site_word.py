@@ -7,6 +7,7 @@ import dataclasses
 import unittest
 from decimal import Decimal
 
+from hass import voice
 from hass.clover import drafts as d
 from hass.tests.test_clover_drafts import CFG
 from hass.tests.test_clover_mapper import item, product
@@ -30,7 +31,7 @@ class LimitedModeTests(unittest.TestCase):
             with self.subTest(count_from=count_from):
                 dr, got = site_op(count_from, 3, word)
                 self.assertEqual(got, "limited")
-                self.assertIn("Website: marks Oil as Limited", dr.render("c1"))
+                self.assertIn("Website: marks Oil as Limited", voice.plain(dr.render("c1")))
                 self.assertEqual(dr.after["site"], {"id": "p", "available": "limited"})
         self.assertEqual(site_op(30, 5, "yes")[1], "limited")        # the threshold itself is still low
         self.assertIsNone(site_op(0, 3, "limited")[1])               # already says it
@@ -65,7 +66,7 @@ class LimitedModeTests(unittest.TestCase):
     def test_words_mode_unchanged(self):
         dr, got = site_op(0, 3, "no", CFG)
         self.assertEqual(got, "yes")                                  # words mode: any count above 0 is 'yes'
-        self.assertIn("  Website: marks Oil as Available today (same yes; the site shows a word, never a count)", dr.lines)
+        self.assertIn("  Website: marks Oil as Available today (same yes; the site shows a word, never a count)", tuple(map(voice.plain, dr.lines)))
         self.assertEqual(site_op(30, 3, "yes", CFG)[0].site_ops, ())   # no 'limited' word in words mode
         self.assertEqual(site_op(30, 0, "yes", CFG)[1], "no")         # healthy control
         self.assertEqual(site_op(0, 30, "no", CFG)[1], "yes")

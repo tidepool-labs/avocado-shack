@@ -100,8 +100,8 @@ def _link(link, sku, name):
     if not tied:
         return f"Link: {q} on the website is not tied to a till item"
     if sku and tied != sku:
-        return f"Link: {q} on the website is tied to SKU {tied}, not SKU {sku}"
-    return f"Link: {q} on the website {'will be' if link.get('new') else 'is'} tied to SKU {tied}"
+        return f"Link: {q} on the website is tied to SKU {voice.quote(tied)}, not SKU {voice.quote(sku)}"
+    return f"Link: {q} on the website {'will be' if link.get('new') else 'is'} tied to SKU {voice.quote(tied)}"
 
 
 def _fields(draft, name):
@@ -120,9 +120,9 @@ def _fields(draft, name):
         found["Count"] = f"not in the till yet -> {stock}"
     else:
         m = _HEAD_SKU.search(draft.lines[0])
-        sku = m[1] if m and m[1] else ""
+        sku = voice.plain(m[1]) if m and m[1] else ""
         head = f"Set the till count of {q}?"
-        found["SKU"] = sku or "none yet"
+        found["SKU"] = voice.quote(sku) if sku else "none yet"
     found["Item"] = q
     if found.get("Category", "none") != "none":
         found["Category"] = voice.quote(found["Category"])

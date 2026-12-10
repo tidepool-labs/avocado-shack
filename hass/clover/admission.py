@@ -59,7 +59,7 @@ BUSY = "Another till approval is still being processed, so nothing was changed."
 MOVED = "The till settings changed since the session opened, so nothing was changed."
 EARLIER = "That code was shown in an earlier till session, so nothing was changed. Ask for a fresh draft."
 TESTITEM_ONLY = "The shared Clover key can only try one hidden TESTITEM at $1.23, without stock, category, or website changes."
-TESTITEM_USED = "The shared-key TESTITEM trial was already attempted. Check the till; don't retry."
+TESTITEM_USED = "The shared-key TESTITEM trial was already attempted. Check the till, and don't send it again."
 SCHEMA = ("CREATE TABLE IF NOT EXISTS admissions(code TEXT PRIMARY KEY, session TEXT NOT NULL, draft_sha TEXT NOT NULL,"
           " admitted_at REAL NOT NULL, expires REAL NOT NULL, state TEXT NOT NULL, legs INTEGER NOT NULL DEFAULT 0);"
           "CREATE UNIQUE INDEX IF NOT EXISTS one_unspent ON admissions(state) WHERE state='admitted';")
@@ -298,7 +298,7 @@ def check_testitem(db, entry):
         raise d.DraftRefused(TESTITEM_ONLY)
 
 
-TESTITEM_DELETE_USED = "The shared-key TESTITEM delete was already attempted. Check the till; don't retry."
+TESTITEM_DELETE_USED = "The shared-key TESTITEM delete was already attempted. Check the till, and don't send it again."
 TESTITEM_DELETE_ONLY = "The shared Clover key can only delete the hidden TESTITEM that I added with it, once."
 
 
@@ -324,8 +324,8 @@ def _testitem_made(db):
     return made.get("result_item_id"), (made.get("after") or {}).get("sku")
 
 
-TESTITEM_PRICE_USED = "The shared-key TESTITEM price test was already attempted. Check the till; don't retry."
-TESTITEM_UNDO_USED = "The shared-key TESTITEM price undo was already attempted. Check the till; don't retry."
+TESTITEM_PRICE_USED = "The shared-key TESTITEM price test was already attempted. Check the till, and don't send it again."
+TESTITEM_UNDO_USED = "The shared-key TESTITEM price undo was already attempted. Check the till, and don't send it again."
 TESTITEM_PRICE_ONLY = ("The shared Clover key can only change the TESTITEM I added from $1.23 to $1.24, and undo that "
                        "back to $1.23, once each.")
 TESTITEM_PRICES = (123, 124)  # AGE-2389 (G 12-09): the only price move, and its undo is the reverse

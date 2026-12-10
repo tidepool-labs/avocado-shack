@@ -152,3 +152,15 @@ class PreviewTests(NoNetwork):
         long_label = "x " * 80
         with self.assertRaises(ValueError):   # a line past 160 characters is refused, not cut
             preview.render(replace(created(), label=long_label), SITE, None, CODE)
+
+    def test_count_link_compares_plain_skus_and_guards_full_value(self):
+        sku = "A1 bug"
+        item = mapper.CloverItem("FAKEITEM00001", NAME, sku, "", 1400, "FIXED", "", (), (), Decimal(1), 1, False, True, 1)
+        draft = drafts.build_set_stock(item, 2, CFG)
+        text = preview.render(draft, SITE, {"sku": sku}, CODE)
+        delivered, broken = voice.guard(text, long_ok=True)
+        self.assertEqual(broken, [])
+        self.assertIn(f'Link: "{NAME}" on the website is tied to SKU {sku}', delivered)
+        self.assertNotIn("not SKU", delivered)
+        different = voice.plain(preview.render(draft, SITE, {"sku": "A2 bug"}, CODE))
+        self.assertIn(f"SKU A2 bug, not SKU {sku}", different)

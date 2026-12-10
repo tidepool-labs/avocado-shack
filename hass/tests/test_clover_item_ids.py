@@ -7,7 +7,7 @@ import unittest
 from hass.clover import mapper as m
 from hass.clover import sku
 
-MSG = "an item from the till has no id or name"
+MSG = "I couldn't read that item from the till, so nothing was changed."
 
 
 def raw(item_id, name="Thing"):

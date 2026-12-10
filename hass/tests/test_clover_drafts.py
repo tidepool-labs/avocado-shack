@@ -6,6 +6,7 @@ import re
 import unittest
 from decimal import Decimal
 
+from hass import voice
 from hass.clover import config as cfgmod
 from hass.clover import drafts as d
 from hass.clover import mapper as m
@@ -24,7 +25,7 @@ def till():
 class CreateTests(unittest.TestCase):
     def test_the_owner_example_shows_every_fact_and_sends_nothing(self):
         dr = d.build_create_item("Sunshine olive oil", m.cents_from_text("12.50"), "pantry", [i for i in till().values() if i.id != "FAKEITEM00001"], CFG, categories=CATS)
-        text = dr.render("a1b2")
+        text = voice.plain(dr.render("a1b2"))
         for needle in ("Did you mean to add this to the till?", "Item: Sunshine olive oil", "SKU: AS-PAN-SUNSHINE-OLIVE-OIL-01", "Price: $12.50 each",
                        "Category: Pantry", "Count: not counted yet", "Tax: your till's usual setting", "Nothing goes on the website.", "yes a1b2", "no a1b2"):
             self.assertIn(needle, text)
@@ -39,14 +40,15 @@ class CreateTests(unittest.TestCase):
     def test_the_sku_is_the_next_free_one_and_a_duplicate_name_is_refused(self):
         dr = d.build_create_item("Sunshine olive oil 1 litre", 1250, "pantry", list(till().values()), CFG, categories=CATS)
         self.assertIn("AS-PAN-SUNSHINE-OLIVE-OIL-02", dr.render("x"))
-        with self.assertRaisesRegex(d.DraftRefused, r"Sunshine olive oil is already in the till \(SKU AS-PAN-SUNSHINE-OLIVE-OIL-01\)\. Did you mean to change its price"):
+        with self.assertRaises(d.DraftRefused) as caught:
             d.build_create_item("sunshine olive oil", 1250, "pantry", list(till().values()), CFG)
+        self.assertIn("Sunshine olive oil is already in the till (SKU AS-PAN-SUNSHINE-OLIVE-OIL-01). Did you mean to change its price", voice.plain(str(caught.exception)))
 
     def test_an_unknown_till_category_is_a_warning_not_a_guess(self):
         dr = d.build_create_item("Fresh bread", 800, "bread", list(till().values()), CFG, categories=CATS)
         self.assertEqual(len(dr.requests), 1)
         self.assertIn("Category: none", dr.render("c"))
-        self.assertIn("no category called bread", dr.render("c"))
+        self.assertIn("no category called bread", voice.plain(dr.render("c")))
         self.assertEqual(len(d.build_create_item("Plain thing", 800, None, [], CFG).requests), 1)
 
     def test_bad_input_is_refused_before_a_draft_exists(self):
@@ -62,7 +64,7 @@ class PriceTests(unittest.TestCase):
     def test_a_price_change_shows_old_new_and_percentage(self):
         oil = till()["FAKEITEM00001"]
         dr = d.build_set_price(oil, 1400, CFG)
-        text = dr.render("b2c3")
+        text = voice.plain(dr.render("b2c3"))
         self.assertIn("Change the price of Sunshine olive oil (SKU AS-PAN-SUNSHINE-OLIVE-OIL-01)?", text)
         self.assertIn("Price: $12.50 -> $14.00 each (+12.0%)", text)
         self.assertEqual((dr.before, dr.after, dr.second_confirmation), ({"price": 1250}, {"price": 1400}, False))
@@ -70,7 +72,7 @@ class PriceTests(unittest.TestCase):
 
     def test_a_cheaper_price_and_a_weighed_item(self):
         dr = d.build_set_price(till()["FAKEITEM00005"], 349, CFG)
-        self.assertIn("Price: $3.99 -> $3.49 per lb (-12.5%)", dr.render("x"))
+        self.assertIn("Price: $3.99 -> $3.49 per lb (-12.5%)", voice.plain(dr.render("x")))
 
     # The fixture engine uses one yes; retain the large-move warning coverage.
     def test_a_big_move_keeps_warning_but_one_yes_up_or_down(self):
@@ -108,7 +110,7 @@ class PriceTests(unittest.TestCase):
 class StockTests(unittest.TestCase):
     def test_set_a_count_shows_before_and_after(self):
         dr = d.build_set_stock(till()["FAKEITEM00001"], 7, CFG)
-        text = dr.render("c3d4")
+        text = voice.plain(dr.render("c3d4"))
         self.assertIn("Set the count of Sunshine olive oil (SKU AS-PAN-SUNSHINE-OLIVE-OIL-01)?", text)
         self.assertIn("Count: 12 -> 7", text)
         self.assertEqual((dr.before, dr.after), ({"stock": "12"}, {"stock": "7"}))
@@ -116,7 +118,7 @@ class StockTests(unittest.TestCase):
 
     def test_received_adds_to_the_tills_count_and_shows_both_numbers(self):
         dr = d.build_received(till()["FAKEITEM00001"], 12, CFG)
-        text = dr.render("d4e5")
+        text = voice.plain(dr.render("d4e5"))
         self.assertIn("Add stock to Sunshine olive oil", text)
         self.assertIn("Received: 12", text)
         self.assertIn("Count: 12 -> 24", text)
@@ -135,13 +137,14 @@ class StockTests(unittest.TestCase):
 
     def test_sold_out_is_a_count_of_zero(self):
         dr = d.build_set_stock(till()["FAKEITEM00001"], 0, CFG)
-        self.assertIn("Mark Sunshine olive oil (SKU AS-PAN-SUNSHINE-OLIVE-OIL-01) as sold out?", dr.render("x"))
+        self.assertIn("Mark Sunshine olive oil (SKU AS-PAN-SUNSHINE-OLIVE-OIL-01) as sold out?", voice.plain(dr.render("x")))
         self.assertEqual(dr.requests[0]["json"], {"quantity": 0})
 
     def test_untracked_items_cannot_have_a_delta_but_can_start_a_count(self):
         free = till()["FAKEITEM00002"].__class__(**{**till()["FAKEITEM00002"].__dict__, "stock": None, "stock_modified": None})
-        with self.assertRaisesRegex(d.DraftRefused, "not counting Hass avocado yet"):
+        with self.assertRaises(d.DraftRefused) as caught:
             d.build_received(free, 12, CFG)
+        self.assertIn("not counting Hass avocado yet", voice.plain(str(caught.exception)))
         dr = d.build_set_stock(free, 12, CFG)
         self.assertIn("Count: not counted -> 12", dr.render("x"))
         self.assertIn("starts the count", dr.render("x"))
@@ -166,7 +169,7 @@ class SiteBundleTests(unittest.TestCase):
         oil, site = till()["FAKEITEM00001"], product("photo-product-170", "Sunshine olive oil", available="yes")
         dr = d.build_set_stock(oil, 0, CFG, site_product=site)
         self.assertEqual(dr.site_ops, ({"op": "product.set_availability", "args": {"id": "photo-product-170", "available": "no"}},))
-        self.assertIn("Website: marks Sunshine olive oil as Sold out (same yes; the site shows a word, never a count)", dr.render("x"))
+        self.assertIn("Website: marks Sunshine olive oil as Sold out (same yes; the site shows a word, never a count)", voice.plain(dr.render("x")))
         blob = json.dumps(dr.site_ops)
         self.assertNotRegex(blob, r"\$|price|\b12\b|quantity|sku")
 
@@ -174,7 +177,7 @@ class SiteBundleTests(unittest.TestCase):
         zero = item(id="Z", name="Eggs", stock=Decimal(0), stock_modified=1)
         dr = d.build_received(zero, 6, CFG, site_product=product("p", "Eggs", available="no"))
         self.assertEqual(dr.site_ops[0]["args"]["available"], "yes")
-        self.assertIn("marks Eggs as Available today", dr.render("x"))
+        self.assertIn("marks Eggs as Available today", voice.plain(dr.render("x")))
 
     def test_no_site_op_when_the_site_already_says_so_or_nothing_crosses_zero(self):
         oil = till()["FAKEITEM00001"]
@@ -195,7 +198,7 @@ class SkuAndHiddenTests(unittest.TestCase):
     def test_set_sku_for_an_item_without_one(self):
         got = till()
         dr = d.build_set_sku(got["FAKEITEM00002"], list(got.values()), CFG)
-        self.assertIn("SKU: none -> AS-FRU-HASS-AVOCADO-01 (made up by me, the next free number)", dr.render("x"))       # its till category is Fruit
+        self.assertIn("SKU: AS-FRU-HASS-AVOCADO-01 (made up by me, the next free number; it had none)", dr.render("x"))
         self.assertEqual((dr.before, dr.after), ({"sku": ""}, {"sku": "AS-FRU-HASS-AVOCADO-01"}))
         self.assertEqual(dr.requests, ({"method": "POST", "path": "/items/FAKEITEM00002", "json": {"sku": "AS-FRU-HASS-AVOCADO-01"}},))
         cat = d.build_set_sku(got["FAKEITEM00002"], list(got.values()), CFG, category="dairy")
@@ -213,10 +216,10 @@ class SkuAndHiddenTests(unittest.TestCase):
     def test_hide_and_show(self):
         oil = till()["FAKEITEM00001"]
         dr = d.build_set_hidden(oil, True, CFG)
-        self.assertIn("Hide Sunshine olive oil (SKU AS-PAN-SUNSHINE-OLIVE-OIL-01) on the till?", dr.render("x"))
+        self.assertIn("Hide Sunshine olive oil (SKU AS-PAN-SUNSHINE-OLIVE-OIL-01) on the till?", voice.plain(dr.render("x")))
         self.assertIn("Nothing is deleted", dr.render("x"))
         self.assertEqual((dr.before, dr.after, dr.requests[0]["json"]), ({"hidden": False}, {"hidden": True}, {"hidden": True}))
-        self.assertIn("Show Old honey jar", d.build_set_hidden(till()["FAKEITEM00004"], False, CFG).render("x"))
+        self.assertIn("Show Old honey jar", voice.plain(d.build_set_hidden(till()["FAKEITEM00004"], False, CFG).render("x")))
         with self.assertRaisesRegex(d.DraftRefused, "already showing"):
             d.build_set_hidden(oil, False, CFG)
 
@@ -288,7 +291,7 @@ class UndoTests(unittest.TestCase):
         dr = d.build_set_price(oil, 1700, CFG)                        # a big move: the second yes was needed
         after = item(**{**oil.__dict__, "price_cents": 1700, "modified_time": 9})
         undo = d.build_undo(self.journal(dr), after, CFG)
-        self.assertIn("Undo: put the price of Sunshine olive oil (SKU AS-PAN-SUNSHINE-OLIVE-OIL-01) back?", undo.render("u1"))
+        self.assertIn("Undo: put the price of Sunshine olive oil (SKU AS-PAN-SUNSHINE-OLIVE-OIL-01) back?", voice.plain(undo.render("u1")))
         self.assertIn("Price: $17.00 -> $12.50 each", undo.render("u1"))
         self.assertEqual((undo.requests[0]["json"], undo.second_confirmation, undo.undo_of), ({"price": 1250}, False, dr.change_id))
         self.assertEqual(undo.base, {"modifiedTime": 9, "stockModifiedTime": oil.stock_modified})
@@ -316,7 +319,7 @@ class UndoTests(unittest.TestCase):
         after = item(**{**oil.__dict__, "stock": Decimal(0)})
         undo = d.build_undo(self.journal(dr), after, CFG, site_product=sold)
         self.assertEqual(undo.site_ops, ({"op": "product.set_availability", "args": {"id": "p", "available": "limited"}},))
-        self.assertIn("marks Oil as Limited", undo.render("u"))
+        self.assertIn("marks Oil as Limited", voice.plain(undo.render("u")))
 
     def test_undo_of_a_restock_puts_the_site_back_to_sold_out(self):
         zero = item(id="Z", name="Eggs", stock=Decimal(0), stock_modified=1)
@@ -355,7 +358,7 @@ class UndoTests(unittest.TestCase):
                 self.assertEqual((undo.before["site"], undo.after["site"]), ({"id": "p", "available": applied}, {"id": "p", "available": prior}))
                 if prior is None:
                     self.assertNotIn("Available today", undo.render("u"))
-                    self.assertIn("takes the stock word off Oil", undo.render("u"))
+                    self.assertIn("takes the stock word off Oil", voice.plain(undo.render("u")))
 
     def test_undo_refuses_when_the_journal_does_not_say_what_the_site_showed(self):
         oil = item(id="O", name="Oil", sku="S1", stock=Decimal(5))

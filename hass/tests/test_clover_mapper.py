@@ -237,8 +237,10 @@ class ResolveForWritesTests(unittest.TestCase):
 
     def test_two_items_with_one_name_ask_for_a_sku(self):
         twins = [item(id="A", name="Eggs", sku="S-1"), item(id="B", name="eggs", sku="S-2")]
-        with self.assertRaisesRegex(m.NotExact, "Send its SKU: S-1, S-2") as ctx:
+        with self.assertRaises(m.NotExact) as ctx:
             m.resolve_exact("Eggs", twins)
+        from hass import voice
+        self.assertIn("Send its SKU: S-1, S-2", voice.plain(str(ctx.exception)))
         self.assertEqual(len(ctx.exception.candidates), 2)
 
     def test_suggest_is_read_only_help(self):

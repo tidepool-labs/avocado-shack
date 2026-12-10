@@ -132,7 +132,7 @@ def propose(*, site_ops, till_draft, link, sender, chat, journal, engine, site, 
             except d.DraftRefused: till = None
             if till is None and preview is not None:
                 # The supplied text describes this till change; showing it would promise what yes cannot do.
-                raise d.DraftRefused("The till refused this change, so nothing was proposed.")
+                raise d.DraftRefused("The till refused this change, so nothing was prepared.")
         ops, link = tuple(site_ops), link if till else None
         lines = ("On the website: " + ", ".join(o["op"] for o in ops), "The website shows no prices",
                  "On the till: " + "\n".join(x for x in till.lines if x != "Nothing goes on the website.")
@@ -258,7 +258,7 @@ def undo(code, *, sender, chat, journal, engine, site):
     _owner(sender, chat, engine, site)
     row = journal.get(code)
     if not row or row["state"] not in ("done", "partial", "split") or (sender, chat) != (row["sender"], row["chat"]):
-        raise d.DraftRefused("No applied bundle to undo.")
+        raise d.DraftRefused("There is no change here that I can undo.")
     till = None
     if entry := row.get("undo_result"):
         try: till = d.build_undo(entry, parse_item(engine._client().get_item(entry["result_item_id"])), engine.config)

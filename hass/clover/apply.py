@@ -143,7 +143,7 @@ class ApplyEngine:
                         result = client.write(request["method"], path, payload)
                     except CloverError as exc:
                         if self.config.single_key_testitem and exc.status in (401, 403):
-                            raise d.DraftRefused(f"Clover refused the TESTITEM write ({exc.status}). Don't retry; check key permissions.") from None
+                            raise d.DraftRefused("Clover would not let me make the TESTITEM change. Don't send it again; the key may not be allowed to change the till.") from None
                         raise
                     finally:
                         sent += 1
@@ -354,7 +354,7 @@ class ApplyEngine:
         with self.journal.locked() as db:
             row = db.execute("SELECT result FROM changes WHERE code=? AND status='applied'", (code,)).fetchone()
             if not row:
-                raise d.DraftRefused("No applied till change to undo.")
+                raise d.DraftRefused("There is no till change here that I can undo.")
             entry = json.loads(row[0])
             current = None if entry["kind"] == "delete_item" else parse_item(self._client().get_item(entry["result_item_id"]))
             draft = d.build_undo(entry, current, self.config)

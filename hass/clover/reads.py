@@ -82,7 +82,8 @@ SEVERAL_LIMIT = 5
 
 
 def _several(items, show):
-    text = "More than one item is called that: " + "; ".join(f"{show(i.name)} (SKU {show(i.sku) if i.sku else 'none'}): {_count(i)}"
+    # AGE-2596: an item without a SKU says "no SKU yet" (never "SKU none", never its internal item id).
+    text = "More than one item is called that: " + "; ".join(f"{show(i.name)} ({'SKU ' + show(i.sku) if i.sku else 'no SKU yet'}): {_count(i)}"
                                                              for i in items[:SEVERAL_LIMIT]) + "."
     # Say so when the list stops short, so a short list is never read as the whole list.
     return text + f" And {len(items) - SEVERAL_LIMIT} more." if len(items) > SEVERAL_LIMIT else text

@@ -74,7 +74,8 @@ class HowManyTests(unittest.TestCase):
         two = snap(extra=[item(id="X1", name="hass AVOCADO", sku="S-9", stock=Decimal(1))])
         got = reads.how_many("hass avocado", two, NOW)
         self.assertIn("More than one item is called that", got)
-        self.assertIn("SKU none", got)
+        self.assertIn("(no SKU yet)", got)  # AGE-2596: was "SKU none"
+        self.assertNotIn("SKU none", got)
         self.assertIn("SKU S-9", got)
 
 

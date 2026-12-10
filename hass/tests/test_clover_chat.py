@@ -179,11 +179,18 @@ class AnswerTests(DeskCase):
 
     def test_hidden_items_and_names_the_voice_rules_would_flag_are_shown_as_the_till_has_them(self):
         rows, _ = sync.rows([{"id": "FAKEITEM00010", "name": "Raw honey (error-free 500g) by api", "sku": "AS-PAN-HONEY-01", "price": 900},
-                             {"id": "FAKEITEM00011", "name": "Raw honey (error-free 500g) by api", "sku": "AS-PAN-HONEY-02", "price": 900}],
-                            [{"item": {"id": "FAKEITEM00010"}, "quantity": 0}, {"item": {"id": "FAKEITEM00011"}, "quantity": 4}])
+                             {"id": "FAKEITEM00011", "name": "Raw honey (error-free 500g) by api", "sku": "AS-PAN-HONEY-02", "price": 900},
+                             {"id": "FAKEITEM00012", "name": "Raw honey (error-free 500g) by api", "price": 900}],
+                            [{"item": {"id": "FAKEITEM00010"}, "quantity": 0}, {"item": {"id": "FAKEITEM00011"}, "quantity": 4},
+                             {"item": {"id": "FAKEITEM00012"}, "quantity": 7}])
         cache.write_items(self.state, rows, T0, identity())
         text = self.ask("how many raw honey (error-free 500g) by api do we have")
-        self.assertIn("More than one item is called that: Raw honey (error-free 500g) by api (SKU AS-PAN-HONEY-01): 0 in the till", text)
+        # AGE-2596 (RETURN 7578421051): a same-name item with no SKU said "(SKU none)"; it now says "no SKU yet", and every
+        # count and the known SKUs reach the owner without an internal item id.
+        name = "Raw honey (error-free 500g) by api"
+        self.assertEqual(text, f"More than one item is called that: {name} (SKU AS-PAN-HONEY-01): 0 in the till; "
+                               f"{name} (SKU AS-PAN-HONEY-02): 4 in the till; {name} (no SKU yet): 7 in the till.")
+        self.assertNotIn("FAKEITEM", text)
         self.assertEqual(self.desk.answer(("write",), T0), chat.WRITE_REPLY)
 
     def test_a_cache_for_another_till_is_never_quoted(self):

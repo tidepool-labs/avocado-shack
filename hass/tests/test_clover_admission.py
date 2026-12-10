@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from hass import voice
 from hass.clover import admission, credential, drafts as d
 from hass.clover.apply import ApplyEngine
 from hass.clover.chat import BundleEngine
@@ -26,6 +27,14 @@ from hass.tests.test_clover_cli import CliCase
 from hass.tests.test_clover_one_item import NewItemTill
 
 IMAGE = "ab" * 32
+
+
+def voiced(exc):
+    """AGE-2596 (RETURN 7578421051): a refusal as the owner gets it. A broken voice rule fails here, not a substring match."""
+    delivered, broken = voice.guard(voice.till(str(exc)), long_ok=True)
+    if broken:
+        raise AssertionError(f"voice rules broken: {broken}: {str(exc)!r}")
+    return delivered
 
 
 class Clock:
@@ -200,11 +209,14 @@ class SingleKeyTestitem(Admitted):
                 return Response(403, {}, b"{}")
             return self.till(req)
 
-        with self.assertRaisesRegex(d.DraftRefused, "Don't send it again"):
+        with self.assertRaises(d.DraftRefused) as caught:
             self.yes(code, self.make(transport=forbidden))
+        self.assertEqual(voiced(caught.exception), "Clover would not let me make the TESTITEM change. Don't send it again; "
+                                                   "the key may not be allowed to change the till.")
         self.assertEqual(self.rows()[code]["status"], "failed")
-        with self.assertRaisesRegex(d.DraftRefused, "already attempted"):
+        with self.assertRaises(d.DraftRefused) as caught:
             self.offer(self.draft)
+        self.assertEqual(voiced(caught.exception), admission.TESTITEM_USED)
         self.assertEqual(self.writes(), [("POST", "/items")])
 
 
@@ -480,8 +492,9 @@ class CreateReceipt(Admitted):
         self.assertEqual((row["status"], json.loads(row["result"] or "null")), ("uncertain", None))   # no undo target
         observed = json.loads(self.rows("meta")["observed:" + code]["v"])
         self.assertEqual((observed["item_id"], observed["preexisting"]), (neighbour, True))
-        with self.assertRaisesRegex(d.DraftRefused, "There is no till change here that I can undo"):
+        with self.assertRaises(d.DraftRefused) as caught:
             engine.undo(code, sender="mike", chat="private")
+        self.assertEqual(voiced(caught.exception), "There is no till change here that I can undo.")
         self.assertFalse(self.till.items[neighbour]["hidden"])
         self.assertEqual(len(self.writes()), 1)
 
@@ -547,8 +560,9 @@ class CreateReceipt(Admitted):
         self.assertEqual((row["status"], json.loads(row["result"] or "null")), ("uncertain", None))
         observed = json.loads(self.rows("meta")["observed:" + code]["v"])
         self.assertEqual((observed["item_id"], observed["preexisting"]), ("FAKEITEM00001", True))
-        with self.assertRaisesRegex(d.DraftRefused, "There is no till change here that I can undo"):
+        with self.assertRaises(d.DraftRefused) as caught:
             engine.undo(code, sender="mike", chat="private")
+        self.assertEqual(voiced(caught.exception), "There is no till change here that I can undo.")
         self.assertFalse(self.till.items["FAKEITEM00001"]["hidden"])
         self.assertEqual(len(self.writes()), 2)
 
@@ -573,8 +587,9 @@ class CreateReceipt(Admitted):
         self.assertEqual(len(reads), 1)
         self.assertEqual(self.writes(), [("POST", "/items"), ("PUT", "/item_stocks/NEWITEM")])
         self.assertIsNone(json.loads(self.rows()[code]["result"] or "null"))
-        with self.assertRaisesRegex(d.DraftRefused, "There is no till change here that I can undo"):
+        with self.assertRaises(d.DraftRefused) as caught:
             engine.undo(code, sender="mike", chat="private")
+        self.assertEqual(voiced(caught.exception), "There is no till change here that I can undo.")
         self.assertFalse(self.till.items["FAKEITEM00001"]["hidden"])
 
 

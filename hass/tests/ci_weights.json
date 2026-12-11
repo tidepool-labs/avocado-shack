@@ -1007,7 +1007,6 @@
 "test_transcript_latency_report": 2,
 "test_transcript_npp_link": 10,
 "test_transcript_window_counts": 1,
-"test_trial_disposition_drift": 1,
 "test_trial_handover_doc": 1,
 "test_trial_summary": 2,
 "test_trial_summary_identifier_case": 1,

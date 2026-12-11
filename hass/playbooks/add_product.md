@@ -61,7 +61,7 @@ question).
 
 ## Preview, apply, readback, undo, status
 Preview: the listing card. It is the real product page rendered privately, with the photo, name, brand, description and
-price. Underneath is one line, `Reply yes <code> to post it.`, and cost and quantity are shown as private.
+price. The caption gives `Reply yes <code> to post it.` and the preview deadline. Cost and quantity stay private.
 Apply: `product.add` through the editor (the same as every listing). After his yes the release engine publishes it.
 Readback: the served product page shows the name and price.
 Undo: `undo <code>` takes the product off again (history.revert).

@@ -1039,6 +1039,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             can_approve = not reasons and bool(shots) and (item_page or not live_bound)
             approval = f"Reply yes {row['code']} to post it."
             if item_page and can_approve:
+                # A relay can deliver tomorrow. Use the stored cutoff, not
+                # 'today' or a fresh clock when the owner asks to see it again.
+                deadline = voice.natural(self._expiry(row))
+                approval += f" This preview is good until {deadline} Pacific time."
                 text = approval
                 try:  # an unreadable picture record asks for the check too (fail closed: the owner looks before yes)
                     check = not listing.get("intake", {}).get("generated_picture") and self._owner_check_picture(listing)

@@ -292,10 +292,12 @@ class Outbox:
         return row
 
     def unsent(self):
-        # A switch-off or pin refusal must not release a previously queued NPP card through ordinary send().
+        # A switch-off or pin refusal must not release queued NPP cards or worker replies through ordinary send().
         hidden = ""
         if self.job_dispatch is None and self.db.execute("SELECT 1 FROM sqlite_master WHERE name='npp_versions'").fetchone():
             hidden = " AND NOT EXISTS (SELECT 1 FROM npp_versions v WHERE v.outbox_id=outbox.id)"
+        if self.job_dispatch is None and self.db.execute("SELECT 1 FROM sqlite_master WHERE name='npp_turns'").fetchone():
+            hidden += " AND NOT EXISTS (SELECT 1 FROM npp_turns t WHERE t.reply_outbox_id=outbox.id AND t.segment_id IS NOT NULL)"
         return self.db.execute("SELECT * FROM outbox WHERE sent_at IS NULL" + hidden + " ORDER BY id").fetchall()
 
     def flush(self, adapter) -> int:
@@ -1817,7 +1819,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         elif (match := listing_jobs.NO.fullmatch(text)) and (match[1] is None or match[1].lower() == active["job_id"]):
             jobs.turn(active["job_id"], msg, "other", accepted or now)
             jobs.close(active, "cancelled", now)
-            jobs.reply(active, "Okay, I've cancelled that. Nothing changed.", msg.provider_id)
+            if not self._paused():
+                jobs.reply(active, "Okay, I've cancelled that. Nothing changed.", msg.provider_id)
             disposition = "cancelled"
         elif text.casefold() == "yes":
             self._reply(jobs.replies["guards"]["not_ready"])

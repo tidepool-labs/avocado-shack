@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -164,9 +165,13 @@ class ParallelRunTest(unittest.TestCase):
         return out.stdout
 
     def test_sibling_scratch_is_invisible_but_a_leak_in_the_observing_checkout_fails(self):
-        run, result, _, seen = self.run_scenario("sibling")
+        run, result, log, seen = self.run_scenario("sibling")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual((result["modules"], result["tests_run"], result["ok"]), (self.names, 2, True))
+        # Worker duration rows must survive log replay; the old interpreter still reports the same passing cases.
+        case_rows = re.findall(r"^\d+\.\d{3}s +test_one \(([^)]+)\)$", log, re.M)
+        expected = [f"hass.tests.{name}.Work.test_one" for name in self.names] if sys.version_info >= (3, 12) else []
+        self.assertCountEqual(case_rows, expected)
         (tmp_a, checkout_a, cwd_a), (tmp_b, checkout_b, cwd_b) = (seen[name] for name in self.names)
         self.assertNotEqual((tmp_a, checkout_a), (tmp_b, checkout_b))
         self.assertEqual((cwd_a, cwd_b), (checkout_a, checkout_b))

@@ -136,6 +136,22 @@ def validate(j):
     except (ValueError, TypeError, KeyError, AttributeError): raise BooksError('release-books') from None
 
 
+def publication_verified(root, cid, draft_hash):
+    """One bound receipt; no directory creation, reconcile, or site read."""
+    if not isinstance(cid, str) or not CID.fullmatch(cid) or not isinstance(draft_hash, str) or not draft_hash:
+        return False
+    directory = Path(root) / 'releases'
+    try:
+        st = directory.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+            return False
+        j = validate(read(directory / f'{cid}.json'))
+    except (OSError, BooksError):
+        return False
+    return (j['change_id'] == cid and j['draft_hash'] == draft_hash and j['kind'] in ('change', 'undo')
+            and j['state'] == 'live')
+
+
 def derive(anchor, journals):
     """Single source of publication head/date and conservative cap accounting."""
     try:

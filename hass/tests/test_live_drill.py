@@ -16,8 +16,10 @@ import sys
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
-from hass import conversation as conv, host, owner_answers as answers
+from hass import conversation as conv, host, owner_answers as answers, sandbox, sandbox_editor
+from hass import release_journal
 from hass.fixture_chat import FixtureAdapter
 from hass.ops import load_registry
 from hass.tests import fixture_ops
@@ -77,6 +79,12 @@ class Drill(pl.ReleaseCase):
 
     # 1 ------------------------------------------------------------------------------------------------------------
     def test_1_apply_publish_and_verify(self):
+        mode = {'approvals': 'live', 'live': ['site'], 'hostDir': str(self.hostdir)}
+        gate = sandbox.Gate(lambda: mode, lambda: {('site', 'live'): str(self.site)})
+        site = sandbox_editor.SiteEditor(self.repo.state, gate, lambda: self.live,
+                                         registry=self.live.registry, clock=lambda: self.now)
+        self.conv.editor = site
+        site.conv = self.conv
         seed = self.site_index()
         self.assertEqual(self.say("hours"), "proposed")
         [(_chat, proposal)] = self.sent()
@@ -90,10 +98,23 @@ class Drill(pl.ReleaseCase):
         self.assertEqual(len(saved), 1)
         self.assertTrue(saved[0][1].startswith("Saved:"))
         self.assertNotIn("Now showing", saved[0][1])  # "saved" is never the website outcome
+        site.live_factory = Mock(side_effect=AssertionError("status/history must not initialize the writer"))
+        self.assertEqual(self.say("status"), "status")
+        [(_, pending)] = self.sent()
+        self.assertNotIn("I checked the website", pending)
         shown = self.settle_and_flush()  # the page is read back from the remote and matches
         self.assertEqual(self.entry()["state"], "live")
         self.assertEqual(len(shown), 1)
         self.assertIn(answers.LIVE_SHOWN, shown[0][1])
+        self.assertEqual(self.say("status"), "status")
+        [(_, status)] = self.sent()
+        self.assertIn("I checked the website after publishing that change.", status)
+        self.assertEqual(self.say("history"), "history")
+        [(_, history)] = self.sent()
+        self.assertIn("checked after publication", history)
+        self.assertFalse(release_journal.publication_verified(self.hostdir, self.entry()['change_id'], 'wrong draft hash'))
+        site.live_factory.assert_not_called()
+        self.assertEqual(self.push_calls, 1)
         self.assertEqual(self.settle_and_flush(), [])  # said once
         self.assertEqual(git(self.bare, "log", "--format=%s").count("hass live: " + self.entry()["change_id"]), 1)
 

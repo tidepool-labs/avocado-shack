@@ -102,6 +102,15 @@ class Drill(pl.ReleaseCase):
         self.assertEqual(self.say("status"), "status")
         [(_, pending)] = self.sent()
         self.assertNotIn("I checked the website", pending)
+        # An uncertain push still has a receipt for exactly this change and draft.
+        receipt = self.live.books.write(self.entry(), "unknown")
+        self.assertEqual(self.say("status"), "status")
+        [(_, unknown_status)] = self.sent()
+        self.assertNotIn("I checked the website", unknown_status)
+        self.assertEqual(self.say("history"), "history")
+        [(_, unknown_history)] = self.sent()
+        self.assertNotIn("checked after publication", unknown_history)
+        self.live.books.write(receipt, "pushed")
         shown = self.settle_and_flush()  # the page is read back from the remote and matches
         self.assertEqual(self.entry()["state"], "live")
         self.assertEqual(len(shown), 1)

@@ -1,4 +1,4 @@
-"""AGE-2036: one model call per owner message. The model reads the message (text + every photo), the open request, a short
+"""AGE-2036: normally one model call per owner message. The model reads the message (text + every photo), the open request, a short
 shop summary and every playbook, and answers with exactly ONE action as JSON:
 
   {"action": "playbook", "playbook": "<name>", "fields": {...}, "say": "<one short line or empty>"}
@@ -6,8 +6,8 @@ shop summary and every playbook, and answers with exactly ONE action as JSON:
   {"action": "reply", "say": "<short answer>"}      (questions, small talk; nothing changes)
 
 The model never publishes or writes anything. Code checks the answer's shape here and the fields against the playbook
-(hass/simple/playbooks.py), then runs the playbook's executor (hass/simple/route.py). Any call or shape failure returns
-None, and the message then goes the classic way (the fallback).
+(hass/simple/playbooks.py), then runs the playbook's executor (hass/simple/route.py). An unusable answer gets one format
+retry if the daily cap allows it. Without a usable answer the message goes the classic way (the fallback).
 """
 from __future__ import annotations
 
@@ -191,14 +191,19 @@ class Brain:
         shots = ["data:image/jpeg;base64," + base64.b64encode(b).decode("ascii") for b in list(images)[-MAX_PHOTOS:] if b]
         request = {"model": self.model, "effort": self.effort, "instructions": instructions(self.playbooks),
                    "text": json.dumps(payload, ensure_ascii=False, sort_keys=True), "images": shots, "timeout": self.timeout}
-        said = self.runner({**request, "profile": self.profile} if self.profile else request)
-        out = parse(said["text"], self.playbooks) if isinstance(said, dict) and said.get("ok") is True and isinstance(said.get("text"), str) else None
-        if out is None and isinstance(said, dict) and said.get("ok") is True and (again is None or again()):  # asked once more
-            said = self.runner({**request, "profile": self.profile} if self.profile else request)
-        if not (isinstance(said, dict) and said.get("ok") is True and isinstance(said.get("text"), str)):
+        if self.profile:
+            request["profile"] = self.profile
+        for retry in (False, True):
+            said = self.runner(request)
+            ok = isinstance(said, dict) and said.get("ok") is True
+            out = parse(said.get("text"), self.playbooks) if ok else None
+            if out is not None or retry or not ok or (again is not None and not again()):
+                break
+            request = {**request, "instructions": request["instructions"] +
+                       "\n\nThe previous answer could not be used. Return one valid JSON object matching the schema above, without extra text."}
+        if not (ok and isinstance(said.get("text"), str)):
             self.last_error = said.get("code") if isinstance(said, dict) else "runner"
             return None
-        out = out or parse(said["text"], self.playbooks)
         self.last_raw = said["text"][:2000]  # in memory only: what the replay suite shows for an unusable answer
         self.last_error, self.last = (None if out else "invalid"), out  # last: the checked action, for replay logs
         return out

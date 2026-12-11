@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from hass import live_policy, media, photo_polish, preview, product_claims
-from hass import statebackup
+from hass import statebackup, voice
 from hass.content_model import REPO_ROOT
 from hass.interpret_check import PRICE_REPLY
 from hass.ops import photos, Refused
@@ -22,6 +22,12 @@ from hass.tests.test_label_reader import reader, recorded
 GLUE_CAPTION = 'Just bought 50 of these for $1. I will sell at $2'
 LIVE_GLUE_CAPTION = 'Bought 100 of these for $1 each. Ill sell them for $2 each'
 SOURCE_EDIT = 'Nice. Just change one thing “ask us about the source in the store”. You should get that info here. This is from “miners”'
+
+
+def item_card_caption(chat, code):
+    row, = [row for row in chat.drafts() if row['code'] == code]
+    deadline = voice.natural_iso(row['expires_at'])
+    return f'Reply yes {code} to post it. This preview is good until {deadline} Pacific time.'
 
 
 class PublishGate(unittest.TestCase):
@@ -122,7 +128,7 @@ class PublishGate(unittest.TestCase):
                 product, draft = self.product(chat)
                 self.assertEqual(draft['environment']['env'], 'live')
                 self.assertNotEqual(draft['draft_hash'], old_hash)
-                self.assertEqual(said, [f'Reply yes {code} to post it.'])
+                self.assertEqual(said, [item_card_caption(chat, code)])
                 (sent,) = chat.out.sent[start:]
                 (path,) = sent['attachments']
                 with Image.open(path) as png:
@@ -161,7 +167,7 @@ class PublishGate(unittest.TestCase):
                 result, said = chat.say(LIVE_GLUE_CAPTION, base.JAR)
                 self.assertEqual(result, 'proposed', said)
                 code = chat.live()['draft_code']
-                self.assertEqual(said, [f'Reply yes {code} to post it.'])
+                self.assertEqual(said, [item_card_caption(chat, code)])
                 (card,) = chat.cards
                 self.assertEqual(card['digest'], hashlib.sha256(shot.read_bytes()).hexdigest())
                 self.assertEqual(chat.store.receipt_for(card['outbox_id'])['state'], 'pending' if mac is None else 'failed')
@@ -183,6 +189,25 @@ class PublishGate(unittest.TestCase):
         self.assertEqual(chat.store.receipt_for(card['outbox_id'])['state'], 'confirmed')
         with self.assertRaises(self.ReachedLiveExecutor):
             chat.say('yes ' + code)
+
+    def test_late_listing_card_names_frozen_deadline_and_cannot_apply(self):
+        # The Mac comes back after the draft expires. Its queued text must
+        # not use relative dates, and the old approval must still be refused.
+        chat = self.live_preview_chat(mac=None)
+        self.fixture_item_view(chat)
+        outcome, (queued,) = chat.say(LIVE_GLUE_CAPTION, base.JAR)
+        self.assertEqual(outcome, 'proposed')
+        code = chat.live()['draft_code']
+        chat.now += timedelta(days=1)
+        (card,) = chat.store.pull(10, chat.now.timestamp(), card_receipts=True)
+        self.assertEqual(card['text'], queued)
+        chat.store.acknowledge_receipt(card['id'], {'outcome': 'sent', 'png_sha256': card['shots'][0]['sha256'],
+                                                   'provider_guid': 'fixture-guid-late'}, chat.now)
+        outcome, (said,) = chat.say('yes ' + code)
+        self.assertEqual(outcome, 'no-target')
+        self.assertIn('timed out', said)
+        self.assert_not_applied(chat)
+        self.assertEqual(queued, f'Reply yes {code} to post it. This preview is good until Sunday, Nov 8 at 9:11 am Pacific time.')
 
     def test_live_preview_queued_yes_is_not_retargeted_after_ack(self):
         from hass.conversation import Inbound
@@ -310,7 +335,7 @@ class PublishGate(unittest.TestCase):
                 self.assert_not_applied(chat)
                 if name == 'association-missing':
                     outcome, replies = chat.say('again ' + code)
-                    self.assertEqual((outcome, replies), ('proposed', [f'Reply yes {code} to post it.']))
+                    self.assertEqual((outcome, replies), ('proposed', [item_card_caption(chat, code)]))
                     self.assertEqual(self.product(chat)[1]['draft_hash'], draft['draft_hash'])
                     (card,) = chat.cards
                     self.assertEqual(chat.store.receipt_for(card['outbox_id'])['state'], 'confirmed')
@@ -427,7 +452,7 @@ class PublishGate(unittest.TestCase):
         _, (initial,) = chat.say(LIVE_GLUE_CAPTION, base.JAR)
         original, draft = self.product(chat)
         code = chat.live()['draft_code']
-        self.assertEqual(initial, f'Reply yes {code} to post it.')
+        self.assertEqual(initial, item_card_caption(chat, code))
         for text, supplier in ((SOURCE_EDIT, 'Miners'), ('source is North Farm', 'North Farm'),
                                ('we get it from Ridge Farm', 'Ridge Farm')):
             disposition, (said,) = chat.say(text)
@@ -439,7 +464,7 @@ class PublishGate(unittest.TestCase):
             self.assertCountEqual(product['labelSource']['text'], original['labelSource']['text'])
             self.assertNotEqual(revised['draft_hash'], draft['draft_hash'])
             self.assertEqual(live_policy.check(revised), [])
-            self.assertEqual(said, f'Reply yes {code} to post it.')
+            self.assertEqual(said, item_card_caption(chat, code))
             self.assertIn(original['description'], chat.rendered_preview['cardText'])
             self.assertNotIn('Just change one thing', said)
         for text in ('change that line', 'this is from Miners or Ridge Farm'):
@@ -781,7 +806,7 @@ class PublishGate(unittest.TestCase):
                 disposition, said = chat.say('add persimmons, Fuyu, $3.50/' + unit + ', 40 lb in stock, cost $1.75')
                 self.assertEqual(disposition, 'proposed', said)
                 code = chat.live()['draft_code']
-                self.assertEqual(said, [f'Reply yes {code} to post it.'])
+                self.assertEqual(said, [item_card_caption(chat, code)])
                 self.assertIn('$3.50 ' + shown, chat.rendered_preview['cardText'])
                 with Image.open(chat.out.sent[-1]['attachments'][0]) as image:
                     self.assertEqual(image.format, 'PNG')
@@ -842,7 +867,7 @@ class PublishGate(unittest.TestCase):
         sent = chat.out.sent[-1]
         self.assertIn('yes ' + code, sent['text'])
         self.assertNotIn("couldn't render", sent['text'])
-        self.assertEqual(sent['text'], f'Reply yes {code} to post it.')
+        self.assertEqual(sent['text'], item_card_caption(chat, code))
         self.assertTrue(chat.rendered_preview['checks']['itemPage'])
         attachment = Path(sent['attachments'][0])
         from PIL import Image
@@ -864,7 +889,7 @@ class PublishGate(unittest.TestCase):
         self.assertEqual(disposition, 'proposed')
         self.assertEqual(Path(chat.out.sent[-1]['attachments'][0]).read_bytes()[:8], preview.PNG_SIGNATURE)
         code, = [row['code'] for row in chat.drafts()]
-        self.assertEqual(said.splitlines(), [f"Reply yes {code} to post it.",
+        self.assertEqual(said.splitlines(), [item_card_caption(chat, code),
                                              "Clover inventory writes aren't connected here yet. Nothing was added to Clover."])
         self.assertEqual(chat.commits(), 0)
 

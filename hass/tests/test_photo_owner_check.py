@@ -18,6 +18,7 @@ from hass import conversation, photo_polish
 from hass.ops import photos
 from hass.tests import test_item_add_dispatch as base
 from hass.tests import test_simple_house_photo as shp
+from hass.tests.test_publish_gate import item_card_caption
 from hass.tests.test_simple_brain import MILK, TWO, act
 
 try:
@@ -128,7 +129,7 @@ class OwnerCheck(unittest.TestCase):
         return shot
 
     def test_live_item_page_card_asks_for_the_label_check(self):
-        # Terra RETURN at e7760826/b3eb25be: the successful item-page card (text = the approval line only) must carry it too.
+        # Terra RETURN at e7760826/b3eb25be: the successful item-page card must carry the check too.
         chat, _ = self.chat(MILK, settings=CHECK)
         shot = self.live_item_view(chat)
         disposition, said = self.say(chat, TWO, base.JAR)
@@ -136,7 +137,7 @@ class OwnerCheck(unittest.TestCase):
         code = self.card(chat)["code"]
         self.assertEqual("\n".join(said).splitlines(), [
             "Picture: styled from your photo. Please check the label on the picture matches your product before you say yes.",
-            f"Reply yes {code} to post it."])
+            item_card_caption(chat, code)])
         self.assertEqual(chat.out.sent[-1]["attachments"], [str(shot)])
         self.assertEqual(chat.commits(), 0)
 
@@ -169,7 +170,7 @@ class OwnerCheck(unittest.TestCase):
         self.assertEqual(disposition, "proposed", said)
         self.assertEqual("\n".join(said).splitlines(), [
             "Picture: styled from your photo. Please check the label on the picture matches your product before you say yes.",
-            f"Reply yes {code} to post it."])
+            item_card_caption(chat, code)])
         (card,) = chat.cards
         self.assertEqual(chat.store.receipt_for(card["outbox_id"])["state"], "confirmed")
         self.assertEqual(chat.out.sent[-1]["attachments"], [str(shot)])
@@ -182,7 +183,7 @@ class OwnerCheck(unittest.TestCase):
             self.live_item_view(chat)
             disposition, said = self.say(chat, TWO, base.JAR)
         self.assertEqual(disposition, "proposed", said)
-        self.assertEqual("\n".join(said).splitlines(), [f"Reply yes {self.card(chat)['code']} to post it."])
+        self.assertEqual("\n".join(said).splitlines(), [item_card_caption(chat, self.card(chat)['code'])])
 
 
 @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")

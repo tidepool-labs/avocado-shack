@@ -470,7 +470,11 @@ def shard_keys(plan):
 def run_modules(names, stream, root=ROOT):
     sys.path.insert(0, str(root))
     suite = unittest.defaultTestLoader.loadTestsFromNames([PREFIX + n for n in names])
-    runner = unittest.TextTestRunner(stream=stream, verbosity=2, resultclass=TimedResult)
+    # CI uses 3.12; older local Pythons still get the existing module timings.
+    if sys.version_info >= (3, 12):
+        runner = unittest.TextTestRunner(stream=stream, verbosity=2, resultclass=TimedResult, durations=20)
+    else:
+        runner = unittest.TextTestRunner(stream=stream, verbosity=2, resultclass=TimedResult)
     result = cast(TimedResult, runner.run(suite))
     return {"modules": names, "tests_run": result.testsRun, "failures": len(result.failures),
             "errors": len(result.errors), "skipped": len(result.skipped),

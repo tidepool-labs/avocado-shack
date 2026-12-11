@@ -213,6 +213,22 @@ class ApplyTests(NoNetwork):
             self.yes(code)
         self.assertEqual(len(self.writes()), 1)
 
+    def test_same_price_preview_keeps_code_and_deadline(self):
+        self.engine = self.make(clock=lambda: 1800000000)
+        draft = d.build_set_price(self.item(), 100, self.cfg)
+        first = self.offer(draft)
+        self.engine.clock = lambda: 1800000020
+        self.assertEqual(self.offer(draft), first)
+        with self.engine.journal.locked() as db:
+            rows = db.execute("SELECT code,expires FROM changes").fetchall()
+        self.assertEqual([tuple(row) for row in rows], [(first, 1800000600)])
+
+        different = d.build_set_price(self.item(), 101, self.cfg)
+        self.assertNotEqual(self.offer(different), first)
+        self.engine.clock = lambda: 1800000600
+        self.assertNotEqual(self.offer(draft), first)
+        self.assertFalse(self.till.seen)  # re-show only; no approval or client call
+
     def test_set_sku_rechecks_other_items_sku_and_barcode(self):
         self.till.items['FAKEITEM00001']['sku'] = ''
         for field in ('sku', 'code'):

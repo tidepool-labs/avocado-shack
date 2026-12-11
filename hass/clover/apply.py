@@ -73,12 +73,20 @@ class ApplyEngine:
     def _offer(self, draft, sender, chat, image_sha256):
         with self.journal.locked() as db:
             sess = self._gate(db, draft.undo_of)
-            code = secrets.token_hex(4)
             stored = _stored(draft, image_sha256, sess)
             if self.config.single_key_testitem:
                 admission.check_testitem(db, json.loads(stored))
+            now = self.clock()
+            if draft.kind == "set_price" and not draft.undo_of and not draft.site_ops:
+                # Re-show only the exact forward price preview, including its item base and session.
+                row = db.execute("SELECT code FROM changes WHERE sender=? AND chat=? AND status='draft'"
+                                 " AND expires>? AND draft=? ORDER BY expires,code LIMIT 1",
+                                 (sender, chat, now, stored)).fetchone()
+                if row is not None:
+                    return row[0], draft.render(row[0])
+            code = secrets.token_hex(4)
             db.execute("INSERT INTO changes VALUES(?,?,?,?,?,'draft',NULL,NULL)",
-                       (code, stored, sender, chat, self.clock() + 600))
+                       (code, stored, sender, chat, now + 600))
         return code, draft.render(code)
 
     def _gate(self, db, undo):

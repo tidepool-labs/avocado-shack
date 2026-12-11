@@ -312,7 +312,7 @@ def _evidenced(conv, now, action, payload, images, state, text, attachments):
         pb = books.get(act.get("playbook")) if isinstance(act, dict) and act.get("playbook") else None
         # an edit or re-show of the waiting card of the SAME playbook needs his words, not the playbook's cue words again
         cues = pb.cues if pb is not None and pb.name != card_of else None
-        return brain_mod.evidence_problem(act, owner, photos_only, cues)
+        return brain_mod.evidence_problem(act, owner, photos_only, cues, current_text=text)
     problem = problem_of(action)
     if problem is None:
         return action

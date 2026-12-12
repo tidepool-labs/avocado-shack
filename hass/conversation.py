@@ -2827,12 +2827,13 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         self._reply("\n".join([*lines, NONE_SAVED]), long_ok=True)  # four named refusals can pass voice.LONG_AFTER; each must be named
         return f"photo-refused:{refused[0][1].code}"
 
-    def _photo_on_product(self, sha):
+    def _photo_on_product(self, sha, *, products=None):
         """H12: the sentence naming the active or hidden product whose picture this photo is, else None (unreadable worktree: None)."""
         try:
             image = re.compile(rf"assets/products/photo-{sha[:16]}\.(jpg|png)")
-            on = next((p for p in sorted((p for p in load_content(editor_mod._load(str(self.sdir))[2] / "hass" / "content")
-                       .products if isinstance(p, dict)), key=lambda p: str(p.get("id")))
+            if products is None:
+                products = load_content(editor_mod._load(str(self.sdir))[2] / "hass" / "content").products
+            on = next((p for p in sorted((p for p in products if isinstance(p, dict)), key=lambda p: str(p.get("id")))
                        if p.get("status") in ("active", "hidden") and isinstance(p.get("image"), str)
                        and image.fullmatch(p["image"])), None)
             if on is not None and "id" not in on: raise KeyError("id")  # a matching record must still be readable

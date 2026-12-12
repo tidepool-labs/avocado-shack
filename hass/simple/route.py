@@ -452,7 +452,7 @@ def _act(conv, msg, now, action, state, content):
         return conv._command(msg, now, verb, code)
     if "till" in plan or "till_read" in plan:
         return _till(conv, msg, now, plan, state)
-    return _draft(conv, msg, now, pb, plan, clean, state, action["say"], asked)
+    return _draft(conv, msg, now, pb, plan, clean, state, action["say"], asked, content.products)
 
 
 # AGE-2149 (G 12-08: the same sentence answered two different questions): a reply identical to Hass's last one in this
@@ -616,7 +616,7 @@ def _other_item(old, plan) -> bool:
     return bool(names[0] and names[1]) and not names[0] & names[1]
 
 
-def _draft(conv, msg, now, pb, plan, clean, state, say, asked=None):
+def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products):
     """The executor's ops through the ordinary editor.prepare, then the ordinary proposal: draft row, preview card, exact
     yes code. A waiting card of the same playbook is replaced (a listing keeps its code)."""
     from hass import conversation as cmod
@@ -631,6 +631,14 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked=None):
             if keep:
                 state.update(playbook=pb.name, fields={k: v for k, v in clean.items() if k != "price"}, question=reply)
             return "question" if keep else "not-drafted"
+        sha = plan["listing"]["photo"]
+        if conv._photo_on_product(sha, products=products):
+            reply = "That photo is already on the website. Please send a different photo for the new item."
+            # Keep the intake, but remove the rejected photo and its now-obsolete model index.
+            state.update(playbook=pb.name, fields={k: v for k, v in clean.items() if k != "photo"}, question=reply,
+                         photos=[s for s in state["photos"] if s != sha])
+            _say(conv, state, reply, again=ASK_AGAIN)
+            return "question"
     elif private.change_leak(plan["ops"], "\n".join(t["owner"] for t in state.get("turns", []) if "owner" in t)):
         conv._reply(PRIVATE_LEAK)  # a count or supplier from his words in a description, notice, FAQ or page: fail closed
         return "not-drafted"

@@ -286,13 +286,24 @@ _RESEND = re.compile(
     r"(?: please)?[.!?]*", re.I)
 
 
-def _resend_listing(conv, state, now):
+def _resend_listing(conv, state, now, *, missing_only=False):
     """Show only this owner's single waiting listing. No new proposal, private record or approval clock."""
     if state.get("playbook") != "add_product" or not state.get("card"):
         return None
     row = conv._by_code(state["card"], ("proposed",))
     if row is None or conv._expiry(row) <= now:
         return None
+    if missing_only:
+        # The failed render tells an owner to type '?'. A queued card (even while the
+        # delivery receipt is pending), a text-only chat and ordinary help stay on help.
+        if row["chat"] not in conv._owner_chats or not conv._live_listing(row):
+            return None
+        conv.db.execute(conv.LISTING_PREVIEW)
+        if not conv.db.execute("SELECT 1 FROM listing_preview WHERE row_id = ? AND draft_hash = ? AND outbox_id IS NULL",
+                               (row["row_id"], row["draft_hash"])).fetchone():
+            return None
+        if (busy := conv._writer_busy(now)) is not None:
+            return conv._busy_reply(busy)
     if conv._paused():
         conv._reply("Changes are paused. Say 'resume changes' before asking for the card again.")
         return "paused"
@@ -324,6 +335,8 @@ def take(conv, msg, now, command, last_try=False, *, fallback_photos):
     resend = not msg.attachments and _RESEND.fullmatch(" ".join(text.split()))
     # "show it again" is parsed as show <invalid code>. Bare show and show CODE stay commands.
     if rail_words(conv, msg, None if resend and command and command[0] == "show" else command):
+        if text == "?" and conv.settings.get("liveSite"):
+            return _resend_listing(conv, _load(conv, msg.chat, now), now, missing_only=True)
         from hass.conversation import parse_keyword
         kw = parse_keyword(text) if msg.attachments <= 0 else None
         if kw is not None and kw[0] == "reject":

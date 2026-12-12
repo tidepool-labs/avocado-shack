@@ -161,11 +161,12 @@ def caption_spans(caption):
             start = cut.end()
 
 
-def caption_answers(caption, extracted=None):
+def caption_answers(caption, extracted=None, *, require_consistent=False):
     """Separate typed finance spans from public words. Never called on image output.
 
     Ambiguous clauses stay untouched for the existing refusal/question path, not guessed.
-    Repeated conflicting answers are not seeded.
+    Repeated conflicting answers are not seeded. When a caller wants to advance a
+    draft without asking, require_consistent refuses all fields if any conflict.
     """
     # _read_intake tags photo turns in the existing per-turn handoff. Their
     # caption must keep the original routing into the label/preview path.
@@ -279,6 +280,8 @@ def caption_answers(caption, extracted=None):
             if key in answers and answers[key] != value: conflicts.add(key)
             answers[key] = value
 
+    if require_consistent and conflicts:
+        return caption, {}
     out = {k: v for k, v in {**answers, **model}.items() if k not in conflicts}
     if "qty" in out and answers.get("qty_unit"): out["qty_unit"] = answers["qty_unit"]
     return "; ".join(public), out

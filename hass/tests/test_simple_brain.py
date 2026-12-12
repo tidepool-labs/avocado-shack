@@ -150,6 +150,86 @@ class Simple(unittest.TestCase):
         self.assertEqual(brain.calls[1][0]["open_request"]["playbook"], "add_product")  # the open request went with it
         self.assertEqual(len(brain.calls[1][1]), 1)  # and the photo it holds
 
+    def test_photo_caption_can_fill_an_omitted_model_price_without_guessing(self):
+        cases = (
+            ("bought 50 of these at $2 each; sell for $4 each", "each", "4.00 each"),
+            ("bought 50 of these at $2 each; sell for $4 per lb", None, "4.00 per lb"),
+            ("sell for $4 each; sell for $5 each", "each", None),
+            ("sell for $4 each; sell for $4 per lb", "each", None),
+            ("sell for $4 per lb", "each", None),
+            ("bought 50 of these at $4 each; sell for $4 each", "each", None),
+            ("bought 50 of these at $4 each; bought 50 of these at $3 each; sell for $4 each", "each", None),
+            ("sell for $4 each; maybe $5 instead", "each", None),
+        )
+        for caption, model_unit, expected in cases:
+            with self.subTest(caption=caption, model_unit=model_unit):
+                action = json.loads(MILK)
+                action["fields"].pop("price")
+                if expected is None:
+                    # Even if the model omitted private facts too, the caption cannot give a private number a public role.
+                    action["fields"].pop("cost")
+                    action["fields"].pop("qty")
+                action["fields"]["unit"] = model_unit
+                chat, brain = self.chat(json.dumps(action))
+                disposition, sent = self.say(chat, "Add this product to the website; " + caption, base.JAR)
+                self.assertEqual((chat.commits(), len(brain.calls)), (0, 1))
+                if expected is None:
+                    self.assertEqual((disposition, self.waiting(chat)), ("question", []), sent)
+                    continue
+                self.assertEqual(disposition, "proposed", sent)
+                (card,) = self.waiting(chat)
+                (op,) = json.loads(card["ops_json"])
+                self.assertEqual((op["op"], op["args"]["sellingPrice"]), ("product.add", expected))
+                self.assertIn("yes " + card["code"], "\n".join(sent))
+                for private in ("2.00", "50", "cost", "qty"):
+                    self.assertNotIn(private, card["ops_json"])
+                rec = chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?", (card["code"],)).fetchone()
+                answers = json.loads(rec[0])["answers"]
+                self.assertEqual((answers["cost"], answers["qty"]), ("2.00", 50))
+
+    def test_caption_recovery_preserves_private_values_or_asks_on_disagreement(self):
+        purchase = "bought 50 of these at $2 each"
+        cases = (
+            (purchase, {}, True),  # model omitted the entire finance group
+            (purchase, {"cost": "3.00"}, False),
+            (purchase, {"qty": 40}, False),
+            ("50 lb in stock", {}, False),  # the private pending record only supports a count here
+        )
+        for buy, model_private, proposed in cases:
+            with self.subTest(buy=buy, model_private=model_private):
+                action = json.loads(MILK)
+                for key in ("price", "cost", "qty"):
+                    action["fields"].pop(key)
+                action["fields"].update(model_private)
+                chat, brain = self.chat(json.dumps(action))
+                disposition, said = self.say(chat, f"Add this product to the website; {buy}; sell for $4 each", base.JAR)
+                self.assertEqual((chat.commits(), len(brain.calls)), (0, 1))
+                if not proposed:
+                    self.assertEqual((disposition, self.waiting(chat)), ("question", []), said)
+                    state = route._load(chat.conv, testkit.CHAT, chat.now)
+                    self.assertFalse({"cost", "qty"} & state["fields"].keys())
+                    self.assertIn("confirm what you paid", "\n".join(said))
+                    if model_private.get("cost"):
+                        brain.raws = [MILK]
+                        after, reply = self.say(chat, "Bought 50 of these at $2 each; sell for $4 each")
+                        self.assertEqual(after, "proposed", reply)
+                        (retry,) = self.waiting(chat)
+                        self.assertIn('"sellingPrice": "4.00 each"', retry["ops_json"])
+                        self.assertNotIn("3.00", retry["ops_json"])
+                        self.assertEqual(chat.commits(), 0)
+                    continue
+                self.assertEqual(disposition, "proposed", said)
+                (card,) = self.waiting(chat)
+                (op,) = json.loads(card["ops_json"])
+                self.assertEqual(op["args"]["sellingPrice"], "4.00 each")
+                for private in ("2.00", "50", "cost", "qty"):
+                    self.assertNotIn(private, card["ops_json"])
+                pending = chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?",
+                                              (card["code"],)).fetchone()
+                self.assertIsNotNone(pending)
+                answers = json.loads(pending[0])["answers"]
+                self.assertEqual((answers["cost"], answers["qty"], answers["qty_unit"]), ("2.00", 50, "each"))
+
     def test_an_edit_keeps_the_same_code(self):
         cheaper = MILK.replace('"price": "4.00"', '"price": "3.50"')
         chat, brain = self.chat(MILK, cheaper)
@@ -190,7 +270,7 @@ class Simple(unittest.TestCase):
     def test_a_reply_or_question_changes_nothing(self):
         chat, _ = self.chat(act("reply", say="You're welcome!"), act("ask_owner", "add_product", say="Is this one product or two?"))
         self.assertEqual(self.say(chat, "thanks!"), ("simple-reply", ["You're welcome!"]))
-        disposition, said = self.say(chat, "new stuff", base.JAR, base.BAG)
+        disposition, said = self.say(chat, "Add these products to the website; sell for $4 each", base.JAR)
         self.assertEqual((disposition, said), ("question", ["Is this one product or two?"]))
         self.assertEqual(chat.drafts(), [])
 

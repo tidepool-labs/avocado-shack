@@ -1005,12 +1005,14 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 shots = []  # AGE-2149: a picture without the changed product (other products) is never sent as its preview
             if not shot["ok"]:
                 self._problem("error", "preview-failed", excerpt=preview_mod.failure_kind(shot.get("error")))
-                if shots: tail = "\nThe picture may not show every part of this change; the list above is exactly what will change."
+                if listing:
+                    shots = []  # failed semantic checks are not a live-look card
+                elif shots:
+                    tail = "\nThe picture may not show every part of this change; the list above is exactly what will change."
                 else:
                     head = PREVIEW_FAILED_HEAD
-                    if not listing:
-                        tail = "\n" + PREVIEW_RETRY_LINE
-                        self._queue_preview_retry(row)
+                    tail = "\n" + PREVIEW_RETRY_LINE
+                    self._queue_preview_retry(row)
         undo = _is_undo(row)
         coded = self._named(row) or row["reason"] == SHELF_CODE_REASON or (undo and self.settings.get("approvalNeedsCode", False))
         text = prefix + proposal_text(row["code"], draft, row["expires_at"], coded, head=head, undo=undo,
@@ -1019,18 +1021,17 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         can_approve, preview_retry, card_sha, check = False, None, None, False
         if listing:
             from hass.skills import intake_simple
-            if shot is not None and not shot.get("ok"):
-                shots = []  # failed semantic checks are not a live-look card
             product = next((r["after"] for r in reversed(draft["records"]) if r.get("collection") == "products" and r.get("after")), {})
             # Public copy comes from the frozen draft, not the unsanitized input slots.
             listing = {**listing, "name": product.get("name", listing.get("name")),
                        "maker": product.get("brand", listing.get("maker")),
                        "description": product.get("description", listing.get("description"))}
-            picture = self._listing_picture(draft, product) if not shots else None
-            if not shots and picture:
-                shots = [picture]
-                head = "I couldn't render the website card. The product picture is attached; the text below is the listing."
-                tail = ""
+            if not shots:
+                if picture := self._listing_picture(draft, product):
+                    shots = [picture]
+                    head = "I couldn't render the website card. The product picture is attached; the text below is the listing."
+                else:
+                    head = "I couldn't show the website card. This is a text preview only."
             item_page = bool(shot and shot.get("ok") and shot.get("png") and shot.get("checks", {}).get("itemPage"))  # P1C: no PNG, no item view
             card_sha = _png_sha256(shot["png"]) if item_page else None  # P1F: bind the exact PNG now; unreadable -> no item view
             item_page = item_page and card_sha is not None

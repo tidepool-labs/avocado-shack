@@ -298,6 +298,32 @@ class PublishGate(unittest.TestCase):
                 self.assertNotIn(code, refusal)
                 self.assert_not_applied(chat)
 
+    def test_simple_listing_resend_requires_its_own_delivery_receipt(self):
+        from hass.tests.test_simple_brain import Brain, MILK, TWO
+        chat = self.live_preview_chat()
+        chat.conv.brain_mode = 'simple'
+        chat.conv.simple_brain = Brain(MILK)
+        self.fixture_item_view(chat)
+        self.assertEqual(chat.say(TWO, base.JAR)[0], 'proposed')
+        draft, = chat.drafts()
+        first, = chat.cards
+        self.assertEqual(chat.store.receipt_for(first['outbox_id'])['state'], 'confirmed')
+        chat.mac = None
+        result, replies = chat.say('Show it again')
+        self.assertEqual(result, 'proposed', replies)
+        self.assertEqual(replies, [item_card_caption(chat, draft['code'])])
+        self.assertEqual(chat.drafts(), [draft])
+        _, repeat = chat.cards
+        self.assertNotEqual(first['outbox_id'], repeat['outbox_id'])
+        self.assertEqual(first['digest'], repeat['digest'])
+        self.assertEqual(chat.store.receipt_for(repeat['outbox_id'])['state'], 'pending')
+        self.assertEqual(chat.say('yes ' + draft['code'])[0], 'no-target')
+        self.assert_not_applied(chat)
+        chat.mac = 'sent'
+        chat.conv.flush(chat.out)
+        with self.assertRaises(self.ReachedLiveExecutor):
+            chat.say('yes ' + draft['code'])
+
     def test_live_preview_confirmed_delivery_reaches_apply(self):
         # Pending first, then the Mac confirms the exact PNG: only now may the yes apply the draft.
         chat = self.live_preview_chat(mac=None)

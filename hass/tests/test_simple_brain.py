@@ -347,6 +347,32 @@ class Simple(unittest.TestCase):
         self.assertEqual(len(self.waiting(chat)), 1)
         self.assertEqual(chat.commits(), 0)
 
+    def test_ambiguous_sale_needs_one_clear_answer_before_any_preview(self):
+        proposed = act(playbook="add_product", name="Oat rings", category="pantry", photo=1,
+                       description="Crisp oat rings for breakfast.", price="4.00", cost="2.00")
+        for answer, clear in (("maybe $4 or $5", "Sell for $4 each"), ("sell for $4 or $5 each", "4 each"),
+                              ("Maybe $4", "$4"), ("four or five", "four"),
+                              ("Sell for $4 each, maybe $5 instead", "4.00")):
+            with self.subTest(answer=answer):
+                chat, _ = self.chat(proposed, proposed, proposed)
+                question = ("question", [route.PRICE_CHECK])
+                self.assertEqual(self.say(chat, "Add this product. I paid $2 each", base.JAR), question)
+                self.assertEqual(self.say(chat, answer), question)
+                self.assertFalse(chat.drafts())
+                self.assertFalse(chat.kit.previewer.requests)
+                self.assertEqual(self.say(chat, clear)[0], "proposed")
+                (card,) = self.waiting(chat)
+                self.assertIn('"sellingPrice": "4.00 each"', card["ops_json"])
+                self.assertNotIn("2.00", card["ops_json"])
+                self.assertEqual(chat.commits(), 0)
+
+        chat, _ = self.chat(proposed, proposed)
+        self.assertEqual(self.say(chat, "Add this product, sell for $4 or $5 each", base.JAR)[0], "question")
+        self.assertFalse(chat.drafts())
+        self.assertFalse(chat.kit.previewer.requests)
+        self.assertEqual(self.say(chat, "Sell for $4 each")[0], "proposed")
+        self.assertEqual(chat.commits(), 0)
+
     def test_an_edit_keeps_the_same_code(self):
         cheaper = MILK.replace('"price": "4.00"', '"price": "3.50"')
         chat, brain = self.chat(MILK, cheaper)

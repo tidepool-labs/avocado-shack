@@ -626,6 +626,27 @@ def _purchase_amount(price, evidence):
     return False
 
 
+def _explicit_sale(text, price, basis, parsed, rest):
+    """After a price question accept a single complete answer, never an amount picked from prose."""
+    from hass.skills import intake_simple, item_intake
+
+    if parsed.get("price") == price and not rest.strip():
+        return True
+    text = " ".join(text.lower().split()).rstrip(".!")
+    if edit := intake_simple.PRICE_EDIT.fullmatch(text):
+        amount, unit = item_intake._parse_money(edit["amount"]), edit["unit"]
+    else:
+        # Short replies such as "4", "4 each" or "four" need no currency sign.
+        bare = re.fullmatch(r"(.+?)(?:\s+(each|apiece|(?:per|a) (?:pound|lb)))?", text)
+        if not bare:
+            return False
+        words = item_intake._word_number(bare[1]) if re.fullmatch(r"[a-z]+(?:[- ][a-z]+)?", bare[1]) else None
+        if words is None and not re.fullmatch(r"\d{1,6}(?:\.\d{1,2})?", bare[1]):
+            return False
+        amount, unit = (f"{words}.00" if words is not None else item_intake._parse_money(bare[1])), bare[2]
+    return amount == price and (not unit or ("pound" if unit.endswith(("lb", "pound")) else "item") == basis)
+
+
 def check_listing(listing, owner_words, confirmed=False, latest=""):
     """RETURN 1 (code boundary, never only the prompt) for a model-filled listing. Returns None when it may be drafted, else
     (reply, keep_asking):
@@ -637,18 +658,23 @@ def check_listing(listing, owner_words, confirmed=False, latest=""):
     got = listing["intake"]
     price, cost, qty, supplier = got.get("price"), got.get("cost"), got.get("qty"), got.get("supplier_private")
     try:
-        parsed = item_intake.caption_answers(latest, require_consistent=True)[1] if latest else {}
-    except Exception:  # noqa: BLE001 - the parser only ever adds a check
-        parsed = {}
+        rest, parsed = item_intake.caption_answers(latest, require_consistent=True) if latest else ("", {})
+    except Exception:  # noqa: BLE001 - an unreadable answer cannot confirm a sale
+        return PRICE_CHECK, True
     if parsed is None:
         return CAPTION_CHECK, True
     if (parsed.get("price") not in (None, price) or parsed.get("sold_by") not in (None, got.get("sold_by"))
-            or parsed.get("price_unit")):
+            or parsed.get("price_unit")
+            or (re.search(r"\b(?:or|either|maybe|about|around|between)\b", rest, re.I)
+                and private.numbers(rest, lone_one=True))):
         return PRICE_CHECK, True
     # A question about the price needs an actual answer this turn. Neither a photo count nor
     # a number from a buying clause is a sale, even when the model omitted cost and quantity.
     evidence = latest if confirmed else owner_words
-    if price not in _amounts(evidence) | private.numbers(evidence):
+    if confirmed:
+        if not _explicit_sale(latest, price, got.get("sold_by"), parsed, rest):
+            return PRICE_CHECK, True
+    elif price not in _amounts(evidence) | private.numbers(evidence):
         return PRICE_CHECK, True
     if price == parsed.get("cost") or _purchase_amount(price, evidence):
         return PRICE_CHECK, True

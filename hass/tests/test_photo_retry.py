@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
-from hass import bridge, conversation, relay, relay_photos
+from hass import bridge, relay, relay_photos
 from hass.tests import test_forwarder_photo as photo, test_host as host_fixture
 from hass.tests.test_forwarder import KEY
 from mac import hass_forwarder as fwd
@@ -138,7 +138,7 @@ class HostFailureTests(host_fixture.HostCase):
     def test_relay_waits_past_two_retries_then_one_truthful_failure_across_restart(self):
         self.conv.photos = relay_photos.RelayPhotos(self.hostdir, self.clock)
         srv = self.server()
-        self.inbound(srv, self.seal(self.event_from("new-message", guid="missing", text="", attachments=[{}])))
+        self.inbound(srv, self.seal(self.event_from("new-message", guid="missing", text="Sell for $4 each", attachments=[{}])))
         for seconds in (0, 31, 121, 121):
             self.now += timedelta(seconds=seconds)
             self.rx.drain()
@@ -147,7 +147,10 @@ class HostFailureTests(host_fixture.HostCase):
         self.rx.drain()
         self.assertEqual(self.inbox.state("missing"), "done")
         self.assertEqual(self.unsent(), 1)
-        self.assertEqual([r["text"] for r in self.conv.db.execute("SELECT text FROM outbox")], [conversation.FETCH_FAILED])
+        self.assertEqual([r["text"] for r in self.conv.db.execute("SELECT text FROM outbox")], [
+            "I couldn't get that photo, so I didn't make any changes. Please resend the photo with any details you included."
+        ])
+        self.assertEqual(self.conv.db.execute("SELECT COUNT(*) FROM drafts").fetchone()[0], 0)
         self.restart()
         self.rx.drain()
         self.assertEqual(self.unsent(), 1)

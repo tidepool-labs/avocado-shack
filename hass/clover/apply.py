@@ -39,6 +39,8 @@ class CreateUnverified(Exception):
 
 def _compared_values(entry, raw):
     item = parse_item(raw)
+    if entry.get("kind") == "take_off" and not item.removal_flags_known:
+        return {}  # no full readback on take-off or undo, never journal the mapper's display defaults as observed
     values = {"price": item.price_cents, "stock": None if item.stock is None else format_quantity(item.stock),
               "sku": item.sku, "hidden": item.hidden, "name": item.name, "available": item.available,
               "autoManage": item.auto_manage}

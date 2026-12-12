@@ -50,6 +50,7 @@ class TillVoice(unittest.TestCase):
                "priceType": "FIXED", "hidden": True}
         client = Mock()
         client.list_items.return_value = [raw]
+        client.get_item.return_value = dict(raw, available=True, autoManage=False)
         engine = Mock()
         engine._client.return_value = client
         engine.offer.side_effect = lambda draft, **kw: ("a1b2c3d4", draft.render("a1b2c3d4"))
@@ -63,12 +64,21 @@ class TillVoice(unittest.TestCase):
             self.assertEqual(broken, [])
             for fact in ("TESTITEM", "AS-GEN-TESTITEM-01", "$1.23", "for good", "yes a1b2c3d4"):
                 self.assertIn(fact, delivered)
+        client.get_item.assert_called_with("ITEM1")
+        for changed in ({"id": "OTHER"}, {"name": "Another item"}, {"sku": "OTHER"}, {"autoManage": None}):
+            with self.subTest(changed=changed):
+                client.get_item.return_value = {**raw, "available": True, "autoManage": False, **changed}
+                message = desk.answer(intent, None, sender="owner", chat="private")
+                self.assertEqual(voice.guard(message, long_ok=True)[1], [])
+                self.assertNotIn("yes ", message)
+        self.assertEqual(engine.offer.call_count, 2)
         client.write.assert_not_called()
 
     def test_rendered_builders_and_refusals(self):
         cfg = from_settings({"environment": "sandbox", "merchantId": "FAKEMERCH0001", "tokenFile": "/not-read"})
         item = mapper.parse_item({"id": "ITEM1", "name": "Bug spray", "sku": "AS-GEN-BUG-SPRAY-01", "price": 123,
-                                  "priceType": "FIXED", "hidden": True, "itemStock": {"quantity": 3}})
+                                  "priceType": "FIXED", "hidden": True, "available": True, "autoManage": False,
+                                  "itemStock": {"quantity": 3}})
         created = {"kind": "create_item", "result_item_id": item.id, "after": {"sku": item.sku, "hidden": True}}
         built = [drafts.build_create_item("Bug spray", 123, None, [], cfg, hidden=True),
                  drafts.build_create_counted("Bug spray", "1.23", None, 3, [], cfg),

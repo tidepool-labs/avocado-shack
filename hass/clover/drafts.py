@@ -87,6 +87,8 @@ def is_stale(draft, fresh_item):
     if fresh_item is None or draft.base != _base(fresh_item):
         return True
     # A missing or unchanged modification time is not proof that a removal is still the one previewed.
+    if draft.kind in ("delete_item", "take_off") and not fresh_item.removal_flags_known:
+        return True
     if draft.kind == "delete_item":
         return not fresh_item.hidden or draft.before != _delete_snapshot(fresh_item)
     if draft.kind == "take_off":
@@ -351,6 +353,8 @@ SHOW_ONLINE = ("If you sell online, also check that Show online is off for it in
 
 
 def _flags(item):
+    if not item.removal_flags_known:
+        raise DraftRefused("I couldn't check all the sale settings for this item. Please check it in Clover. Nothing was changed.")
     return {"hidden": item.hidden, "available": item.available, "autoManage": item.auto_manage}
 
 

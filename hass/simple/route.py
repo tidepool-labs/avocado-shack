@@ -399,6 +399,10 @@ def take(conv, msg, now, command, last_try=False, *, fallback_photos):
         fallback_photos.extend(stored)
         return None
     action = _evidenced(conv, now, action, payload, [img for _, img in shown], state, text, msg.attachments)
+    if (stored and action["action"] == "playbook" and action["playbook"] == "add_product"
+            and not _selected_photo_matches(text, stored, photos, action["fields"].get("photo"))):
+        conv._reply("I couldn't match that photo number. Please send just the photo to use, with its selling price.")
+        return "question"
     if not msg.attachments and (question := _removal_question(conv, text, action, summary["products"], now, state)):
         action = {"action": "ask_owner", "playbook": None, "fields": {}, "say": question, "evidence": None}
     prior = conv.db.execute("SELECT COALESCE(MAX(id), 0) FROM outbox").fetchone()[0]
@@ -458,7 +462,8 @@ def _typed_listing_numbers(text, clean):
     if (not price or not unit or typed.get("price_unit") or clean.get("unit") not in (None, unit)
             or clean.get("price") not in (None, price)
             or price == typed.get("cost") or (qty is not None and price == f"{qty}.00")
-            or item_intake.unresolved_finance(rest)):
+            or (item_intake.unresolved_finance(rest)
+                and (private.BUYING.search(rest) or item_intake.unresolved_finance(_without_labels(rest, _SELECTED_PHOTO))))):
         return {}
     purchase = {key: typed[key] for key in ("cost", "qty") if key in typed}
     # The existing simple pending record stores quantity as each, not as a weight.
@@ -660,8 +665,7 @@ def _drop_claims(plan, draft):
     return new
 
 
-NUMBER_WORDS = {w: i for i, w in enumerate(("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
-                                            "fifteen sixteen seventeen eighteen nineteen twenty").split())}
+NUMBER_WORDS = {**private.ONES, "twenty": private.TENS["twenty"]}
 PRICE_CHECK = "Just to check, so nothing private goes on the website: what price should it sell for?"
 CAPTION_CHECK = "I read conflicting amounts. Please confirm one selling price and unit, plus any purchase details."
 PHOTO_CHECK = "Please confirm the selling price and purchase details for this photo. Nothing changed."
@@ -669,18 +673,40 @@ PRIVATE_LEAK = ("I couldn't write that listing without what you paid, how many y
                 "changed. Please send it again.")
 
 
+_NUMBER = rf"(?:\d+|(?:{'|'.join(private.TENS)})(?:[- ](?:{'|'.join(private.ONES)}))?|{'|'.join(NUMBER_WORDS)})"
+_PHOTO_INDEX = rf"(?:# *)?{_NUMBER}\b(?!\.\d| +(?:each|apiece|bucks?|dollars?|per (?:lb|pound))\b)"
+_PHOTO = r"(?:photo|image|picture|shot)"
+_SELECTED_PHOTO = re.compile(rf"(?:^|\b(?:use|choose|pick|start with) +){_PHOTO} *(?:(?:number|no\.?) *)?({_PHOTO_INDEX})", re.I)
+_PHOTO_REFERENCE = re.compile(
+    rf"\b{_PHOTO}s? *(?:(?:numbers?|no\.?) *)?{_PHOTO_INDEX}(?: *(?:and|&|/|,(?: +and)?) *{_PHOTO_INDEX})*", re.I)
+_COUNT = re.compile(rf"\b(?<![$.]){_NUMBER} +(?:{_PHOTO}|side|item|product)s?\b", re.I)
+_SIZE = re.compile(rf"(?<![\w$.]){_NUMBER}(?:\.\d+)?(?= *-?(?:{private.SIZE_AFTER.pattern}| *qts?\b))", re.I)
+
+
+def _selected_photo_matches(text, stored, photos, selected):
+    """An owner numbers the original attachments. The model indexes only readable images."""
+    from hass.skills import item_intake
+    for match in _SELECTED_PHOTO.finditer(" ".join(text.split())):
+        index = item_intake._whole(match[1].lower().lstrip("# "))
+        if (not index or index > len(stored) or type(selected) is not int or not 1 <= selected <= len(photos)
+                or stored[index - 1]["sha256"] != photos[selected - 1]):
+            return False
+    return True
+
+
+def _without_labels(words, references):
+    text = re.sub(r"\$ +(?=\d)", "$", " ".join(words.split()))
+    return _SIZE.sub(" size ", references.sub(" photo ", text))
+
+
 def _amounts(words) -> set:
-    """Every money-like amount the owner wrote ("4", "4.00", "2.50", "four", "2 bucks"), as Decimal strings 0.00."""
-    from decimal import Decimal, InvalidOperation
+    """Read whole amounts once per turn. Photo references and sizes don't support a sale. Privacy sees the original."""
     out = set()
-    for m in re.finditer(r"(?<![\w.])(\d{1,6}(?:\.\d{1,2})?)(?![\d])", words):
-        try:
-            out.add(str(Decimal(m[1]).quantize(Decimal("0.01"))))
-        except InvalidOperation:
-            continue
-    for w in re.findall(r"[a-z]+", words.lower()):
-        if w in NUMBER_WORDS:
-            out.add(f"{NUMBER_WORDS[w]}.00")
+    for turn in words.splitlines():
+        if re.search(r"\bcents?\b", turn, re.I):
+            continue  # only a complete money answer can support dollars and cents, never its parts
+        evidence = _COUNT.sub(" photo ", _without_labels(turn, _PHOTO_REFERENCE))
+        out |= private.numbers(evidence, lone_one=True)
     return out
 
 
@@ -744,11 +770,10 @@ def check_listing(listing, owner_words, confirmed=False, latest=""):
     # A question about the price needs an actual answer this turn. Neither a photo count nor
     # a number from a buying clause is a sale, even when the model omitted cost and quantity.
     evidence = latest if confirmed else owner_words
-    if confirmed:
+    if confirmed or (parsed.get("price") != price and price not in _amounts(evidence)):
+        # An unambiguous complete answer such as "price is a dollar" can contain no digits or number words.
         if not _explicit_sale(latest, price, got.get("sold_by"), parsed, rest):
             return PRICE_CHECK, True
-    elif price not in _amounts(evidence) | private.numbers(evidence):
-        return PRICE_CHECK, True
     if price == parsed.get("cost") or _purchase_amount(price, evidence):
         return PRICE_CHECK, True
     if not confirmed and (price == cost or (qty is not None and price == f"{qty}.00")):

@@ -410,6 +410,96 @@ class Simple(unittest.TestCase):
                 self.assertFalse(chat.drafts())
                 self.assertEqual(chat.commits(), 0)
 
+    def test_an_image_number_or_count_needs_a_separate_selling_price(self):
+        for caption, photo, amount, sale in (
+            ("Use photo 1 for this new item.", 1, "1.00", False),
+            ("Add a product with picture two.", 2, "2.00", False),
+            ("Use image #2 for this listing.", 2, "2.00", False),
+            ("New listing. Photo number one is the front.", 1, "1.00", False),
+            ("Add one item. The two photos show the front and back.", 1, "2.00", False),
+            ("Add this product using photos 1 and 2.", 2, "2.00", False),
+            ("Add this 12 oz jar.", 1, "12.00", False),
+            ("Add this 500 ml carton.", 1, "500.00", False),
+            ("Add 2% milk to the website.", 1, "2.00", False),
+            ("List these at twenty one each.", 1, "1.00", False),
+            ("Use photo 1. Sell for $1 each.", 1, "1.00", True),
+            ("Use image #2. Sell for $2 each.", 2, "2.00", True),
+            ("Add 2% milk. Sell for $2 each.", 1, "2.00", True),
+            ("List these at twenty one each.", 1, "21.00", True),
+        ):
+            with self.subTest(caption=caption):
+                action = act(playbook="add_product", name="Oat rings", category="pantry", photo=photo,
+                             description="Crisp oat rings for breakfast.", price=amount)
+                chat, brain = self.chat(action)
+                result, replies = self.say(chat, caption, base.JAR, base.BAG)
+                self.assertEqual((len(brain.calls), chat.commits()), (1, 0))
+                if sale:
+                    self.assertEqual(result, "proposed", replies)
+                    (card,) = self.waiting(chat)
+                    (op,) = json.loads(card["ops_json"])
+                    self.assertEqual(op["args"]["sellingPrice"], amount + " each")
+                else:
+                    self.assertEqual((result, replies), ("question", [route.PRICE_CHECK]))
+                    self.assertFalse(chat.drafts())
+                    self.assertFalse(chat.kit.previewer.requests)
+
+    def test_numbered_photo_and_size_do_not_hide_a_sale_or_an_unresolved_purchase(self):
+        for phrase, expected in (("Use photo 1, 12 oz jar", "proposed"), ("Use picture one, 2% milk", "proposed"),
+                                 ("Use photo 1, 50", "question"), ("Use photo 1, received 50 lb", "question")):
+            with self.subTest(phrase=phrase):
+                action = json.loads(MILK)
+                for key in ("price", "qty", "cost"):
+                    action["fields"].pop(key)
+                chat, _ = self.chat(json.dumps(action))
+                text = phrase + ", bought 50 at $2 each, sell for $4 each"
+                result, said = self.say(chat, text, base.JAR)
+                self.assertEqual((result, chat.commits()), (expected, 0), said)
+                if expected == "proposed":
+                    (card,) = self.waiting(chat)
+                    (op,) = json.loads(card["ops_json"])
+                    self.assertEqual(op["args"]["sellingPrice"], "4.00 each")
+                    self.assertFalse({"cost", "qty"} & op["args"].keys())
+                    (record,) = chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code=?", (card["code"],)).fetchone()
+                    answers = json.loads(record)["answers"]
+                    self.assertEqual((answers["cost"], answers["qty"]), ("2.00", 50))
+                else:
+                    self.assertFalse(chat.drafts())
+
+    def test_owner_numbers_original_photos_even_when_the_model_saw_fewer(self):
+        read = route._web
+        first = hashlib.sha256((REPO_ROOT / base.JAR).read_bytes()).hexdigest()
+        second = hashlib.sha256((REPO_ROOT / base.BAG).read_bytes()).hexdigest()
+        for ordinal, unavailable, expected in ((2, False, "question"), (1, True, "question"), (2, True, "proposed")):
+            with self.subTest(ordinal=ordinal, unavailable=unavailable):
+                chat, _ = self.chat(MILK)
+                with mock.patch.object(route, "_web", lambda c, sha: None if unavailable and sha == first else read(c, sha)):
+                    result, said = self.say(chat, f"Use photo {ordinal}, 12 oz jar, " + TWO, base.JAR, base.BAG)
+                self.assertEqual((result, chat.commits()), (expected, 0), said)
+                if expected == "proposed":
+                    (card,) = self.waiting(chat)
+                    (op,) = json.loads(card["ops_json"])
+                    self.assertEqual((op["args"]["photo"], op["args"]["sellingPrice"]), (second, "4.00 each"))
+                else:
+                    self.assertIn("photo number", said[0])
+                    self.assertFalse(chat.drafts())
+                    self.assertFalse(chat.kit.previewer.requests)
+
+    def test_photo_reference_preserves_shorthand_and_decimal_sales(self):
+        for words, price, allowed in (
+            ("Use this picture two bucks", "2.00", True), ("New photo 2 each", "2.00", True),
+            ("New photo 1.99 each", "1.99", True), ("Use photos 1, 2 and 3", "3.00", False),
+            ("Use photo 1, I paid $2", "2.00", False), ("Use picture\u00a0#2", "2.00", False),
+            ("Two sides of one item", "2.00", False), ("Use this photo\n2 each", "2.00", True),
+            ("Price is one dollar and fifty cents.", "1.00", False), ("Price is a dollar each.", "1.00", True),
+            ("Price is one dollar and fifty cents.", "1.50", True), ("The price is fifty cents.", "50.00", False),
+            ("Add this 12-ounce jar", "12.00", False), ("Add a twelve ounce jar", "12.00", False),
+            ("Add a new item, cost 50 cents, sell for $4 each", "4.00", True),
+        ):
+            with self.subTest(words=words):
+                listing = {"name": "Oat rings", "intake": {"price": price, "sold_by": "item"}}
+                stop = route.check_listing(listing, words, latest=words)
+                self.assertEqual(stop, None if allowed else (route.PRICE_CHECK, True))
+
     def test_model_cannot_pick_one_of_two_conflicting_caption_values(self):
         for words in ("sell for $4 each; sell for $5 each", "sell for $4 each; sell for $4 per lb",
                       "bought 50 at $2 each; bought 50 at $3 each; sell for $4 each"):

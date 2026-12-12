@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from hass import live_policy, media, photo_polish, preview, product_claims
+from hass import conversation, live_policy, media, photo_polish, preview, product_claims
 from hass import statebackup, voice
 from hass.content_model import REPO_ROOT
 from hass.interpret_check import PRICE_REPLY
@@ -34,7 +34,7 @@ class PublishGate(unittest.TestCase):
     class ReachedLiveExecutor(AssertionError):
         """The live executor boundary: a yes reached it, so the draft would have been applied."""
 
-    def live_preview_chat(self, mac='sent', transport=True):
+    def live_preview_chat(self, mac='sent', transport=True, settings=None):
         """Live-bound chat whose flush goes through the real relay store and sender.
 
         `chat.mac` is the fixture Mac after each flush: 'sent' confirms each queued card with its
@@ -43,7 +43,7 @@ class PublishGate(unittest.TestCase):
         """
         from types import SimpleNamespace
         from hass import relay, sandbox, sandbox_editor
-        chat = self.chat(settings={'approvalNeedsCode': True})
+        chat = self.chat(settings={'approvalNeedsCode': True, **(settings or {})})
         cfg = {'approvals': 'private', 'live': ['site']}
         ids = {('site', 'live'): 'fixture-release', ('site', 'sandbox'): 'fixture-writer'}
         chat.factory = mock.Mock(side_effect=self.ReachedLiveExecutor('a yes reached the live executor'))
@@ -183,6 +183,41 @@ class PublishGate(unittest.TestCase):
                 self.assertNotIn('The picture may not show', said)
                 self.assertIn("Say '?' to try the website preview again. Nothing was published.", said)
                 self.assertNotIn('yes ' + code, said)
+
+    def test_live_listing_in_text_only_owner_chat_gets_the_summary_without_a_card(self):
+        owner = 'text-owner@example.invalid'
+        recipient = f'iMessage;-;{owner}'
+        chat = self.live_preview_chat(settings={'gIsOwner': True, 'gSenders': [owner], 'gChat': recipient})
+        self.fixture_item_view(chat)  # even a working renderer cannot deliver a card here
+        chat.photos.files['text-owner-photo'] = base.JAR
+
+        def receive(mid, text, photos=0):
+            chat.now += timedelta(minutes=1)
+            result = chat.conv.handle(conversation.Inbound(mid, recipient, owner, text, False, 'new',
+                                                           chat.now.isoformat(), photos))
+            chat.conv.flush(chat.out)
+            return result
+
+        self.assertEqual(receive('text-owner-photo', LIVE_GLUE_CAPTION, 1), 'proposed')
+        (sent,) = chat.out.sent
+        self.assertEqual(sent['chat'], recipient)
+        self.assertFalse(sent['attachments'])
+        code = chat.drafts()[0]['code']
+        self.assertEqual(receive('text-owner-status', 'status'), 'status')
+        self.assertEqual(receive('text-owner-yes', 'yes ' + code), 'no-target')
+        _, status, refused = chat.out.sent
+        for reply in (status, refused):
+            self.assertEqual(reply['chat'], recipient)
+            self.assertIn("This chat can't receive the website card.", reply['text'])
+            self.assertNotIn('yes ' + code, reply['text'])
+            self.assertFalse(reply['attachments'])
+        self.assert_not_applied(chat)
+        self.assertIn('This is a text preview only.', sent['text'])
+        self.assertIn('$2', sent['text'])
+        self.assertNotIn('yes ' + code, sent['text'])
+        self.assertNotIn('retry', sent['text'])
+        self.assertEqual(chat.cards, [])
+        chat.conv.previewer.capture.assert_not_called()
 
     def test_live_preview_pending_or_failed_delivery_is_not_sent(self):
         # A queued card is not a delivery: pending and failed receipts never apply the draft.

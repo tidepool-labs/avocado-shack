@@ -1,7 +1,7 @@
 # Weekly specials skills (SKILLS-SPECIALS-1)
 
 Five skills on top of the AVO-SPECIALS-1 ops (`specials.add`, `specials.edit`, `specials.remove`, `specials.clear_expired`).
-Code: `hass/skills/specials.py`. Model and authoring guide: `docs/hass/SKILLS.md`, spec `reports/hass/SKILLS-SPEC.md` section 2.
+Code: `hass/skills/specials.py`. Model and authoring guide: `docs/hass/SKILLS.md`, spec `SKILLS-SPEC.md` (private report archive on AgentOrange) section 2.
 The model reads the sentence and fills the slots; this module checks them, plans the typed ops and words the replies. Approval,
 preview, claims and undo are the existing ones (`yes <code>`, `undo`).
 

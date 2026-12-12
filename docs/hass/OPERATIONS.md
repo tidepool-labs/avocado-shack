@@ -141,7 +141,7 @@ rev-parse, each `systemctl` query, `health.py`, `inbox.py`, the report parser, `
 is used: a read that exits non-zero shows `unknown` and fails even when it printed a good-looking value; it never reads
 as clean, healthy, active, zero or "not run yet". A test table (`hass/tests/test_live_selftest.py`) checks each of
 these reads that way. A nightly timer for it is proposed in
-`reports/hass/hass-selftest.{service,timer}.candidate` and is not installed.
+`hass-selftest.{service,timer}.candidate` (private report archive on AgentOrange) and is not installed.
 
 ## Retention proposal (H21, G decides; nothing enforces it yet)
 

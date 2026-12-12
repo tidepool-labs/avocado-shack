@@ -1,9 +1,9 @@
-# The item standard (HASS-ITEMSTD-1, version 1, DRAFT until G answers the decisions in reports/hass/ITEMSTD-1.md)
+# The item standard (HASS-ITEMSTD-1, version 1, DRAFT until G answers the decisions in `ITEMSTD-1.md` (private report archive on AgentOrange))
 
 What every product, maker and product picture on the Avocado Shack site must have, what the site shows today when it is missing, and how Hass
 asks Mike for it. Numbers were measured from `hass/content/*.json` and `storefront-mockup/assets/products/` at main `56c9070` (170 active products,
 2 held, 26 makers, 182 picture files) and from the real page code (`storefront-mockup/shop.js`, `style.css`) drawn in a browser on a loopback
-copy. Method and scripts: `reports/hass/ITEMSTD-1.md` section 8. Nothing on the site, in the content or in any code was changed.
+copy. Method and scripts: `ITEMSTD-1.md` (private report archive on AgentOrange) section 8. Nothing on the site, in the content or in any code was changed.
 **Keep what G likes:** the card layout stays exactly as it is. This standard only says what must be filled in, and makes the picture match.
 
 ## 1. The item standard
@@ -31,8 +31,8 @@ OPTIONAL = never asked unless Mike offers it.
 
 ## 2. The picture standard (measured, not guessed)
 
-Measured on the 170 pictures of the active products with `reports/hass/itemstd-1/measure_pictures.py.txt` (pure Pillow, subject = pixels more than 30
-levels from the picture's own border colour, on a 4x-reduced copy). Full distributions: `reports/hass/itemstd-1/picture-measurements.json`.
+Measured on the 170 pictures of the active products with `measure_pictures.py.txt` (private report archive on AgentOrange) (pure Pillow, subject = pixels more than 30
+levels from the picture's own border colour, on a 4x-reduced copy). Full distributions: `picture-measurements.json` (private report archive on AgentOrange).
 The numbers agree with the PR #504 measurement (`house-style.json`) to rounding: background median identical (254, 248, 236), longest side
 0.905 vs 0.906, median file 62,170 vs 62,172 bytes, so two independent scripts found the same standard.
 
@@ -57,7 +57,7 @@ The numbers agree with the PR #504 measurement (`house-style.json`) to rounding:
 
 ### 2.1 Hard, soft and grandfathered (how the check treats the existing pictures)
 
-One rule set, three classes, so "the picture check" and "the existing pictures" can never contradict each other. Evidence: `reports/hass/itemstd-1/picture-envelope.json` (written by `check_envelope.py.txt`, read only, no picture or measurement was altered).
+One rule set, three classes, so "the picture check" and "the existing pictures" can never contradict each other. Evidence: `picture-envelope.json` (private report archive on AgentOrange) (written by `check_envelope.py.txt`, read only, no picture or measurement was altered).
 
 * **Hard** (a NEW render or photo that fails any of these is not accepted): 800 x 800; no EXIF, colour profile or alpha; at most 160 KB; background within 28 levels of #fef8ec; clean frame at least 90%.
 * **Soft** (advice only: a plain retake tip to Mike, never a refusal): file 31 to 99 KB; background within 17; background variation at most 6; longest side 79% to 97% of the frame; centre within 4% down and 10% across; margin below at least 2.5%; subject area 20% to 60%; shadow at most 7.5 levels; subject at least 80% of the frame so it reads in the 112 px phone thumbnail.
@@ -68,7 +68,7 @@ Result on the 170 active pictures: **all pass size, metadata, file size and back
 How the build plan uses this (card ITEMSTD-3): the catalog test passes when exactly those 3 ids fail exactly the clean-frame check and nothing else fails a hard check, so a fourth failure breaks CI, and a grandfathered picture that starts to pass makes the test say "remove it from the list". A grandfathered id leaves the list when its picture is replaced (Mike's own photo, or a new render). Option not taken: lowering the clean-frame rule to 85% would admit all 170 but would weaken the check for every new render; it stays a one-number change in the settings file if G ever prefers it (technical, reversible, no decision needed now).
 
 **Ten typical (closest to the median on 9 measures) and ten least typical.** "Worst" means least like the others, not ugly: they are mostly packaged goods on a
-warmer tan background or off-centre. Eyeball sheet: `reports/hass/itemstd-1/best-and-worst.jpg` (top two rows best, bottom two worst). Paths are under `storefront-mockup/`.
+warmer tan background or off-centre. Eyeball sheet: `best-and-worst.jpg` (private report archive on AgentOrange) (top two rows best, bottom two worst). Paths are under `storefront-mockup/`.
 
 | Best (score, lower is closer) | Worst |
 |---|---|
@@ -89,7 +89,7 @@ warmer tan background or off-centre. Eyeball sheet: `reports/hass/itemstd-1/best
 
 `check_product(record, makers) -> {complete, missing[], display_problems[], needs_a_look[], ask_order[], question}` and `check_maker(record)`, pure, in
 `hass/itemstd.py`, data in `hass/style/item-standard.json`. Missing codes: `name`, `shelf`, `producer`, `producer_town`, `own_photo` (upgrade only), `description`, `story`,
-`website` (optional, never asked). A held product returns nothing. The same function writes `reports/hass/catalog-gaps.json`, so the audit and the skill cannot disagree.
+`website` (optional, never asked). A held product returns nothing. The same function writes `catalog-gaps.json` (private report archive on AgentOrange), so the audit and the skill cannot disagree.
 Fixed asking order: name, shelf, producer, producer's town. A photo is never a gap question (decision E; the `photos to take` command covers it). Description, caption and the house sentence are drafted by Hass, never asked.
 
 ## 4. The ask-Mike flow (design in the skill shape; wording follows `docs/hass/VOICE.md`)
@@ -127,7 +127,7 @@ A **gap question** is any message sentence in which Hass asks Mike for a missing
 | `stop changes` | no gap question is asked while changes are paused; it is a separate switch from `stop asking` |
 | draft waiting for his yes, or interpreter down | no gap question (never on a reply that ends "Reply yes to save it") |
 
-**Proposed relaxation, G's choice, NOT part of the default (decision D in `reports/hass/ITEMSTD-1.md`):** count only the questions Hass adds on its own (the tacked-on ones), and let questions Mike starts (adding an item, `what's missing`) and the follow-up to an answer he just gave run without the count and outside quiet hours. It makes filling the catalog much faster, and it is a setting (`gap.count_mode: all` is the default, `unprompted` is the relaxation). It is off until G answers. Everything below is written for the default.
+**Proposed relaxation, G's choice, NOT part of the default (decision D in `ITEMSTD-1.md` (private report archive on AgentOrange)):** count only the questions Hass adds on its own (the tacked-on ones), and let questions Mike starts (adding an item, `what's missing`) and the follow-up to an answer he just gave run without the count and outside quiet hours. It makes filling the catalog much faster, and it is a setting (`gap.count_mode: all` is the default, `unprompted` is the relaxation). It is off until G answers. Everything below is written for the default.
 
 **Worked sequence (default policy; Tuesday and Wednesday, Pacific time).** The wording is checked by `hass/voice.py` (section 4.6).
 
@@ -295,7 +295,7 @@ For fresh produce Hass offers "Same farm as last time, Smith Farm in Arroyo Gran
 
 ### 4.6 Wording, and the one-time checklist
 
-Every line Hass would send in this section is written as a quoted line starting with `> ` and is run through `hass/voice.py` by the script `reports/hass/itemstd-1/check_voice.py.txt` (result in `reports/hass/ITEMSTD-1.md` section 8); the card's own test must do the same for every template.
+Every line Hass would send in this section is written as a quoted line starting with `> ` and is run through `hass/voice.py` by the script `check_voice.py.txt` (private report archive on AgentOrange) (result in `ITEMSTD-1.md` (private report archive on AgentOrange) section 8); the card's own test must do the same for every template.
 
 **`what's missing`** (whole message; also `whats missing`, `what is missing`):
 
@@ -340,7 +340,7 @@ Replies to the stop words:
 > Smith Farm in Arroyo Grande, for the tomatoes. Reply yes to save it, or no to cancel.
 > Blueberries, from the market for now. Still missing: who grew them. I'll ask again tomorrow. Reply yes to save it, or no to cancel.
 
-Every real question for today's catalog is in `reports/hass/catalog-gaps.json`, already checked with `hass/voice.py`.
+Every real question for today's catalog is in `catalog-gaps.json` (private report archive on AgentOrange), already checked with `hass/voice.py`.
 
 ## 5. Not part of the standard (backlog)
-Instagram post preparation: `reports/hass/ITEMSTD-1.md` section 7.
+Instagram post preparation: `ITEMSTD-1.md` (private report archive on AgentOrange) section 7.

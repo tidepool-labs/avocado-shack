@@ -20,7 +20,7 @@ OLD_DECISIONS = ("H07", "H19", "H21", "H22", "H23")
 PUBLIC_ROWS = {"H25-domain": 3, "H25-forms": 4, "H25-logo": 1}
 # (file the link points to, line) -> text that line must contain, so a moved anchor fails here.
 ANCHORS = {("docs/hass/FEATURES.md", 53): "| H25 |", ("HERMES_HANDOFF.txt", 47): "logo",
-           ("HERMES_HANDOFF.txt", 50): "DNS change", ("HERMES_HANDOFF.txt", 129): "PUBLIC TRIAL SUNSET",
+           ("HERMES_HANDOFF.txt", 50): "DNS change", ("HERMES_HANDOFF.txt", 128): "PUBLIC TRIAL SUNSET",
            ("storefront-mockup/README.md", 47): "no email delivery", ("storefront-mockup/README.md", 49): "unsubscribe",
            ("docs/hass/SIGNUP-OPTIONS.md", 1): "# Signup options"}
 

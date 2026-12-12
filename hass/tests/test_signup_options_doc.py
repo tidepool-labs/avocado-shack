@@ -363,9 +363,9 @@ class SignupOptionsDocTests(unittest.TestCase):
         self.assertIn(HANDOVER_ANCHORS[("docs/hass/SIGNUP-OPTIONS.md", 1)].lower(), first.lower())
         shifted = "Intro\n" + self.doc  # a shifted heading no longer sits on line 1
         self.assertNotIn(HANDOVER_ANCHORS[("docs/hass/SIGNUP-OPTIONS.md", 1)].lower(), shifted.splitlines()[0].lower())
-        wrong_row = handover.replace(", [Signup options](SIGNUP-OPTIONS.md#L1)", "").replace(
-            "| H25-domain | ", "| H25-domain | ").replace("[line 129](../../HERMES_HANDOFF.txt#L129) |",
-                                                          "[line 129](../../HERMES_HANDOFF.txt#L129), [Signup options](SIGNUP-OPTIONS.md#L1) |")
+        link = "[Signup options](SIGNUP-OPTIONS.md#L1)"
+        domain_row = next(line for line in handover.splitlines() if line.startswith("| H25-domain | "))
+        wrong_row = handover.replace(f", {link}", "").replace(domain_row, domain_row[:-2] + f", {link} |", 1)
         self.assertEqual(h25_forms_problems(wrong_row), ["H25-forms source lacks [Signup options](SIGNUP-OPTIONS.md#L1)",
                                                          "H25-domain links the signup options page"])
 

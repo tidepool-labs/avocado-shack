@@ -6,7 +6,7 @@ Mike sentence below is synthetic. Every frequency is **ESTIMATED** (nothing is l
 becomes measured). Statuses come from the repository and the PR list read on 2026-11-08, not from a run. Where something is a
 design choice and not something found in code, it says "design" or "proposed".
 
-Builds on `reports/hass/SKILLS-SPEC.md` (skill model, 32-skill catalog, D1-D9, cards 1-20). This page adds the task inventory, the
+Builds on `SKILLS-SPEC.md` (private report archive on AgentOrange) (skill model, 32-skill catalog, D1-D9, cards 1-20). This page adds the task inventory, the
 automation tiers, the cloud lane (with its money cap), the skill factory (with its export contract), a private-action contract for
 the receipt ledger, and the build cards. It does not repeat the spec.
 

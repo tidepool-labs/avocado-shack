@@ -601,26 +601,31 @@ def _drop_claims(plan, draft):
     return new
 
 
-NUMBER_WORDS = {w: i for i, w in enumerate(("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
-                                            "fifteen sixteen seventeen eighteen nineteen twenty").split())}
+NUMBER_WORDS = {**private.ONES, "twenty": private.TENS["twenty"]}
 PRICE_CHECK = "Just to check, so nothing private goes on the website: what price should it sell for?"
 CAPTION_CHECK = "I read conflicting amounts. Please confirm one selling price and unit, plus any purchase details."
 PRIVATE_LEAK = ("I couldn't write that listing without what you paid, how many you have or who you buy from showing, so nothing "
                 "changed. Please send it again.")
 
 
+_NUMBER = rf"(?:\d+|(?:{'|'.join(private.TENS)})(?:[- ](?:{'|'.join(private.ONES)}))?|{'|'.join(NUMBER_WORDS)})"
+_PHOTO_INDEX = rf"(?:# *)?{_NUMBER}\b(?!\.\d| +(?:each|apiece|bucks?|dollars?|per (?:lb|pound))\b)"
+_PHOTO_REFERENCE = re.compile(
+    rf"\b(?:(?:photo|image|picture|shot)s? *(?:(?:numbers?|no\.?) *)?{_PHOTO_INDEX}"
+    rf"(?: *(?:and|&|/|,(?: +and)?) *{_PHOTO_INDEX})*|"
+    rf"(?<![$.]){_NUMBER} +(?:photo|image|picture|shot|side|item|product)s?\b)", re.I)
+_SIZE = re.compile(rf"(?<![\w$.]){_NUMBER}(?:\.\d+)?(?= *-?(?:{private.SIZE_AFTER.pattern}| *qts?\b))", re.I)
+
+
 def _amounts(words) -> set:
-    """Every money-like amount the owner wrote ("4", "4.00", "2.50", "four", "2 bucks"), as Decimal strings 0.00."""
-    from decimal import Decimal, InvalidOperation
+    """Read whole amounts once per turn. Photo references and sizes don't support a sale. Privacy sees the original."""
     out = set()
-    for m in re.finditer(r"(?<![\w.])(\d{1,6}(?:\.\d{1,2})?)(?![\d])", words):
-        try:
-            out.add(str(Decimal(m[1]).quantize(Decimal("0.01"))))
-        except InvalidOperation:
-            continue
-    for w in re.findall(r"[a-z]+", words.lower()):
-        if w in NUMBER_WORDS:
-            out.add(f"{NUMBER_WORDS[w]}.00")
+    for turn in words.splitlines():
+        text = re.sub(r"\$ +(?=\d)", "$", " ".join(turn.split()))
+        if re.search(r"\bcents?\b", text, re.I):
+            continue  # only a complete money answer can support dollars and cents, never its parts
+        evidence = _SIZE.sub(" size ", _PHOTO_REFERENCE.sub(" photo ", text))
+        out |= private.numbers(evidence, lone_one=True)
     return out
 
 
@@ -684,11 +689,10 @@ def check_listing(listing, owner_words, confirmed=False, latest=""):
     # A question about the price needs an actual answer this turn. Neither a photo count nor
     # a number from a buying clause is a sale, even when the model omitted cost and quantity.
     evidence = latest if confirmed else owner_words
-    if confirmed:
+    if confirmed or (parsed.get("price") != price and price not in _amounts(evidence)):
+        # An unambiguous complete answer such as "price is a dollar" can contain no digits or number words.
         if not _explicit_sale(latest, price, got.get("sold_by"), parsed, rest):
             return PRICE_CHECK, True
-    elif price not in _amounts(evidence) | private.numbers(evidence):
-        return PRICE_CHECK, True
     if price == parsed.get("cost") or _purchase_amount(price, evidence):
         return PRICE_CHECK, True
     if not confirmed and (price == cost or (qty is not None and price == f"{qty}.00")):

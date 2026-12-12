@@ -1,7 +1,7 @@
 # Maker skills: add, edit, hide and restore a maker and their about text
 
 Skills `maker.add`, `maker.edit`, `maker.hide` and `maker.restore` (SKILLS-MAKERS-1, card 10 of 20 in
-`reports/hass/SKILLS-SPEC.md`, rows 3.16 to 3.19). Code: `hass/skills/makers.py`. Cases: `hass/tests/fixtures/skills/makers/`.
+`SKILLS-SPEC.md` (private report archive on AgentOrange), rows 3.16 to 3.19). Code: `hass/skills/makers.py`. Cases: `hass/tests/fixtures/skills/makers/`.
 Tests: `hass/tests/test_skills_makers.py`, plus the shared runners `test_skills_plans` and `test_skills_cases`.
 Authoring rules for any skill: `docs/hass/SKILLS.md`. Wording: `docs/hass/VOICE.md` (every reply below follows it).
 

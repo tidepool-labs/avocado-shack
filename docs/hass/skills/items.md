@@ -1,6 +1,6 @@
 # Items: hide, restore and edit a product
 
-Code: `hass/skills/items.py` (SKILLS-ITEMS-1). Cases: `hass/tests/fixtures/skills/items/`. Design: `reports/hass/SKILLS-SPEC.md`
+Code: `hass/skills/items.py` (SKILLS-ITEMS-1). Cases: `hass/tests/fixtures/skills/items/`. Design: `SKILLS-SPEC.md` (private report archive on AgentOrange)
 sections 3.2 to 3.4. Authoring guide: `docs/hass/SKILLS.md`. Wording: `docs/hass/VOICE.md`.
 
 Three skills let Mike take a product off the website, bring it back, and change its name, description, maker or shelf.

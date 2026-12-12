@@ -1,6 +1,6 @@
 # Add a new item: `item.add`
 
-Skill `item.add` (SKILLS-ITEMADD-1, card 14 of 20 in `reports/hass/SKILLS-SPEC.md`, row 3.1). Code: `hass/skills/item_add.py`.
+Skill `item.add` (SKILLS-ITEMADD-1, card 14 of 20 in `SKILLS-SPEC.md` (private report archive on AgentOrange), row 3.1). Code: `hass/skills/item_add.py`.
 Cases: `hass/tests/fixtures/skills/item_add/item.add.jsonl`. Tests: `hass/tests/test_skills_item_add.py`,
 `hass/tests/test_undo_new_item.py`, plus the shared runners `test_skills_plans` and `test_skills_cases`.
 Authoring rules for any skill: `docs/hass/SKILLS.md`. Wording: `docs/hass/VOICE.md` (every reply below follows it).
@@ -74,7 +74,7 @@ want me to bring it back instead?"; a held twin is refused).
   when the editor installs it (`photos.install` returns a `Retake`, a photo too big to open, ...) now reaches Mike in its own
   plain sentence ("Could you take it again on a plain surface ...", `conversation._plain`), not the generic "I couldn't make
   that change". Nothing is drafted and nothing is written. The host needs `houseRender: true` and the Pillow 12.0.0 python
-  (`docs/hass/PILLOW-HOST.md`); `reports/hass/live-add-2/` is the rehearsal with the real render.
+  (`docs/hass/PILLOW-HOST.md`); `live-add-2` (private report archive on AgentOrange) is the rehearsal with the real render.
 
 ## The maker's story (HASS-LIVE-ADD-2 C, HASS-SEC-3)
 
@@ -204,7 +204,7 @@ recorded web page, a new maker with no words and no address (asked, nothing inve
 page answered with his own words and with "skip" (not asked again, his words or just the town are used), a
 photo the render cannot cut out (retake sentence, nothing drafted), a claim in his description (rewritten, "Left off"), and
 organic and origin words in the name (refused with the plain reason). 14 rows end in an approved draft that is undone. They use
-the synthetic photos of #504 (`reports/hass/newitem-1/synthetic/`) and recorded pages (`hass/tests/fixtures/maker_site/`).
+the synthetic photos of #504 (`synthetic` (private report archive on AgentOrange)) and recorded pages (`hass/tests/fixtures/maker_site/`).
 More tests: `hass/tests/test_maker_site.py` (37: robots, address rules, redirects hop by hop, size cap, story rules, rate gap, record),
 `hass/tests/test_maker_site_sec3.py` (28: the SEC-1 findings H2, L2, M2, L1, L3: facts not sentences, the labelled preview and
 the yes, the whole-read deadline, bytes and requests, the read before the transaction, the address forms, the drafting call's

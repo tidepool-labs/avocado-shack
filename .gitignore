@@ -25,6 +25,5 @@
 /storefront-mockup/assets/catalog/
 /storefront-mockup/assets/products/*.png
 
-# Local backup and migration output
-/reports/hermes-handoff/transfer-*.log
-/reports/hermes-handoff/private-*
+# Local reports, including backup and migration output
+/reports/

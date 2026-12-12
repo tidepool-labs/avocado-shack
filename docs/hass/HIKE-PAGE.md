@@ -1,7 +1,7 @@
 # The hike page, spots left and RSVPs (design, HASS-HIKEPAGE-1)
 
 Design and audit only. Nothing in the code, the live site, Cloudflare or any API was changed, no live address was called and no RSVP row was read.
-Evidence, measurements and the card plan are in `reports/hass/HIKEPAGE-1.md`. Written 2026-11-08 (Sunday), against `origin/main` dead9f7.
+Evidence, measurements and the card plan are in `HIKEPAGE-1.md` (private report archive on AgentOrange). Written 2026-11-08 (Sunday), against `origin/main` dead9f7.
 
 Labels used below: **VERIFIED** = I ran it or saw it in this session. **READ** = read in the code or a repo document. **UNVERIFIED** = a reasonable expectation I could not check without breaking the "touch nothing live" rule.
 
@@ -27,7 +27,7 @@ Defaults I chose for the **new** parts (change them if you disagree; none needs 
 
 ## 1. The page today, field by field
 
-Screenshots: `reports/hass/hikepage-1/01-live-static-hike-page.jpg` (the live site's own files served on loopback, which is what a visitor gets), `02-scratch-hike-with-api.jpg` (a made-up scratch hike through the local test server), `03-topo-layer.jpg` (the Topo button). VERIFIED.
+Screenshots: `01-live-static-hike-page.jpg` (private report archive on AgentOrange) (the live site's own files served on loopback, which is what a visitor gets), `02-scratch-hike-with-api.jpg` (a made-up scratch hike through the local test server), `03-topo-layer.jpg` (the Topo button). VERIFIED.
 
 ### 1.1 What is live and how it works
 
@@ -117,7 +117,7 @@ What is **new work** (not in the content model or the page today): fields 9, 10 
 | | A. Built once, served from our site (what Point Buchon has) | B. Link to an official map | C. Live map tiles in the page |
 |---|---|---|---|
 | What the visitor gets | Our own topo image with the route drawn on it, zoom and drag, elevation profile; an Aerial toggle is optional | A text link that opens someone else's page | A pan/zoom map that loads tiles as you move |
-| Source and licence | USGS The National Map topo (US government work, public domain; USGS asks for credit, [policy](https://www.usgs.gov/information-policies-and-instructions/copyrights-and-credits)); route line from OpenStreetMap data (ODbL, "© OpenStreetMap contributors" shown on the map); elevation from USGS 3DEP. All recorded in `reports/hiking-club/TRAIL_MAP_SOURCES.txt` | nothing is copied | OpenStreetMap's own tile server allows light use only with attribution, a proper User-Agent/Referer and caching, with **no guarantee and the right to block** ([policy](https://operations.osmfoundation.org/policies/tiles/)); other providers need an account key and billing |
+| Source and licence | USGS The National Map topo (US government work, public domain; USGS asks for credit, [policy](https://www.usgs.gov/information-policies-and-instructions/copyrights-and-credits)); route line from OpenStreetMap data (ODbL, "© OpenStreetMap contributors" shown on the map); elevation from USGS 3DEP. All recorded in `TRAIL_MAP_SOURCES.txt` (private report archive on AgentOrange) | nothing is copied | OpenStreetMap's own tile server allows light use only with attribution, a proper User-Agent/Referer and caching, with **no guarantee and the right to block** ([policy](https://operations.osmfoundation.org/policies/tiles/)); other providers need an account key and billing |
 | Cost | free; the work is one build per route | free | free for OSM at low use, otherwise paid plus a key (money and a credential for G) |
 | Speed | topo image about 0.4 MB, loaded only when near the screen (aerial 1.8 MB is optional) | none | many small tile requests plus a map library |
 | Visitor privacy | **no third-party request at all** (VERIFIED on the live site's files) | the visitor leaves to the other site only if they click | **every visitor's address and page go to the tile host on load** |
@@ -126,7 +126,7 @@ What is **new work** (not in the content model or the page today): fields 9, 10 
 
 **Recommendation: A**, generalised so any route with files gets the same map (the explorer reads the route id instead of the hard-coded Point Buchon), with **topo as the default view** and aerial loaded only when pressed (it is 4× the size and G asked for topo). **B is the fallback** for any route that has no built map yet, so a hike is never blocked on map work.
 
-Honest state of the routes (READ, `reports/hiking-club/route-map-sources-2026-11.md`): Point Buchon is done. **Cass Hill and Fiscalini are blocked on data**: the trail line and turnaround for Cass Hill, and the exact map frame for both, are not settled, and neither has a reusable photo confirmed. Chat cannot fix that; it needs a short build step with a person checking the line against the official guide. The route builder must also stop being Point Buchon-only: `sitegen.py` lists the map files by name (`PUBLISH_ASSETS`) and `trail-explorer.js` hard-codes `point-buchon.json`.
+Honest state of the routes (READ, `route-map-sources-2026-11.md` (private report archive on AgentOrange)): Point Buchon is done. **Cass Hill and Fiscalini are blocked on data**: the trail line and turnaround for Cass Hill, and the exact map frame for both, are not settled, and neither has a reusable photo confirmed. Chat cannot fix that; it needs a short build step with a person checking the line against the official guide. The route builder must also stop being Point Buchon-only: `sitegen.py` lists the map files by name (`PUBLISH_ASSETS`) and `trail-explorer.js` hard-codes `point-buchon.json`.
 
 ---
 
@@ -274,7 +274,7 @@ Rules the build must keep (each one is a test or a checklist line in ONLINE-RSVP
 
 ## 4. The skill changes
 
-All new skills use the standard shape of `reports/hass/SKILLS-SPEC.md` section 2.2 (name, label, summary, triggers ≥ 6 with a vague, a misspelt and a multi-item one, slots, rules, plan, edits, side effects, preview, approval, live class, undo, refuse, cases ≥ 10, version). Names already in use stay (`hike.add` etc.; "hike.create" is the op the skill plans). Wording follows `docs/hass/VOICE.md`: short, plain, no ids.
+All new skills use the standard shape of `SKILLS-SPEC.md` (private report archive on AgentOrange) section 2.2 (name, label, summary, triggers ≥ 6 with a vague, a misspelt and a multi-item one, slots, rules, plan, edits, side effects, preview, approval, live class, undo, refuse, cases ≥ 10, version). Names already in use stay (`hike.add` etc.; "hike.create" is the op the skill plans). Wording follows `docs/hass/VOICE.md`: short, plain, no ids.
 
 ### 4.1 Edits to SKILLS-HIKES-1 (PR 530, open; `hass/skills/hikes.py`)
 
@@ -330,7 +330,7 @@ Side effects: the closed lists in `hass/skills/model.py` get new names: side eff
 
 ## 5. Cards, order and the Monday minimum
 
-Full table with owned files and dependencies: `reports/hass/HIKEPAGE-1.md` section 5. In order:
+Full table with owned files and dependencies: `HIKEPAGE-1.md` (private report archive on AgentOrange) section 5. In order:
 
 1. **HIKEPAGE-SPOTS-1 (Monday minimum).** The hike card shows the limit as **"Limited to 6 people · availability unconfirmed; ask at the Shack"** (capacity-only, never "spots left") unless a trusted count exists; **"Full" with the waitlist line only when a count says 0 are left**; "N spots left" only from a matching count (API first, then the counts file when it exists); every state of table 3.3.1 has a test. Files: `storefront-mockup/community.js`, `hiking.css` if needed, the `community` QA fixture. Small, Sonnet medium.
 2. **HIKES-1 fix round / follow-up**: default capacity 6 **when sign-up is turned on**, bring default, a 6-person maximum until decision 2-A; the sign-up default **stays OFF (D8)** unless and until G approves decision 3 (4.1, `hikes.py`; needs PR 530 merged).

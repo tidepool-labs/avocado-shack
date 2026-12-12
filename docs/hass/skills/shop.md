@@ -1,7 +1,7 @@
 # Shop and page skills (SKILLS-SHOP-1)
 
 Six skills for what the owner changes on the home page and in the shop details. Design and catalog:
-`reports/hass/SKILLS-SPEC.md` (3.20 to 3.26). How a skill is built: `docs/hass/SKILLS.md`. The code is
+`SKILLS-SPEC.md` (private report archive on AgentOrange) (3.20 to 3.26). How a skill is built: `docs/hass/SKILLS.md`. The code is
 `hass/skills/shop.py` (hours, notice, contact) and `hass/skills/pages.py` (home text, about text, home photo). The
 refusal for an FAQ or a new page is `page.faq` in `hass/skills/backlog.py`; it is not repeated here.
 

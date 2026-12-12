@@ -79,10 +79,10 @@ community.json: actual events and separately undated routeIdeas.
 community.js: forms/calendar; community-server.py: local data API.
 trail-explorer.js / trail-explorer.css: cached aerial/topo route map and linked
 elevation chart. assets/trails/ holds optimized imagery and derived route data.
-Read reports/hiking-club/TRAIL_MAP_SOURCES.txt before changing geographic data.
+Read the private trail-map sources report (kept on AgentOrange) before changing geographic data.
 script.js: shared UI/privacy modal. All above are under storefront-mockup/.
 Read storefront-mockup/README.md for event schema and run/check details.
-Read reports/hermes-handoff/OWNER_AND_PRODUCT_BRIEF.txt for business context.
+Read `OWNER_AND_PRODUCT_BRIEF.txt` (private report archive on AgentOrange) for business context.
 
 GIT AND DATA
 Commit reviewed source/content and optimized WebP assets. Private repository does
@@ -93,10 +93,9 @@ Use Git history for source, and separate backups for SQLite and private assets.
 Do not delete the Mac original or its dated handoff backup.
 Before modifying the database, make a consistent SQLite backup using Python's
 sqlite3 backup API; do not copy an actively written database blindly.
-Example (choose a new dated filename each time):
-  python3 reports/hermes-handoff/backup-community.py \
-    --database /home/user/.local/share/avocado-shack/community.sqlite3 \
-    --destination /home/user/.local/share/avocado-shack/backups/community-YYYYMMDD-HHMM.sqlite3
+The historical backup-community.py helper is in the private reports archive
+(kept on AgentOrange), not in this checkout. Choose a new dated filename for
+any backup.
 The old PostgreSQL archive was copied while no commerce database process ran.
 It is an archival Mac snapshot, not a verified Linux migration.
 
@@ -105,7 +104,7 @@ Previously saved QA: catalog-only-QA.json, community-api-QA.json,
 community-ui-QA.json. They cover 170 records, filters, details, duplicate-free
 scrolling, consent/RSVP persistence and capacity, mobile widths 320–1440.
 Do not call historical checks a new run. Migration checks are in
-reports/hermes-handoff/migration-verification.json and the private manifest.
+`migration-verification.json` (private report archive on AgentOrange) and the private manifest.
 Use isolated fixtures for real RSVP tests; do not add fake club history or people.
 Browser QA scripts need Playwright. Some older scripts hardcode the Mac's bundled
 runtime; adapt test-only paths or install approved Linux test tooling before reuse.

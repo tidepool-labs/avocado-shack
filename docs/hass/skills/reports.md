@@ -1,6 +1,6 @@
 # Shelf report skill (SKILLS-SOCIAL-1 part 3, AV1109-08)
 
-One read-only skill, `report.shelf`, in `hass/skills/reports.py`. Spec: `reports/hass/SKILLS-SPEC.md` section 3.30. It answers
+One read-only skill, `report.shelf`, in `hass/skills/reports.py`. Spec: `SKILLS-SPEC.md` (private report archive on AgentOrange) section 3.30. It answers
 shelf questions from the existing report engine (`hass/morning_report.py`). It changes nothing, asks for no approval, keeps no
 stock counts and sends nothing on its own.
 

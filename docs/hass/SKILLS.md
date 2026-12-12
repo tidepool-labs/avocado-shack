@@ -4,7 +4,7 @@ A skill is one thing Hass can do for the owner, written as data plus one small p
 skill and fills its slots with the owner's words. Code checks the slots, plans the ops and asks the one missing
 question. The editor, the claims gate, the live boundary, the preview and `yes <code>` approval do not change.
 
-Design and catalog: `reports/hass/SKILLS-SPEC.md`. This page covers what exists after SKILLS-FW-1: the model, the
+Design and catalog: `SKILLS-SPEC.md` (private report archive on AgentOrange). This page covers what exists after SKILLS-FW-1: the model, the
 registry, the lint, the slot resolvers and the catch-all backlog.
 
 ## Where things live

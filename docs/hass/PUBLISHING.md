@@ -126,8 +126,8 @@ unblock bypasses an exact baseline or authorizes a new content/privacy policy.
 
 ## Live from chat (HASS-LIVE-PLAN-1)
 
-Design, the live table and the test plan: `reports/hass/LIVE-PLAN-1.md`. The steps only G and Michael can do:
-`reports/hass/LIVE-STEPS-G-MICHAEL.md`.
+Design, the live table and the test plan: `LIVE-PLAN-1.md` (private report archive on AgentOrange). The steps only G and Michael can do:
+`LIVE-STEPS-G-MICHAEL.md` (private report archive on AgentOrange).
 
 - `hass/live_policy.py` `LIVE` is the allow-list of operations (and argument names) that may go live from chat; `PRIVATE` says
   why the others cannot. A refused change is kept as one `policy` row in the private backlog.
@@ -142,7 +142,7 @@ Design, the live table and the test plan: `reports/hass/LIVE-PLAN-1.md`. The ste
   `checks` step runs `hass.tests.test_publish`, `test_content` and
   `test_style_no_commerce` on the built tree, so those tests take their product, maker and picture counts from the content, not
   from constants (a count constant made every live add or hide end as `not-published`). Rehearsal:
-  `python3 -B reports/hass/rehearse_live_policy.py <checkout>` (output in `reports/hass/rehearse_live_policy.out`); end to end:
+  From the private report archive on AgentOrange, run `python3 -B rehearse_live_policy.py <checkout>` (historical output: `rehearse_live_policy.out` in the same archive); end to end:
   `python3 -B -m unittest hass.tests.test_live_add`.
 - **Website skills live (AGE-899, G 2026-12-05).** Hours, the dated notice, the dated banner, the Questions page, the template
   pages, the home headline, intro, parts and photo, the store story, and hiding or restoring a maker are in `LIVE` with their

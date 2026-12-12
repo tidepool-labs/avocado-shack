@@ -1,7 +1,7 @@
 # Stock skills: what is on the shelf (SKILLS-STOCK-1)
 
 Three skills over the one inventory word a product carries (in stock, low, sold out) and the day the shelves were checked.
-There are no counts and no prices: the site shows a word and nothing else. Design: `reports/hass/SKILLS-SPEC.md` 3.6, 3.7
+There are no counts and no prices: the site shows a word and nothing else. Design: `SKILLS-SPEC.md` (private report archive on AgentOrange) 3.6, 3.7
 and 3.9. Owner wording: `docs/hass/VOICE.md`. Skill model and authoring: `docs/hass/SKILLS.md`.
 
 | Skill | What Mike says | What it plans | What changes |

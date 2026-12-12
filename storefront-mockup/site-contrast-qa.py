@@ -21,7 +21,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 HERE = Path(__file__).resolve().parent
-REPORT = REPO / "reports" / "site-contrast-2026-11.md"
+REPORT_NAME = "site-contrast-2026-11.md"
 FIXED_DAY = date(2026, 11, 5)
 NOTICE_TEXT = "Fixture notice: the Shack opens at noon on Saturday."
 sys.path.insert(0, str(REPO))
@@ -216,8 +216,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     m = ap.add_mutually_exclusive_group()
     m.add_argument("--check", action="store_true", help="render to scratch and byte-compare the report (default)")
-    m.add_argument("--write", action="store_true", help="replace reports/site-contrast-2026-11.md")
-    ap.add_argument("--report", type=Path, default=REPORT, help=argparse.SUPPRESS)
+    m.add_argument("--write", action="store_true", help="replace the local report")
+    reports_dir = Path(os.environ.get("REPORTS_DIR") or REPO / "reports").expanduser()
+    ap.add_argument("--report", type=Path, default=reports_dir / REPORT_NAME,
+                    help="report path (default: $REPORTS_DIR or the ignored local reports directory)")
     ap.add_argument("--json-out", type=Path, help="debug: also save the raw measurement JSON here (outside the repository)")
     args = ap.parse_args(argv)
     if not os.environ.get("PLAYWRIGHT_MODULE"):

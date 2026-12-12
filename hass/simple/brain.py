@@ -132,6 +132,8 @@ def _asks(sentence) -> bool:
     """RETURN 4 at 41aeb525: a change word does not make a question a request ("What did we change the hours to?").
     Only these polite forms with a change word are requests: "do you mind changing ...", "is it possible to add ...",
     "can/could/would/will you change ..." (but "can you tell me / check ..." asks)."""
+    if len(sentence) > 1 and sentence[0] == "and":  # A follow-up can begin "And what's next?"
+        sentence = sentence[1:]
     first, rest = sentence[0], sentence[1:]
     changes = any(w in CHANGE for w in sentence)
     if first in WH:

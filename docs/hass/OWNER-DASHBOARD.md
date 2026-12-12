@@ -78,7 +78,7 @@ of invented records. For a later, separately admitted source the gate:
 
 ## Sales figures (T014)
 
-`hass/owner_dashboard/sales.py`, not yet on a page (T016). It only combines what the gate lets through, so today every
+`hass/owner_dashboard/sales.py`, shown on the Sales page (T016). It only combines what the gate lets through, so today every
 figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate's reason. Proof: V04 in
 `hass/tests/test_owner_dashboard_sales_figures.py`, against a hand-worked reference of invented records.
 
@@ -95,7 +95,7 @@ figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate
 
 ## Stock movement and runway (T012, T015)
 
-`hass/owner_dashboard/movement.py`, not yet on a page (T016). Proof: V03–V04 in
+`hass/owner_dashboard/movement.py`, shown on the Sales page (T016). Proof: V03–V04 in
 `hass/tests/test_owner_dashboard_movement.py`, against hand-written expected values for invented reads and sales.
 
 - **Observed stock decreases — includes stock edits; not sales.** Read only from the till cache's own per-read counts
@@ -110,6 +110,26 @@ figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate
   today proven covered, no conflicting revisions, every sale line in the item's own counted unit; runway = current
   count / (gross units sold / 28), returns not netted. Out of stock shows out. No sales source qualifies today, so no
   item has a runway, and the stock-decrease proxy never stands in for one.
+
+## Sales page (T016)
+
+`/sales` in `hass/owner_dashboard/views.py` with `templates/sales.html`, linked from every page and keeping the period.
+Proof: V03–V04 and V07 through the page in `hass/tests/test_owner_dashboard_sales_page.py` (a reconciled fixture and the
+no-source state), slow movers in `hass/tests/test_owner_dashboard_movement.py`, and the V01 checks over every route.
+
+- Two separate panels. **Measured sales** come only through the sales gate (a `sales` source; absent, the refusal).
+  With no qualified source (today) the panel says so in one paragraph and shows no amount, chart, ranking, slow mover or
+  runway. With a reconciled source: every figure with its coverage (state, covered dates, gaps, source freshness, last
+  update; "Withheld" when the stamp cannot be trusted), the earlier comparable value and the change; the chart is a
+  data table of written amounts with a bar per bucket (no script, no inline style) and a text summary, never an empty
+  chart; item and category rankings (unlinked lines reported, never ranked); hour and weekday tables in which slots the
+  period does not reach say "not in the period", not zero; slow movers; days of stock left.
+- **Slow movers**: items on the till with a quoted count and positive gross units over the covered part of the period,
+  lowest average units per covered day first, within one unit. Items with no sale line are "no recorded sales in the
+  covered dates"; the page never says "never sold". Lines in another unit leave the item uncertain.
+- **Observed stock decreases — includes stock edits; not sales**: the till's own reads only (All time from its earliest
+  read), with covered intervals, per-unit totals, the items left out and why, and no money. No covered interval is a
+  gap, not a zero total.
 
 ## T001 — go receipt (2026-12-03)
 
@@ -126,7 +146,7 @@ figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate
 | Till inventory | Use the existing private, same-till cache snapshot with its freshness rules (fresh to 20 min, no counts after 24 h). A missing count is not zero. Never trigger a sync. | T008 |
 | Stock movement | Observed count decreases only, labelled as including stock edits, never as sales. | T015 |
 | Sales, refunds, orders | Unavailable: the cache holds no orders, payments or refunds. Needs a separately qualified read-only source. | T010 |
-| Purchase costs, margin | Unavailable without effective-dated costs, item links and qualified sales. A current note never fills history. | T017 |
+| Purchase costs, margin | Unavailable: the owner's cost notes are undated pack costs per website product, not effective-dated unit costs of a till item (`OWNER-DASHBOARD-COSTS.md`). Needs a separately qualified cost source and qualified sales. A current note never fills history. | T017 |
 | Website catalog | Explicit-link local comparison; "live" only from an existing served-revision receipt. No page-view source. | T021–T022 |
 | Hass activity | Allowlisted categories, statuses and times only; never raw operation text or messages. | T021, T023 |
 
@@ -141,11 +161,100 @@ figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate
 | 3b Inventory (MVP) | T009 overview, inventory page and styles (`views.py`, `templates/`, `static/dashboard.css`; V02 page journey and V07 warm loads in `hass/tests/test_owner_dashboard_inventory.py`) | merged (#753) |
 | 4a Sales gate | T010 sales source receipt (`OWNER-DASHBOARD-SALES.md`: none qualifies), T011 V04 cases and T013 gated normalization and reconciliation with the connector off (`sales_source.py`; `hass/tests/test_owner_dashboard_sales.py`) | merged (#754) |
 | 4b Stock movement | T012 V03–V04 movement and runway cases, T015 observed stock decreases and gated runway (`movement.py`; `hass/tests/test_owner_dashboard_movement.py`) | merged (#755) |
-| 4c Sales figures | T014 net sales, orders, average, units, comparisons, item/category rankings, chart buckets and hour/weekday views (`sales.py`; V04 in `hass/tests/test_owner_dashboard_sales_figures.py`) | this change |
-| 4d–6 Sales page, margin, website/activity | T016 sales and stock-decrease panels (with slow movers), T017–T024 | T016 next; the rest conditional on qualified sources |
-| 7 Acceptance | T025–T026 | last |
+| 4c Sales figures | T014 net sales, orders, average, units, comparisons, item/category rankings, chart buckets and hour/weekday views (`sales.py`; V04 in `hass/tests/test_owner_dashboard_sales_figures.py`) | merged (#756) |
+| 4d Sales page | T016 measured-sales and observed-stock-decrease panels, chart tables, rankings, hour/weekday, slow movers and runway (`views.py`, `templates/sales.html`, `movement.slow_movers`; `hass/tests/test_owner_dashboard_sales_page.py`) | PR #757 |
+| 5a Margin gate | T017 cost source receipt (`OWNER-DASHBOARD-COSTS.md`: none qualifies), T018 V05 cases and T019 effective-dated, eligible-only costed margin with coverage and gaps (`margin.py`, `sales.counted`; `hass/tests/test_owner_dashboard_margin.py`) | this change |
+| 5b Margin page | T020 covered-item and combined margin with omitted-data states (`margin_views.py`, `templates/margin.html`) | not started |
+| 6 Website/activity | T021–T024 catalog links and Hass activity (independent of sales and costs) | not started |
+| 7a Served UI | T025 V01 checks walk every delivered route; keyboard, screen-reader, phone-layout, colour, focus, no-network, link-crawl (any mount prefix), loopback HTTP and warm period-switch checks on every route (`hass/tests/test_owner_dashboard_ui.py`; overview panels named for screen readers) | PR #758 |
+| 7b Proof summary | T026 proof summary, metric availability, redacted access/read-only outcomes, rollback rehearsal and signed-out site check (this document) | PR #759 |
+
+## Proof summary (T026, 2026-12-04)
+
+Each line is a separate claim: a local test outcome, a CI run, a review, a merge or a read-only check. Nothing here
+installs, enables, mounts or publishes the dashboard; any private release needs its own admission, exact-head review
+and owner-path readback. Outcomes only: no principal, item, count or shop value appears below.
+
+### Tests and CI
+
+- Targeted, local, on this branch after the #756 RETURN 1 fix was merged up: `python3 -B -m unittest discover -s
+  hass/tests -p 'test_owner_dashboard_*.py'` ran **152 tests, OK** in about 6 s (access 19, periods 17, inventory 27,
+  sales gate 20, movement 15, sales figures 20, sales page 12, margin 13, served UI 9). Before each phase PR, bugs injected into
+  its own code were each caught by at least one of its tests (red checks), and every RETURN fix added the test that
+  would have caught it.
+- The new test files need no shard registration: `hass/tests/ci_shards.py` lists every `hass/tests/test*.py` by the
+  unittest discovery walk, and a dashboard path selects the full Hass tier.
+- Required CI (`check` workflow) and independent review (Terra, `gpt-6.1-terra`) at the exact merged head:
+
+| PR | Phase | Merged head | Required CI | Review | Merge |
+| --- | --- | --- | --- | --- | --- |
+| #749 | 1 | `b9e4f02f` | run 47270941826 success | APPROVED after one RETURN (writer reachable through the allowlisted cache) | `0e725ae4` |
+| #750 | 2a | `e155658d` | run 47283845645 success | APPROVED after one RETURN (expired values shown) | `0bdfabf5` |
+| #751 | 2b | `cf6c5595` | run 47292784031 success | APPROVED after one RETURN (HEAD bodies on denials and errors) | `e7527019` |
+| #752 | 3a | `1100e645` | run 47302516872 success | APPROVED after one RETURN (withheld pulls kept a no-count group) | `5e9a6677` |
+| #753 | 3b | `3ecfa474` | run 47308597533 success | APPROVED, no RETURN | `2ddce8c8` |
+| #754 | 4a | `e7fc3d1e` | run 47315702755 success | APPROVED, no RETURN | `b2711c9c` |
+| #755 | 4b | `93a05320` | run 47328133803 success | APPROVED after one RETURN (coverage over all read pairs; unstamped sales source quotable) | `b5d2f8c6` |
+| #756 | 4c | `1c45ab6d` | run 47340987004 success | APPROVED after one RETURN (refund with its own item unattributed when its original had none) | `ef76e702` |
+
+  PRs #757–#758 and this change each get their own exact-head CI and review before the merge driver merges them; no
+  outcome is claimed for them here.
+
+### Metrics: enabled and unavailable
+
+| Metric | State today | Source and coverage |
+| --- | --- | --- |
+| Current inventory, statuses, out/low alerts, search, filters | **Enabled** | Private same-till cache, read with sqlite `mode=ro`; fresh to 20 min, age shown; counts withheld after 24 h or at an unknown age; a missing count is never 0 |
+| Observed stock decreases (includes stock edits; not sales) | **Enabled**, labelled proxy | The till's own consecutive reads at most 35 min apart; each item and each per-unit total shows only the intervals it was actually counted over (a missing count or item edit is a gap); per unit; never money |
+| Net item sales, orders, average sale, units, comparisons | Unavailable | No qualified sales source (`OWNER-DASHBOARD-SALES.md`); the gate's connector is off |
+| Item/category rankings, chart, hour/weekday, slow movers | Unavailable | Same gate; the page shows one "not available" line, never an empty chart or zero |
+| Days of stock left (runway) | Unavailable | Needs 28 reconciled Pacific days of sales units; the stock-decrease proxy never stands in |
+| Costed margin | Unavailable | No qualified cost source (`OWNER-DASHBOARD-COSTS.md`) and no qualified sales; the gate (`margin.py`) refuses; the page (T020) is not started |
+| Website catalog, page views, Hass activity | Unavailable | T021–T024 not started; each overview panel says why |
+
+### Access and read-only checks (redacted outcomes)
+
+- Switched off by default: `OFF` opens nothing and `NO_SIGN_IN` denies everyone; only an explicit `enabled=True` with an
+  enrolled owner switches it on, and nothing in the repository does. No tracked file outside the dashboard's own paths
+  names it, and the published site files carry no dashboard path (V01).
+- Signed out, not enrolled, revoked, expired, unverifiable (header, cookie, address, URL secret, plain string or dict)
+  and revoked-mid-session requests (14 denial cases) all got the same fixed 403 before any source was read, on every
+  route and unknown path, by GET, HEAD, POST and DELETE; HEAD never carried a body; no response echoed the request or
+  named the owner (V01).
+- Owner and denied requests left the fixture till state byte for byte unchanged; a read with no cache created none; no
+  page render opened a socket or started a process; dashboard modules import only the allowlisted read modules, none of
+  their writers and no transport (V01, served UI checks).
+- Every route x period x source state was a complete page: keyboard order, screen-reader names, phone width, focus,
+  colour-independent status words, self-contained (no outside link, script, font or form target), and at least 19 of
+  20 warm period switches per route within 2 s on a 300-item fixture till (V07).
+
+### Rollback rehearsal (local, no effect)
+
+Rehearsed on 2026-12-04 in a throwaway clone (shared objects) of the dashboard head `2b83a764`, never the running Hass:
+
+- Every path the dashboard changed against its base `bccf046e` (24) is a new, dashboard-owned file: the package, its
+  tests and fixtures, and these documents. No existing file was edited.
+- Withdrawing those paths in one commit gave tree `dccb428b`, **identical** to the pre-dashboard tree; no file still
+  names `owner_dashboard`, so no route or handler is left to reach.
+- The ordinary till-cache, sync, publish and site tests (12 modules, 190 tests) passed the same in the rolled-back
+  clone and at the dashboard head (OK, 1 skipped each). The working checkout was untouched.
+- The dashboard keeps no state, sessions or cache of its own and writes nothing, so undo is revert-only: no till, site,
+  state or service change and no data deletion.
+
+### Public site, signed out
+
+2026-12-04 10:08 UTC, plain GETs with no cookies to the public site: `/` answered 200 and `/owner`, `/owner/`,
+`/dashboard`, `/owner-dashboard`, `/owner_dashboard`, `/admin`, `/inventory`, `/sales`, `/owner/inventory` and
+`/owner/sales` answered 404; no response carried any dashboard text. The dashboard is not reachable signed out because
+it is not mounted anywhere.
+
+### Not claimed
+
+No owner sign-in exists, no owner is enrolled and nothing is installed, so there is no phone screenshot behind an
+owner login: the switched-off state above is the flag-off receipt. Installing, enabling or phone access are later,
+separate owner decisions.
 
 ## Undo
 
 Each phase is one squash-merged PR: revert it. The dashboard holds no state of its own and changes no other data, so a
-revert leaves the till, the site and Hass records untouched.
+revert leaves the till, the site and Hass records untouched (rehearsed above).

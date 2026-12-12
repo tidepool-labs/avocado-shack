@@ -258,6 +258,10 @@ class Simple(unittest.TestCase):
             (purchase, {"cost": "3.00"}, False),
             (purchase, {"qty": 40}, False),
             ("50 lb in stock", {}, False),  # the private pending record only supports a count here
+            (purchase, {"price": "4.00"}, True),  # supplying a price cannot bypass purchase validation
+            (purchase, {"price": "4.00", "cost": "3.00"}, False),
+            (purchase, {"price": "4.00", "qty": 40}, False),
+            ("50 lb in stock", {"price": "4.00"}, False),
         )
         for buy, model_private, proposed in cases:
             with self.subTest(buy=buy, model_private=model_private):
@@ -288,11 +292,86 @@ class Simple(unittest.TestCase):
                 self.assertEqual(op["args"]["sellingPrice"], "4.00 each")
                 for private in ("2.00", "50", "cost", "qty"):
                     self.assertNotIn(private, card["ops_json"])
+                self.assertTrue(chat.conv.db.execute("SELECT 1 FROM sqlite_master WHERE name='intake_pending'").fetchone())
                 pending = chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?",
                                               (card["code"],)).fetchone()
                 self.assertIsNotNone(pending)
                 answers = json.loads(pending[0])["answers"]
                 self.assertEqual((answers["cost"], answers["qty"], answers["qty_unit"]), ("2.00", 50, "each"))
+
+    def test_selling_price_cannot_come_from_an_unlabelled_cost_or_count(self):
+        for words, price in (("bought 50 of these at $2 each", "2.00"), ("bought 50 of these at $2 each", "50.00"),
+                             ("paid $2 each. Sell for $2 each", "2.00"), ("sell for $4 per lb", "4.00")):
+            with self.subTest(words=words, price=price):
+                action = act(playbook="add_product", name="Oat rings", category="pantry", photo=1, price=price,
+                             description="Crisp oat rings for breakfast.", unit="each")
+                chat, brain = self.chat(action)
+                result, said = self.say(chat, f"Add this product to the website. {words}", base.JAR)
+                self.assertEqual((result, said), ("question", [route.PRICE_CHECK]))
+                self.assertFalse(chat.drafts())
+                self.assertFalse(chat.kit.previewer.requests)
+                self.assertEqual((len(brain.calls), chat.commits()), (1, 0))
+
+    def test_attachment_count_is_never_a_selling_price(self):
+        for images in ((base.JAR,), (base.JAR, base.BAG)):
+            with self.subTest(count=len(images)):
+                action = act(playbook="add_product", name="Oat rings", category="pantry", photo=1,
+                             description="Crisp oat rings for breakfast.", price=f"{len(images)}.00")
+                chat, _ = self.chat(action)
+                self.assertEqual(self.say(chat, "", *images), ("question", [route.PRICE_CHECK]))
+                self.assertFalse(chat.drafts())
+                self.assertEqual(chat.commits(), 0)
+
+    def test_model_cannot_pick_one_of_two_conflicting_caption_values(self):
+        for words in ("sell for $4 each; sell for $5 each", "sell for $4 each; sell for $4 per lb",
+                      "bought 50 at $2 each; bought 50 at $3 each; sell for $4 each"):
+            with self.subTest(words=words):
+                chat, _ = self.chat(MILK)
+                result, replies = self.say(chat, f"Add this product to the website; {words}", base.JAR)
+                self.assertEqual((result, replies), ("question", [route.CAPTION_CHECK]))
+                state = route._load(chat.conv, testkit.CHAT, chat.now)
+                self.assertFalse({"price", "unit", "cost", "qty"} & state["fields"].keys())
+                self.assertFalse(chat.drafts())
+                self.assertFalse(chat.kit.previewer.requests)
+                self.assertEqual(chat.commits(), 0)
+
+    def test_price_confirmation_needs_an_actual_price_in_the_answer(self):
+        proposed = act(playbook="add_product", name="Oat rings", category="pantry", photo=1,
+                       description="Crisp oat rings for breakfast.", price="2.00", cost="2.00")
+        chat, _ = self.chat(proposed, proposed, proposed)
+        question = ("question", [route.PRICE_CHECK])
+        self.assertEqual(self.say(chat, "Add this product, I paid $2 each", base.JAR), question)
+        self.assertEqual(self.say(chat, "Use that amount"), question)
+        self.assertFalse(chat.drafts())
+        self.assertEqual(self.say(chat, "Sell for $2 each")[0], "proposed")
+        self.assertEqual(len(self.waiting(chat)), 1)
+        self.assertEqual(chat.commits(), 0)
+
+    def test_ambiguous_sale_needs_one_clear_answer_before_any_preview(self):
+        proposed = act(playbook="add_product", name="Oat rings", category="pantry", photo=1,
+                       description="Crisp oat rings for breakfast.", price="4.00", cost="2.00")
+        for answer, clear in (("maybe $4 or $5", "Sell for $4 each"), ("sell for $4 or $5 each", "4 each"),
+                              ("Maybe $4", "$4"), ("four or five", "four"),
+                              ("Sell for $4 each, maybe $5 instead", "4.00")):
+            with self.subTest(answer=answer):
+                chat, _ = self.chat(proposed, proposed, proposed)
+                question = ("question", [route.PRICE_CHECK])
+                self.assertEqual(self.say(chat, "Add this product. I paid $2 each", base.JAR), question)
+                self.assertEqual(self.say(chat, answer), question)
+                self.assertFalse(chat.drafts())
+                self.assertFalse(chat.kit.previewer.requests)
+                self.assertEqual(self.say(chat, clear)[0], "proposed")
+                (card,) = self.waiting(chat)
+                self.assertIn('"sellingPrice": "4.00 each"', card["ops_json"])
+                self.assertNotIn("2.00", card["ops_json"])
+                self.assertEqual(chat.commits(), 0)
+
+        chat, _ = self.chat(proposed, proposed)
+        self.assertEqual(self.say(chat, "Add this product, sell for $4 or $5 each", base.JAR)[0], "question")
+        self.assertFalse(chat.drafts())
+        self.assertFalse(chat.kit.previewer.requests)
+        self.assertEqual(self.say(chat, "Sell for $4 each")[0], "proposed")
+        self.assertEqual(chat.commits(), 0)
 
     def test_an_edit_keeps_the_same_code(self):
         cheaper = MILK.replace('"price": "4.00"', '"price": "3.50"')

@@ -388,6 +388,10 @@ def take(conv, msg, now, command, last_try=False, *, fallback_photos):
         fallback_photos.extend(stored)
         return None
     action = _evidenced(conv, now, action, payload, [img for _, img in shown], state, text, msg.attachments)
+    if (stored and action["action"] == "playbook" and action["playbook"] == "add_product"
+            and not _selected_photo_matches(text, stored, photos, action["fields"].get("photo"))):
+        conv._reply("I couldn't match that photo number. Please send just the photo to use, with its selling price.")
+        return "question"
     if not msg.attachments and (question := _removal_question(conv, text, action, summary["products"], now, state)):
         action = {"action": "ask_owner", "playbook": None, "fields": {}, "say": question, "evidence": None}
     prior = conv.db.execute("SELECT COALESCE(MAX(id), 0) FROM outbox").fetchone()[0]
@@ -447,7 +451,8 @@ def _typed_listing_numbers(text, clean):
     if (not price or not unit or typed.get("price_unit") or clean.get("unit") not in (None, unit)
             or clean.get("price") not in (None, price)
             or price == typed.get("cost") or (qty is not None and price == f"{qty}.00")
-            or item_intake.unresolved_finance(rest)):
+            or (item_intake.unresolved_finance(rest)
+                and (private.BUYING.search(rest) or item_intake.unresolved_finance(_without_labels(rest, _SELECTED_PHOTO))))):
         return {}
     purchase = {key: typed[key] for key in ("cost", "qty") if key in typed}
     # The existing simple pending record stores quantity as each, not as a weight.
@@ -610,21 +615,37 @@ PRIVATE_LEAK = ("I couldn't write that listing without what you paid, how many y
 
 _NUMBER = rf"(?:\d+|(?:{'|'.join(private.TENS)})(?:[- ](?:{'|'.join(private.ONES)}))?|{'|'.join(NUMBER_WORDS)})"
 _PHOTO_INDEX = rf"(?:# *)?{_NUMBER}\b(?!\.\d| +(?:each|apiece|bucks?|dollars?|per (?:lb|pound))\b)"
+_PHOTO = r"(?:photo|image|picture|shot)"
+_SELECTED_PHOTO = re.compile(rf"(?:^|\b(?:use|choose|pick|start with) +){_PHOTO} *(?:(?:number|no\.?) *)?({_PHOTO_INDEX})", re.I)
 _PHOTO_REFERENCE = re.compile(
-    rf"\b(?:(?:photo|image|picture|shot)s? *(?:(?:numbers?|no\.?) *)?{_PHOTO_INDEX}"
-    rf"(?: *(?:and|&|/|,(?: +and)?) *{_PHOTO_INDEX})*|"
-    rf"(?<![$.]){_NUMBER} +(?:photo|image|picture|shot|side|item|product)s?\b)", re.I)
+    rf"\b{_PHOTO}s? *(?:(?:numbers?|no\.?) *)?{_PHOTO_INDEX}(?: *(?:and|&|/|,(?: +and)?) *{_PHOTO_INDEX})*", re.I)
+_COUNT = re.compile(rf"\b(?<![$.]){_NUMBER} +(?:{_PHOTO}|side|item|product)s?\b", re.I)
 _SIZE = re.compile(rf"(?<![\w$.]){_NUMBER}(?:\.\d+)?(?= *-?(?:{private.SIZE_AFTER.pattern}| *qts?\b))", re.I)
+
+
+def _selected_photo_matches(text, stored, photos, selected):
+    """An owner numbers the original attachments. The model indexes only readable images."""
+    from hass.skills import item_intake
+    for match in _SELECTED_PHOTO.finditer(" ".join(text.split())):
+        index = item_intake._whole(match[1].lower().lstrip("# "))
+        if (not index or index > len(stored) or type(selected) is not int or not 1 <= selected <= len(photos)
+                or stored[index - 1]["sha256"] != photos[selected - 1]):
+            return False
+    return True
+
+
+def _without_labels(words, references):
+    text = re.sub(r"\$ +(?=\d)", "$", " ".join(words.split()))
+    return _SIZE.sub(" size ", references.sub(" photo ", text))
 
 
 def _amounts(words) -> set:
     """Read whole amounts once per turn. Photo references and sizes don't support a sale. Privacy sees the original."""
     out = set()
     for turn in words.splitlines():
-        text = re.sub(r"\$ +(?=\d)", "$", " ".join(turn.split()))
-        if re.search(r"\bcents?\b", text, re.I):
+        if re.search(r"\bcents?\b", turn, re.I):
             continue  # only a complete money answer can support dollars and cents, never its parts
-        evidence = _SIZE.sub(" size ", _PHOTO_REFERENCE.sub(" photo ", text))
+        evidence = _COUNT.sub(" photo ", _without_labels(turn, _PHOTO_REFERENCE))
         out |= private.numbers(evidence, lone_one=True)
     return out
 

@@ -12,6 +12,7 @@ scripted JSON answers run through the real parser and the real playbook schema. 
 Run: python3 -B -m unittest hass.tests.test_simple_brain -v
 """
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -352,6 +353,47 @@ class Simple(unittest.TestCase):
                     self.assertEqual(op["args"]["sellingPrice"], amount + " each")
                 else:
                     self.assertEqual((result, replies), ("question", [route.PRICE_CHECK]))
+                    self.assertFalse(chat.drafts())
+                    self.assertFalse(chat.kit.previewer.requests)
+
+    def test_numbered_photo_and_size_do_not_hide_a_sale_or_an_unresolved_purchase(self):
+        for phrase, expected in (("Use photo 1, 12 oz jar", "proposed"), ("Use picture one, 2% milk", "proposed"),
+                                 ("Use photo 1, 50", "question"), ("Use photo 1, received 50 lb", "question")):
+            with self.subTest(phrase=phrase):
+                action = json.loads(MILK)
+                for key in ("price", "qty", "cost"):
+                    action["fields"].pop(key)
+                chat, _ = self.chat(json.dumps(action))
+                text = phrase + ", bought 50 at $2 each, sell for $4 each"
+                result, said = self.say(chat, text, base.JAR)
+                self.assertEqual((result, chat.commits()), (expected, 0), said)
+                if expected == "proposed":
+                    (card,) = self.waiting(chat)
+                    (op,) = json.loads(card["ops_json"])
+                    self.assertEqual(op["args"]["sellingPrice"], "4.00 each")
+                    self.assertFalse({"cost", "qty"} & op["args"].keys())
+                    (record,) = chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code=?", (card["code"],)).fetchone()
+                    answers = json.loads(record)["answers"]
+                    self.assertEqual((answers["cost"], answers["qty"]), ("2.00", 50))
+                else:
+                    self.assertFalse(chat.drafts())
+
+    def test_owner_numbers_original_photos_even_when_the_model_saw_fewer(self):
+        read = route._web
+        first = hashlib.sha256((REPO_ROOT / base.JAR).read_bytes()).hexdigest()
+        second = hashlib.sha256((REPO_ROOT / base.BAG).read_bytes()).hexdigest()
+        for ordinal, unavailable, expected in ((2, False, "question"), (1, True, "question"), (2, True, "proposed")):
+            with self.subTest(ordinal=ordinal, unavailable=unavailable):
+                chat, _ = self.chat(MILK)
+                with mock.patch.object(route, "_web", lambda c, sha: None if unavailable and sha == first else read(c, sha)):
+                    result, said = self.say(chat, f"Use photo {ordinal}, 12 oz jar, " + TWO, base.JAR, base.BAG)
+                self.assertEqual((result, chat.commits()), (expected, 0), said)
+                if expected == "proposed":
+                    (card,) = self.waiting(chat)
+                    (op,) = json.loads(card["ops_json"])
+                    self.assertEqual((op["args"]["photo"], op["args"]["sellingPrice"]), (second, "4.00 each"))
+                else:
+                    self.assertIn("photo number", said[0])
                     self.assertFalse(chat.drafts())
                     self.assertFalse(chat.kit.previewer.requests)
 

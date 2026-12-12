@@ -7,8 +7,11 @@ from hass.tests import test_simple_brain as fixtures
 
 
 OLD = "Change the photo on the existing listing."
-NEW = ("Use that photo to create a new product listing, not to edit an existing product. "
-       "Bought 50 for $2 each. Sell it for $4 each.")
+CORRECTIONS = (
+    "Use that photo to create a new product listing, not to edit an existing product.",
+    "Please create a new product listing and do not edit an existing product.",
+    "Draft a new listing, and don’t update the current listing.",
+)
 OLD_ASK = fixtures.act("ask_owner", "change_photo", "Which existing product should get this photo?")
 
 
@@ -18,7 +21,7 @@ class ListingCorrection(unittest.TestCase):
     waiting = fixtures.Simple.waiting
     products = fixtures.Simple.products
 
-    def correction(self, stale_kind, corrected):
+    def correction(self, stale_kind, corrected, request=CORRECTIONS[0]):
         chat, brain = self.chat(OLD_ASK)
         self.assertEqual(self.say(chat, OLD, fixtures.base.JAR)[0], "question")
         initial = route._load(chat.conv, fixtures.testkit.CHAT, chat.now)
@@ -31,18 +34,27 @@ class ListingCorrection(unittest.TestCase):
             stale = json.loads(fixtures.act(playbook="change_photo", product=product["id"], photo=1))
         stale["evidence"] = OLD
         brain.raws = [json.dumps(stale), corrected or json.dumps(stale)]
-        disposition, said = self.say(chat, NEW)
+        disposition, said = self.say(chat, request + " Bought 50 for $2 each. Sell it for $4 each.")
         self.assertEqual(chat.commits(), 0)
         return chat, brain, disposition, said
 
     def test_refuses_stale_question_or_preview_and_keeps_photo(self):
+        self.check_correction(CORRECTIONS[0])
+
+    def test_conjoined_corrections_refuse_stale_question_or_preview(self):
+        for request in CORRECTIONS[1:]:
+            with self.subTest(request=request):
+                self.check_correction(request)
+
+    def check_correction(self, request):
         for stale_kind in ("ask_owner", "playbook"):
             with self.subTest(stale_kind=stale_kind):
-                chat, brain, disposition, said = self.correction(stale_kind, fixtures.MILK)
+                chat, brain, disposition, said = self.correction(stale_kind, fixtures.MILK, request)
                 self.assertEqual(disposition, "proposed", said)
                 self.assertEqual(len(brain.calls), 3)
                 self.assertIn("new listing, not a photo edit", brain.calls[-1][0]["refused"])
                 self.assertEqual(len(brain.calls[-1][1]), 1)
+                self.assertEqual(brain.calls[-1][1], brain.calls[0][1])
                 (row,) = self.waiting(chat)
                 (op,) = json.loads(row["ops_json"])
                 self.assertEqual(op["op"], "product.add")

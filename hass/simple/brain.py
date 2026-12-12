@@ -94,8 +94,9 @@ EVIDENCE_ASK = "Just to be sure I change the right thing: what would you like me
 # Both halves must be explicit. "New photo for an existing product" is not a new listing.
 NEW_LISTING_NOT_EDIT = re.compile(
     r"^\s*(?:please\s+)?(?:use (?:this|that|the) (?:photo|picture) to )?"
-    r"(?:add|create|make|draft) a new (?:product(?: listing)?|listing)\s*[,;–—.]\s*"
-    r"(?:not (?:to )?|(?:do not|don't) )(?:edit|change|update) "
+    r"(?:add|create|make|draft) a new (?:product(?: listing)?|listing)"
+    r"(?:\s*[,;–—.]\s*(?:and\s+)?|\s+and\s+)"
+    r"(?:not (?:to )?|(?:do not|don['’]t) )(?:edit|change|update) "
     r"(?:(?:a|an|the) )?(?:existing|current) (?:product|listing)\b", re.IGNORECASE,
 )
 

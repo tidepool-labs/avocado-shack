@@ -503,20 +503,30 @@ class Simple(unittest.TestCase):
         incorrect = json.loads(MILK)
         incorrect["evidence"] = request  # a real quote, but not what the owner is asking now
         answer = "I don't see Whole milk on the website."
-        chat, brain = self.chat(json.dumps(intake), json.dumps(incorrect), act("reply", say=answer), MILK)
-
+        wrong_question = act("ask_owner", "add_product", say="What price should I list it for?")
+        clarify = "Do you mean Whole milk?"
         price_question = BOOKS["add_product"].fields["price"]["ask"]
-        self.assertEqual(self.say(chat, request, base.JAR), ("question", [price_question]))
-        self.assertEqual(self.say(chat, "Is this already on the website?"), ("simple-reply", [answer]))
-        self.assertEqual((chat.drafts(), chat.commits()), ([], 0))
-        self.assertEqual(len(brain.calls), 3)
+        for label, first, correction, expected in (
+            ("playbook", json.dumps(incorrect), act("reply", say=answer), ("simple-reply", [answer])),
+            ("ask_owner", wrong_question, act("reply", say=answer), ("simple-reply", [answer])),
+            ("clarify the lookup", wrong_question, act("ask_owner", say=clarify), ("question", [clarify])),
+        ):
+            with self.subTest(label=label):
+                chat, brain = self.chat(json.dumps(intake), first, correction, MILK)
+                self.assertEqual(self.say(chat, request, base.JAR), ("question", [price_question]))
+                self.assertEqual(self.say(chat, "Is this already on the website?"), expected)
+                self.assertEqual((chat.drafts(), chat.commits()), ([], 0))
+                self.assertEqual(len(brain.calls), 3)
 
-        self.assertEqual(self.say(chat, "4 each")[0], "proposed")
-        payload, photos = brain.calls[-1]
-        self.assertEqual(payload["open_request"]["last_question"], price_question)
-        self.assertEqual(len(photos), 1)
-        self.assertEqual(len(self.waiting(chat)), 1)
-        self.assertEqual(chat.commits(), 0)
+                self.assertEqual(self.say(chat, "4 each")[0], "proposed")
+                payload, photos = brain.calls[-1]
+                pending = payload["open_request"]
+                self.assertEqual(pending["last_question"], price_question)
+                self.assertEqual(pending["playbook"], "add_product")
+                self.assertEqual(pending["fields"]["name"], "Whole milk")
+                self.assertEqual(photos, brain.calls[0][1])
+                self.assertEqual(len(self.waiting(chat)), 1)
+                self.assertEqual(chat.commits(), 0)
 
     def test_a_photo_with_no_words_never_continues_a_request_that_is_not_a_card(self):
         ask = act("ask_owner", "hours", say="What should the hours say?")

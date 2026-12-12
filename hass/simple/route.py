@@ -341,10 +341,12 @@ def _act(conv, msg, now, action, state, content):
            # AGE-2237: his own words this turn (a till delete needs his word "permanently", never the model's)
            "said": next((t["owner"] for t in reversed(state.get("turns", [])) if "owner" in t), "")}
     if action["action"] == "ask_owner" or pb is None:
-        if pb is not None:
-            known, _, _ = pb_mod.check(pb, action["fields"], ctx)
-            state.update(playbook=pb.name, fields={**(state.get("fields") or {}), **known} if state.get("playbook") == pb.name else known)
-        state["question"] = action["say"]
+        pending = state.get("playbook")
+        if not (pending and pending not in brain_mod.READ_ONLY and brain_mod.only_asks(ctx["said"])):
+            if pb is not None:
+                known, _, _ = pb_mod.check(pb, action["fields"], ctx)
+                state.update(playbook=pb.name, fields={**(state.get("fields") or {}), **known} if pending == pb.name else known)
+            state["question"] = action["say"]
         _say(conv, state, action["say"], again=ASK_AGAIN, long_ok=True)
         return "question"
     clean, missing, _bad = pb_mod.check(pb, action["fields"], ctx)

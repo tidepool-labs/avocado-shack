@@ -277,31 +277,74 @@ def _spend(conv, now) -> bool:
     return True
 
 
+# Match a whole request to see the same card. Leave corrections, prices and codes on their usual paths.
+_CARD = r"(?:(?:the|my|that) )?(?:(?:listing|preview|website) card|card|preview)"
+_RESEND = re.compile(
+    rf"(?:i (?:never|didn['’]?t) (?:saw|got|see|get) {_CARD}[.,! ]+)?"
+    r"(?:(?:can|could|would) (?:you|u) )?(?:please )?"
+    rf"(?:(?:re-?send|show|send) (?:me )?{_CARD}|re-?send it|(?:send|show)(?: me)?(?: (?:it|{_CARD}))? again)"
+    r"(?: please)?[.!?]*", re.I)
+
+
+def _resend_listing(conv, state, now):
+    """Show only this owner's single waiting listing. No new proposal, private record or approval clock."""
+    if state.get("playbook") != "add_product" or not state.get("card"):
+        return None
+    row = conv._by_code(state["card"], ("proposed",))
+    if row is None or conv._expiry(row) <= now:
+        return None
+    if conv._paused():
+        conv._reply("Changes are paused. Say 'resume changes' before asking for the card again.")
+        return "paused"
+    if state.get("question") or len(_waiting(conv, row["chat"], now)) != 1:
+        conv._reply("I'm not sure which preview you mean. Say 'status' to see what's waiting.")
+        return "question"
+    draft = conv._again_original(row)
+    ctx = {"photos": state.get("photos") or []}
+    fields, missing, bad = pb_mod.check(conv.simple_brain.playbooks["add_product"], state.get("fields"), ctx)
+    plan = executors.product_add(fields, ctx) if not missing and not bad else None
+    if not draft or not plan or plan["ops"] != draft["ops"]:
+        conv._reply("I couldn't verify that preview. Nothing changed. Please ask for a fresh listing.")
+        return "not-drafted"
+    conv._intake_listing = plan["listing"]
+    try:
+        conv._proposal_reply(row, draft)
+    finally:
+        conv._intake_listing = None
+    return "proposed"
+
+
 # -- one message -------------------------------------------------------------------------------------------------------
 def take(conv, msg, now, command, last_try=False, *, fallback_photos):
     """The simple disposition, or None for classic. Hand off any already-stored originals in their inbound order."""
     from hass import conversation as cmod
     if not enabled(conv) or not conv._is_owner(msg) or msg.from_me or msg.kind != "new":
         return None
-    if rail_words(conv, msg, command):
+    text = msg.text.replace("\ufffc", "").strip()
+    resend = not msg.attachments and _RESEND.fullmatch(" ".join(text.split()))
+    # "show it again" is parsed as show <invalid code>. Bare show and show CODE stay commands.
+    if rail_words(conv, msg, None if resend and command and command[0] == "show" else command):
         from hass.conversation import parse_keyword
-        kw = parse_keyword(msg.text.replace("\ufffc", "").strip()) if msg.attachments <= 0 else None
+        kw = parse_keyword(text) if msg.attachments <= 0 else None
         if kw is not None and kw[0] == "reject":
             forget(conv, msg.chat)
         return None
     if (busy := conv._writer_busy(now)) is not None:
         return conv._busy_reply(busy)
-    text = msg.text.replace("\ufffc", "").strip()
     if len(text) > cmod.MAX_OWNER_TEXT:
         conv._reply(cmod.TOO_LONG)
         return "too-long"
     if cmod.HOSTILE_RE.search(text):
         conv._reply(cmod.HOSTILE_REPLY)
         return "unsupported"
+    state = _load(conv, msg.chat, now)
+    if resend:
+        result = _resend_listing(conv, state, now)
+        if result is not None or command:
+            return result
     if not _spend(conv, now):  # H22: every model call is counted (and refused at the cap) before it is made
         conv._reply(cmod.DAILY_LIMIT)
         return "daily-limit"
-    state = _load(conv, msg.chat, now)
     photos = list(state.get("photos") or [])
     stored = []
     if msg.attachments > 0:

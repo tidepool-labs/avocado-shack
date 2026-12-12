@@ -894,6 +894,49 @@ class Simple(unittest.TestCase):
         self.assertRegex("\n".join(said), r"already saved|nothing waiting|don't have")
         self.assertEqual(len(brain.calls), 1)
 
+    def test_resend_of_a_waiting_listing_keeps_the_original_preview_and_deadline(self):
+        # A model can answer in words or offer to draft the same thing again. Neither is a resend.
+        for ask, answer in (("I didn't get the preview card. Send it again please.", act("reply", say="I can't send it.")),
+                            ("Please send me the listing card again", MILK)):
+            with self.subTest(ask=ask):
+                chat, brain = self.chat(MILK, answer)
+                chat.conv.settings["approvalTtlSeconds"] = 61  # resend one second before expiry
+                result, (preview,) = self.say(chat, TWO, base.JAR)
+                self.assertEqual(result, "proposed")
+                (original,) = self.waiting(chat)
+                pending = "SELECT * FROM intake_pending"
+                private = [dict(r) for r in chat.conv.db.execute(pending)]
+                self.assertTrue(private)
+                result, replies = self.say(chat, ask)
+                self.assertEqual(result, "proposed", replies)
+                self.assertEqual(chat.drafts(), [original])
+                self.assertEqual(replies, [preview])
+                self.assertEqual([dict(r) for r in chat.conv.db.execute(pending)], private)
+                self.assertEqual(len(brain.calls), 1)
+                self.assertEqual(self.say(chat, "yes " + original["code"])[0], "no-target")
+                self.assertEqual(chat.commits(), 0)
+
+    def test_listing_resend_respects_pause_and_refuses_a_changed_record(self):
+        chat, brain = self.chat(MILK)
+        self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")
+        (original,) = self.waiting(chat)
+        self.say(chat, "pause changes")
+        self.assertEqual(self.say(chat, "Resend the card")[0], "paused")
+        self.say(chat, "resume changes")
+        self.assertEqual(self.say(chat, "show " + original["code"])[0], "show")
+        state = route._load(chat.conv, testkit.CHAT, chat.now)
+        route._save(chat.conv, testkit.CHAT, {**state, "photos": []}, chat.now)
+        self.assertEqual(self.say(chat, "Send the preview card again")[0], "not-drafted")
+        self.assertFalse(chat.out.sent[-1]["attachments"])
+        route._save(chat.conv, testkit.CHAT, state, chat.now)
+        chat.conv.db.execute("UPDATE drafts SET draft_hash = 'other' WHERE row_id = ?", (original["row_id"],))
+        result, (reply,) = self.say(chat, "Please resend it")
+        self.assertEqual(result, "not-drafted")
+        self.assertNotIn("yes", reply)
+        self.assertFalse(chat.out.sent[-1]["attachments"])
+        self.assertEqual(len(brain.calls), 1)
+        self.assertEqual(chat.commits(), 0)
+
     def test_repeating_a_request_after_expiry_never_reuses_the_approval_code(self):
         hours = act(playbook="hours", hours=["Monday–Friday 9am–6pm", "Saturday 8am–6pm · Closed Sunday"])
         cases = ((MILK, TWO, (base.JAR,),
@@ -969,6 +1012,10 @@ class Simple(unittest.TestCase):
         self.assertEqual(len(codes), 2)  # never the milk card silently replaced by the bag
         self.assertIn(milk["code"], codes)
         self.assertIn('"name": "Whole milk"', next(d for d in self.waiting(chat) if d["code"] == milk["code"])["ops_json"])
+        before = chat.drafts()
+        self.assertEqual(self.say(chat, "Please resend the card")[0], "question")
+        self.assertFalse(chat.out.sent[-1]["attachments"])
+        self.assertEqual(chat.drafts(), before)
 
 
 class Playbooks(unittest.TestCase):

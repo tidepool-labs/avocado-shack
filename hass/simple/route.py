@@ -364,7 +364,7 @@ def take(conv, msg, now, command, last_try=False, *, fallback_photos):
         conv._reply(cmod.DAILY_LIMIT)
         return "daily-limit"
     photos = list(state.get("photos") or [])
-    if _waiting_for_photo(state) and msg.attachments:
+    if msg.attachments and (_waiting_for_photo(state) or _listing_photos(state)):
         photos = []  # a leftover reverse side must never take the replacement's position
     stored = []
     if msg.attachments > 0:
@@ -399,15 +399,16 @@ def take(conv, msg, now, command, last_try=False, *, fallback_photos):
         fallback_photos.extend(stored)
         return None
     action = _evidenced(conv, now, action, payload, [img for _, img in shown], state, text, msg.attachments)
-    if (stored and action["action"] == "playbook" and action["playbook"] == "add_product"
-            and not _selected_photo_matches(text, stored, photos, action["fields"].get("photo"))):
+    originals = [row["sha256"] for row in stored]
+    if (originals and action["action"] == "playbook" and action["playbook"] == "add_product"
+            and not _selected_photo_matches(text, originals, photos, action["fields"].get("photo"))):
         conv._reply("I couldn't match that photo number. Please send just the photo to use, with its selling price.")
         return "question"
     if not msg.attachments and (question := _removal_question(conv, text, action, summary["products"], now, state)):
         action = {"action": "ask_owner", "playbook": None, "fields": {}, "say": question, "evidence": None}
     prior = conv.db.execute("SELECT COALESCE(MAX(id), 0) FROM outbox").fetchone()[0]
     state = {**state, "photos": photos, "turns": [*state.get("turns", []), {"owner": text or f"[{msg.attachments} photo(s)]"}][-MAX_TURNS:]}
-    disposition = _act(conv, msg, now, action, state, content)
+    disposition = _act(conv, msg, now, action, state, content, originals=originals)
     said = [r[0] for r in conv.db.execute("SELECT text FROM outbox WHERE id > ? AND chat = ? ORDER BY id", (prior, msg.chat))]
     state = _load(conv, msg.chat, now) if disposition == "proposed" else state
     if said:
@@ -477,24 +478,95 @@ def _waiting_for_photo(state):
     return state.get("playbook") == "add_product" and state.get("question") == REPLACE_PHOTO and not state.get("card")
 
 
-def _photo_answer(state, msg, ctx, question_photos):
-    """Use the owner's answer to a dispute. Otherwise only a replacement or same-photo correction may reuse a caption."""
+def _listing_photos(state):
+    """Originals still under discussion for a new listing, never an existing product's photo edit."""
+    return state.get("question_photos") if state.get("playbook") in (None, "add_product") and not state.get("card") else None
+
+
+_GROUPING = re.compile(r"\b(?:(?:one|two|same|separate|different) (?:item|product|card)s?|front and back)\b", re.I)
+_PAIR_ANSWER = re.compile(
+    r"(?:(?:yes|no)[, ]+)?(?:(?:they(?:['’]re| are)|these are|it(?:['’]s| is)|both (?:photos|pictures) (?:show|are(?: of)?)) )?"
+    r"(?:(?:the )?front and back|(?:(?:the )?front and back of )?(?:one|(?:the )?same) (?:item|product)|"
+    r"(?P<many>(?:two|2)(?: different| separate)?|different|separate) (?:items|products)(?:,? not one)?)"
+    r"(?:[.,:;-] +(?P<detail>.+))?[.!]*", re.I)
+_PAIR_PHOTO = r"(?:photo|picture|image) #?([12]|one|two)"
+_SIDES = re.compile(rf"{_PAIR_PHOTO} is the (front|back),? (?:and )?{_PAIR_PHOTO} is the (front|back)[.!]*", re.I)
+
+
+def _pair_choice(text, fields, choosing):
+    """Return 'same' for two sides, an individual sale after a split, or a request to clarify."""
+    number = {"1": 1, "one": 1, "2": 2, "two": 2}
+    text = " ".join(text.lower().split())
+    selected = fields.get("photo")
+    if named := re.fullmatch(r"(?:just|only) (?:the )?([\w' -]+?)(?: for now)?, (.+)", text):
+        # The owner can name one item instead of numbering it. Only that item's new sale applies.
+        if (selected and re.search(r"\b" + re.escape(named[1]) + r"\b", fields.get("name", ""), re.I)
+                and not _SELECTED_PHOTO.search(named[2])):
+            return "split", named[2]
+        return "ask", None
+    if not choosing:
+        if sides := _SIDES.fullmatch(text):
+            first, second = number[sides[1]], number[sides[3]]
+            if first == second or sides[2] == sides[4] or selected != (first if sides[2] == "front" else second):
+                return "ask", None
+            return "same", None
+        pair = _PAIR_ANSWER.fullmatch(text)
+        if not pair:
+            return ("ask" if re.search(r"\b(?:same|different|separate|front|back)\b", text) else None), None
+        choosing = bool(pair["many"])
+        text = pair["detail"] or ""
+        if not choosing and not text:
+            return "same", None
+    if choosing and re.match(r"^(?:[12]|one|two)[:,] ", text):
+        text = "photo " + text  # the requested number, separate from the sale that follows it
+    choice = _SELECTED_PHOTO.match(text)
+    if not choice or not selected or selected != number.get(choice[1].lstrip("# ")):
+        return "ask", None
+    rest = text[choice.end():].lstrip(" ,.;:!-")
+    if choosing and not _SELECTED_PHOTO.search(rest):
+        return "split", rest
+    return ("ask" if rest else "same"), None
+
+
+def _photo_answer(state, msg, ctx, listing_photos, fields):
+    """Return the caption for this exact photo selection or the question that must precede any draft."""
     if state.get("question") == PHOTO_CHECK and not msg.attachments:
-        return ctx["said"]
+        return ctx["said"], None
+    choosing = state.get("question") == PICK_ITEM
+    if listing_photos and msg.attachments == len(ctx["photos"]) == 1:
+        return ctx["said"], None
     replacement = (_waiting_for_photo(state) and msg.attachments == len(ctx["photos"]) == 1
                    and re.fullmatch(r"(?:use this (?:photo|picture|one)(?: instead)?[.!]?)?",
                                     msg.text.replace("\ufffc", "").strip(), re.I))
-    correction = (question_photos and state.get("playbook") == "change_photo" and not state.get("card")
-                  and not msg.attachments and ctx["photos"] == question_photos
+    correction = (ctx["photos"] and state.get("playbook") == "change_photo" and not state.get("card")
+                  and not msg.attachments and ctx["photos"] == state.get("question_photos")
                   and brain_mod.NEW_PRODUCT_ANSWER.fullmatch(" ".join(ctx["said"].split())))
-    if replacement or correction:
-        return next((t["owner"] for t in reversed(state["turns"][:-1]) if "owner" in t), "")
-    return None
+    pair = None
+    if choosing or (listing_photos and len(listing_photos) == 2 and not msg.attachments):
+        if ctx["photos"] != listing_photos:
+            return None, PAIR_MISSING
+        pair, fresh = _pair_choice(ctx["said"], fields, choosing)
+        if pair == "ask" or (not pair and _GROUPING.search(state.get("question") or "")):
+            return None, PICK_ITEM
+        if pair == "split":
+            state["question"] = PICK_ITEM
+            return fresh, None
+    if replacement or correction or pair:
+        caption = next((t["owner"] for t in reversed(state["turns"][:-1])
+                        if "owner" in t and not (pair and brain_mod.only_asks(t["owner"]))), "")
+        if pair and not _selected_photo_matches(caption, listing_photos, ctx["photos"], fields.get("photo")):
+            return None, PICK_ITEM
+        return caption, None
+    return None, None
 
 
-def _photo_numbers(caption, prior, clean):
+def _photo_numbers(caption, prior, clean, *, split=False):
     """Re-read the owner's figures. Never resolve a disagreement by choosing the model's version."""
     typed = _typed_listing_numbers(caption, {})
+    if split and not typed and re.fullmatch(r"\$\s*\d{1,6}(?:\.\d{1,2})?[.!]?", caption):
+        from hass.skills import item_intake
+        # A complete dollar answer for one selected item uses the executor's usual 'each' basis.
+        typed = {"price": item_intake._parse_money(caption), "unit": "each"}
     if not typed or prior.get("till_too") or clean.get("till_too"):
         return None
     if supplier := prior.get("supplier") or clean.get("supplier"):
@@ -506,42 +578,72 @@ def _photo_numbers(caption, prior, clean):
     return typed
 
 
-def _act(conv, msg, now, action, state, content):
+def _act(conv, msg, now, action, state, content, *, originals):
     books = conv.simple_brain.playbooks
-    question_photos = state.pop("question_photos", None)  # only the immediate answer may use this photo
-    if action["action"] == "reply":
-        _say(conv, state, action["say"], long_ok=True)
-        return "simple-reply"
+    listing_photos = _listing_photos(state)
     pb = books.get(action["playbook"]) if action["playbook"] else None
     ctx = {"content": content, "photos": state["photos"], "today": shop_today(now),
            "product_ids": {p["id"] for p in content.products},
            "special_ids": {s.get("id") for s in (content.store.get("specials") or []) if isinstance(s, dict)},
            # AGE-2237: his own words this turn (a till delete needs his word "permanently", never the model's)
            "said": next((t["owner"] for t in reversed(state.get("turns", [])) if "owner" in t), "")}
+    clean, missing, bad = pb_mod.check(pb, action["fields"], ctx) if pb else ({}, [], [])
+    caption = clarify = None
+    proposing = action["action"] == "playbook" and pb is not None
+    if listing_photos and not proposing and not msg.attachments and brain_mod.only_asks(ctx["said"]):
+        # An information request neither answers the photo question nor changes the pending figures.
+        _say(conv, state, action["say"], long_ok=True)
+        return "simple-reply" if action["action"] == "reply" else "question"
+    # A model question or reply must not lose an explicit split or reopen the mixed batch.
+    if (pb and pb.name == "add_product") or (not proposing and listing_photos):
+        caption, clarify = _photo_answer(state, msg, ctx, listing_photos, clean if proposing else {})
+    state.pop("question_photos", None)
+    if listing_photos and len(listing_photos) == 1 and not msg.attachments and pb and pb.name == "add_product":
+        # The selected photo still lacked a name or other detail. Never revive the mixed batch's figures.
+        prior = {k: v for k, v in (state.get("fields") or {}).items() if k in _LISTING_FACTS}
+        if (ctx["photos"] != listing_photos or set(bad).intersection(_LISTING_FACTS)
+                or any(clean.get(k) not in (None, prior.get(k)) for k in _LISTING_FACTS)):
+            clarify = PHOTO_CHECK
+        else:
+            clean, missing, bad = pb_mod.check(pb, {**clean, **prior}, ctx)
+    if proposing and caption is not None:
+        prior = state.get("fields", {}) if _waiting_for_photo(state) else {}
+        split = state.get("question") == PICK_ITEM and not msg.attachments
+        typed = _photo_numbers(caption, prior, clean, split=split) if not set(bad).intersection(_LISTING_FACTS) else None
+        if typed:
+            clean, missing, bad = pb_mod.check(pb, {**clean, **typed}, ctx)
+        if not typed or bad:
+            clarify = PICK_ITEM if split else PHOTO_CHECK
+        if (listing_photos and len(listing_photos) == 2 and not msg.attachments and clean.get("photo")
+                and clarify != PICK_ITEM):
+            # Both sides informed this answer. A later price/name question must keep the chosen display photo.
+            state["photos"] = ctx["photos"] = [ctx["photos"][clean["photo"] - 1]]
+            clean["photo"] = 1
+    if clarify:
+        if clarify == PICK_ITEM:
+            state["question_photos"] = listing_photos
+        elif clarify == PAIR_MISSING:
+            state["photos"] = []
+        keep = {k: v for k, v in clean.items() if k not in _LISTING_FACTS} if clarify == PHOTO_CHECK else {}
+        state.update(playbook="add_product", fields=keep, question=clarify)
+        _say(conv, state, clarify, again=ASK_AGAIN)
+        return "question"
+    if action["action"] == "reply":
+        _say(conv, state, action["say"], long_ok=True)
+        return "simple-reply"
     if action["action"] == "ask_owner" or pb is None:
         pending = state.get("playbook")
         if not (pending and pending not in brain_mod.READ_ONLY and brain_mod.only_asks(ctx["said"])):
             if pb is not None:
-                known, _, _ = pb_mod.check(pb, action["fields"], ctx)
-                state.update(playbook=pb.name, fields={**(state.get("fields") or {}), **known} if pending == pb.name else known)
-                if (pb.name == "change_photo" and msg.attachments == len(ctx["photos"]) == 1
-                        and not pending and not state.get("card")):
-                    state["question_photos"] = ctx["photos"]
+                state.update(playbook=pb.name, fields={**(state.get("fields") or {}), **clean} if pending == pb.name else clean)
+            if not pending and not state.get("card"):
+                edit = pb and pb.name == "change_photo" and msg.attachments == 1 and originals == ctx["photos"]
+                pair = msg.attachments == 2 and (pb is None or pb.name == "add_product") and not brain_mod.only_asks(ctx["said"])
+                if edit or pair:
+                    state["question_photos"] = originals
             state["question"] = action["say"]
         _say(conv, state, action["say"], again=ASK_AGAIN, long_ok=True)
         return "question"
-    clean, missing, bad = pb_mod.check(pb, action["fields"], ctx)
-    caption = _photo_answer(state, msg, ctx, question_photos) if pb.name == "add_product" else None
-    if caption is not None:
-        prior = state.get("fields", {}) if _waiting_for_photo(state) else {}
-        typed = _photo_numbers(caption, prior, clean) if not set(bad).intersection(_LISTING_FACTS) else None
-        if typed:
-            clean, missing, bad = pb_mod.check(pb, {**clean, **typed}, ctx)
-        if not typed or bad:
-            state.update(playbook=pb.name, fields={k: v for k, v in clean.items() if k not in _LISTING_FACTS},
-                         question=PHOTO_CHECK)
-            _say(conv, state, PHOTO_CHECK)
-            return "question"
     # A model-supplied price still needs the same private purchase facts as a recovered price.
     if (pb.name == "add_product" and missing in ([], ["price"]) and not bad and not clean.get("till_too")
             and msg.attachments == len(ctx["photos"]) == 1 and not (state.get("playbook") or state.get("card"))
@@ -560,6 +662,8 @@ def _act(conv, msg, now, action, state, content):
             return "question"
     if missing:
         ask = pb_mod.question(pb, missing) or action["say"] or "Could you tell me a bit more?"
+        if listing_photos and pb.name == "add_product" and len(ctx["photos"]) == 1 and clean.get("price") and clean.get("photo"):
+            state["question_photos"] = ctx["photos"]
         state.update(playbook=pb.name, fields=clean, question=ask)
         _say(conv, state, ask, again=ASK_AGAIN)
         return "question"
@@ -669,6 +773,8 @@ NUMBER_WORDS = {**private.ONES, "twenty": private.TENS["twenty"]}
 PRICE_CHECK = "Just to check, so nothing private goes on the website: what price should it sell for?"
 CAPTION_CHECK = "I read conflicting amounts. Please confirm one selling price and unit, plus any purchase details."
 PHOTO_CHECK = "Please confirm the selling price and purchase details for this photo. Nothing changed."
+PICK_ITEM = "Which photo should I use first? Start with photo 1 or photo 2, then give its selling price and any purchase details."
+PAIR_MISSING = "I can't read both photos now. Please resend the photos with the price."
 PRIVATE_LEAK = ("I couldn't write that listing without what you paid, how many you have or who you buy from showing, so nothing "
                 "changed. Please send it again.")
 
@@ -683,13 +789,13 @@ _COUNT = re.compile(rf"\b(?<![$.]){_NUMBER} +(?:{_PHOTO}|side|item|product)s?\b"
 _SIZE = re.compile(rf"(?<![\w$.]){_NUMBER}(?:\.\d+)?(?= *-?(?:{private.SIZE_AFTER.pattern}| *qts?\b))", re.I)
 
 
-def _selected_photo_matches(text, stored, photos, selected):
+def _selected_photo_matches(text, originals, photos, selected):
     """An owner numbers the original attachments. The model indexes only readable images."""
     from hass.skills import item_intake
     for match in _SELECTED_PHOTO.finditer(" ".join(text.split())):
         index = item_intake._whole(match[1].lower().lstrip("# "))
-        if (not index or index > len(stored) or type(selected) is not int or not 1 <= selected <= len(photos)
-                or stored[index - 1]["sha256"] != photos[selected - 1]):
+        if (not index or index > len(originals) or type(selected) is not int or not 1 <= selected <= len(photos)
+                or originals[index - 1] != photos[selected - 1]):
             return False
     return True
 

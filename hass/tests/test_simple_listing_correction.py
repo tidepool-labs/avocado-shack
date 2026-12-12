@@ -1,6 +1,7 @@
 """An explicit new-listing request supersedes the older photo edit, not its photo."""
 import json
 import unittest
+from unittest import mock
 
 from hass.simple import route
 from hass.tests import test_simple_brain as fixtures
@@ -13,6 +14,13 @@ CORRECTIONS = (
     "Draft a new listing, and don’t update the current listing.",
 )
 OLD_ASK = fixtures.act("ask_owner", "change_photo", "Which existing product should get this photo?")
+PAIR_ASK = fixtures.act("ask_owner", "add_product", "Are these two sides of one product or two different items?")
+
+
+def pictured(**fields):
+    item = json.loads(fixtures.MILK)
+    item["fields"].update(fields)
+    return json.dumps(item)
 
 
 class ListingCorrection(unittest.TestCase):
@@ -131,6 +139,154 @@ class ListingCorrection(unittest.TestCase):
                 self.assertEqual(result, "question")
                 self.assertFalse(chat.drafts())
                 self.assertEqual(chat.commits(), 0)
+
+    def begin_pair(self, chat, caption=fixtures.TWO):
+        self.assertEqual(self.say(chat, caption, fixtures.base.JAR, fixtures.base.BAG)[0], "question")
+        self.assertFalse(chat.drafts())
+        return route._load(chat.conv, fixtures.testkit.CHAT, chat.now)["photos"]
+
+    def check_sale_only(self, chat, photo, price):
+        (card,) = self.waiting(chat)
+        (op,) = json.loads(card["ops_json"])
+        self.assertEqual((op["args"]["photo"], op["args"]["sellingPrice"]), (photo, price))
+        self.assertFalse({"cost", "qty", "supplier"} & op["args"].keys())
+        if chat.conv.db.execute("SELECT 1 FROM sqlite_master WHERE name='intake_pending'").fetchone():
+            self.assertIsNone(chat.conv.db.execute("SELECT 1 FROM intake_pending WHERE code=?", (card["code"],)).fetchone())
+        self.assertEqual(chat.commits(), 0)
+
+    def test_one_item_answer_keeps_both_photos_and_checks_the_original_figures(self):
+        for answer, photo, price, qty, expected in (
+            ("One product.", 2, None, None, "proposed"),
+            ("Both photos are of the same item.", 1, "4.00", None, "proposed"),
+            ("Yes, same item.", 1, None, None, "proposed"),
+            ("Photo 1 is the back, photo 2 is the front.", 2, None, None, "proposed"),
+            ("Same item, use photo one.", 2, "4.00", 50, "question"),
+            ("Photo 1 is the front, photo 2 is the back.", 2, "4.00", 50, "question"),
+            ("I'm not sure.", 1, "4.00", 50, "question"),
+            ("They're the front and back of one product.", 2, "2.00", None, "question"),
+            ("Same item.", 1, "4.00", 40, "question"),
+        ):
+            with self.subTest(answer=answer):
+                chat, brain = self.chat(PAIR_ASK, pictured(price=price, photo=photo, cost=None, qty=qty))
+                photos = self.begin_pair(chat)
+                self.assertEqual(self.say(chat, answer)[0], expected)
+                self.assertEqual((len(brain.calls), chat.commits()), (2, 0))
+                self.assertEqual(brain.calls[1][1], brain.calls[0][1])
+                if expected == "proposed":
+                    self.assertEqual(self.priced_add(chat)["photo"], photos[photo - 1])
+                else:
+                    self.assertFalse(chat.drafts())
+                    self.assertFalse(chat.kit.previewer.requests)
+
+    def test_different_products_need_the_chosen_photo_and_its_own_price(self):
+        chosen = "Photo 2, sell for $5 each"
+        chat, _ = self.chat(PAIR_ASK, fixtures.act("ask_owner", "add_product", "Which one?"),
+                            pictured(price="1.00", cost=None, qty=None),
+                            pictured(price="5.00", cost=None, qty=None), pictured(photo=2, price="5.00"),
+                            pictured(photo=2, price="5.00", cost=None, qty=None))
+        photos = self.begin_pair(chat)
+        # Neither the ordinal alone, the wrong photo nor purchase details from the mixed batch may make a card.
+        for answer in ("These are different products.", "Start with photo 1", chosen, chosen):
+            self.assertEqual(self.say(chat, answer)[0], "question")
+            self.assertFalse(chat.drafts())
+            self.assertFalse(chat.kit.previewer.requests)
+        self.assertEqual(self.say(chat, "2, sell for $5 each.")[0], "proposed")
+        self.check_sale_only(chat, photos[1], "5.00 each")
+
+    def test_a_missing_side_cannot_move_the_other_into_its_place(self):
+        chat, _ = self.chat(PAIR_ASK, fixtures.MILK)
+        first, _ = self.begin_pair(chat)
+        read = route._web
+        with mock.patch.object(route, "_web", lambda c, sha: None if sha == first else read(c, sha)):
+            result, said = self.say(chat, "One item.")
+        self.assertEqual(result, "question")
+        self.assertIn("resend the photos", said[0])
+        self.assertFalse(chat.drafts())
+        self.assertFalse(chat.kit.previewer.requests)
+        self.assertEqual(chat.commits(), 0)
+
+    def test_another_question_after_a_split_keeps_just_the_selected_picture(self):
+        chat, brain = self.chat(PAIR_ASK, fixtures.MILK, pictured(photo=2, name=None, price="5.00", cost=None, qty=None),
+                                pictured(photo=1, price="5.00", cost=None, qty=None))
+        photos = self.begin_pair(chat)
+        for answer in ("Two different products.", "Photo 2, sell for $5 each."):
+            self.assertEqual(self.say(chat, answer)[0], "question")
+            self.assertFalse(chat.drafts())
+        self.assertEqual(self.say(chat, "Call it Whole milk.")[0], "proposed")
+        self.assertEqual(brain.calls[-1][1], [brain.calls[0][1][1]])
+        self.check_sale_only(chat, photos[1], "5.00 each")
+
+    def test_price_answer_keeps_the_explicit_front_of_one_product(self):
+        chat, _ = self.chat(PAIR_ASK, pictured(photo=2, price=None, cost=None, qty=None), pictured(cost=None, qty=None))
+        photos = self.begin_pair(chat, "Please list this.")
+        self.assertEqual(self.say(chat, "One product. Use photo 2.")[0], "question")
+        self.assertFalse(chat.drafts())
+        self.assertEqual(self.say(chat, "Sell for $4 each.")[0], "proposed")
+        self.check_sale_only(chat, photos[1], "4.00 each")
+
+    def test_unlabelled_pair_question_cannot_reuse_the_old_sale_or_photo(self):
+        ask = fixtures.act("ask_owner", None, "Should I make one card for each?")
+        for reply, new_photo in (("Two different products.", False), ("Use this one instead.", True)):
+            with self.subTest(reply=reply):
+                chat, _ = self.chat(ask, fixtures.MILK)
+                self.begin_pair(chat)
+                photos = [fixtures.base.TILTED] if new_photo else []
+                self.assertEqual(self.say(chat, reply, *photos)[0], "question")
+                self.assertFalse(chat.drafts())
+                self.assertFalse(chat.kit.previewer.requests)
+                self.assertEqual(chat.commits(), 0)
+
+    def test_naming_one_of_two_items_cannot_restore_the_mixed_sale_or_purchase(self):
+        for stale in (pictured(price="4.00", cost=None, qty=None), pictured(price="5.00")):
+            with self.subTest(stale=stale):
+                chat, _ = self.chat(PAIR_ASK, pictured(photo=2, name=None, price="5.00", cost=None, qty=None), stale)
+                self.begin_pair(chat)
+                self.assertEqual(self.say(chat, "Two items. Photo 2, sell for $5 each.")[0], "question")
+                self.assertEqual(self.say(chat, "Call it Whole milk.")[0], "question")
+                self.assertFalse(chat.drafts())
+                self.assertFalse(chat.kit.previewer.requests)
+                self.assertEqual(chat.commits(), 0)
+
+    def test_grouping_answer_still_needs_the_photo_chosen_in_the_original_caption(self):
+        for photo in (1, 2):
+            with self.subTest(photo=photo):
+                chat, _ = self.chat(PAIR_ASK, pictured(photo=photo, cost=None, qty=None))
+                photos = self.begin_pair(chat, "Use picture #2, sell for $4 each.")
+                result, _ = self.say(chat, "One product.")
+                if photo == 2:
+                    self.assertEqual(result, "proposed")
+                    self.check_sale_only(chat, photos[1], "4.00 each")
+                else:
+                    self.assertEqual(result, "question")
+                    self.assertFalse(chat.drafts())
+                    self.assertFalse(chat.kit.previewer.requests)
+                self.assertEqual(chat.commits(), 0)
+
+    def test_a_website_question_does_not_supply_a_new_price_or_choose_a_photo(self):
+        answer = "It is not listed yet."
+        chat, _ = self.chat(PAIR_ASK, fixtures.act("reply", say=answer), pictured(photo=2, price=None, cost=None, qty=None))
+        photos = self.begin_pair(chat)
+        self.assertEqual(self.say(chat, "Is it already on the website for $9?"), ("simple-reply", [answer]))
+        self.assertFalse(chat.drafts())
+        self.assertEqual(self.say(chat, "One product.")[0], "proposed")
+        self.assertEqual(self.priced_add(chat)["photo"], photos[1])
+        self.assertEqual(chat.commits(), 0)
+
+    def test_named_choice_needs_its_own_price_and_a_matching_product(self):
+        for name, stale in (("milk", False), ("cheese", False), ("milk", True)):
+            with self.subTest(name=name, stale=stale):
+                item = pictured(photo=2, price="5.00", cost="2.00" if stale else None, qty=None)
+                chat, _ = self.chat(PAIR_ASK, item)
+                photos = self.begin_pair(chat)
+                result, _ = self.say(chat, f"Just the {name} for now, $5")
+                if name == "milk" and not stale:
+                    self.assertEqual(result, "proposed")
+                    self.check_sale_only(chat, photos[1], "5.00 each")
+                else:
+                    self.assertEqual(result, "question")
+                    self.assertFalse(chat.drafts())
+                    self.assertFalse(chat.kit.previewer.requests)
+                    self.assertEqual(chat.commits(), 0)
 
     def test_new_photo_for_existing_listing_can_still_ask_which_product(self):
         chat, brain = self.chat(OLD_ASK, OLD_ASK, OLD_ASK)

@@ -340,6 +340,34 @@ class PublishGate(unittest.TestCase):
         with self.assertRaises(self.ReachedLiveExecutor):
             chat.conv.handle(fresh, forwarded_at=ack+tick)
 
+    def test_yes_before_live_proposal_only_names_code_after_card_confirmation(self):
+        for mac in (None, 'sent'):
+            with self.subTest(mac=mac):
+                chat = self.live_preview_chat(mac=mac)
+                self.fixture_item_view(chat)
+                sent = chat.now - timedelta(seconds=1)
+                self.assertEqual(chat.say(LIVE_GLUE_CAPTION, base.JAR)[0], 'proposed')
+                (draft,) = chat.drafts()
+                code = draft['code']
+                (card,) = chat.cards
+                receipt = chat.store.receipt_for(card['outbox_id'])
+                self.assertEqual(receipt['state'], 'confirmed' if mac else 'pending')
+                msg = conversation.Inbound('buffered-before-proposal', testkit.CHAT, testkit.OWNER,
+                                           f'yes {code}', received_at=sent.isoformat())
+                before = len(chat.out.sent)
+                self.assertEqual(chat.conv.handle(msg, forwarded_at=sent), 'no-target')
+                chat.conv.flush(chat.out)
+                (reply,) = chat.out.sent[before:]
+                self.assertEqual(reply['attachments'], [])
+                self.assertEqual([dict(row) for row in chat.drafts()], [dict(draft)])
+                self.assert_not_applied(chat)
+                if mac:
+                    self.assertIn(f'reply yes {code}', reply['text'])
+                    self.assertIn('before I had written', reply['text'])
+                else:
+                    self.assertNotIn(f'yes {code}', reply['text'])
+                    self.assertIn('website preview', reply['text'])
+
     def test_live_preview_yes_requires_exact_delivery(self):
         # Stale draft hash, wrong code, wrong chat, no attachment and STOP never apply the draft.
         chat = self.live_preview_chat()

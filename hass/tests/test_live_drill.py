@@ -419,6 +419,7 @@ for _cls in (Drill, DrillWithG):
     for _name in dir(pl.ReleaseCase):
         if _name.startswith("test_") and _name not in vars(_cls):
             setattr(_cls, _name, None)
+del _cls  # Otherwise unittest discovers DrillWithG under both module names.
 
 
 if __name__ == "__main__":

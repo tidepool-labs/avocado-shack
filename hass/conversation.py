@@ -61,7 +61,7 @@ PHOTO_QUESTION = ("Is this photo for a product in the shop, a new product, or th
                   "And what does it show, for people who cannot see it? A few words is fine.")  # NB-AV-09 (H12): asked by every new photo draft
 NONE_SAVED = "Nothing from this message was saved."  # AV2152-04: voice rules ban "None" and "drafted"
 PHOTO_OPS = ("product.set_photo", "product.add", "store.set_home_image")  # AV0022-04, AV1937-01: ops in a photo-draft answer that get the draft's photo
-FETCH_FAILED = "I couldn't get that photo after trying three times, so nothing changed. Could you send it again?"
+FETCH_FAILED = "I couldn't get that photo, so I didn't make any changes. Please resend the photo with any details you included."
 USAGE = "CREATE TABLE IF NOT EXISTS usage(day TEXT PRIMARY KEY, calls INTEGER NOT NULL)"  # H22; lazy like CONTROL
 # HASS-INTERP-OPENAI-1: which backend answered each message. Lazy like CONTROL; written only for an interpreter that names its
 # backend. Short codes and seconds only: never the owner's text, the prompt, a URL or a model reply.

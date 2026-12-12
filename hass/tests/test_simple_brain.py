@@ -16,6 +16,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -776,6 +777,38 @@ class Simple(unittest.TestCase):
         self.assertEqual(chat.commits(), 1)
         self.assertRegex("\n".join(said), r"already saved|nothing waiting|don't have")
         self.assertEqual(len(brain.calls), 1)
+
+    def test_repeating_a_request_after_expiry_never_reuses_the_approval_code(self):
+        hours = act(playbook="hours", hours=["Monday–Friday 9am–6pm", "Saturday 8am–6pm · Closed Sunday"])
+        cases = ((MILK, TWO, (base.JAR,),
+                  "Please send me the listing card again"),
+                 (hours, "Change Saturday hours to 8am to 6pm", (),
+                  "Please send me the hours card again"))
+        for action, request, photos, repeat in cases:
+            with self.subTest(request=request):
+                chat, _ = self.chat(action, action)
+                chat.conv.settings["approvalTtlSeconds"] = 120  # draft expires before the simple request does
+                self.assertEqual(self.say(chat, request, *photos)[0], "proposed")
+                (old,) = self.waiting(chat)
+                pending_record = "SELECT record_json FROM intake_pending WHERE code = ?"
+                pending = chat.conv.db.execute(pending_record, (old["code"],)).fetchone() if photos else None
+                chat.now += timedelta(minutes=1)  # the repeat arrives at the stored expiry
+                outcome, (preview,) = self.say(chat, repeat)
+                self.assertEqual(outcome, "proposed")
+                fresh = chat.drafts()[-1]
+                self.assertNotEqual(fresh["code"], old["code"])
+                self.assertEqual(fresh["ops_json"], old["ops_json"])
+                self.assertIn("yes " + fresh["code"], preview)
+                self.assertEqual(chat.drafts()[0], old)
+                if photos:
+                    public = preview.splitlines()
+                    public.remove("Private (not shown on the website): cost $2.00, quantity 50")
+                    self.assertNotRegex("\n".join(public), r"\b(?:50|2\.00)\b")
+                    self.assertIsNotNone(pending)
+                    self.assertEqual(chat.conv.db.execute(pending_record, (old["code"],)).fetchone(), pending)
+                self.assertEqual(self.say(chat, "yes " + old["code"])[0], "no-target")
+                self.assertEqual(self.waiting(chat), [fresh])
+                self.assertEqual(chat.commits(), 0)
 
     def test_a_yes_to_a_replaced_or_cancelled_card_never_writes(self):
         first = act(playbook="hours", hours=["Monday–Friday 9am–6pm", "Saturday 8am–6pm · Closed Sunday"])

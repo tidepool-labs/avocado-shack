@@ -91,10 +91,19 @@ PHOTO_ONLY = frozenset({"add_product", "change_photo"})  # what a photo with no 
 STOP = frozenset("a an the this that these those it its is are was be do does did what whats how say says said to of on in at "
                  "for and or so please pls plz me my we our you your i im can could would will just ok okay hey hi".split())
 EVIDENCE_ASK = "Just to be sure I change the right thing: what would you like me to do?"
-# Both halves must be explicit. "New photo for an existing product" is not a new listing.
+# A short answer can identify the photographed item as new. Match the whole answer so a new
+# product photo for an existing listing still reaches change_photo.
+_PHOTO = r"(?:this|that|the) (?:photo|picture)"
+_NEW = r"a new (?:product(?: listing)?|listing|item)"
+_SITE = r"(?:the|our) (?:store|shop|website|site)"
+_CREATE = rf"(?:(?:use|take) {_PHOTO} (?:to|and) )?(?:add|create|make|draft) {_NEW}"
+NEW_PRODUCT_ANSWER = re.compile(
+    rf"(?:please )?(?:(?:it['’]?s|it is|this is|that['’]s)(?: for)? {_NEW}"
+    rf"(?:[.,]? (?:the )?one in {_PHOTO}| we(?: are|['’]re) adding(?: to {_SITE})?)?"
+    rf"|{_CREATE}(?: (?:on|to) {_SITE})?)[.!]*", re.IGNORECASE,
+)
 NEW_LISTING_NOT_EDIT = re.compile(
-    r"^\s*(?:please\s+)?(?:use (?:this|that|the) (?:photo|picture) to )?"
-    r"(?:add|create|make|draft) a new (?:product(?: listing)?|listing)"
+    rf"^\s*(?:please\s+)?{_CREATE}"
     r"(?:\s*[,;–—.]\s*(?:and\s+)?|\s+and\s+)"
     r"(?:not (?:to )?|(?:do not|don['’]t) )(?:edit|change|update) "
     r"(?:(?:a|an|the) )?(?:existing|current) (?:product|listing)\b", re.IGNORECASE,
@@ -170,7 +179,8 @@ def evidence_problem(action, owner_texts, photos_only=False, cues=None, *, curre
     kind, name = action.get("action"), action.get("playbook")
     if kind == "ask_owner" and name and name not in READ_ONLY and only_asks(current_text):
         return "the latest message only asks a question: answer it or clarify it without continuing a change playbook"
-    if kind in ("ask_owner", "playbook") and name == "change_photo" and NEW_LISTING_NOT_EDIT.match(current_text):
+    if kind in ("ask_owner", "playbook") and name == "change_photo" and (
+            NEW_LISTING_NOT_EDIT.match(current_text) or NEW_PRODUCT_ANSWER.fullmatch(" ".join(current_text.split()))):
         return "the latest message asks for a new listing, not a photo edit: use the new listing playbook or ask about it"
     if kind != "playbook" or name in READ_ONLY:
         return None

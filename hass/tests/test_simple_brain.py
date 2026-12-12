@@ -367,6 +367,117 @@ class Simple(unittest.TestCase):
         self.assertEqual(disposition, "till-read")
         self.assertRegex(said[0], r"looked in the till \(Clover\) for .?Radiatori pasta.? and found nothing.*tell me that name")
 
+    def test_unspecified_removal_asks_once_and_keeps_the_item_for_the_till_answer(self):
+        ask = act("ask_owner", playbook="till_remove", item="PRIVATE-MARKER", kind="delete",
+                  say="That isn't on the website. Did you mean the till? Should it go for good?")
+        chat, brain = self.chat(ask, act(playbook="till_remove", item="Trial tea", kind="take_off"))
+        self.till(chat, ("Trial tea", None))
+        disposition, said = self.say(chat, "Please delete the Trial tea")
+        self.assertEqual((disposition, len(said)), ("question", 1))
+        self.assertEqual(said[0].count("?"), 1)
+        self.assertIn("website or the till", said[0])
+        self.assertNotRegex(said[0], r"for good|permanent|yes |PRIVATE-MARKER")
+        self.assertEqual(self.say(chat, "the till")[0], "till-write-refused")  # read-only fixture
+        request = brain.calls[-1][0]["open_request"]
+        self.assertEqual(request["last_question"], said[0])
+        self.assertIn({"owner": "Please delete the Trial tea"}, request["recent"])
+        self.assertFalse(request.get("fields"))
+        self.assertEqual(chat.drafts(), [])
+
+    def test_bare_removal_never_picks_a_different_listing_or_guesses_between_site_and_till(self):
+        chat, brain = self.chat()
+        p = self.listed(chat)
+        self.till(chat, (p["name"], "3"))
+        hide = act(playbook="remove_product", product=p["id"])
+        brain.raws = [hide, hide, hide, hide]
+        for text in ("delete Trial tea", "remove clover honey", "Remove " + p["name"]):
+            with self.subTest(text=text):
+                disposition, said = self.say(chat, text)
+                self.assertEqual(disposition, "question", said)
+                self.assertIn("website or the till", said[0])
+                self.assertEqual(self.waiting(chat), [])
+        disposition, said = self.say(chat, "Remove " + p["name"] + " from the website")
+        self.assertEqual(disposition, "proposed", said)
+        self.assertEqual(len(self.waiting(chat)), 1)
+
+    def test_an_ungrounded_till_guess_ends_in_the_same_choice_without_a_draft(self):
+        guess = act(playbook="till_remove", item="Trial tea", kind="delete")
+        chat, _ = self.chat(guess, guess)
+        self.assertEqual(self.say(chat, "delete Trial tea"), ("question", [route.REMOVAL_QUESTION]))
+        self.assertEqual(chat.drafts(), [])
+
+    def test_choosing_the_till_never_substitutes_another_item_or_approves_permanence(self):
+        for item, kind in (("Other tea", "take_off"), ("Trial tea", "delete")):
+            with self.subTest(item=item, kind=kind):
+                chat, _ = self.chat(act("ask_owner", say="Do you mean Clover? Should I delete it for good?"),
+                                    act(playbook="till_remove", item=item, kind=kind))
+                self.till(chat, ("Trial tea", "1"))
+                self.assertEqual(self.say(chat, "remove Trial tea"), ("question", [route.REMOVAL_QUESTION]))
+                with mock.patch.object(chat.conv.till, "answer") as answer:
+                    disposition, said = self.say(chat, "Clover")
+                    self.assertEqual(disposition, "question", said)
+                    self.assertNotRegex(said[0], r"Other tea|for good|permanent|yes ")
+                    answer.assert_not_called()
+                self.assertEqual(chat.drafts(), [])
+
+    def test_the_site_choice_stays_bound_to_the_original_item(self):
+        for correct in (False, True):
+            with self.subTest(correct=correct):
+                chat, brain = self.chat()
+                p = self.listed(chat)
+                self.till(chat, (p["name"], "3"))
+                request = "remove " + (p["name"] if correct else "Trial tea")
+                hide = json.loads(act(playbook="remove_product", product=p["id"]))
+                brain.raws = [act("ask_owner", say="Website or register? Do you want it gone for good?"),
+                              json.dumps({**hide, "evidence": request})]
+                self.assertEqual(self.say(chat, request), ("question", [route.REMOVAL_QUESTION]))
+                disposition, said = self.say(chat, "the website")
+                self.assertEqual(disposition, "proposed" if correct else "question", said)
+                self.assertEqual(len(self.waiting(chat)), int(correct))
+
+    def test_without_a_till_a_bare_removal_waits_for_an_explicit_website_choice(self):
+        chat, brain = self.chat()
+        self.assertIsNone(chat.conv.till)
+        p = self.listed(chat)
+        request = "remove " + p["name"]
+        hide = act(playbook="remove_product", product=p["id"])
+        brain.raws = [hide, json.dumps({**json.loads(hide), "evidence": request})]
+        self.assertEqual(self.say(chat, request), ("question", [route.REMOVAL_QUESTION]))
+        self.assertEqual(chat.drafts(), [])
+        disposition, said = self.say(chat, "the website")
+        self.assertEqual(disposition, "proposed", said)
+        self.assertEqual(len(self.waiting(chat)), 1)
+        self.assertEqual(self.listed(chat), p)  # still only a preview
+
+    def test_a_missing_or_unreachable_till_copy_cannot_rule_out_a_second_match(self):
+        from dataclasses import replace
+        from datetime import timedelta
+
+        chat, brain = self.chat()
+        p = self.listed(chat)
+        self.till(chat, ("Other tea", "1"))
+        snap, _ = chat.conv.till._snapshot()
+        stale = replace(snap, fetched_at=snap.fetched_at - timedelta(hours=2))
+        for label, read in (("missing", (None, True)), ("offline", (snap, False)), ("old", (stale, True))):
+            with self.subTest(read=label), mock.patch.object(chat.conv.till, "_snapshot", return_value=read):
+                brain.raws = [act(playbook="remove_product", product=p["id"])]
+                disposition, said = self.say(chat, "remove " + p["name"])
+                self.assertEqual(disposition, "question", said)
+                self.assertIn("website or the till", said[0])
+                self.assertEqual(self.waiting(chat), [])
+
+    def test_a_named_listing_and_an_explicit_till_question_keep_their_own_paths(self):
+        chat, brain = self.chat()
+        p = self.listed(chat)
+        self.till(chat, ("Trial tea", "3"))
+        question = "Which one on the till?"
+        brain.raws = [act("ask_owner", playbook="till_remove", say=question),
+                      act(playbook="remove_product", product=p["id"])]
+        self.assertEqual(self.say(chat, "Delete Trial tea from the till"), ("question", [question]))
+        disposition, said = self.say(chat, "remove " + p["name"])
+        self.assertEqual(disposition, "proposed", said)
+        self.assertEqual(len(self.waiting(chat)), 1)
+
     def test_a_new_photo_for_a_listed_product_is_previewed_as_its_own_card_and_asking_again_keeps_the_code(self):
         chat, brain = self.chat()
         p = self.listed(chat)

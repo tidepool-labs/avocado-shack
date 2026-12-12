@@ -708,7 +708,8 @@ class Simple(unittest.TestCase):
                         "What are the store hours? Change Saturday to 8 to 6.", "we're closed on christmas day",
                         "figs are sold out for today", "do it", "FAQ: do you take EBT? not yet", "$4", "make it 7",
                         "Change Saturday hours to 8am to 6pm", "from now on we close at 4 on saturdays",
-                        "is it possible to add this for $4?", "can you change the hours to 8 to 6"):
+                        "is it possible to add this for $4?", "can you change the hours to 8 to 6",
+                        "And sell it for $4 each", "And what's next? Sell it for $4 each."):
             self.assertFalse(brain_mod.only_asks(request), request)
         chat, _ = self.chat(act(playbook="hours", hours=["Monday–Friday 9am–6pm", "Saturday 8am–6pm · Closed Sunday"]))
         self.assertEqual(self.say(chat, "Change Saturday hours to 8am to 6pm")[0], "proposed")  # a real request still works
@@ -723,15 +724,22 @@ class Simple(unittest.TestCase):
         wrong_question = act("ask_owner", "add_product", say="What price should I list it for?")
         clarify = "Do you mean Whole milk?"
         price_question = BOOKS["add_product"].fields["price"]["ask"]
-        for label, first, correction, expected in (
-            ("playbook", json.dumps(incorrect), act("reply", say=answer), ("simple-reply", [answer])),
-            ("ask_owner", wrong_question, act("reply", say=answer), ("simple-reply", [answer])),
-            ("clarify the lookup", wrong_question, act("ask_owner", say=clarify), ("question", [clarify])),
+        site_question = "Is this already on the website?"
+        next_step = "And what's next?"
+        next_reply = "I have the photo. The listing still needs a selling price."
+        for label, text, first, correction, expected in (
+            ("playbook", site_question, json.dumps(incorrect), act("reply", say=answer), ("simple-reply", [answer])),
+            ("ask_owner", site_question, wrong_question, act("reply", say=answer), ("simple-reply", [answer])),
+            ("clarify the lookup", site_question, wrong_question, act("ask_owner", say=clarify), ("question", [clarify])),
+            ("next step with stale draft", next_step, json.dumps(incorrect), act("reply", say=next_reply),
+             ("simple-reply", [next_reply])),
+            ("next step with stale question", next_step, wrong_question, act("reply", say=next_reply),
+             ("simple-reply", [next_reply])),
         ):
             with self.subTest(label=label):
                 chat, brain = self.chat(json.dumps(intake), first, correction, MILK)
                 self.assertEqual(self.say(chat, request, base.JAR), ("question", [price_question]))
-                self.assertEqual(self.say(chat, "Is this already on the website?"), expected)
+                self.assertEqual(self.say(chat, text), expected)
                 self.assertEqual((chat.drafts(), chat.commits()), ([], 0))
                 self.assertEqual(len(brain.calls), 3)
 

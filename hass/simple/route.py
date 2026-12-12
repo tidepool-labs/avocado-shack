@@ -128,7 +128,7 @@ def _store_photos(conv, msg, now, last_try):
         return conv._photos_refused([(1, exc)], count)
     shas = list(dict.fromkeys(s["sha256"] for s in stored))
     _polish_start(conv, shas)  # AGE-2408: runs while the brain reads the message
-    return shas
+    return stored
 
 
 # -- AGE-2408: the house-style picture is made before a card that puts a photo on the site -----------------------------
@@ -278,9 +278,8 @@ def _spend(conv, now) -> bool:
 
 
 # -- one message -------------------------------------------------------------------------------------------------------
-def take(conv, msg, now, command, last_try=False):
-    """The simple path's disposition for this owner message, or None for the classic path (rail words, or no usable
-    brain answer)."""
+def take(conv, msg, now, command, last_try=False, *, fallback_photos):
+    """The simple disposition, or None for classic. Hand off any already-stored originals in their inbound order."""
     from hass import conversation as cmod
     if not enabled(conv) or not conv._is_owner(msg) or msg.from_me or msg.kind != "new":
         return None
@@ -304,11 +303,12 @@ def take(conv, msg, now, command, last_try=False):
         return "daily-limit"
     state = _load(conv, msg.chat, now)
     photos = list(state.get("photos") or [])
+    stored = []
     if msg.attachments > 0:
-        got = _store_photos(conv, msg, now, last_try)
-        if isinstance(got, str):
-            return got
-        photos = list(dict.fromkeys([*photos, *got]))[-MAX_PHOTOS:]
+        stored = _store_photos(conv, msg, now, last_try)
+        if isinstance(stored, str):
+            return stored
+        photos = list(dict.fromkeys([*photos, *(row["sha256"] for row in stored)]))[-MAX_PHOTOS:]
     summary, content = shop(conv, now)
     # RETURN 3: the model's photo N must be the Nth image it SAW. A photo whose web copy cannot be read is left out of the
     # numbering and of the request (never shifted onto a neighbour's number).
@@ -329,6 +329,7 @@ def take(conv, msg, now, command, last_try=False):
         stage("brain-end", msg.provider_id)
     if action is None:
         conv._problem("error", "simple-brain", excerpt=str(getattr(conv.simple_brain, "last_error", ""))[:40])
+        fallback_photos.extend(stored)
         return None
     action = _evidenced(conv, now, action, payload, [img for _, img in shown], state, text, msg.attachments)
     if not msg.attachments and (question := _removal_question(conv, text, action, summary["products"], now, state)):

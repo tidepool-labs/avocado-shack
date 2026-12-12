@@ -1552,7 +1552,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             self._record(msg, "attachment-unsupported")
             return "attachment-unsupported", None
         now, command = self._now(), None if msg.attachments > 0 else read_command(msg.text, listing_names=True)
-        if (simple := simple_route.take(self, msg, now, command, last_try)) is not None:  # AGE-2036: host.json "brain": "simple"
+        fallback_photos = []  # validated originals, if simple handled this message's photo before falling back
+        if (simple := simple_route.take(self, msg, now, command, last_try, fallback_photos=fallback_photos)) is not None:
             self._record(msg, simple)
             return simple, None
         if self.npp is not None and msg.attachments <= 0 and (result := self._npp_turn(self.npp, msg, now, command)) is not None:
@@ -1600,8 +1601,12 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 and classify_social(msg.text) is None):
             self._lapsed, expired = expired, []  # AV1104-06: only _request follows: it moves them once it knows the reply is not a lookup
         self._expire(expired)
-        if command or msg.attachments > 0:  # NB-AV-09: a photo caption is never a command, keyword or approval
-            disposition = self._photo(msg, now, last_try) if msg.attachments > 0 else self._command(msg, now, *command)
+        if msg.attachments > 0:  # NB-AV-09: a photo caption is never a command, keyword or approval
+            disposition = self._photo(msg, now, last_try, stored=fallback_photos or None)
+            self._record(msg, disposition)
+            return disposition, None
+        if command:
+            disposition = self._command(msg, now, *command)
             self._record(msg, disposition)
             return disposition, None
         if memory:  # not a site change: never the interpreter or editor, and pause does not apply
@@ -2628,10 +2633,9 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         self._proposal_reply(row, draft, prefix, notes)
         return "proposed"
 
-    def _photo(self, msg, now, last_try=False) -> str:  # NB-AV-09: store one photo, then open (or name) its needs-details draft
+    def _store_classic_photos(self, msg, now, last_try):
         count = msg.attachments
-        if not 1 <= count <= media.MAX_PHOTOS_PER_MESSAGE: return self._reply(media.REPLIES["many"]) or "attachment-many"
-        if (busy := self._writer_busy(now)) is not None: return self._busy_reply(busy)  # HASS-OWNERS-2: nothing fetched or stored
+        assert self.photos is not None  # _handle rejects attachments without an adapter
         try:
             fetch = getattr(self.photos, "fetch_for_inbox", self.photos.fetch)
             if count == 1: photos = [fetch(msg.provider_id, 1)[0]]  # NB-AV-11: an empty/short answer is a failure too
@@ -2650,13 +2654,22 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             except media.Refused as exc: refused.append((position, exc))
         if refused: return self._photos_refused(refused, count)
         try:
-            stored = ([media.store_original(self.settings["mediaRoot"], photos[0], received_at=msg.received_at or _iso(now), source="owner-chat")]
-                      if count == 1 else media.store_originals(self.settings["mediaRoot"], photos, received_at=msg.received_at or _iso(now),
-                                                               source="owner-chat"))
+            at = msg.received_at or _iso(now)
+            return ([media.store_original(self.settings["mediaRoot"], photos[0], received_at=at, source="owner-chat")]
+                    if count == 1 else media.store_originals(self.settings["mediaRoot"], photos, received_at=at, source="owner-chat"))
         except media.BatchRefused as exc:
             return self._photos_refused([(exc.position, exc)], count)
         except media.Refused as exc:
             return self._photos_refused([(1, exc)], count)
+
+    def _photo(self, msg, now, last_try=False, *, stored=None) -> str:  # NB-AV-09: store photo, then open or name its draft
+        count = msg.attachments
+        if not 1 <= count <= media.MAX_PHOTOS_PER_MESSAGE: return self._reply(media.REPLIES["many"]) or "attachment-many"
+        if (busy := self._writer_busy(now)) is not None: return self._busy_reply(busy)  # HASS-OWNERS-2: nothing fetched or stored
+        if stored is None:
+            stored = self._store_classic_photos(msg, now, last_try)
+            if isinstance(stored, str):
+                return stored
         if self.npp is not None and msg.chat in self._owner_chats:
             shas = [s["sha256"] for s in stored]
             if (result := self._npp_photo(self.npp, msg, now, shas)) is not None: return result

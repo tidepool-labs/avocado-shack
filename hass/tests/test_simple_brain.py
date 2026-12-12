@@ -251,6 +251,32 @@ class Simple(unittest.TestCase):
         self.assertEqual(len(brain.calls), 2)
         self.assertEqual(self.waiting(chat), [])
 
+    def test_photo_fallback_uses_the_batch_already_fetched_for_that_turn(self):
+        chat, brain = self.chat(None)
+        photo = (REPO_ROOT / base.JAR).read_bytes()
+        with mock.patch.object(chat.photos, "fetch", side_effect=[[photo], OSError("unavailable")]) as fetch:
+            disposition, said = self.say(chat, "", base.JAR)
+            self.assertEqual(disposition, "question", said)
+            self.assertEqual(len(said), 1)
+            fetch.assert_called_once_with("sb-1", 1)
+            self.assertEqual(len(brain.calls[0][1]), 1)
+            # A different inbound message still needs its own photo, not the last turn's batch.
+            with self.assertRaises(conversation.AttachmentPending):
+                self.say(chat, "", base.BAG)
+            self.assertEqual(fetch.call_args, mock.call("sb-2", 1))
+        self.assertEqual(chat.commits(), 0)
+
+    def test_photo_fallback_preserves_duplicate_positions_for_classic(self):
+        chat, brain = self.chat(None)
+        with mock.patch.object(chat.photos, "fetch", wraps=chat.photos.fetch) as fetch:
+            disposition, said = self.say(chat, "", base.JAR, base.JAR)
+        fetch.assert_called_once_with("sb-1", 2)
+        self.assertEqual(len(brain.calls[0][1]), 1)  # simple deduplicates what it shows the model
+        self.assertEqual(disposition, "photo-drafts", said)
+        self.assertIn("Photo 2 out of 2: I already have that photo", "\n".join(said))
+        self.assertEqual(len(chat.drafts()), 1)
+        self.assertEqual(chat.commits(), 0)
+
     def test_hours_playbook_drafts_one_store_change_with_a_yes_code(self):
         chat, _ = self.chat(act(playbook="hours", hours=["Monday–Friday 9am–6pm", "Saturday 8am–6pm · Closed Sunday"]))
         disposition, said = self.say(chat, "Change Saturday hours to 8am to 6pm")

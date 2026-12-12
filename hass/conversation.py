@@ -1614,6 +1614,9 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         req = self.requests.get(msg.chat, now) if self.dispatch else None
         intake_answer = bool(self.dispatch and getattr(self.dispatch, "simple_intake", lambda req: False)(req) and (
             self.dispatch.takes_answer(msg.text, now) if req else item_intake.caption_answers(msg.text)[1]))
+        if intake_answer and msg.attachments <= 0 and self.till is not None and self.till.engine is not None and (
+                self.till.first(msg.text, self._asker, msg.chat) or (self.till.parse(msg.text) or ("",))[0] == "till"):
+            intake_answer = False  # CLOVER-ROUTE-1: this sender's till code or a fixed till change goes to the till, never into an open listing
         memory = None if command or msg.attachments > 0 or intake_answer else read_memory(msg.text)
         first = None if msg.attachments > 0 or self.till is None or intake_answer else self.till.first(msg.text, self._asker, msg.chat)  # HASS-CLOVER-4: till code words, before commands
         if first: command = memory = None

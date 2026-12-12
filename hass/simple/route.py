@@ -379,14 +379,17 @@ def _evidenced(conv, now, action, payload, images, state, text, attachments):
 
 
 def _typed_listing_numbers(text, clean):
-    """Recover an explicit sale and keep parsed purchase facts private; None means a private mismatch."""
+    """Recover an explicit sale and keep parsed purchase facts private. None means a private mismatch."""
     from hass.skills import item_intake
 
     rest, typed = item_intake.caption_answers(text, require_consistent=True)
+    if typed is None:
+        return {}  # leave missing fields blank; check_listing refuses a model's choice between two figures
     price = typed.get("price")
     unit = {"item": "each", "pound": "lb"}.get(typed.get("sold_by"))
     qty = typed.get("qty")
     if (not price or not unit or typed.get("price_unit") or clean.get("unit") not in (None, unit)
+            or clean.get("price") not in (None, price)
             or price == typed.get("cost") or (qty is not None and price == f"{qty}.00")
             or item_intake.unresolved_finance(rest)):
         return {}
@@ -419,8 +422,8 @@ def _act(conv, msg, now, action, state, content):
         _say(conv, state, action["say"], again=ASK_AGAIN, long_ok=True)
         return "question"
     clean, missing, bad = pb_mod.check(pb, action["fields"], ctx)
-    # This fills a blank on a new website preview, not an ask_owner, a revised card or a till request.
-    if (pb.name == "add_product" and missing == ["price"] and not bad and not clean.get("till_too")
+    # A model-supplied price still needs the same private purchase facts as a recovered price.
+    if (pb.name == "add_product" and missing in ([], ["price"]) and not bad and not clean.get("till_too")
             and msg.attachments == len(ctx["photos"]) == 1 and not (state.get("playbook") or state.get("card"))
             and brain_mod.evidence_problem(action, [ctx["said"]]) is None):
         typed = _typed_listing_numbers(ctx["said"], clean)
@@ -545,6 +548,7 @@ def _drop_claims(plan, draft):
 NUMBER_WORDS = {w: i for i, w in enumerate(("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
                                             "fifteen sixteen seventeen eighteen nineteen twenty").split())}
 PRICE_CHECK = "Just to check, so nothing private goes on the website: what price should it sell for?"
+CAPTION_CHECK = "I read conflicting amounts. Please confirm one selling price and unit, plus any purchase details."
 PRIVATE_LEAK = ("I couldn't write that listing without what you paid, how many you have or who you buy from showing, so nothing "
                 "changed. Please send it again.")
 
@@ -564,6 +568,21 @@ def _amounts(words) -> set:
     return out
 
 
+def _purchase_amount(price, evidence):
+    """Check the owner's buying and stock clauses even if the model left all private fields blank."""
+    from hass.skills import item_intake
+    for _, _, part in item_intake.caption_spans(evidence):
+        for clause in private.clauses(part):
+            cue = private.BUYING.search(clause) or re.search(r"\b(?:qty|quantity)\b", clause, re.I)
+            if not cue:
+                continue
+            # A count can precede "in stock". A sale before "from Acme Wholesale" is still a sale.
+            suffix = re.fullmatch(r"(?:in )?stock|left|on hand|cases?|boxes", cue[0], re.I)
+            if price in private.numbers(clause if suffix else clause[cue.end():], lone_one=True):
+                return True
+    return False
+
+
 def check_listing(listing, owner_words, confirmed=False, latest=""):
     """RETURN 1 (code boundary, never only the prompt) for a model-filled listing. Returns None when it may be drafted, else
     (reply, keep_asking):
@@ -575,12 +594,20 @@ def check_listing(listing, owner_words, confirmed=False, latest=""):
     got = listing["intake"]
     price, cost, qty, supplier = got.get("price"), got.get("cost"), got.get("qty"), got.get("supplier_private")
     try:
-        parsed = item_intake.caption_answers(latest)[1] if latest else {}
+        parsed = item_intake.caption_answers(latest, require_consistent=True)[1] if latest else {}
     except Exception:  # noqa: BLE001 - the parser only ever adds a check
         parsed = {}
-    if parsed.get("price") and parsed["price"] != price:
+    if parsed is None:
+        return CAPTION_CHECK, True
+    if (parsed.get("price") not in (None, price) or parsed.get("sold_by") not in (None, got.get("sold_by"))
+            or parsed.get("price_unit")):
         return PRICE_CHECK, True
-    if price not in _amounts(owner_words) | private.numbers(owner_words):
+    # A question about the price needs an actual answer this turn. Neither a photo count nor
+    # a number from a buying clause is a sale, even when the model omitted cost and quantity.
+    evidence = latest if confirmed else owner_words
+    if price not in _amounts(evidence) | private.numbers(evidence):
+        return PRICE_CHECK, True
+    if price == parsed.get("cost") or _purchase_amount(price, evidence):
         return PRICE_CHECK, True
     if not confirmed and (price == cost or (qty is not None and price == f"{qty}.00")):
         return PRICE_CHECK, True
@@ -623,13 +650,14 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products):
     from hass.ops import catalog
     from hass.skills import item_intake
     if "listing" in plan:
-        owner = [t["owner"] for t in state.get("turns", []) if "owner" in t]
-        if (stop := check_listing(plan["listing"], "\n".join(owner), confirmed=asked == PRICE_CHECK,
+        owner = ["" if PHOTO_TURN.fullmatch(t["owner"]) else t["owner"] for t in state.get("turns", []) if "owner" in t]
+        if (stop := check_listing(plan["listing"], "\n".join(owner), confirmed=asked in (PRICE_CHECK, CAPTION_CHECK),
                                   latest=owner[-1] if owner else "")) is not None:
             reply, keep = stop
             conv._reply(reply)
             if keep:
-                state.update(playbook=pb.name, fields={k: v for k, v in clean.items() if k != "price"}, question=reply)
+                disputed = ("price", "unit", "cost", "qty") if reply == CAPTION_CHECK else ("price",)
+                state.update(playbook=pb.name, fields={k: v for k, v in clean.items() if k not in disputed}, question=reply)
             return "question" if keep else "not-drafted"
         sha = plan["listing"]["photo"]
         if conv._photo_on_product(sha, products=products):

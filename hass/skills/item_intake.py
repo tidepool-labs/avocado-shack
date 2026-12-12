@@ -166,7 +166,8 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
 
     Ambiguous clauses stay untouched for the existing refusal/question path, not guessed.
     Repeated conflicting answers are not seeded. When a caller wants to advance a
-    draft without asking, require_consistent refuses all fields if any conflict.
+    draft without asking, require_consistent returns None for the answers on a
+    conflict, distinct from an empty dict when no typed amounts were recognized.
     """
     # _read_intake tags photo turns in the existing per-turn handoff. Their
     # caption must keep the original routing into the label/preview path.
@@ -281,7 +282,7 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
             answers[key] = value
 
     if require_consistent and conflicts:
-        return caption, {}
+        return caption, None
     out = {k: v for k, v in {**answers, **model}.items() if k not in conflicts}
     if "qty" in out and answers.get("qty_unit"): out["qty_unit"] = answers["qty_unit"]
     return "; ".join(public), out

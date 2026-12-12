@@ -3,8 +3,8 @@
 A draft says in plain words the exact change (item, SKU, price, count), carries the exact Clover calls it would make, what the item looked like
 before and will look like after (the journal record, so `undo` can restore it), and the stale-check values for the moment of approval. It needs
 the owner's `yes <code>` bound to the asker, like a site change (the conversation layer owns codes, expiry and binding; `render` only adds
-the line that names the code). There is no delete call anywhere: removing an item is hiding it. Hass has no checkout, payment, refund,
-discount or order call at all, and this module has no way to build one.
+the line that names the code). Taking an item off the till is reversible. An explicit permanent delete is separate and has no undo.
+Hass has no checkout, payment, refund, discount or order call.
 
 Rules the builders enforce (design question 4): a daily cap on changes (undo exempt), every price move needs just one owner yes, prices are whole cents above zero and under the configured ceiling, counts are non-negative and bounded, a changed item must still
 be the one the draft was made from (`is_stale`), and an undo refuses to overwrite a value that changed after the draft.
@@ -84,7 +84,16 @@ def is_stale(draft, fresh_item):
     A create has no item to compare; its guard is the live SKU check (`CloverClient.find_by_sku`) right before the call."""
     if draft.kind == "create_item":
         return False
-    return fresh_item is None or draft.base != _base(fresh_item)
+    if fresh_item is None or draft.base != _base(fresh_item):
+        return True
+    # A missing or unchanged modification time is not proof that a removal is still the one previewed.
+    if draft.kind in ("delete_item", "take_off") and not fresh_item.removal_flags_known:
+        return True
+    if draft.kind == "delete_item":
+        return not fresh_item.hidden or draft.before != _delete_snapshot(fresh_item)
+    if draft.kind == "take_off":
+        return _flags(fresh_item) != {**TAKEN_OFF, **draft.before}
+    return False
 
 
 def _gate(config, writes_today):
@@ -338,12 +347,14 @@ def build_set_hidden(item, hidden, config, *, writes_today=0, undo_of=None):
 # channel, with `autoManage` saved and turned off so a stock change can't switch it back on. One call, only those fields; the
 # values before are journalled, and the undo writes exactly them back. A real DELETE is only for an item Hass itself added
 # hidden and that was never shown since (so it was never rung up), when the owner says "permanently" (build_delete_item).
-TAKE_OFF_FIELDS = ("hidden", "available", "autoManage")
+TAKEN_OFF = {"hidden": True, "available": False, "autoManage": False}
 SHOW_ONLINE = ("If you sell online, also check that Show online is off for it in the Clover dashboard; "
                "I can't change that one.")
 
 
 def _flags(item):
+    if not item.removal_flags_known:
+        raise DraftRefused("I couldn't check all the sale settings for this item. Please check it in Clover. Nothing was changed.")
     return {"hidden": item.hidden, "available": item.available, "autoManage": item.auto_manage}
 
 
@@ -356,7 +367,7 @@ def build_take_off(item, config, *, writes_today=0):
     """'take X off the till' / 'remove X from the till': hidden + available=false (+ autoManage off), nothing deleted."""
     _gate(config, writes_today)
     before = _flags(item)
-    after = {"hidden": True, "available": False, "autoManage": False}
+    after = TAKEN_OFF
     change = {k: v for k, v in after.items() if before[k] != v}
     if not change:
         raise DraftRefused(f"{voice.quote(item.name)} is already off the till (hidden and not for sale). Nothing to change.")
@@ -370,7 +381,7 @@ def build_take_off(item, config, *, writes_today=0):
 
 def _undo_take_off(entry, current, cid):
     now = _flags(current)
-    if any(now[k] != v for k, v in entry["after"].items()):
+    if now != {**TAKEN_OFF, **entry["after"]}:
         raise DraftRefused(f"{voice.quote(current.name)} was changed again after that, so I will not undo over the newer value. "
                            "Tell me what you want it to be.")
     back = dict(entry["before"])
@@ -382,9 +393,14 @@ def _undo_take_off(entry, current, cid):
                  _base(current), undo_of=cid)
 
 
-PERMANENT_ONLY_MINE = ("I only delete a till item for good when I added it myself, hidden, and it has never been shown since "
-                       "(so it can't be on a sale). Clover can't bring back a deleted item. I can take {name} off the till "
+PERMANENT_ONLY_MINE = ("I only delete a till item for good when I added it myself, hidden, and have no record of showing it. "
+                       "Clover can't bring back a deleted item. I can take {name} off the till "
                        "instead (hidden and not for sale; undo brings it back): say take {name} off the till.")
+
+
+def _delete_snapshot(item):
+    return {"name": item.name, "sku": item.sku, "price": item.price_cents, "priceType": item.price_type, "unitName": item.unit_name,
+            "categories": list(item.categories), "stock": None if item.stock is None else format_quantity(item.stock), **_flags(item)}
 
 
 def build_delete_item(item, created, config, *, writes_today=0):
@@ -397,13 +413,11 @@ def build_delete_item(item, created, config, *, writes_today=0):
             and bool(item.sku) and (created.get("after") or {}).get("sku") == item.sku and (created.get("after") or {}).get("hidden") is True)
     if not mine or not item.hidden:
         raise DraftRefused(PERMANENT_ONLY_MINE.format(name=voice.quote(item.name)))
-    snapshot = {"name": item.name, "sku": item.sku, "price": item.price_cents, "priceType": item.price_type, "unitName": item.unit_name,
-                "categories": list(item.categories), "stock": None if item.stock is None else format_quantity(item.stock),
-                **_flags(item)}
+    snapshot = _delete_snapshot(item)
     lines = (f"Delete {_label(item)} from the till for good?",
              f"  Price: {format_money(item.price_cents) if item.price_cents is not None else 'not available'}{_per(item) if item.price_cents is not None else ''}",
              "  Clover can't undo a delete: the item is gone for good. I keep a copy of what it was in my notes.",
-             "  It was added by me, hidden, and has never been shown, so it is on no sale.")
+             "  I added it hidden. Please check it has never been sold before you say yes.")
     return Draft("delete_item", item.id, item.name, lines, snapshot, {"deleted": True},
                  ({"method": "DELETE", "path": f"/items/{item.id}", "json": None},), _base(item))
 

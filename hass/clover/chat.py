@@ -356,6 +356,11 @@ class TillDesk:
             return d.build_create_item(", ".join(parts), cents, category, items, cfg, categories=cats, hidden=value == "hidden")
         if kind in ("delete", "take_off"):   # AGE-2237: a hidden item may still be for sale, so any visibility counts here
             item = _one_named(query, items)
+            if not item.removal_flags_known:  # a list may omit a setting. Only a read of the same item can fill it in.
+                fresh = parse_item(client.get_item(item.id))
+                if (fresh.id, fresh.name, fresh.sku) != (item.id, item.name, item.sku):
+                    raise NotExact("The till changed. Please ask again so I can check the right item.")
+                item = fresh
             if kind == "take_off":
                 return d.build_take_off(item, cfg)
             return d.build_delete_item(item, self._created_hidden(item), cfg)

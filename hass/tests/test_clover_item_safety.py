@@ -15,6 +15,7 @@ import tempfile
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from hass import voice
@@ -34,7 +35,7 @@ KOMBUCHA = {"id": "FAKEITEM90001", "name": "Kombucha", "sku": "KOMB1", "price": 
             "hidden": False, "available": True, "autoManage": True, "modifiedTime": 5,
             "itemStock": {"item": {"id": "FAKEITEM90001"}, "quantity": 9, "modifiedTime": 5}}
 SHOP_ITEM = {"id": "FAKEITEM90002", "name": "Old jam", "sku": "JAM1", "price": 600, "priceType": "FIXED",
-             "hidden": True, "available": True, "modifiedTime": 6}
+             "hidden": True, "available": True, "autoManage": False, "modifiedTime": 6}
 
 
 class WriteShapes(NoNetwork):
@@ -96,6 +97,13 @@ class _Token:
         return "Bearer " + FAKE_TOKEN
 
 
+class RemovalTill(FakeClover):
+    def _write(self, route, item_id, body):
+        if route == "/items":  # The fixture till supplies its sale settings after the original request is logged.
+            body = {**body, "available": True, "autoManage": False}
+        return super()._write(route, item_id, body)
+
+
 class TillRemove(NoNetwork):
     def setUp(self):
         super().setUp()
@@ -108,7 +116,7 @@ class TillRemove(NoNetwork):
         token.chmod(0o600)
         self.block = {"environment": "sandbox", "merchantId": "FAKEMERCH0001", "tokenFile": str(self.state / "fake-read"),
                       "writeTokenFile": str(token), "writes": True, "liveApproved": True}
-        self.till = FakeClover(items=[KOMBUCHA, SHOP_ITEM])
+        self.till = RemovalTill(items=[KOMBUCHA, SHOP_ITEM])
         engine = chat.BundleEngine(self.state, from_settings(self.block),
                                    lambda t: CloverWriteClient("FAKEMERCH0001", t, self.till, min_interval=0), mike=OWNER)
         self.desk = chat.TillDesk(str(self.state), self.block, engine=engine)
@@ -175,6 +183,74 @@ class TillRemove(NoNetwork):
         self.assertEqual(self.till.log[-2][2], {"hidden": True})
         self.assertEqual(self.journal(code)[1]["before"], {"hidden": False})
 
+    def test_a_minimal_take_off_still_needs_all_three_flags_on_readback(self):
+        item = self.till._items["FAKEITEM90001"]
+        item.update(autoManage=False, available=False)
+        code = self.code(self.ask("take kombucha off the till"))
+        draft = self.journal(code)[1]
+        self.assertEqual(draft["after"], {"hidden": True})
+        self.assertTrue(self.desk.engine._matches(draft, dict(item, hidden=True)))
+        for unexpected in ({"available": True}, {"autoManage": True}):
+            with self.subTest(unexpected=unexpected):
+                self.assertFalse(self.desk.engine._matches(draft, dict(item, hidden=True, **unexpected)))
+
+    def test_incomplete_till_flags_cannot_prove_a_take_off_or_its_undo(self):
+        item = self.till._items["FAKEITEM90001"]
+        item.update(autoManage=False, available=False)
+        before = dict(item)
+        code = self.code(self.ask("take kombucha off the till"))
+        self.yes(code)
+        taken_off = dict(item)
+        undo = self.code(self.undo(code))
+        for step, approved, current, after in (("remove", code, before, taken_off),
+                                                ("undo", undo, taken_off, before)):
+            entry = self.journal(approved)[1]
+            draft = d.Draft(**{k: entry[k] for k in d.Draft.__dataclass_fields__})
+            for key in ("hidden", "available", "autoManage"):
+                for value in ("missing", None, 0, 1, "false"):
+                    with self.subTest(step=step, key=key, value=value):
+                        at_yes, receipt = dict(current), dict(after)
+                        for row in (at_yes, receipt):
+                            if value == "missing":
+                                del row[key]
+                            else:
+                                row[key] = value
+                        self.assertTrue(d.is_stale(draft, parse_item(at_yes)))
+                        self.assertFalse(self.desk.engine._matches(entry, receipt))
+
+    def test_missing_management_setting_stops_offer_approval_and_undo_without_guessing(self):
+        item = self.till._items["FAKEITEM90001"]
+        item.update(autoManage=False, available=False)
+        code = self.code(self.ask("take kombucha off the till"))
+        del item["autoManage"]
+        self.assertIn("till changed", self.yes(code))
+        self.assertNotIn("yes ", self.ask("take kombucha off the till"))
+        self.assertEqual(self.writes(), [])
+        item["autoManage"] = False
+        code = self.code(self.ask("take kombucha off the till"))
+        self.yes(code)
+        undo = self.code(self.undo(code))
+        item["autoManage"] = None
+        self.assertIn("till changed", self.yes(undo))
+        self.assertNotIn("yes ", self.undo(code))
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_take_off_and_undo_keep_newer_availability_outside_the_minimal_write(self):
+        item = self.till._items["FAKEITEM90001"]
+        item.update(autoManage=False, available=False)
+        code = self.code(self.ask("take kombucha off the till"))
+        item["available"] = True
+        self.assertIn("till changed", self.yes(code))
+        self.assertEqual(self.writes(), [])
+        item["available"] = False
+        code = self.code(self.ask("take kombucha off the till"))
+        self.assertIn("is off the till", self.yes(code))
+        undo = self.code(self.undo(code))
+        item["available"] = True
+        self.assertIn("till changed", self.yes(undo))
+        self.assertIn("changed again", self.undo(code))
+        self.assertEqual(len(self.writes()), 1)
+
     def test_take_off_undo_refuses_a_newer_value(self):
         code = self.code(self.ask("take Kombucha off the till"))
         self.yes(code)
@@ -230,6 +306,45 @@ class TillRemove(NoNetwork):
         self.assertEqual(self.journal(code)[0], "applied")
         self.assertNotIn("DELETE", [m for m, *_ in self.till.log])
 
+    def test_delete_refuses_a_changed_snapshot_even_when_the_timestamp_does_not_move(self):
+        made = self.code(self.ask("new hidden item: TESTITEM, 1.23"))
+        self.yes(made)
+        item = self.till._items[self.journal(made)[2]["result_item_id"]]
+        code = self.code(self.ask("delete TESTITEM from the till permanently"))
+        item["hidden"] = False
+        self.assertIn("till changed", self.yes(code))
+        self.assertEqual(self.journal(code)[0], "failed")
+        self.assertNotIn("DELETE", [m for m, *_ in self.till.log])
+
+    def test_delete_needs_complete_sale_settings_on_both_reads(self):
+        made = self.code(self.ask("new hidden item: TESTITEM, 1.23"))
+        self.yes(made)
+        item = self.till._items[self.journal(made)[2]["result_item_id"]]
+        code = self.code(self.ask("delete TESTITEM from the till permanently"))
+        del item["autoManage"]
+        self.assertIn("till changed", self.yes(code))
+        self.assertIn("couldn't check", self.ask("delete TESTITEM from the till permanently"))
+        self.assertNotIn("DELETE", [m for m, *_ in self.till.log])
+
+    def test_only_the_approved_items_deleted_flag_can_confirm_an_interrupted_delete(self):
+        made = self.code(self.ask("new hidden item: TESTITEM, 1.23"))
+        self.yes(made)
+        item_id = self.journal(made)[2]["result_item_id"]
+        for raw, expected in (({"deleted": True}, ("uncertain", "unread")),
+                              ({"id": "OTHER", "deleted": True}, ("uncertain", "unread")),
+                              ({"id": item_id, "deleted": True}, ("applied", "not-found"))):
+            with self.subTest(raw=raw):
+                code = self.code(self.ask("delete TESTITEM from the till permanently"))
+                with self.desk.engine.journal.locked() as db:
+                    db.execute("UPDATE changes SET status='intent' WHERE code=?", (code,))
+                with patch.object(self.desk.engine, "_client") as client:
+                    client.return_value.get_item.return_value = raw
+                    self.desk.engine.recover()
+                    client.return_value.get_item.assert_called_once_with(item_id)
+                    client.return_value.write.assert_not_called()
+                status, _, result = self.journal(code)
+                self.assertEqual((status, result["read_back"]), expected)
+
     def test_a_hidden_item_still_for_sale_is_taken_off_by_name_and_the_delete_fallback_works(self):
         refusal = self.ask("delete Old jam from the till permanently")
         self.assertIn("say take Old jam off the till", refusal)
@@ -265,6 +380,23 @@ class PlaybookExecutor(NoNetwork):
                 self.assertIn("take TESTITEM off the till", plan["reply"])
         self.assertEqual(executors.till({"kind": "take_off", "item": "figs"}, {}), {"till": "take figs off the till"})
 
+    def test_permanence_must_be_a_request_for_this_item_on_the_till(self):
+        fields = {"kind": "delete", "item": "TESTITEM"}
+        for said in ("delete TESTITEM from the till permanently", "Permanently remove TESTITEM from Clover!",
+                     "remove the TESTITEM off the register for good please", "please delete TESTITEM forever from the till"):
+            with self.subTest(said=said):
+                self.assertEqual(executors.till(fields, {"said": said}), {"till": "delete TESTITEM from the till permanently"})
+        for said in ("don't delete TESTITEM from the till permanently", "remove TESTITEM from the till but not permanently",
+                     "delete OTHER from the till permanently", "delete TESTITEM from the website permanently",
+                     "does removing TESTITEM from Clover delete it forever?", "delete TESTITEM from the till permanently?",
+                     'he said "delete TESTITEM from the till permanently"', "remove TESTITEM from the till. Keep it forever."):
+            with self.subTest(said=said):
+                plan = executors.till(fields, {"said": said})
+                self.assertNotIn("till", plan)
+                self.assertEqual(voice.guard(plan["reply"], long_ok=True)[1], [])
+        plan = executors.till({"kind": "delete", "item": "PRIVATE-MARKER"}, {"said": "delete TESTITEM from the till permanently"})
+        self.assertNotIn("PRIVATE-MARKER", plan["reply"])
+
 
 class DeletingTill(NewItemTill):
     crash_delete = False
@@ -280,7 +412,10 @@ class DeletingTill(NewItemTill):
         if req.method == "GET" and "/items/" in urlsplit(req.url).path and item_id not in self.items:
             self.seen.append(req)
             return Response(404, {}, b"")
-        return super().__call__(req)
+        response = super().__call__(req)
+        if req.method == "POST" and req.url.endswith("/items"):
+            self.items["NEWITEM"].update(available=True, autoManage=False)
+        return response
 
 
 class SharedKeyTestitemDelete(Admitted):

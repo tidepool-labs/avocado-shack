@@ -863,6 +863,25 @@ class Simple(unittest.TestCase):
                 self.assertEqual(self.say(chat, "yes " + original["code"])[0], "no-target")
                 self.assertEqual(chat.commits(), 0)
 
+    def test_resend_uses_the_description_left_after_an_unsupported_claim_is_removed(self):
+        action = json.loads(MILK)
+        safe = action["fields"]["description"]
+        action["fields"]["description"] = "Certified organic. " + safe
+        chat, brain = self.chat(json.dumps(action))
+        result, (preview,) = self.say(chat, TWO, base.JAR)
+        self.assertEqual(result, "proposed")
+        (original,) = self.waiting(chat)
+        (op,) = json.loads(original["ops_json"])
+        self.assertEqual(op["args"]["description"], safe)
+        self.assertNotIn("organic", preview.lower())
+        result, replies = self.say(chat, "Please resend the card")
+        self.assertEqual(result, "proposed", replies)
+        self.assertEqual(replies, [preview])
+        self.assertEqual(chat.drafts(), [original])
+        saved = route._load(chat.conv, testkit.CHAT, chat.now)
+        self.assertEqual(saved["fields"]["description"], safe)
+        self.assertEqual((len(brain.calls), chat.commits()), (1, 0))
+
     def test_listing_resend_respects_pause_and_refuses_a_changed_record(self):
         chat, brain = self.chat(MILK)
         self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")

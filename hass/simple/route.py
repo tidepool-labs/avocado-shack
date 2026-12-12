@@ -698,6 +698,7 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products):
     out = _prepare(conv, plan["ops"])
     if out.get("result") == "ok" and "listing" in plan and (fixed := _drop_claims(plan, out["draft"])) is not None:
         plan, out = fixed, _prepare(conv, fixed["ops"])
+        clean = {**clean, "description": fixed["listing"]["description"]}  # resends must rebuild the same card
     if out.get("result") == "needs-details":
         conv._reply(out.get("question") or "Could you tell me a bit more?")
         state.update(playbook=pb.name, fields=clean, question=out.get("question"))

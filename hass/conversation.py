@@ -149,6 +149,9 @@ CARD_EDIT_OPS = frozenset({"product.set_photo", "product.edit", "product.set_ava
 # P1F: a live approval preview that cannot go as its exact tracked card is never sent another way; the owner hears this.
 CARD_NOT_SENT = "I couldn't send the website preview, so nothing was posted. Say '?' to get a fresh preview."
 FRESH_PREVIEW_LINE = "I haven't sent you a preview of this version, so nothing was posted. Say '?' to get a fresh preview."
+TEXT_ONLY_CHAT = "This chat can't receive the website card."
+LIVE_CARD_REQUIRED = "Nothing was published. A website card is required before this listing can be approved."
+TEXT_ONLY_REFUSAL = TEXT_ONLY_CHAT + " " + LIVE_CARD_REQUIRED
 
 
 def _png_sha256(path):
@@ -994,8 +997,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         rebuilt = False
         if retry_listing and not listing:
             listing, rebuilt = {"name": "this item"}, True  # fields below come from the original frozen draft
+        live_bound = draft.get("environment", {}).get("env") == "live"
+        text_only = listing and live_bound and self._chat() not in self._owner_chats  # same chat rule as _queue_reply
         shot, shots, head, tail = None, [], "", ""
-        if self.previewer is not None:
+        if self.previewer is not None and not text_only:
             if listing: self.stage("card-start", self.outbox.msg_id)
             try: shot = self._capture(draft)
             finally:
@@ -1005,12 +1010,14 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 shots = []  # AGE-2149: a picture without the changed product (other products) is never sent as its preview
             if not shot["ok"]:
                 self._problem("error", "preview-failed", excerpt=preview_mod.failure_kind(shot.get("error")))
-                if shots: tail = "\nThe picture may not show every part of this change; the list above is exactly what will change."
+                if listing:
+                    shots = []  # failed semantic checks are not a live-look card
+                elif shots:
+                    tail = "\nThe picture may not show every part of this change; the list above is exactly what will change."
                 else:
                     head = PREVIEW_FAILED_HEAD
-                    if not listing:
-                        tail = "\n" + PREVIEW_RETRY_LINE
-                        self._queue_preview_retry(row)
+                    tail = "\n" + PREVIEW_RETRY_LINE
+                    self._queue_preview_retry(row)
         undo = _is_undo(row)
         coded = self._named(row) or row["reason"] == SHELF_CODE_REASON or (undo and self.settings.get("approvalNeedsCode", False))
         text = prefix + proposal_text(row["code"], draft, row["expires_at"], coded, head=head, undo=undo,
@@ -1019,23 +1026,25 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         can_approve, preview_retry, card_sha, check = False, None, None, False
         if listing:
             from hass.skills import intake_simple
-            if shot is not None and not shot.get("ok"):
-                shots = []  # failed semantic checks are not a live-look card
             product = next((r["after"] for r in reversed(draft["records"]) if r.get("collection") == "products" and r.get("after")), {})
             # Public copy comes from the frozen draft, not the unsanitized input slots.
             listing = {**listing, "name": product.get("name", listing.get("name")),
                        "maker": product.get("brand", listing.get("maker")),
                        "description": product.get("description", listing.get("description"))}
-            picture = self._listing_picture(draft, product) if not shots else None
-            if not shots and picture:
-                shots = [picture]
-                head = "I couldn't render the website card. The product picture is attached; the text below is the listing."
-                tail = ""
-            item_page = bool(shot and shot.get("ok") and shot.get("png") and shot.get("checks", {}).get("itemPage"))  # P1C: no PNG, no item view
-            card_sha = _png_sha256(shot["png"]) if item_page else None  # P1F: bind the exact PNG now; unreadable -> no item view
-            item_page = item_page and card_sha is not None
+            item_page = bool(shot and shot.get("ok") and shot.get("png") and shot.get("checks", {}).get("itemPage"))
+            card_sha = _png_sha256(shot["png"]) if item_page else None  # P1F: bind the exact PNG now
+            if item_page and card_sha is None:
+                shots = []  # an unreadable item card cannot travel as an ordinary attachment either
+                item_page = False
+            if text_only:
+                head = TEXT_ONLY_CHAT + " This is a text preview only."
+            elif not shots:
+                if picture := self._listing_picture(draft, product):
+                    shots = [picture]
+                    head = "I couldn't render the website card. The product picture is attached; the text below is the listing."
+                else:
+                    head = "I couldn't show the website card. This is a text preview only."
             # A live-bound draft can only be approved against the checked item view, never a raw photo.
-            live_bound = draft.get("environment", {}).get("env") == "live"
             can_approve = not reasons and bool(shots) and (item_page or not live_bound)
             approval = f"Reply yes {row['code']} to post it."
             if item_page and can_approve:
@@ -1065,6 +1074,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                     text += "\n" + live_policy.refusal(reasons)
                 elif can_approve:
                     text += "\n" + approval + "\nNothing changes until your yes."
+                elif text_only:
+                    text += "\n" + LIVE_CARD_REQUIRED
                 elif live_bound:
                     text += "\nSay '?' to try the website preview again. Nothing was published."
                 else:
@@ -1181,7 +1192,11 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
     def _listing_reminder(self, row) -> str:
         """Do not ask for a yes when the current live listing card has no confirmed delivery."""
         try:
-            if not self._live_listing(row) or self._listing_preview_sent(row):
+            if not self._live_listing(row):
+                return ""
+            if self._chat() not in self._owner_chats:
+                return TEXT_ONLY_REFUSAL
+            if self._listing_preview_sent(row):
                 return ""
         except sqlite3.Error:
             pass  # An unreadable receipt cannot confirm delivery.
@@ -1770,7 +1785,9 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         except sqlite3.Error:
             live_listing, shown, preview_missing = True, None, True
         if preview_missing:
-            if live_listing and (shown is None or shown["attachments"] in (None, "[]")):
+            if live_listing and self._chat() not in self._owner_chats:
+                self._reply(TEXT_ONLY_REFUSAL)
+            elif live_listing and (shown is None or shown["attachments"] in (None, "[]")):
                 self._reply(FRESH_PREVIEW_LINE)  # no record (older draft, removed) or an unsent card: never a silent publish
             else:
                 self._reply("I couldn't confirm the picture reached you before that yes. Once you see it, please reply again.")

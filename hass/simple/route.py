@@ -254,10 +254,10 @@ def _removal_question(conv, text, action, products, now, state):
     hits = [p["id"] for p in products if norm_name(p["name"]) == target]
     if name != "remove_product" or action["action"] != "playbook" or hits != [fields.get("product")]:
         return "Which product should I take off the website?" if choice else REMOVAL_QUESTION
-    till = getattr(conv, "till", None)
-    if choice or till is None:
+    if choice:
         return None
-    snapshot, reachable = till._snapshot()
+    till = getattr(conv, "till", None)
+    snapshot, reachable = till._snapshot() if till is not None else (None, False)
     if snapshot is None or reads.freshness(snapshot, now, reachable)[0] != "fresh" or reads.exact(target, snapshot):
         return REMOVAL_QUESTION
     return None

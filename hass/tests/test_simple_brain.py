@@ -435,13 +435,31 @@ class Simple(unittest.TestCase):
                 self.assertEqual(disposition, "proposed" if correct else "question", said)
                 self.assertEqual(len(self.waiting(chat)), int(correct))
 
+    def test_without_a_till_a_bare_removal_waits_for_an_explicit_website_choice(self):
+        chat, brain = self.chat()
+        self.assertIsNone(chat.conv.till)
+        p = self.listed(chat)
+        request = "remove " + p["name"]
+        hide = act(playbook="remove_product", product=p["id"])
+        brain.raws = [hide, json.dumps({**json.loads(hide), "evidence": request})]
+        self.assertEqual(self.say(chat, request), ("question", [route.REMOVAL_QUESTION]))
+        self.assertEqual(chat.drafts(), [])
+        disposition, said = self.say(chat, "the website")
+        self.assertEqual(disposition, "proposed", said)
+        self.assertEqual(len(self.waiting(chat)), 1)
+        self.assertEqual(self.listed(chat), p)  # still only a preview
+
     def test_a_missing_or_unreachable_till_copy_cannot_rule_out_a_second_match(self):
+        from dataclasses import replace
+        from datetime import timedelta
+
         chat, brain = self.chat()
         p = self.listed(chat)
         self.till(chat, ("Other tea", "1"))
         snap, _ = chat.conv.till._snapshot()
-        for read in ((None, True), (snap, False)):
-            with self.subTest(read=read[1]), mock.patch.object(chat.conv.till, "_snapshot", return_value=read):
+        stale = replace(snap, fetched_at=snap.fetched_at - timedelta(hours=2))
+        for label, read in (("missing", (None, True)), ("offline", (snap, False)), ("old", (stale, True))):
+            with self.subTest(read=label), mock.patch.object(chat.conv.till, "_snapshot", return_value=read):
                 brain.raws = [act(playbook="remove_product", product=p["id"])]
                 disposition, said = self.say(chat, "remove " + p["name"])
                 self.assertEqual(disposition, "question", said)

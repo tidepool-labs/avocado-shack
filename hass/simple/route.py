@@ -217,6 +217,52 @@ def _waiting(conv, chat, now) -> list:
     return [{"code": r["code"], "summary": r["summary"]} for r in rows if conv._expiry(r) > now][-4:]
 
 
+REMOVAL_QUESTION = "Do you mean taking it off the website or the till? Either change can be undone."
+REMOVE_ITEM = re.compile(r"(?:please )?(?:delete|remove) (?:the )?(.{1,80}?)(?: please)?[.!]?", re.I)
+CHOOSE_WHERE = re.compile(r"(?:(?:from|off|on) )?(?:the )?(website|site|till|clover|register|pos|inventory)(?: please)?[.!]?", re.I)
+
+
+def _removal_question(conv, text, action, products, now, state):
+    """A bare product removal may need one choice. Never turn a model question into an operation."""
+    name = action["playbook"]
+    if name not in ("remove_product", "till_remove") and not (name is None and (
+            action["say"] == brain_mod.EVIDENCE_ASK or re.search(r"\b(till|clover|register)\b", action["say"], re.I))):
+        return None
+    text = " ".join(text.split())
+    choice = CHOOSE_WHERE.fullmatch(text) if state.get("question") == REMOVAL_QUESTION else None
+    if choice and action["action"] == "playbook" and (_last(state) or "").endswith(REMOVAL_QUESTION):
+        # A place alone can resolve the preceding question, never change the target or make removal permanent.
+        previous = next((t["owner"] for t in reversed(state["turns"]) if "owner" in t), "")
+        text = " ".join(previous.split())
+    else:
+        choice = None
+    request = REMOVE_ITEM.fullmatch(text)
+    # "Clover honey" can be a product name. "Honey from Clover" names a destination.
+    if not request or re.search(r"\b(?:listing|(?:from|off|on|in) (?:the )?(?:website|site|till|clover|register|pos|inventory))\b",
+                                request[1], re.I):
+        return None
+    from hass.clover import reads
+    from hass.clover.mapper import norm_name
+    target = norm_name(request[1])
+    fields = action["fields"]
+    if choice and choice[1].lower() not in ("website", "site"):
+        if (name == "till_remove" and fields.get("kind") == "take_off" and isinstance(fields.get("item"), str)
+                and norm_name(fields["item"]) == target):
+            return None
+        return "Which item should I take off the till?"
+    # An exact website hide can keep its normal preview when there's no competing till match.
+    hits = [p["id"] for p in products if norm_name(p["name"]) == target]
+    if name != "remove_product" or action["action"] != "playbook" or hits != [fields.get("product")]:
+        return "Which product should I take off the website?" if choice else REMOVAL_QUESTION
+    till = getattr(conv, "till", None)
+    if choice or till is None:
+        return None
+    snapshot, reachable = till._snapshot()
+    if snapshot is None or reads.freshness(snapshot, now, reachable)[0] != "fresh" or reads.exact(target, snapshot):
+        return REMOVAL_QUESTION
+    return None
+
+
 def _spend(conv, now) -> bool:
     """H22 for the simple path: one model call is counted in the daily usage before it is made; False at the cap."""
     from hass import conversation as cmod
@@ -285,6 +331,8 @@ def take(conv, msg, now, command, last_try=False):
         conv._problem("error", "simple-brain", excerpt=str(getattr(conv.simple_brain, "last_error", ""))[:40])
         return None
     action = _evidenced(conv, now, action, payload, [img for _, img in shown], state, text, msg.attachments)
+    if not msg.attachments and (question := _removal_question(conv, text, action, summary["products"], now, state)):
+        action = {"action": "ask_owner", "playbook": None, "fields": {}, "say": question, "evidence": None}
     prior = conv.db.execute("SELECT COALESCE(MAX(id), 0) FROM outbox").fetchone()[0]
     state = {**state, "photos": photos, "turns": [*state.get("turns", []), {"owner": text or f"[{msg.attachments} photo(s)]"}][-MAX_TURNS:]}
     disposition = _act(conv, msg, now, action, state, content)

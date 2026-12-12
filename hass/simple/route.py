@@ -329,19 +329,24 @@ def _evidenced(conv, now, action, payload, images, state, text, attachments):
     return {"action": "ask_owner", "playbook": None, "fields": {}, "say": brain_mod.EVIDENCE_ASK, "evidence": None}
 
 
-def _typed_listing_price(text, model_unit):
-    """Recover only an explicit sale amount and basis from the owner's typed caption."""
+def _typed_listing_numbers(text, clean):
+    """Recover an explicit sale and keep parsed purchase facts private; None means a private mismatch."""
     from hass.skills import item_intake
 
     rest, typed = item_intake.caption_answers(text, require_consistent=True)
     price = typed.get("price")
     unit = {"item": "each", "pound": "lb"}.get(typed.get("sold_by"))
     qty = typed.get("qty")
-    if (not price or not unit or typed.get("price_unit") or model_unit not in (None, unit)
+    if (not price or not unit or typed.get("price_unit") or clean.get("unit") not in (None, unit)
             or price == typed.get("cost") or (qty is not None and price == f"{qty}.00")
             or item_intake.unresolved_finance(rest)):
         return {}
-    return {"price": price, "unit": unit}
+    purchase = {key: typed[key] for key in ("cost", "qty") if key in typed}
+    # The existing simple pending record stores quantity as each, not as a weight.
+    if (qty is not None and typed.get("qty_unit") not in (None, "each")
+            or any(clean.get(key) not in (None, value) for key, value in purchase.items())):
+        return None
+    return {"price": price, "unit": unit, **purchase}
 
 
 def _act(conv, msg, now, action, state, content):
@@ -369,8 +374,18 @@ def _act(conv, msg, now, action, state, content):
     if (pb.name == "add_product" and missing == ["price"] and not bad and not clean.get("till_too")
             and msg.attachments == len(ctx["photos"]) == 1 and not (state.get("playbook") or state.get("card"))
             and brain_mod.evidence_problem(action, [ctx["said"]]) is None):
-        if typed := _typed_listing_price(ctx["said"], clean.get("unit")):
-            clean, missing, _ = pb_mod.check(pb, {**clean, **typed}, ctx)
+        typed = _typed_listing_numbers(ctx["said"], clean)
+        if typed:
+            verified, missing_again, bad_again = pb_mod.check(pb, {**clean, **typed}, ctx)
+            if not (missing_again or bad_again):
+                clean, missing = verified, []
+            elif not missing_again:
+                typed = None  # the sale checks out, but an added private field cannot be stored as supplied
+        if typed is None:
+            ask = "Can you confirm what you paid and how many you bought? Nothing changed."
+            state.update(playbook=pb.name, fields={k: v for k, v in clean.items() if k not in ("cost", "qty")}, question=ask)
+            _say(conv, state, ask)
+            return "question"
     if missing:
         ask = pb_mod.question(pb, missing) or action["say"] or "Could you tell me a bit more?"
         state.update(playbook=pb.name, fields=clean, question=ask)

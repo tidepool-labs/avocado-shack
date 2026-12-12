@@ -187,6 +187,41 @@ class Simple(unittest.TestCase):
                 answers = json.loads(rec[0])["answers"]
                 self.assertEqual((answers["cost"], answers["qty"]), ("2.00", 50))
 
+    def test_caption_recovery_preserves_private_values_or_asks_on_disagreement(self):
+        purchase = "bought 50 of these at $2 each"
+        cases = (
+            (purchase, {}, True),  # model omitted the entire finance group
+            (purchase, {"cost": "3.00"}, False),
+            (purchase, {"qty": 40}, False),
+            ("50 lb in stock", {}, False),  # the private pending record only supports a count here
+        )
+        for buy, model_private, proposed in cases:
+            with self.subTest(buy=buy, model_private=model_private):
+                action = json.loads(MILK)
+                for key in ("price", "cost", "qty"):
+                    action["fields"].pop(key)
+                action["fields"].update(model_private)
+                chat, brain = self.chat(json.dumps(action))
+                disposition, said = self.say(chat, f"Add this product to the website; {buy}; sell for $4 each", base.JAR)
+                self.assertEqual((chat.commits(), len(brain.calls)), (0, 1))
+                if not proposed:
+                    self.assertEqual((disposition, self.waiting(chat)), ("question", []), said)
+                    state = route._load(chat.conv, testkit.CHAT, chat.now)
+                    self.assertFalse({"cost", "qty"} & state["fields"].keys())
+                    self.assertIn("confirm what you paid", "\n".join(said))
+                    continue
+                self.assertEqual(disposition, "proposed", said)
+                (card,) = self.waiting(chat)
+                (op,) = json.loads(card["ops_json"])
+                self.assertEqual(op["args"]["sellingPrice"], "4.00 each")
+                for private in ("2.00", "50", "cost", "qty"):
+                    self.assertNotIn(private, card["ops_json"])
+                pending = chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?",
+                                              (card["code"],)).fetchone()
+                self.assertIsNotNone(pending)
+                answers = json.loads(pending[0])["answers"]
+                self.assertEqual((answers["cost"], answers["qty"], answers["qty_unit"]), ("2.00", 50, "each"))
+
     def test_an_edit_keeps_the_same_code(self):
         cheaper = MILK.replace('"price": "4.00"', '"price": "3.50"')
         chat, brain = self.chat(MILK, cheaper)

@@ -33,6 +33,8 @@ KEEP_MINUTES = 60   # an open request older than this is forgotten (as the class
 MAX_TURNS = 8       # recent owner/Hass lines the model sees
 MAX_PHOTOS = 4
 TILL_OFF = "The till isn't connected here, so nothing was changed on it."
+REPLACE_PHOTO = "That photo is already on the website. Please send a different photo for the new item."
+_LISTING_FACTS = ("price", "unit", "cost", "qty", "supplier", "till_too")
 DRAFTED = ("proposed", "needs-details", "question", "simple-reply", "shelf-question")
 
 
@@ -278,7 +280,7 @@ def _spend(conv, now) -> bool:
 
 
 # Match a whole request to see the same card. Leave corrections, prices and codes on their usual paths.
-_CARD = r"(?:(?:the|my|that) )?(?:(?:listing|preview|website) card|card|preview)"
+_CARD = r"(?:(?:an image|a picture) of )?(?:(?:the|my|that|a) )?(?:(?:listing|product|preview|website) card|card|preview)"
 _RESEND = re.compile(
     rf"(?:i (?:never|didn['’]?t) (?:saw|got|see|get) {_CARD}[.,! ]+)?"
     r"(?:(?:can|could|would) (?:you|u) )?(?:please )?"
@@ -352,6 +354,9 @@ def take(conv, msg, now, command, last_try=False, *, fallback_photos):
         return "unsupported"
     state = _load(conv, msg.chat, now)
     if resend:
+        if _waiting_for_photo(state):
+            _say(conv, state, REPLACE_PHOTO, again=ASK_AGAIN)
+            return "question"
         result = _resend_listing(conv, state, now)
         if result is not None or command:
             return result
@@ -359,6 +364,8 @@ def take(conv, msg, now, command, last_try=False, *, fallback_photos):
         conv._reply(cmod.DAILY_LIMIT)
         return "daily-limit"
     photos = list(state.get("photos") or [])
+    if _waiting_for_photo(state) and msg.attachments:
+        photos = []  # a leftover reverse side must never take the replacement's position
     stored = []
     if msg.attachments > 0:
         stored = _store_photos(conv, msg, now, last_try)
@@ -457,8 +464,42 @@ def _typed_listing_numbers(text, clean):
     return {"price": price, "unit": unit, **purchase}
 
 
+def _waiting_for_photo(state):
+    return state.get("playbook") == "add_product" and state.get("question") == REPLACE_PHOTO and not state.get("card")
+
+
+def _photo_answer(state, msg, ctx, question_photos):
+    """Use the owner's answer to a dispute. Otherwise only a replacement or same-photo correction may reuse a caption."""
+    if state.get("question") == PHOTO_CHECK and not msg.attachments:
+        return ctx["said"]
+    replacement = (_waiting_for_photo(state) and msg.attachments == len(ctx["photos"]) == 1
+                   and re.fullmatch(r"(?:use this (?:photo|picture|one)(?: instead)?[.!]?)?",
+                                    msg.text.replace("\ufffc", "").strip(), re.I))
+    correction = (question_photos and state.get("playbook") == "change_photo" and not state.get("card")
+                  and not msg.attachments and ctx["photos"] == question_photos
+                  and brain_mod.NEW_PRODUCT_ANSWER.fullmatch(" ".join(ctx["said"].split())))
+    if replacement or correction:
+        return next((t["owner"] for t in reversed(state["turns"][:-1]) if "owner" in t), "")
+    return None
+
+
+def _photo_numbers(caption, prior, clean):
+    """Re-read the owner's figures. Never resolve a disagreement by choosing the model's version."""
+    typed = _typed_listing_numbers(caption, {})
+    if not typed or prior.get("till_too") or clean.get("till_too"):
+        return None
+    if supplier := prior.get("supplier") or clean.get("supplier"):
+        if supplier.casefold() not in caption.casefold():
+            return None
+        typed["supplier"] = supplier
+    if any(row.get(k) not in (None, typed.get(k)) for row in (prior, clean) for k in _LISTING_FACTS if k != "till_too"):
+        return None
+    return typed
+
+
 def _act(conv, msg, now, action, state, content):
     books = conv.simple_brain.playbooks
+    question_photos = state.pop("question_photos", None)  # only the immediate answer may use this photo
     if action["action"] == "reply":
         _say(conv, state, action["say"], long_ok=True)
         return "simple-reply"
@@ -474,10 +515,24 @@ def _act(conv, msg, now, action, state, content):
             if pb is not None:
                 known, _, _ = pb_mod.check(pb, action["fields"], ctx)
                 state.update(playbook=pb.name, fields={**(state.get("fields") or {}), **known} if pending == pb.name else known)
+                if (pb.name == "change_photo" and msg.attachments == len(ctx["photos"]) == 1
+                        and not pending and not state.get("card")):
+                    state["question_photos"] = ctx["photos"]
             state["question"] = action["say"]
         _say(conv, state, action["say"], again=ASK_AGAIN, long_ok=True)
         return "question"
     clean, missing, bad = pb_mod.check(pb, action["fields"], ctx)
+    caption = _photo_answer(state, msg, ctx, question_photos) if pb.name == "add_product" else None
+    if caption is not None:
+        prior = state.get("fields", {}) if _waiting_for_photo(state) else {}
+        typed = _photo_numbers(caption, prior, clean) if not set(bad).intersection(_LISTING_FACTS) else None
+        if typed:
+            clean, missing, bad = pb_mod.check(pb, {**clean, **typed}, ctx)
+        if not typed or bad:
+            state.update(playbook=pb.name, fields={k: v for k, v in clean.items() if k not in _LISTING_FACTS},
+                         question=PHOTO_CHECK)
+            _say(conv, state, PHOTO_CHECK)
+            return "question"
     # A model-supplied price still needs the same private purchase facts as a recovered price.
     if (pb.name == "add_product" and missing in ([], ["price"]) and not bad and not clean.get("till_too")
             and msg.attachments == len(ctx["photos"]) == 1 and not (state.get("playbook") or state.get("card"))
@@ -511,7 +566,7 @@ def _act(conv, msg, now, action, state, content):
         return conv._command(msg, now, verb, code)
     if "till" in plan or "till_read" in plan:
         return _till(conv, msg, now, plan, state)
-    return _draft(conv, msg, now, pb, plan, clean, state, action["say"], asked, content.products)
+    return _draft(conv, msg, now, pb, plan, clean, state, action["say"], asked, content.products, caption=caption)
 
 
 # AGE-2149 (G 12-08: the same sentence answered two different questions): a reply identical to Hass's last one in this
@@ -605,6 +660,7 @@ NUMBER_WORDS = {w: i for i, w in enumerate(("zero one two three four five six se
                                             "fifteen sixteen seventeen eighteen nineteen twenty").split())}
 PRICE_CHECK = "Just to check, so nothing private goes on the website: what price should it sell for?"
 CAPTION_CHECK = "I read conflicting amounts. Please confirm one selling price and unit, plus any purchase details."
+PHOTO_CHECK = "Please confirm the selling price and purchase details for this photo. Nothing changed."
 PRIVATE_LEAK = ("I couldn't write that listing without what you paid, how many you have or who you buy from showing, so nothing "
                 "changed. Please send it again.")
 
@@ -725,7 +781,7 @@ def _other_item(old, plan) -> bool:
     return bool(names[0] and names[1]) and not names[0] & names[1]
 
 
-def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products):
+def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, caption=None):
     """The executor's ops through the ordinary editor.prepare, then the ordinary proposal: draft row, preview card, exact
     yes code. A waiting card of the same playbook is replaced (a listing keeps its code)."""
     from hass import conversation as cmod
@@ -733,8 +789,8 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products):
     from hass.skills import item_intake
     if "listing" in plan:
         owner = ["" if PHOTO_TURN.fullmatch(t["owner"]) else t["owner"] for t in state.get("turns", []) if "owner" in t]
-        if (stop := check_listing(plan["listing"], "\n".join(owner), confirmed=asked in (PRICE_CHECK, CAPTION_CHECK),
-                                  latest=owner[-1] if owner else "")) is not None:
+        if (stop := check_listing(plan["listing"], "\n".join(owner), confirmed=asked in (PRICE_CHECK, CAPTION_CHECK, PHOTO_CHECK),
+                                  latest=caption or (owner[-1] if owner else ""))) is not None:
             reply, keep = stop
             conv._reply(reply)
             if keep:
@@ -743,11 +799,10 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products):
             return "question" if keep else "not-drafted"
         sha = plan["listing"]["photo"]
         if conv._photo_on_product(sha, products=products):
-            reply = "That photo is already on the website. Please send a different photo for the new item."
-            # Keep the intake, but remove the rejected photo and its now-obsolete model index.
-            state.update(playbook=pb.name, fields={k: v for k, v in clean.items() if k != "photo"}, question=reply,
+            # The rejected picture may have supplied the wrong name, brand and copy. Keep the owner's figures.
+            state.update(playbook=pb.name, fields={k: v for k, v in clean.items() if k in _LISTING_FACTS}, question=REPLACE_PHOTO,
                          photos=[s for s in state["photos"] if s != sha])
-            _say(conv, state, reply, again=ASK_AGAIN)
+            _say(conv, state, REPLACE_PHOTO, again=ASK_AGAIN)
             return "question"
     elif private.change_leak(plan["ops"], "\n".join(t["owner"] for t in state.get("turns", []) if "owner" in t)):
         conv._reply(PRIVATE_LEAK)  # a count or supplier from his words in a description, notice, FAQ or page: fail closed

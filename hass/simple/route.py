@@ -590,13 +590,10 @@ def check_listing(listing, owner_words, confirmed=False, latest=""):
     return None
 
 
-def _same_card(conv, state, pb, plan):
+def _same_card(conv, old, plan):
     """AGE-2149 (Brief 12: the preview code is the request's key): the same change asked again ("send me the card") is the
     SAME waiting card shown again with its own code, never a second card. (row, draft) or None."""
-    if "listing" in plan or not state.get("card") or state.get("playbook") != pb.name:
-        return None
-    old = conv._by_code(state["card"], ("proposed",))
-    if old is None or json.loads(old["ops_json"] or "[]") != json.loads(json.dumps(plan["ops"])):
+    if "listing" in plan or old is None or json.loads(old["ops_json"] or "[]") != json.loads(json.dumps(plan["ops"])):
         return None
     try:
         draft = (conv.editor.show(old["change_id"]) or {}).get("draft")
@@ -637,7 +634,10 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked=None):
     elif private.change_leak(plan["ops"], "\n".join(t["owner"] for t in state.get("turns", []) if "owner" in t)):
         conv._reply(PRIVATE_LEAK)  # a count or supplier from his words in a description, notice, FAQ or page: fail closed
         return "not-drafted"
-    if (same := _same_card(conv, state, pb, plan)) is not None:
+    old = conv._by_code(state["card"], ("proposed",)) if state.get("card") and state.get("playbook") == pb.name else None
+    if old is not None and conv._expiry(old) <= now:
+        old = None  # the intake can outlast the approval; never re-show or refresh an expired code
+    if (same := _same_card(conv, old, plan)) is not None:
         from hass import voice
         # never the same text as the reply before it: the first re-show and a re-show right after a re-show differ
         last = voice.plain(_last(state) or "")
@@ -657,7 +657,6 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked=None):
         conv._reply(conv._plain(cmod._reason(out)))
         return "not-drafted"
     draft = out["draft"]
-    old = conv._by_code(state["card"], ("proposed",)) if state.get("card") and state.get("playbook") == pb.name else None
     listing = plan.get("listing")
     if old is not None and listing and _other_item(old, plan):
         old = None  # another product: its own card; the waiting card keeps its code and stays in "other waiting changes"

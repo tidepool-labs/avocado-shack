@@ -261,10 +261,15 @@ class FixtureConversationTests(test_undo.H06TestCase):
         self.assertEqual(self.product("photo-product-175")["status"], "hidden")
 
     def test_unstated_or_negated_maker_still_asks(self):
-        for text in ("new honey in Templeton", "this honey isn't from Bee Happy Farm in Templeton"):
-            with self.subTest(text):
+        cases = (
+            ("new honey in Templeton", "What brand should the website show?"),
+            ("this honey isn't from Bee Happy Farm in Templeton", "You didn't say"),
+        )
+        for text, question in cases:
+            with self.subTest(text=text):
                 self.assertEqual(self.say(text), "claim-question")
-                self.assertIn("You didn't say", self.replies()[0])
+                [reply] = self.replies()
+                self.assertIn(question, reply)
                 self.assertEqual((self.drafts(), self.commits()), ([], 0))
 
     def test_no_cancels_both(self):

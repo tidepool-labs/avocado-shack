@@ -311,9 +311,12 @@ def unstated(draft: dict, owner_text, makers, routes=None, sources=None) -> list
 
 
 def question(hits) -> str:
-    """One owner question naming the first two claim words that his message did not contain."""
+    """Ask for the missing brand or name the first two unsupported claims."""
     from hass.voice import quote
     terms = list(dict.fromkeys(term for _where, term in hits))
+    if "brand" in terms or "displayBrand" in terms:
+        return ("What brand should the website show? Send the name as printed on the package, "
+                "or ask me to leave it off. Nothing changed.")
     named = " and ".join(quote(f'"{t}"') for t in terms[:2])
     if len(terms) == 1:
         return f"You didn't say {named} in your message. Is that true? Send the change again with it in your own words, or without it."

@@ -96,14 +96,25 @@ class SourceConversationTests(ConversationTestCase):
         self.editor = conversation.Editor(self.repo.state)
         self.conv = self.open()
 
-    def brand(self, text, value):
-        self.interp.mapping[text] = _ops(("product.edit", {"id": P1, "brand": value}))
+    def brand(self, text, value, **fields):
+        self.interp.mapping[text] = _ops(("product.edit", {"id": P1, "brand": value, **fields}))
         return self.say(text)
 
     def test_unsaid_brand_asks_and_writes_no_row(self):
         self.assertEqual(self.brand("change the milk brand", STRAUS), "claim-question")
         [reply] = self.replies()
-        self.assertIn('"brand" in your message. Is that true?', reply)
+        self.assertIn("What brand should the website show?", reply)
+        self.assertIn("leave it off", reply)
+        self.assertEqual((self.drafts(), self.commits()), ([], 0))
+
+    def test_two_unsupported_brand_fields_ask_one_question(self):
+        self.assertEqual(self.brand("update the milk listing", STRAUS, displayBrand="PrivateSupplierMarker"), "claim-question")
+        [reply] = self.replies()
+        self.assertIn("What brand should the website show?", reply)
+        self.assertEqual(reply.count("?"), 1)
+        for unsupported in ("displayBrand", STRAUS, "PrivateSupplierMarker"):
+            self.assertNotIn(unsupported, reply)
+        self.assertIn("Nothing changed.", reply)
         self.assertEqual((self.drafts(), self.commits()), ([], 0))
 
     def test_brand_in_owner_text_proposes(self):

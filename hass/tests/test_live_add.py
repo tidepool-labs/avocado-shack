@@ -407,12 +407,17 @@ class InChat(LiveAddBase):
         self.assertEqual(len(self.drafts()), 1)
 
     def test_a_brand_or_town_he_did_not_say_is_asked_and_nothing_is_drafted(self):
-        for text in ("new quince jam please", "New quince jam from Test Orchard, goes on the pantry shelf", "New quince jam from Test Orchard in Paso Robles", DENIED, CORRECTED, DENIED_AFTER,
-                     DENIED_NOAPOS, DENIED_MODIFIED):
+        cases = [("new quince jam please", "What brand should the website show?")]
+        cases += [(text, "You didn't say") for text in (
+            "New quince jam from Test Orchard, goes on the pantry shelf",
+            "New quince jam from Test Orchard in Paso Robles",
+            DENIED, CORRECTED, DENIED_AFTER, DENIED_NOAPOS, DENIED_MODIFIED,
+        )]
+        for text, question in cases:
             with self.subTest(text=text):
                 self.assertEqual(self.say(text), "claim-question")
                 [reply] = self.replies()
-                self.assertIn("You didn't say", reply)
+                self.assertIn(question, reply)
                 self.assertEqual(voice.check(reply), [], reply)
                 self.assertEqual(self.drafts(), [])
 

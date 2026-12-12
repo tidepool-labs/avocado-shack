@@ -91,6 +91,13 @@ PHOTO_ONLY = frozenset({"add_product", "change_photo"})  # what a photo with no 
 STOP = frozenset("a an the this that these those it its is are was be do does did what whats how say says said to of on in at "
                  "for and or so please pls plz me my we our you your i im can could would will just ok okay hey hi".split())
 EVIDENCE_ASK = "Just to be sure I change the right thing: what would you like me to do?"
+# Both halves must be explicit. "New photo for an existing product" is not a new listing.
+NEW_LISTING_NOT_EDIT = re.compile(
+    r"^\s*(?:please\s+)?(?:use (?:this|that|the) (?:photo|picture) to )?"
+    r"(?:add|create|make|draft) a new (?:product(?: listing)?|listing)\s*[,;–—.]\s*"
+    r"(?:not (?:to )?|(?:do not|don't) )(?:edit|change|update) "
+    r"(?:(?:a|an|the) )?(?:existing|current) (?:product|listing)\b", re.IGNORECASE,
+)
 
 
 def words(text) -> list:
@@ -153,12 +160,15 @@ def evidence_problem(action, owner_texts, photos_only=False, cues=None, *, curre
     fit the playbook (its ``cues``: "hours" needs an hours word, "remove_product" an off/remove word, ...).
     ``photos_only``: his latest message is photos with no words; then only a new card (add_product, change_photo) may start,
     whatever is open, since a photo is never his instruction. A read-only ``current_text`` cannot continue an earlier
-    change, even with a question for a missing field. Replies and read-only playbooks pass."""
+    change, even with a question for a missing field. An explicit new-listing correction cannot continue a photo edit.
+    Replies and read-only playbooks pass."""
     if not isinstance(action, dict):
         return None
     kind, name = action.get("action"), action.get("playbook")
     if kind == "ask_owner" and name and name not in READ_ONLY and only_asks(current_text):
         return "the latest message only asks a question: answer it or clarify it without continuing a change playbook"
+    if kind in ("ask_owner", "playbook") and name == "change_photo" and NEW_LISTING_NOT_EDIT.match(current_text):
+        return "the latest message asks for a new listing, not a photo edit: use the new listing playbook or ask about it"
     if kind != "playbook" or name in READ_ONLY:
         return None
     if name == "control" and (action.get("fields") or {}).get("command") in ("status", "help"):

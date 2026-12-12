@@ -370,6 +370,10 @@ def take(conv, msg, now, command, last_try=False, *, fallback_photos):
     # numbering and of the request (never shifted onto a neighbour's number).
     shown = [(sha, img) for sha, img in ((sha, _web(conv, sha)) for sha in photos) if img]
     photos = [sha for sha, _ in shown]
+    if stored and not any(row["sha256"] in photos for row in stored):
+        # A readable photo from an earlier turn cannot stand in for this message's attachments.
+        conv._reply("I couldn't read a photo from this message. Nothing changed. Please send a screenshot with the same details.")
+        return "attachment-failed"
     payload = {"message": {"text": text, "new_photos": msg.attachments}, "photos": [f"photo {i}" for i in range(1, len(photos) + 1)],
                "open_request": {"playbook": state.get("playbook"), "fields": state.get("fields"), "waiting_card": state.get("card"),
                                 "last_question": state.get("question"), "recent": state.get("turns", [])[-MAX_TURNS:],

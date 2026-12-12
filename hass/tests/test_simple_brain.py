@@ -563,6 +563,36 @@ class Simple(unittest.TestCase):
                 if label == "with cost and qty":
                     self.assertEqual((saved[-1]["answers"]["cost"], saved[-1]["answers"]["qty"]), ("2.00", 50))
 
+    def test_a_new_unreadable_batch_cannot_use_an_older_photo(self):
+        for waiting in (False, True):
+            with self.subTest(waiting=waiting):
+                first = MILK if waiting else act("reply", say="I can see the first photo.")
+                changed = MILK.replace('"4.00"', '"5.00"')
+                chat, brain = self.chat(first, changed)
+                self.say(chat, TWO if waiting else "Can you see this?", base.JAR)
+                state = route._load(chat.conv, testkit.CHAT, chat.now)
+                (old,) = state["photos"]
+                before = chat.drafts()
+                self.assertEqual(len(before), int(waiting))
+                real = route._web
+                with mock.patch.object(route, "_web", lambda conv, sha: real(conv, sha) if sha == old else None):
+                    result, replies = self.say(chat, "Use this photo and sell for $5 each", base.BAG)
+                self.assertEqual(result, "attachment-failed", replies)
+                self.assertEqual(len(replies), 1)
+                self.assertIn("screenshot", replies[0])
+                self.assertIn("details", replies[0])
+                self.assertEqual(chat.drafts(), before)
+                self.assertEqual(route._load(chat.conv, testkit.CHAT, chat.now), state)
+                self.assertEqual((len(brain.calls), chat.commits()), (1, 0))
+
+        chat, brain = self.chat(MILK)
+        with mock.patch.object(route, "_web", return_value=None):
+            self.assertEqual(self.say(chat, TWO, base.JAR, base.BAG)[0], "attachment-failed")
+        self.assertFalse(brain.calls)
+        self.assertFalse(chat.drafts())
+        self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")
+        self.assertEqual((len(brain.calls), len(self.waiting(chat)), chat.commits()), (1, 1, 0))
+
     def test_an_unreadable_first_photo_never_shifts_the_numbering(self):
         chat, brain = self.chat(MILK)
         first = []

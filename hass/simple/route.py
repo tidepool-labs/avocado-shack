@@ -578,6 +578,22 @@ def _photo_numbers(caption, prior, clean, *, split=False):
     return typed
 
 
+def _selected_facts(state, ctx, clean, bad, photos):
+    """A name or copy edit cannot restore amounts from the mixed batch. A price edit replaces just the sale."""
+    from hass.skills import intake_simple, item_intake
+
+    if ctx["photos"] != photos or clean.get("till_too") or set(bad).intersection((*_LISTING_FACTS, "photo")):
+        return None
+    facts = {k: v for k, v in (state.get("fields") or {}).items() if k in _LISTING_FACTS}
+    if edit := intake_simple.PRICE_EDIT.fullmatch(" ".join(ctx["said"].split())):
+        facts["price"] = item_intake._parse_money(edit["amount"])
+        if edit["unit"]:
+            facts["unit"] = "lb" if re.search(r"lb|pound", edit["unit"], re.I) else "each"
+    if not facts.get("price") or any(clean.get(k) not in (None, facts.get(k)) for k in _LISTING_FACTS if k != "till_too"):
+        return None
+    return facts
+
+
 def _act(conv, msg, now, action, state, content, *, originals):
     books = conv.simple_brain.playbooks
     listing_photos = _listing_photos(state)
@@ -590,6 +606,9 @@ def _act(conv, msg, now, action, state, content, *, originals):
     clean, missing, bad = pb_mod.check(pb, action["fields"], ctx) if pb else ({}, [], [])
     caption = clarify = None
     proposing = action["action"] == "playbook" and pb is not None
+    if msg.attachments or (proposing and pb.name != "add_product"):
+        state.pop("selected_photo", None)
+    selected = state.get("selected_photo") if state.get("card") and state.get("playbook") == "add_product" else None
     if listing_photos and not proposing and not msg.attachments and brain_mod.only_asks(ctx["said"]):
         # An information request neither answers the photo question nor changes the pending figures.
         _say(conv, state, action["say"], long_ok=True)
@@ -598,14 +617,19 @@ def _act(conv, msg, now, action, state, content, *, originals):
     if (pb and pb.name == "add_product") or (not proposing and listing_photos):
         caption, clarify = _photo_answer(state, msg, ctx, listing_photos, clean if proposing else {})
     state.pop("question_photos", None)
-    if listing_photos and len(listing_photos) == 1 and not msg.attachments and pb and pb.name == "add_product":
-        # The selected photo still lacked a name or other detail. Never revive the mixed batch's figures.
-        prior = {k: v for k, v in (state.get("fields") or {}).items() if k in _LISTING_FACTS}
-        if (ctx["photos"] != listing_photos or set(bad).intersection(_LISTING_FACTS)
-                or any(clean.get(k) not in (None, prior.get(k)) for k in _LISTING_FACTS)):
-            clarify = PHOTO_CHECK
-        else:
+    bound = [selected] if selected else listing_photos
+    if bound and len(bound) == 1 and not msg.attachments and pb and pb.name == "add_product":
+        if selected and not proposing:
+            _say(conv, state, action["say"], long_ok=True)
+            return "simple-reply" if action["action"] == "reply" else "question"
+        prior = _selected_facts(state, ctx, clean, bad, bound)
+        if prior is not None:
             clean, missing, bad = pb_mod.check(pb, {**clean, **prior}, ctx)
+        if selected and (prior is None or missing or bad):
+            _say(conv, state, "I couldn't verify that edit. The card is unchanged. Please confirm the details for this item.")
+            return "question"
+        if prior is None:
+            clarify = PHOTO_CHECK
     if proposing and caption is not None:
         prior = state.get("fields", {}) if _waiting_for_photo(state) else {}
         split = state.get("question") == PICK_ITEM and not msg.attachments
@@ -618,6 +642,7 @@ def _act(conv, msg, now, action, state, content, *, originals):
                 and clarify != PICK_ITEM):
             # Both sides informed this answer. A later price/name question must keep the chosen display photo.
             state["photos"] = ctx["photos"] = [ctx["photos"][clean["photo"] - 1]]
+            state["selected_photo"] = ctx["photos"][0]
             clean["photo"] = 1
     if clarify:
         if clarify == PICK_ITEM:

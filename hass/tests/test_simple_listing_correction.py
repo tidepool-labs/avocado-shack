@@ -288,6 +288,36 @@ class ListingCorrection(unittest.TestCase):
                     self.assertFalse(chat.kit.previewer.requests)
                     self.assertEqual(chat.commits(), 0)
 
+    def test_the_chosen_photo_and_its_private_record_stay_together_on_edit(self):
+        for split, edit, update, expected in (
+            (False, "Actually make it $6 each.", pictured(price="6.00", cost=None, qty=None), "proposed"),
+            (True, "Actually make it $6 each.", pictured(price="6.00", cost=None, qty=None, till_too=False), "proposed"),
+            (True, "Actually make it $6 each.", pictured(price="6.00"), "question"),
+            (True, "Call it Oat milk.", pictured(name="Oat milk", price="4.00", cost=None, qty=None), "question"),
+            (True, "Actually make it $6 each.", pictured(price="6.00", cost=None, qty=None, till_too=True), "question"),
+        ):
+            with self.subTest(split=split, edit=edit, update=update):
+                chat, _ = self.chat(PAIR_ASK, pictured(photo=2, price=None, cost=None, qty=None), update)
+                photos = self.begin_pair(chat)
+                reply = "Two items. Photo 2, sell for $5 each." if split else "Same item. Use photo 2."
+                self.assertEqual(self.say(chat, reply)[0], "proposed")
+                (first,) = self.waiting(chat)
+                self.assertEqual(self.say(chat, edit)[0], expected)
+                (card,) = self.waiting(chat)
+                self.assertEqual(card["code"], first["code"])
+                if expected == "question":
+                    self.assertEqual(card, first)
+                    self.check_sale_only(chat, photos[1], "5.00 each")
+                elif split:
+                    self.check_sale_only(chat, photos[1], "6.00 each")
+                else:
+                    (op,) = json.loads(card["ops_json"])
+                    self.assertEqual((op["args"]["photo"], op["args"]["sellingPrice"]), (photos[1], "6.00 each"))
+                    (row,) = chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code=?", (card["code"],)).fetchone()
+                    facts = json.loads(row)["answers"]
+                    self.assertEqual((facts["price"], facts["cost"], facts["qty"]), ("6.00", "2.00", 50))
+                    self.assertEqual(chat.commits(), 0)
+
     def test_new_photo_for_existing_listing_can_still_ask_which_product(self):
         chat, brain = self.chat(OLD_ASK, OLD_ASK, OLD_ASK)
         self.say(chat, OLD, fixtures.base.JAR)

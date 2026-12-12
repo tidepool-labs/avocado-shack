@@ -329,6 +329,21 @@ def _evidenced(conv, now, action, payload, images, state, text, attachments):
     return {"action": "ask_owner", "playbook": None, "fields": {}, "say": brain_mod.EVIDENCE_ASK, "evidence": None}
 
 
+def _typed_listing_price(text, model_unit):
+    """Recover only an explicit sale amount and basis from the owner's typed caption."""
+    from hass.skills import item_intake
+
+    rest, typed = item_intake.caption_answers(text)
+    price = typed.get("price")
+    unit = {"item": "each", "pound": "lb"}.get(typed.get("sold_by"))
+    qty = typed.get("qty")
+    if (not price or not unit or typed.get("price_unit") or model_unit not in (None, unit)
+            or price == typed.get("cost") or (qty is not None and price == f"{qty}.00")
+            or item_intake.unresolved_finance(rest)):
+        return {}
+    return {"price": price, "unit": unit}
+
+
 def _act(conv, msg, now, action, state, content):
     books = conv.simple_brain.playbooks
     if action["action"] == "reply":
@@ -349,7 +364,13 @@ def _act(conv, msg, now, action, state, content):
             state["question"] = action["say"]
         _say(conv, state, action["say"], again=ASK_AGAIN, long_ok=True)
         return "question"
-    clean, missing, _bad = pb_mod.check(pb, action["fields"], ctx)
+    clean, missing, bad = pb_mod.check(pb, action["fields"], ctx)
+    # This fills a blank on a new website preview, not an ask_owner, a revised card or a till request.
+    if (pb.name == "add_product" and missing == ["price"] and not bad and not clean.get("till_too")
+            and msg.attachments == len(ctx["photos"]) == 1 and not (state.get("playbook") or state.get("card"))
+            and brain_mod.evidence_problem(action, [ctx["said"]]) is None):
+        if typed := _typed_listing_price(ctx["said"], clean.get("unit")):
+            clean, missing, _ = pb_mod.check(pb, {**clean, **typed}, ctx)
     if missing:
         ask = pb_mod.question(pb, missing) or action["say"] or "Could you tell me a bit more?"
         state.update(playbook=pb.name, fields=clean, question=ask)

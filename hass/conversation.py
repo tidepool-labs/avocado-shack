@@ -1753,7 +1753,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             self._record(msg, "paused")
             return "paused", None
         if cutoff != now and cutoff < self._proposed_at(target):  # AVB-03 (H05): a yes sent before the draft existed
-            self._reply(f"Your yes came before I had written that change up, so I haven't saved it. If you still want it, reply {q('yes ' + target['code'])}.")
+            self._reply(self._listing_reminder(target) or (
+                f"Your yes came before I had written that change up, so I haven't saved it. If you still want it, reply {q('yes ' + target['code'])}."))
             self._record(msg, "no-target")
             return "no-target", None
         if code is None and target["reason"] == SHELF_CODE_REASON:  # AV2007-15: a plain shelf-check sentence is saved only by its own code

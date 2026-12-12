@@ -227,7 +227,7 @@ class ApplyEngine:
         still there, or no answer - is uncertain: nothing is resent. The journal keeps the snapshot (`before`) either way."""
         try:
             raw = client.get_item(entry["item_id"])
-            gone = isinstance(raw, dict) and raw.get("deleted") is True
+            gone = raw.get("deleted") is True if isinstance(raw, dict) and raw.get("id") == entry["item_id"] else None
         except CloverNotFound:
             gone = True
         except Exception:  # noqa: BLE001 - the till can't be read now: uncertain, never resent
@@ -292,7 +292,9 @@ class ApplyEngine:
             return False  # an existing-item change is bound to the approved item id
         values = _compared_values(entry, raw)
         categories = {e["id"] for e in raw.get("categories", {}).get("elements", [])}
-        return all(values.get(k) == v for k, v in entry["after"].items()) and all(
+        # A take-off writes only the changed flags, but promises the full state, including on undo.
+        expected = {**d.TAKEN_OFF, **entry["after"]} if entry["kind"] == "take_off" else entry["after"]
+        return all(values.get(k) == v for k, v in expected.items()) and all(
             r["json"]["elements"][0]["category"]["id"] in categories for r in entry["requests"] if r["path"] == "/category_items")
 
     @staticmethod

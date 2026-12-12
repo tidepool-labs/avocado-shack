@@ -15,6 +15,7 @@ import tempfile
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from hass import voice
@@ -175,6 +176,33 @@ class TillRemove(NoNetwork):
         self.assertEqual(self.till.log[-2][2], {"hidden": True})
         self.assertEqual(self.journal(code)[1]["before"], {"hidden": False})
 
+    def test_a_minimal_take_off_still_needs_all_three_flags_on_readback(self):
+        item = self.till._items["FAKEITEM90001"]
+        item.update(autoManage=False, available=False)
+        code = self.code(self.ask("take kombucha off the till"))
+        draft = self.journal(code)[1]
+        self.assertEqual(draft["after"], {"hidden": True})
+        self.assertTrue(self.desk.engine._matches(draft, dict(item, hidden=True)))
+        for unexpected in ({"available": True}, {"autoManage": True}):
+            with self.subTest(unexpected=unexpected):
+                self.assertFalse(self.desk.engine._matches(draft, dict(item, hidden=True, **unexpected)))
+
+    def test_take_off_and_undo_keep_newer_availability_outside_the_minimal_write(self):
+        item = self.till._items["FAKEITEM90001"]
+        item.update(autoManage=False, available=False)
+        code = self.code(self.ask("take kombucha off the till"))
+        item["available"] = True
+        self.assertIn("till changed", self.yes(code))
+        self.assertEqual(self.writes(), [])
+        item["available"] = False
+        code = self.code(self.ask("take kombucha off the till"))
+        self.assertIn("is off the till", self.yes(code))
+        undo = self.code(self.undo(code))
+        item["available"] = True
+        self.assertIn("till changed", self.yes(undo))
+        self.assertIn("changed again", self.undo(code))
+        self.assertEqual(len(self.writes()), 1)
+
     def test_take_off_undo_refuses_a_newer_value(self):
         code = self.code(self.ask("take Kombucha off the till"))
         self.yes(code)
@@ -230,6 +258,35 @@ class TillRemove(NoNetwork):
         self.assertEqual(self.journal(code)[0], "applied")
         self.assertNotIn("DELETE", [m for m, *_ in self.till.log])
 
+    def test_delete_refuses_a_changed_snapshot_even_when_the_timestamp_does_not_move(self):
+        made = self.code(self.ask("new hidden item: TESTITEM, 1.23"))
+        self.yes(made)
+        item = self.till._items[self.journal(made)[2]["result_item_id"]]
+        code = self.code(self.ask("delete TESTITEM from the till permanently"))
+        item["hidden"] = False
+        self.assertIn("till changed", self.yes(code))
+        self.assertEqual(self.journal(code)[0], "failed")
+        self.assertNotIn("DELETE", [m for m, *_ in self.till.log])
+
+    def test_only_the_approved_items_deleted_flag_can_confirm_an_interrupted_delete(self):
+        made = self.code(self.ask("new hidden item: TESTITEM, 1.23"))
+        self.yes(made)
+        item_id = self.journal(made)[2]["result_item_id"]
+        for raw, expected in (({"deleted": True}, ("uncertain", "unread")),
+                              ({"id": "OTHER", "deleted": True}, ("uncertain", "unread")),
+                              ({"id": item_id, "deleted": True}, ("applied", "not-found"))):
+            with self.subTest(raw=raw):
+                code = self.code(self.ask("delete TESTITEM from the till permanently"))
+                with self.desk.engine.journal.locked() as db:
+                    db.execute("UPDATE changes SET status='intent' WHERE code=?", (code,))
+                with patch.object(self.desk.engine, "_client") as client:
+                    client.return_value.get_item.return_value = raw
+                    self.desk.engine.recover()
+                    client.return_value.get_item.assert_called_once_with(item_id)
+                    client.return_value.write.assert_not_called()
+                status, _, result = self.journal(code)
+                self.assertEqual((status, result["read_back"]), expected)
+
     def test_a_hidden_item_still_for_sale_is_taken_off_by_name_and_the_delete_fallback_works(self):
         refusal = self.ask("delete Old jam from the till permanently")
         self.assertIn("say take Old jam off the till", refusal)
@@ -264,6 +321,23 @@ class PlaybookExecutor(NoNetwork):
                 plan = executors.till(fields, {"said": said})
                 self.assertIn("take TESTITEM off the till", plan["reply"])
         self.assertEqual(executors.till({"kind": "take_off", "item": "figs"}, {}), {"till": "take figs off the till"})
+
+    def test_permanence_must_be_a_request_for_this_item_on_the_till(self):
+        fields = {"kind": "delete", "item": "TESTITEM"}
+        for said in ("delete TESTITEM from the till permanently", "Permanently remove TESTITEM from Clover!",
+                     "remove the TESTITEM off the register for good please", "please delete TESTITEM forever from the till"):
+            with self.subTest(said=said):
+                self.assertEqual(executors.till(fields, {"said": said}), {"till": "delete TESTITEM from the till permanently"})
+        for said in ("don't delete TESTITEM from the till permanently", "remove TESTITEM from the till but not permanently",
+                     "delete OTHER from the till permanently", "delete TESTITEM from the website permanently",
+                     "does removing TESTITEM from Clover delete it forever?", "delete TESTITEM from the till permanently?",
+                     'he said "delete TESTITEM from the till permanently"', "remove TESTITEM from the till. Keep it forever."):
+            with self.subTest(said=said):
+                plan = executors.till(fields, {"said": said})
+                self.assertNotIn("till", plan)
+                self.assertEqual(voice.guard(plan["reply"], long_ok=True)[1], [])
+        plan = executors.till({"kind": "delete", "item": "PRIVATE-MARKER"}, {"said": "delete TESTITEM from the till permanently"})
+        self.assertNotIn("PRIVATE-MARKER", plan["reply"])
 
 
 class DeletingTill(NewItemTill):

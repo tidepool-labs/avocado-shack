@@ -158,6 +158,7 @@ class Simple(unittest.TestCase):
             ("sell for $4 each; sell for $4 per lb", "each", None),
             ("sell for $4 per lb", "each", None),
             ("bought 50 of these at $4 each; sell for $4 each", "each", None),
+            ("bought 50 of these at $4 each; bought 50 of these at $3 each; sell for $4 each", "each", None),
             ("sell for $4 each; maybe $5 instead", "each", None),
         )
         for caption, model_unit, expected in cases:

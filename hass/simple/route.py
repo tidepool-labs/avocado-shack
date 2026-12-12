@@ -333,7 +333,7 @@ def _typed_listing_price(text, model_unit):
     """Recover only an explicit sale amount and basis from the owner's typed caption."""
     from hass.skills import item_intake
 
-    rest, typed = item_intake.caption_answers(text)
+    rest, typed = item_intake.caption_answers(text, require_consistent=True)
     price = typed.get("price")
     unit = {"item": "each", "pound": "lb"}.get(typed.get("sold_by"))
     qty = typed.get("qty")

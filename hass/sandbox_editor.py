@@ -2,7 +2,7 @@
 from pathlib import Path
 from datetime import datetime, timezone
 
-from hass import conversation, editor, sandbox
+from hass import conversation, editor, release_journal, sandbox
 from hass.ops import load_registry
 
 
@@ -13,7 +13,8 @@ class SiteEditor(conversation.Editor):
         super().__init__(state, registry)
         self.gate, self.live_factory = gate, live_factory
         self.clock = clock
-        self.conv, self._live = None, None
+        self.conv: conversation.Conversation | None = None
+        self._live = None
 
     def _draft(self, cid):
         if not editor.CHANGE_ID_RE.fullmatch(str(cid)):
@@ -167,4 +168,17 @@ class SiteEditor(conversation.Editor):
                 return False
             return self.live().went_live(cid)
         except (OSError, ValueError):
+            return False
+
+    def publication_verified(self, cid, draft_hash) -> bool:
+        try:
+            draft = self._draft(cid)
+            if draft.get('draft_hash') != draft_hash or not editor.bound_hash_valid(draft):
+                return False
+            binding = draft['environment']
+            if binding.get('env') != 'live':
+                return False
+            self.gate.check(binding, recorded=True)
+            return release_journal.publication_verified(self.gate.source()['hostDir'], cid, draft_hash)
+        except (OSError, ValueError, KeyError, TypeError):
             return False

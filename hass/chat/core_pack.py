@@ -61,10 +61,15 @@ class CorePack:
             return f"{_DAYS[at.weekday()]} {_MONTHS[at.month - 1]} {at.day} {hour}:{at.minute:02d} {'am' if at.hour < 12 else 'pm'}"
         except (ValueError, TypeError, OverflowError, OSError): return TIME_UNKNOWN
 
+    def _publication_verified(self, row) -> bool:
+        readback = getattr(self.editor, 'publication_verified', None)
+        return row['state'] in answers.SAVED and readback is not None and readback(row['change_id'], row['draft_hash'])
+
     def _history_line(self, r) -> str:
         """One `history` line. HASS-OWNERS-2: with several owners it says whose change it was (`Mike's change`, `Your change`)."""
         when = self._history_when(r)
-        words = f"{q(r['summary'])}, {when if when == TIME_UNKNOWN else 'approved ' + when}: {answers.history_words(dict(r), self._install(r))}"
+        result = "checked after publication" if self._publication_verified(r) else answers.history_words(dict(r), self._install(r))
+        words = f"{q(r['summary'])}, {when if when == TIME_UNKNOWN else 'approved ' + when}: {result}"
         return f"- {self._whose(r['chat'])}, {words}" if self._shared else f"- {words}"
 
     def _history_lines(self, limit) -> list:
@@ -524,7 +529,9 @@ class CorePack:
             " ('applied', 'verified', 'failed', 'reverted') ORDER BY a.id DESC, d.row_id DESC LIMIT 1").fetchone()
         if last:  # SHOP-4: did it work, in plain words (whether it is on the website now), never the commit
             whose = " (" + self._whose(last["chat"], False) + ")" if self._shared and not self._mine(last) else ""  # HASS-OWNERS-2
-            lines.append(f"Last change{whose}: {q(last['summary'])}. " + answers.did_it_work(dict(last), self._install(last), now))
+            result = ("I checked the website after publishing that change." if self._publication_verified(last)
+                      else answers.did_it_work(dict(last), self._install(last), now))
+            lines.append(f"Last change{whose}: {q(last['summary'])}. {result}")
         return "\n".join(lines + self._hike_lines(now))
 
     def _reader_failed_lines(self, now) -> list:

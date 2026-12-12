@@ -159,27 +159,30 @@ class PublishGate(unittest.TestCase):
                 self.assert_not_applied(chat)
 
     def test_failed_item_png_without_a_frozen_photo_is_text_only(self):
-        chat = self.live_preview_chat()
-        shot = self.fixture_item_view(chat)
-        chat.conv.previewer.capture.return_value = {
-            'ok': False, 'png': str(shot), 'checks': {'itemPage': True, 'noPageErrors': False},
-            'error': 'check failed: noPageErrors',
-        }
-        # A rejected screenshot is still returned as a path. Do not describe
-        # it as attached when the separate frozen photo is unavailable too.
-        with mock.patch.object(chat.conv, '_listing_picture', return_value=None):
-            result, (said,) = chat.say(LIVE_GLUE_CAPTION, base.JAR)
-        self.assertEqual(result, 'proposed')
-        (sent,) = chat.out.sent
-        self.assertFalse(sent['attachments'])
-        self.assertEqual(chat.cards, [])
-        code = chat.live()['draft_code']
-        self.assertEqual(chat.say('yes ' + code)[0], 'no-target')
-        self.assert_not_applied(chat)
-        self.assertIn("This is a text preview only.", said)
-        self.assertNotIn('The picture may not show', said)
-        self.assertIn("Say '?' to try the website preview again. Nothing was published.", said)
-        self.assertNotIn('yes ' + code, said)
+        for failure in ('semantic check', 'missing PNG after capture'):
+            with self.subTest(failure=failure):
+                chat = self.live_preview_chat()
+                shot = self.fixture_item_view(chat)
+                capture = chat.conv.previewer.capture.return_value
+                if failure == 'semantic check':
+                    capture.update(ok=False, error='check failed: noPageErrors')
+                else:
+                    capture['png'] = str(shot.with_name('missing-item.png'))
+                # The renderer returns a path, but it cannot be used. The
+                # separate frozen photo is unavailable in both cases.
+                with mock.patch.object(chat.conv, '_listing_picture', return_value=None):
+                    result, (said,) = chat.say(LIVE_GLUE_CAPTION, base.JAR)
+                self.assertEqual(result, 'proposed')
+                (sent,) = chat.out.sent
+                self.assertEqual(chat.cards, [])
+                code = chat.live()['draft_code']
+                self.assertEqual(chat.say('yes ' + code)[0], 'no-target')
+                self.assert_not_applied(chat)
+                self.assertFalse(sent['attachments'])
+                self.assertIn("This is a text preview only.", said)
+                self.assertNotIn('The picture may not show', said)
+                self.assertIn("Say '?' to try the website preview again. Nothing was published.", said)
+                self.assertNotIn('yes ' + code, said)
 
     def test_live_preview_pending_or_failed_delivery_is_not_sent(self):
         # A queued card is not a delivery: pending and failed receipts never apply the draft.

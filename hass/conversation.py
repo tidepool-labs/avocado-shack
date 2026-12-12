@@ -1026,15 +1026,17 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             listing = {**listing, "name": product.get("name", listing.get("name")),
                        "maker": product.get("brand", listing.get("maker")),
                        "description": product.get("description", listing.get("description"))}
+            item_page = bool(shot and shot.get("ok") and shot.get("png") and shot.get("checks", {}).get("itemPage"))
+            card_sha = _png_sha256(shot["png"]) if item_page else None  # P1F: bind the exact PNG now
+            if item_page and card_sha is None:
+                shots = []  # an unreadable item card cannot travel as an ordinary attachment either
+                item_page = False
             if not shots:
                 if picture := self._listing_picture(draft, product):
                     shots = [picture]
                     head = "I couldn't render the website card. The product picture is attached; the text below is the listing."
                 else:
                     head = "I couldn't show the website card. This is a text preview only."
-            item_page = bool(shot and shot.get("ok") and shot.get("png") and shot.get("checks", {}).get("itemPage"))  # P1C: no PNG, no item view
-            card_sha = _png_sha256(shot["png"]) if item_page else None  # P1F: bind the exact PNG now; unreadable -> no item view
-            item_page = item_page and card_sha is not None
             # A live-bound draft can only be approved against the checked item view, never a raw photo.
             live_bound = draft.get("environment", {}).get("env") == "live"
             can_approve = not reasons and bool(shots) and (item_page or not live_bound)

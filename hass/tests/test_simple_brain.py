@@ -11,6 +11,7 @@ scripted JSON answers run through the real parser and the real playbook schema. 
 - every playbook file loads, names a real executor, and an unknown host.json brain value is refused.
 Run: python3 -B -m unittest hass.tests.test_simple_brain -v
 """
+import fcntl
 import json
 import os
 import shutil
@@ -91,6 +92,28 @@ class Simple(unittest.TestCase):
 
     def products(self, chat):
         return json.loads((chat.kit.wt / "hass/content/products.json").read_text())["products"]
+
+    def test_photo_listing_writer_busy_does_not_ask_to_rephrase_or_replace_waiting_card(self):
+        next_price = MILK.replace('"4.00"', '"5.00"')
+        chat, brain = self.chat(MILK, next_price, next_price)
+        self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")
+        (original,) = self.waiting(chat)
+        with (chat.kit.repo.state / "writer.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result, said = self.say(chat, "Sell these for 5 each instead")
+        self.assertEqual(result, "not-drafted")
+        self.assertEqual(said, ["The website editor is busy, so nothing changed. Please ask again in a moment."])
+        self.assertEqual([dict(row) for row in self.waiting(chat)], [dict(original)])
+        self.assertEqual(chat.conv.db.execute("SELECT count(*) FROM approvals").fetchone()[0], 0)
+        self.assertEqual(chat.commits(), 0)
+
+        result, said = self.say(chat, "Sell these for 5 each instead")  # same words; no replacement photo
+        self.assertEqual(result, "proposed", said)
+        (revised,) = self.waiting(chat)
+        self.assertEqual(revised["code"], original["code"])
+        self.assertIn("5.00 each", revised["ops_json"])
+        self.assertEqual([len(images) for _, images in brain.calls], [1, 1, 1])
+        self.assertEqual(chat.commits(), 0)
 
     def test_two_sides_of_one_product_make_one_card_with_private_cost_and_qty(self):
         chat, brain = self.chat(MILK)

@@ -190,6 +190,52 @@ class PublishGate(unittest.TestCase):
         with self.assertRaises(self.ReachedLiveExecutor):
             chat.say('yes ' + code)
 
+    def test_live_listing_reminder_waits_for_the_current_card_receipt(self):
+        for case, mac, words in (('pending', None, 'ok'), ('render failed', 'sent', 'Looks good, yes please'),
+                                 ('old draft', None, 'yes {code}?'), ('confirmed', 'sent', 'ok')):
+            with self.subTest(case=case):
+                chat = self.live_preview_chat(mac=mac)
+                self.fixture_item_view(chat)
+                if case == 'render failed':
+                    chat.conv.previewer.capture.return_value = {'ok': False, 'png': None, 'error': 'capture failed'}
+                self.assertEqual(chat.say(LIVE_GLUE_CAPTION, base.JAR)[0], 'proposed')
+                (draft,) = chat.drafts()
+                code = draft['code']
+                if case == 'old draft':  # The proposal outlived its intake row.
+                    chat.conv.requests.close_drafted(testkit.CHAT, chat.now)
+                disposition, (reply,) = chat.say(words.format(code=code))
+                self.assertEqual(disposition, 'near-approval')
+                self.assertEqual([dict(row) for row in chat.drafts()], [dict(draft)])
+                self.assert_not_applied(chat)
+                self.assertNotIn('$1', reply)  # The typed purchase cost is private.
+                if case == 'confirmed':
+                    self.assertIn('yes ' + code, reply)
+                else:
+                    self.assertNotIn('yes ' + code, reply)
+                    self.assertIn('website preview', reply)
+                if case == 'pending':
+                    for command, expected in (('status', 'status'), ('yes z9z9', 'no-target'),
+                                              ('yes ' + code, 'paused'), ('resume changes', 'resume'),
+                                              ('thanks', 'social')):
+                        with self.subTest(command=command):
+                            if expected == 'paused':
+                                self.assertEqual(chat.say('pause changes')[0], 'pause')
+                            if expected == 'social':  # Ordinary social routing, not an active intake turn.
+                                chat.conv.requests.close_drafted(testkit.CHAT, chat.now)
+                            outcome, (reply,) = chat.say(command)
+                            self.assertEqual(outcome, expected)
+                            self.assertIn('website preview', reply)
+                            self.assertNotIn('yes ' + code, reply)
+                            self.assertNotIn('waiting for your yes', reply.lower())
+                    chat.mac = 'sent'
+                    chat.conv.flush(chat.out)
+                    _, (after_receipt,) = chat.say('ok')
+                    self.assertIn('yes ' + code, after_receipt)
+                    self.assertIn('yes ' + code, chat.say('status')[1][0])
+                    self.assertNotIn('$1', after_receipt)
+                    self.assertEqual([dict(row) for row in chat.drafts()], [dict(draft)])
+                    self.assert_not_applied(chat)
+
     def test_late_listing_card_names_frozen_deadline_and_cannot_apply(self):
         # The Mac comes back after the draft expires. Its queued text must
         # not use relative dates, and the old approval must still be refused.

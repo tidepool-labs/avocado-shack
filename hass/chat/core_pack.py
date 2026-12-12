@@ -500,9 +500,14 @@ class CorePack:
             self._reply("Changes are already on.")
         else:  # resume never applies anything by itself
             self.db.execute("DELETE FROM control WHERE name = 'paused'")
-            codes = [r["code"] for r in self._drafts("state = 'proposed'") if self._visible(r)]
-            self._reply("Changes are back on." + ("\nWaiting for your yes:\n" + self._choices(codes) if len(codes) > 1 else
-                                                    f"\nOne change is waiting. Reply {q('yes ' + codes[0])} to save it." if codes else ""), long_ok=True)
+            rows = [r for r in self._drafts("state = 'proposed'") if self._visible(r)]
+            waiting = ""
+            if len(rows) > 1:
+                waiting = "\nWaiting changes:\n" + self._choices(rows)
+            elif rows:
+                waiting = "\nOne change is waiting. " + (self._listing_reminder(rows[0]) or
+                           f"Reply {q('yes ' + rows[0]['code'])} to save it.")
+            self._reply("Changes are back on." + waiting, long_ok=True)
         return verb
 
     def _status(self, now, since) -> str:
@@ -554,8 +559,17 @@ class CorePack:
     def _waiting_lines(self, now) -> list:
         """AV1102-11: one line per unexpired draft waiting for yes or for details; `status` and `report` share it."""
         rows = [r for r in self._drafts("state IN ('proposed', 'needs-details')") if self._expiry(r) > now]
-        lines = [f"Waiting for your yes: {q(r['summary'])} (reply {q('yes ' + r['code'])})" if r["state"] == "proposed"
-                 else "I'm waiting for details: " + r["summary"] for r in rows if self._visible(r)]
+        lines = []
+        for r in rows:
+            if not self._visible(r):
+                continue
+            if r["state"] == "proposed":
+                summary = q(r["summary"])
+                reminder = self._listing_reminder(r)
+                lines.append(f"{summary}: {reminder}" if reminder else
+                             f"Waiting for your yes: {summary} (reply {q('yes ' + r['code'])})")
+            else:
+                lines.append("I'm waiting for details: " + r["summary"])
         for chat in dict.fromkeys(r["chat"] for r in rows if not self._visible(r)):  # HASS-OWNERS-2: another owner's change: said, never shown
             lines.append(f"{self._who(chat)[0].upper() + self._who(chat)[1:]} has a change waiting.")
         return lines

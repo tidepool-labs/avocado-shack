@@ -1731,7 +1731,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             self._record(msg, "rejected")
             return "rejected", None
         if self._paused():  # H17: no approval row, no state move; the draft keeps its expiry
-            self._reply(f"Changes are paused, so I haven't saved that. Say {q('resume changes')}, then reply {q('yes ' + target['code'])}.")
+            resume = q('resume changes')
+            reminder = self._listing_reminder(target)
+            next_step = f"{reminder} Say {resume} when you're ready." if reminder else f"Say {resume}, then reply {q('yes ' + target['code'])}."
+            self._reply("Changes are paused, so I haven't saved that. " + next_step)
             self._record(msg, "paused")
             return "paused", None
         if cutoff != now and cutoff < self._proposed_at(target):  # AVB-03 (H05): a yes sent before the draft existed
@@ -1961,7 +1964,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 if self._mine(r) and self._expiry(r) > now and (exclude is None or r["change_id"] != exclude)]
         def line(r):
             what = q(r["summary"] or "that change")
-            return (f"{what} is still waiting for your yes" if r["state"] == "proposed" else f"{what} still needs an answer from you")
+            if r["state"] != "proposed":
+                return f"{what} still needs an answer from you"
+            reminder = self._listing_reminder(r)
+            return f"{what}: {reminder.rstrip('.')}" if reminder else f"{what} is still waiting for your yes"
         if len(rows) == 1:
             return f"{line(rows[0])}. Reply {q('no ' + rows[0]['code'])} to drop it."
         if rows:
@@ -2014,8 +2020,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             return f"That change belongs to {who}, so I can't save it or cancel it for you. Nothing changed."  # HASS-OWNERS-2: never its words
         if code and self._by_code(code) is None:  # AV2152-01 (H05/H17): a code that matches no draft; never guessed
             waiting = [r for r in self._drafts("state = 'proposed'") if self._mine(r)]
-            return "\n".join(["I don't have a change with that code."] + (["These are waiting for you:"] + [
-                q(f"yes {r['code']}") + ": " + q(r["summary"]) for r in waiting] if waiting else []))
+            return "I don't have a change with that code." + ("\nThese are waiting for you:\n" + self._choices(waiting) if waiting else "")
         named = [self._by_code(code)] if code else [self._row(r["row_id"]) for r in expired if self._visible(r)]
         return "\n".join(self._state_text(r) for r in named if r is not None) or NOTHING
 

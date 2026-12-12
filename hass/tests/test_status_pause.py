@@ -47,6 +47,17 @@ class StoreMixin:
 
 
 class PauseTests(StoreMixin, ConversationTestCase):
+    def test_resume_lists_both_waiting_changes_without_approving_either(self):
+        first, _ = self.propose("hours")
+        second, _ = self.propose("desc")
+        self.assertEqual(self.say("pause changes"), "pause")
+        self.replies()
+        self.assertEqual(self.say("resume changes"), "resume")
+        [reply] = self.replies()
+        for draft in (first, second):
+            self.assertIn("yes " + draft["code"], reply)
+        self.assertEqual((self.commits(), self.editor.applies, self.approvals()), (0, 0, 0))
+
     def test_pause_blocks_apply_until_resume_and_survives_restart(self):
         draft, _reply = self.propose("hours")
         self.assertEqual(self.say("pause changes", pid="p1"), "pause")

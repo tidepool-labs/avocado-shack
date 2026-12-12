@@ -30,12 +30,16 @@ class PricedCaption(unittest.TestCase):
              {"price": "3.00", "price_unit": "basket"}),
             ("add blueberries 8 lb in stock", "add blueberries", {"qty": 8, "qty_unit": "lb"}),
             ("add blueberries cost $5", "add blueberries", {"cost": "5.00"}),
+            ("add rice. I bought 50 at $2.25 each. Sell it for $4 each.", "add rice",
+             {"price": "4.00", "sold_by": "item", "qty": 50, "qty_unit": "each", "cost": "2.25"}),
+            ("add rice. Sell it for $4 each. I bought 50 at $2.25 each.", "add rice",
+             {"price": "4.00", "sold_by": "item", "qty": 50, "qty_unit": "each", "cost": "2.25"}),
         ):
             with self.subTest(caption=caption):
                 self.assertEqual(caption_answers(caption), (public, facts))
 
     def test_copy_edits_and_ambiguous_prices_do_not_become_sale_prices(self):
-        for text in ("add: costs $500", "rename it to $20", "add plums $1,250", "add plums $3.5OO",
+        for text in ("add: costs $500", "add: a family favorite. I bought 50 at $2 each.", "rename it to $20", "add plums $1,250", "add plums $3.5OO",
                      "add plums -$2 each", "add plums $3 or $5 each", "add plums maybe $3 each"):
             with self.subTest(text=text):
                 self.assertEqual(caption_answers(text), (text, {}))

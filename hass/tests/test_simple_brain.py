@@ -12,6 +12,7 @@ scripted JSON answers run through the real parser and the real playbook schema. 
 Run: python3 -B -m unittest hass.tests.test_simple_brain -v
 """
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -93,8 +94,22 @@ class Simple(unittest.TestCase):
     def products(self, chat):
         return json.loads((chat.kit.wt / "hass/content/products.json").read_text())["products"]
 
-    def test_simple_listing_waits_for_replacement_when_photo_is_already_on_catalog(self):
-        chat, brain = self.chat(MILK, MILK)
+    def priced_add(self, chat):
+        """One public sale and the matching private purchase from the TWO fixture."""
+        (card,) = self.waiting(chat)
+        (op,) = json.loads(card["ops_json"])
+        self.assertEqual(op["op"], "product.add")
+        self.assertEqual(op["args"]["sellingPrice"], "4.00 each")
+        self.assertFalse({"cost", "qty"} & op["args"].keys())
+        self.assertNotIn("2.00", card["ops_json"])
+        self.assertTrue(chat.conv.db.execute("SELECT 1 FROM sqlite_master WHERE name='intake_pending'").fetchone())
+        saved = chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?", (card["code"],)).fetchone()
+        self.assertIsNotNone(saved)
+        facts = json.loads(saved[0])["answers"]
+        self.assertEqual((facts["cost"], facts["qty"]), ("2.00", 50))
+        return op["args"]
+
+    def bind_catalog_photo(self, chat):
         root = chat.conv.settings["mediaRoot"]
         sha = media.store_original(root, (REPO_ROOT / base.JAR).read_bytes(),
                                    received_at=chat.now.isoformat(), source="owner-chat")["sha256"]
@@ -110,7 +125,11 @@ class Simple(unittest.TestCase):
         testkit._git(chat.kit.wt, "add", str(target))
         testkit._git(chat.kit.wt, "commit", "-q", "-s", "-am", "Add fixture catalog photo")
         chat.base_commits += 1
+        return sha
 
+    def test_simple_listing_waits_for_replacement_when_photo_is_already_on_catalog(self):
+        chat, brain = self.chat(MILK, MILK)
+        sha = self.bind_catalog_photo(chat)
         result, said = self.say(chat, TWO, base.JAR)
         self.assertEqual(result, "question", said)
         self.assertEqual(len(said), 1)
@@ -131,6 +150,72 @@ class Simple(unittest.TestCase):
         self.assertEqual(add["args"]["sellingPrice"], "4.00 each")
         self.assertNotIn("cost", add["args"])
         self.assertNotIn("qty", add["args"])
+        self.assertEqual(chat.commits(), 0)
+
+    def test_replacement_photo_alone_cannot_lose_or_relabel_the_typed_numbers(self):
+        cases = (("", {}, "proposed"), ("", {"price": "4.00"}, "proposed"),
+                 ("", {"price": "2.00"}, "question"), ("", {"price": "4.00", "qty": 30}, "question"),
+                 ("Use this photo instead", {"price": "4.00"}, "proposed"))
+        for cue, answer, expected in cases:
+            with self.subTest(cue=cue, answer=answer):
+                fresh = act(playbook="add_product", name="Oat rings", category="pantry", photo=1,
+                            description="Crisp oat rings for breakfast.", **answer)
+                chat, brain = self.chat(MILK, fresh)
+                old = self.bind_catalog_photo(chat)
+                self.assertEqual(self.say(chat, "Bought 50 of these at $2 each. Sell for $4 each.", base.JAR)[0], "question")
+                disposition, replies = self.say(chat, cue, base.BAG)
+                self.assertEqual(disposition, expected, replies)
+                self.assertEqual(len(replies), 1)
+                self.assertEqual(chat.commits(), 0)
+                self.assertEqual(len(brain.calls[-1][1]), 1)
+                self.assertFalse({"name", "description", "brand", "photo"} & brain.calls[-1][0]["open_request"]["fields"].keys())
+                if expected == "question":
+                    self.assertFalse(chat.drafts())
+                    self.assertNotIn("yes ", replies[0].lower())
+                    continue
+                args = self.priced_add(chat)
+                self.assertEqual(args["name"], "Oat rings")
+                self.assertNotEqual(args["photo"], old)
+                self.assertEqual(args["photo"], hashlib.sha256((REPO_ROOT / base.BAG).read_bytes()).hexdigest())
+
+    def test_card_question_before_the_replacement_asks_only_for_the_missing_photo(self):
+        chat, brain = self.chat(MILK, MILK)
+        self.bind_catalog_photo(chat)
+        self.assertEqual(self.say(chat, "Bought 50 of these at $2 each. Sell for $4 each.", base.JAR)[0], "question")
+        result, replies = self.say(chat, "Could you show me a picture of the product card?")
+        self.assertEqual((result, len(replies)), ("question", 1))
+        self.assertIn("different photo", replies[0])
+        self.assertFalse(chat.drafts())
+        self.assertFalse(chat.kit.previewer.requests)
+        self.assertEqual(self.say(chat, "", base.BAG)[0], "proposed")
+        self.assertEqual(len(brain.calls), 2)
+        self.assertEqual(len(self.waiting(chat)), 1)
+        self.assertEqual(chat.commits(), 0)
+
+    def test_replacement_never_uses_the_leftover_photo_or_ignores_a_new_price(self):
+        chat, brain = self.chat(MILK, MILK, MILK.replace('"4.00"', '"5.00"'))
+        self.bind_catalog_photo(chat)
+        caption = "Bought 50 of these at $2 each. Sell for $4 each."
+        self.assertEqual(self.say(chat, caption, base.JAR, base.BAG)[0], "question")
+        self.assertEqual(self.say(chat, "", base.TILTED)[0], "proposed")
+        self.assertEqual(len(brain.calls[-1][1]), 1)
+        (card,) = self.waiting(chat)
+        (op,) = json.loads(card["ops_json"])
+        self.assertEqual(op["args"]["photo"], hashlib.sha256((REPO_ROOT / base.TILTED).read_bytes()).hexdigest())
+        self.assertEqual(self.say(chat, "Sell these for $5 each instead")[0], "proposed")
+        (edited,) = self.waiting(chat)
+        self.assertEqual(edited["code"], card["code"])
+        self.assertIn("5.00 each", edited["ops_json"])
+        self.assertEqual(chat.commits(), 0)
+
+    def test_replacement_asks_on_conflicting_original_costs_instead_of_picking_one(self):
+        chat, _ = self.chat(MILK, MILK)
+        self.bind_catalog_photo(chat)
+        caption = "Bought 50 of these at $2 each. Bought 50 of these at $3 each. Sell for $4 each."
+        self.assertEqual(self.say(chat, caption, base.JAR), ("question", [route.CAPTION_CHECK]))
+        self.assertEqual(self.say(chat, "", base.BAG), ("question", [route.PRICE_CHECK]))
+        self.assertFalse(chat.drafts())
+        self.assertFalse(chat.kit.previewer.requests)
         self.assertEqual(chat.commits(), 0)
 
     def test_photo_listing_writer_busy_does_not_ask_to_rephrase_or_replace_waiting_card(self):
@@ -218,6 +303,9 @@ class Simple(unittest.TestCase):
         cases = (
             ("bought 50 of these at $2 each; sell for $4 each", "each", "4.00 each"),
             ("bought 50 of these at $2 each; sell for $4 per lb", None, "4.00 per lb"),
+            ("Here is the photo. Got 50 of these at $2 each. Sell for $4 per lb.", None, "4.00 per lb"),
+            ("Sell for $4 each. I bought 50 at $2 each.", "each", "4.00 each"),
+            ("Sell for $4 each. I bought 50 at $2 each. I paid $3 each.", "each", None),
             ("sell for $4 each; sell for $5 each", "each", None),
             ("sell for $4 each; sell for $4 per lb", "each", None),
             ("sell for $4 per lb", "each", None),

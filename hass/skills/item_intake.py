@@ -140,10 +140,11 @@ def without_unresolved_finance(text):
 
 
 _SELL = r"(?:I['’]?ll\s+|(?:I\s+)?(?:will\s+)?)sell(?:ing)?\b"
+_PURCHASE = r"(?:I\s+)?(?:(?:just\s+)?bought|got|purchased|paid)\s+(?:\$\s*)?\d"
 _CAPTION_BREAK = re.compile(
     r"[;\n]+|(?<!\d),|,(?!\d)|"
     r"\s+and\s+(?=" + _SELL + r"|(?:I\s+)?(?:bought|paid)\b|\d\b(?!\s+cents?\b))|"
-    r"(?<=\w)[.!]\s+(?=" + _SELL + r")|"
+    r"(?<=\w)[.!]\s+(?=" + _SELL + r"|" + _PURCHASE + r")|"
     r"(?<=\d)\s+(?=sell(?:ing)?\b)|\s*/\s*(?=sell(?:ing)?\b)", re.I)
 _SLASH_COST = re.compile(r"\s*\$\d+(?:\.\d{1,2})?\s*")
 

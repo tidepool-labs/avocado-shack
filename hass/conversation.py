@@ -1178,6 +1178,15 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         at = confirmed[0]
         return sent is not None and accepted is not None and at < sent <= now and at < accepted <= now
 
+    def _listing_reminder(self, row) -> str:
+        """Do not ask for a yes when the current live listing card has no confirmed delivery."""
+        try:
+            if not self._live_listing(row) or self._listing_preview_sent(row):
+                return ""
+        except sqlite3.Error:
+            pass  # An unreadable receipt cannot confirm delivery.
+        return "I can't confirm the website preview reached you. Nothing was posted. Ask me to show it again if you don't see it."
+
     def _listing_card(self, row):
         """(path, sha256) when this outbox row is a listing approval preview with exactly one PNG, else None."""
         if not self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'listing_preview' AND type = 'table'").fetchone() or \
@@ -1643,18 +1652,29 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             self._record(msg, "social")
             return "social", None
         if keyword is None and (near := "" if social == "near" else parse_near(msg.text)) is not None:  # AV2022-07: no approval, call or count
-            codes = [r["code"] for r in self._drafts("state = 'proposed'")
-                     if self._mine(r) and self._expiry(r) > now and near in ("", r["code"])]
-            self._reply(f"I haven't changed anything yet. To go ahead with {q(self._by_code(codes[0], ('proposed',))['summary'])}, reply {q('yes ' + codes[0])}." if len(codes) == 1 else
-                        "I haven't changed anything yet. Which one do you want?\n" + self._choices(codes) if codes else NOTHING, long_ok=True)
+            rows = [r for r in self._drafts("state = 'proposed'")
+                    if self._mine(r) and self._expiry(r) > now and near in ("", r["code"])]
+            if len(rows) == 1:
+                row = rows[0]
+                reminder = self._listing_reminder(row) or (
+                    f"I haven't changed anything yet. To go ahead with {q(row['summary'])}, reply {q('yes ' + row['code'])}.")
+            else:
+                reminder = "I haven't changed anything yet. Which one do you want?\n" + self._choices(rows) if rows else NOTHING
+            self._reply(reminder, long_ok=True)
             self._record(msg, "near-approval")
             return "near-approval", None
         if keyword is None and phone is not None:  # AV1352-04: a question or a lone code is never an answer
-            live = [r["code"] for r in self._drafts("state = 'proposed'") if self._mine(r) and self._expiry(r) > now]
+            live = {r["code"]: r for r in self._drafts("state = 'proposed'") if self._mine(r) and self._expiry(r) > now}
             if phone[0] is not None or phone[1] in live:
-                one = phone[1] if phone[1] in live else live[0] if len(live) == 1 else None
-                self._reply(f"I haven't changed anything yet. To go ahead, reply {q('yes ' + one)}, or {q('no ' + one)} to cancel." if one else
-                            "I haven't changed anything yet. Which one do you mean?\n" + self._choices(live) if live else NOTHING, long_ok=True)
+                one = phone[1] if phone[1] in live else next(iter(live)) if len(live) == 1 else None
+                if one:
+                    reminder = self._listing_reminder(live[one])
+                    cancel = f"Reply {q('no ' + one)} to cancel."
+                    text = f"{reminder} {cancel}" if reminder else (
+                        f"I haven't changed anything yet. To go ahead, reply {q('yes ' + one)}, or {q('no ' + one)} to cancel.")
+                else:
+                    text = "I haven't changed anything yet. Which one do you mean?\n" + self._choices(live.values()) if live else NOTHING
+                self._reply(text, long_ok=True)
                 self._record(msg, "near-approval")
                 return "near-approval", None
         if keyword is None and (guess := command_typo(msg.text)):  # AV1052-09 (H17): a guess only: nothing run, no interpreter call or count; works paused and at the cap
@@ -1948,10 +1968,14 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             return "These are still waiting:\n" + "\n".join(f"{line(r)}: {q('no ' + r['code'])} drops it." for r in rows)
         return ""
 
-    def _choices(self, codes) -> str:
-        """One line per waiting change: the words to reply with, then what the change is."""
-        rows = [self._by_code(c, ("proposed",)) for c in codes]
-        return "\n".join(q(f"yes {c}") + ": " + (q(r["summary"]) if r else "") for c, r in zip(codes, rows))
+    def _choices(self, rows) -> str:
+        """One line per waiting change; only prompt for yes after a required preview is confirmed."""
+        lines = []
+        for row in rows:
+            summary = q(row["summary"])
+            reminder = self._listing_reminder(row)
+            lines.append(f"{summary}: {reminder}" if reminder else q(f"yes {row['code']}") + ": " + summary)
+        return "\n".join(lines)
 
     def _for_g(self, msg):
         """HASS-VOICE-1: `problems` (the last ten problem moments) and `weekly` (the week's three most common) from G's own number

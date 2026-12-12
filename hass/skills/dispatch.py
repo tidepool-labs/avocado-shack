@@ -679,7 +679,7 @@ class Dispatcher:
             code = req["draft_code"]
             row = self.conv._by_code(code, ("proposed",)) if code else None
             if row is not None and self.conv._expiry(row) > now:
-                self.conv._reply(f"Reply yes {code} to publish." if near else
+                self.conv._reply((self.conv._listing_reminder(row) or f"Reply yes {code} to publish.") if near else
                                  f"Nothing is published. Keep it, change something, or say no {code}.")
             else:
                 self.conv._reply(req["question"] or "Nothing is waiting to publish.")

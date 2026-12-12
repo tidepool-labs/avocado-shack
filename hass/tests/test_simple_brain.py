@@ -1253,6 +1253,93 @@ class Simple(unittest.TestCase):
         self.assertNotIn("Saturday 8am–6pm", store)
         self.assertEqual([d["code"] for d in self.waiting(chat)], [by_op["store.set_hours"]])
 
+    def test_price_edit_with_two_listings_stays_on_the_named_code(self):
+        bag = act(playbook="add_product", name="Paper bag", category="general", photo=2, price="7.00", cost="3.00", qty=30,
+                  description="A sturdy paper bag for your groceries.")
+        for first, second in ((MILK, bag), (bag, MILK)):
+            with self.subTest(milk_first=first == MILK):
+                def fields(raw, **changes):
+                    return act(playbook="add_product", **{**json.loads(raw)["fields"], **changes})
+
+                def record(code):
+                    row = chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code=?", (code,)).fetchone()
+                    return json.loads(row[0])
+
+                chat, brain = self.chat(fields(first, photo=1), fields(second, photo=2))
+                other = "Got 30 of these at 3 each, selling them for 7 each"
+                for raw in (first, second):
+                    result, said = self.say(chat, TWO if raw == MILK else other, base.JAR if raw == MILK else base.BAG)
+                    self.assertEqual(result, "proposed", said)
+                a, b = self.waiting(chat)
+                keep = {d["code"]: record(d["code"]) for d in (a, b)}
+                request = "For card " + a["code"] + ", make it $6 each."
+                # A wrong picture, a purchase copied from the other item and a stale code cannot touch either record.
+                for text, answer in (
+                    (request, fields(first, photo=2, price="6.00")),
+                    (request, fields(first, photo=1, price="6.00", cost=keep[b["code"]]["answers"]["cost"])),
+                    (request, fields(first, photo=1, price="6.00", till_too=True)),
+                    ("For card 000000000000, make it $6 each.", fields(second, photo=2, price="6.00")),
+                    (request, fields(second, photo=2, price="6.00")),
+                ):
+                    with self.subTest(request=text, answer=answer):
+                        brain.raws.append(answer)
+                        self.assertEqual(self.say(chat, text)[0], "question")
+                        self.assertEqual(self.waiting(chat), [a, b])
+                        self.assertEqual({key: record(key) for key in keep}, keep)
+                # Each card remains editable by its own code even after switching back to the other one.
+                for index, (raw, card, price) in enumerate(((first, a, "6.00"), (second, b, "8.00")), 1):
+                    with self.subTest(index=index):
+                        before = {d["code"]: d for d in self.waiting(chat)}
+                        code = card["code"]
+                        peer = next(c for c in before if c != code)
+                        previous = record(peer)
+                        brain.raws.append(fields(raw, photo=index, price=price, qty=None, cost=None))
+                        result, said = self.say(chat, "For card " + code + ", make it $" + price + " each.")
+                        self.assertEqual(result, "proposed", said)
+                        after = {d["code"]: d for d in self.waiting(chat)}
+                        self.assertEqual(set(after), set(before))
+                        self.assertEqual((after[peer], record(peer)), (before[peer], previous))
+                        self.assertNotEqual(after[code]["draft_hash"], before[code]["draft_hash"])
+                        expected = json.loads(card["ops_json"])
+                        expected[0]["args"]["sellingPrice"] = price + " each"
+                        self.assertEqual(json.loads(after[code]["ops_json"]), expected)
+                        self.assertEqual(record(code)["answers"], {**keep[code]["answers"], "price": price})
+                        self.assertEqual(chat.commits(), 0)
+                # Bounce back by code for a name change. The edited sale must still belong to that picture.
+                renamed = "Oat milk" if first == MILK else "Kraft bag"
+                prior = self.waiting(chat)
+                brain.raws.append(fields(first, name=renamed, photo=1, price="6.00", qty=None, cost=None))
+                result, said = self.say(chat, "For card " + a["code"] + ", call it " + renamed + ".")
+                self.assertEqual(result, "proposed", said)
+                self.assertEqual(len(self.waiting(chat)), 2)
+                edited, peer = self.waiting(chat)
+                self.assertEqual(peer, prior[1])
+                args = json.loads(edited["ops_json"])[0]["args"]
+                self.assertEqual((edited["code"], args["name"], args["sellingPrice"]), (a["code"], renamed, "6.00 each"))
+                self.assertEqual(record(a["code"])["answers"], {**keep[a["code"]]["answers"], "price": "6.00"})
+                self.assertEqual(chat.commits(), 0)
+
+    def test_an_edit_cannot_recreate_or_replace_an_unverified_purchase(self):
+        chat, brain = self.chat(MILK, act(playbook="add_product", name="Paper bag", category="general", photo=2,
+                                         price="7.00", description="A sturdy paper bag for your groceries."))
+        self.say(chat, TWO, base.JAR)
+        self.say(chat, "Sell this for $7 each.", base.BAG)
+        a, b = self.waiting(chat)
+        code = a["code"]
+        sale = json.loads(MILK)["fields"]
+        sale.update(price="6.00", qty=None, cost=None)
+        # Simulate an unavailable record and one from a different purchase, without touching the public hash.
+        for change in ("UPDATE intake_pending SET code = 'missing' WHERE code = ?",
+                       "UPDATE intake_pending SET code = ?, record_json = '{}' WHERE code = 'missing'"):
+            with self.subTest(change=change):
+                chat.conv.db.execute(change, (code,))
+                before = chat.conv.db.execute("SELECT code, record_json FROM intake_pending").fetchall()
+                brain.raws.append(act(playbook="add_product", **sale))
+                self.assertEqual(self.say(chat, "For card " + code + ", make it $6 each.")[0], "question")
+                self.assertEqual(chat.conv.db.execute("SELECT code, record_json FROM intake_pending").fetchall(), before)
+                self.assertEqual(self.waiting(chat), [a, b])
+                self.assertEqual(chat.commits(), 0)
+
     def test_a_second_product_gets_its_own_card_and_the_first_card_stays(self):
         bag = act(playbook="add_product", name="Paper bag", category="general", photo=2, price="1.00",
                   description="A sturdy paper bag for your groceries.")

@@ -19,6 +19,7 @@ How one owner message is handled (``take``):
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -810,6 +811,70 @@ def _other_item(old, plan) -> bool:
     return bool(names[0] and names[1]) and not names[0] & names[1]
 
 
+_CARD_CODE = re.compile(r"\b(?:card|preview) #?([a-f0-9]{4,12})\b", re.I)
+
+
+def _listing_revision(row, record):
+    """The editor hash covers the public proposal only. Keep a reference, never a second copy of the purchase."""
+    private_hash = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest() if record is not None else None
+    return [row["draft_hash"], private_hash]
+
+
+def _listing_edit(conv, now, state, words, target, pb, clean, plan):
+    """Match the correction to one of this owner's waiting listings. Never edit the other or add a third."""
+    from hass.skills import intake_simple, item_intake
+
+    code = target[1].lower() if target else state.get("card")
+    if target:
+        if words[:target.start()].lower() not in ("", "for ", "for the "):
+            return None
+        words = words[target.end():].lstrip(" ,:-")
+    edit = intake_simple.PRICE_EDIT.fullmatch(words)
+    row = conv._by_code(code, ("proposed",)) if code else None
+    if not row or conv._expiry(row) <= now or clean.get("till_too") or clean.get("availability"):
+        return None
+    draft = conv._again_original(row)
+    if not draft or len(draft["ops"]) != 1 or draft["ops"][0]["op"] != "product.add":
+        return None
+    args = draft["ops"][0]["args"]
+    proposed = plan["ops"][0]["args"]
+    if edit:
+        basis = str(args.get("sellingPrice")).partition(" ")[2]
+        if edit["unit"]:
+            basis = "per lb" if re.search(r"lb|pound", edit["unit"], re.I) else "each"
+        if (item_intake._parse_money(edit["amount"]) != clean["price"]
+                or {**args, "sellingPrice": clean["price"] + " " + basis} != proposed):
+            return None
+    elif re.fullmatch(r"call it " + re.escape(clean["name"]) + r"[.!]?", words, re.I):
+        renamed = {**args, "name": clean["name"]}
+        if args.get("imageAlt") == args.get("name"):
+            renamed["imageAlt"] = clean["name"]
+        if proposed != renamed:
+            return None
+    else:
+        return None
+    # Look up only the verified owner card. The current conversation fields can be for the other product.
+    pending = None
+    if conv.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake_pending'").fetchone():
+        pending = conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?", (code,)).fetchone()
+    try:
+        rec = json.loads(pending[0]) if pending else None
+        if pending and not isinstance(rec, dict):
+            return None
+        if state.get("listing_revisions", {}).get(code) != _listing_revision(row, rec):
+            return None
+        facts = rec["answers"] if rec else {}
+        purchase = {"cost": facts.get("cost"), "qty": facts.get("qty"), "supplier": (rec or {}).get("supplier")}
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None
+    if any(clean.get(k) not in (None, purchase.get(k)) for k in ("cost", "qty", "supplier")):
+        return None
+    clean, missing, bad = pb_mod.check(pb, {**clean, **purchase}, state)
+    if missing or bad:
+        return None
+    return {**state, "playbook": pb.name, "card": code}, clean, executors.product_add(clean, state), words
+
+
 def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, caption=None):
     """The executor's ops through the ordinary editor.prepare, then the ordinary proposal: draft row, preview card, exact
     yes code. A waiting card of the same playbook is replaced (a listing keeps its code)."""
@@ -818,6 +883,18 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
     from hass.skills import item_intake
     if "listing" in plan:
         owner = ["" if PHOTO_TURN.fullmatch(t["owner"]) else t["owner"] for t in state.get("turns", []) if "owner" in t]
+        if owner:
+            words = " ".join(owner[-1].split())
+            target = _CARD_CODE.search(words)
+            if target or (not msg.attachments and state.get("card") and state.get("playbook") == pb.name and any(
+                    r["code"] != state["card"] and '"product.add"' in (r["ops_json"] or "") and conv._mine(r)
+                    and conv._expiry(r) > now for r in conv._drafts("state = 'proposed' AND chat = ?", msg.chat))):
+                change = None if msg.attachments else _listing_edit(conv, now, state, words, target, pb, clean, plan)
+                if not change:
+                    conv._reply("I couldn't match that edit. Nothing changed. Say 'status' for the codes, "
+                                "then tell me the card code and its new price or name.")
+                    return "question"
+                state, clean, plan, caption = change
         if (stop := check_listing(plan["listing"], "\n".join(owner), confirmed=asked in (PRICE_CHECK, CAPTION_CHECK, PHOTO_CHECK),
                                   latest=caption or (owner[-1] if owner else ""))) is not None:
             reply, keep = stop
@@ -875,6 +952,7 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
                 conv._move(old, "rejected", reason="revised", replaced_by=row["code"])
         conv._last_draft_code = row["code"]
         got = listing["intake"] if listing else {}
+        rec = None
         if listing and any(got.get(k) is not None for k in ("cost", "qty", "supplier_private")):
             intake = {k: got.get(k) for k in ("price", "cost", "qty", "sold_by") if got.get(k) is not None}
             if "qty" in intake:
@@ -887,5 +965,12 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
     finally:
         conv._intake_listing = None
     state.update(playbook=pb.name, fields=clean, card=row["code"])
+    if listing:
+        # Same four-card limit as the conversation. These references are never sent to the model.
+        peers = [item["code"] for item in _waiting(conv, msg.chat, now) if item["code"] != row["code"]][-3:]
+        refs = {k: v for k, v in state.get("listing_revisions", {}).items() if k in peers}
+        if not clean.get("till_too") and not clean.get("availability"):
+            refs[row["code"]] = _listing_revision(row, rec)
+        state["listing_revisions"] = refs
     _save(conv, msg.chat, state, now)
     return "proposed"

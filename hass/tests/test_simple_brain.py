@@ -209,6 +209,14 @@ class Simple(unittest.TestCase):
                     state = route._load(chat.conv, testkit.CHAT, chat.now)
                     self.assertFalse({"cost", "qty"} & state["fields"].keys())
                     self.assertIn("confirm what you paid", "\n".join(said))
+                    if model_private.get("cost"):
+                        brain.raws = [MILK]
+                        after, reply = self.say(chat, "Bought 50 of these at $2 each; sell for $4 each")
+                        self.assertEqual(after, "proposed", reply)
+                        (retry,) = self.waiting(chat)
+                        self.assertIn('"sellingPrice": "4.00 each"', retry["ops_json"])
+                        self.assertNotIn("3.00", retry["ops_json"])
+                        self.assertEqual(chat.commits(), 0)
                     continue
                 self.assertEqual(disposition, "proposed", said)
                 (card,) = self.waiting(chat)

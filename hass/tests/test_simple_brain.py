@@ -21,7 +21,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
-from hass import conversation, host
+from hass import conversation, host, media
 from hass.content_model import REPO_ROOT
 from hass.simple import brain as brain_mod, executors, playbooks, route
 from hass.tests import test_item_add_dispatch as base
@@ -92,6 +92,46 @@ class Simple(unittest.TestCase):
 
     def products(self, chat):
         return json.loads((chat.kit.wt / "hass/content/products.json").read_text())["products"]
+
+    def test_simple_listing_waits_for_replacement_when_photo_is_already_on_catalog(self):
+        chat, brain = self.chat(MILK, MILK)
+        root = chat.conv.settings["mediaRoot"]
+        sha = media.store_original(root, (REPO_ROOT / base.JAR).read_bytes(),
+                                   received_at=chat.now.isoformat(), source="owner-chat")["sha256"]
+        web = Path(media.web_copy(root, sha)["path"])
+        image = f"assets/products/photo-{sha[:16]}{web.suffix}"
+        target = chat.kit.wt / "storefront-mockup" / image
+        target.write_bytes(web.read_bytes())  # the exact file the normal photo installer can reuse
+        products = chat.kit.wt / "hass/content/products.json"
+        doc = json.loads(products.read_text())
+        existing = next(p for p in doc["products"] if p["status"] == "active")
+        existing["image"] = image
+        products.write_text(json.dumps(doc))
+        testkit._git(chat.kit.wt, "add", str(target))
+        testkit._git(chat.kit.wt, "commit", "-q", "-s", "-am", "Add fixture catalog photo")
+        chat.base_commits += 1
+
+        result, said = self.say(chat, TWO, base.JAR)
+        self.assertEqual(result, "question", said)
+        self.assertEqual(len(said), 1)
+        self.assertIn("different photo", said[0])
+        self.assertFalse(chat.drafts())
+
+        result, said = self.say(chat, "Use this photo instead", base.BAG)
+        self.assertEqual(result, "proposed", said)
+        self.assertEqual(len(brain.calls), 2)
+        followup, images = brain.calls[-1]
+        self.assertEqual(len(images), 1)
+        fields = followup["open_request"]["fields"]
+        self.assertEqual((fields["price"], fields["cost"], fields["qty"]), ("4.00", "2.00", 50))
+        self.assertNotIn("photo", fields)
+        (card,) = self.waiting(chat)
+        (add,) = json.loads(card["ops_json"])
+        self.assertNotEqual(add["args"]["photo"], sha)
+        self.assertEqual(add["args"]["sellingPrice"], "4.00 each")
+        self.assertNotIn("cost", add["args"])
+        self.assertNotIn("qty", add["args"])
+        self.assertEqual(chat.commits(), 0)
 
     def test_photo_listing_writer_busy_does_not_ask_to_rephrase_or_replace_waiting_card(self):
         next_price = MILK.replace('"4.00"', '"5.00"')

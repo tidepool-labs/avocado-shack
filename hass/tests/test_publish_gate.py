@@ -184,6 +184,67 @@ class PublishGate(unittest.TestCase):
                 self.assertIn("Say '?' to try the website preview again. Nothing was published.", said)
                 self.assertNotIn('yes ' + code, said)
 
+    def test_simple_owner_can_use_the_advertised_retry_after_a_missing_item_card(self):
+        from hass.tests.test_simple_brain import Brain, MILK, TWO
+        for after_yes in (False, True):
+            with self.subTest(after_yes=after_yes):
+                chat = self.live_preview_chat()
+                chat.conv.brain_mode = 'simple'
+                chat.conv.simple_brain = Brain(MILK)
+                self.assertEqual(chat.say('?')[0], 'help')
+                self.fixture_item_view(chat)
+                chat.conv.previewer.capture.return_value.update(ok=False, png=None, error='unavailable')
+                with mock.patch.object(chat.conv, '_listing_picture', return_value=None):
+                    result, (said,) = chat.say(TWO, base.JAR)
+                self.assertEqual(result, 'proposed')
+                self.assertIn("Say '?' to try the website preview again.", said)
+                (draft,) = chat.drafts()
+                if after_yes:
+                    denied, (reason,) = chat.say('yes ' + draft['code'])
+                    self.assertEqual(denied, 'no-target')
+                    self.assertIn("Say '?' to get a fresh preview.", reason)
+                self.assertEqual(chat.cards, [])
+                self.assertEqual(chat.say('help')[0], 'help')
+                self.fixture_item_view(chat)
+                chat.mac = None
+                retried, replies = chat.say('?')
+                self.assertEqual(retried, 'proposed')
+                self.assertEqual(replies, [item_card_caption(chat, draft['code'])])
+                (card,) = chat.cards
+                self.assertEqual(chat.store.receipt_for(card['outbox_id'])['state'], 'pending')
+                self.assertEqual(chat.say('?')[0], 'help')
+                self.assertEqual(chat.say('yes ' + draft['code'])[0], 'no-target')
+                self.assert_not_applied(chat)
+                chat.mac = 'sent'
+                chat.conv.flush(chat.out)
+                self.assertEqual(chat.store.receipt_for(card['outbox_id'])['state'], 'confirmed')
+                self.assertEqual(chat.drafts(), [draft])
+                self.assertEqual(chat.say('?')[0], 'help')
+                self.assertEqual(len(chat.cards), 1)
+                self.assertEqual(len(chat.conv.simple_brain.calls), 1)
+                self.assert_not_applied(chat)
+
+    def test_simple_missing_preview_retry_keeps_policy_and_deadline(self):
+        from hass.tests.test_simple_brain import Brain, MILK, TWO
+        chat = self.live_preview_chat()
+        chat.conv.brain_mode = 'simple'
+        chat.conv.simple_brain = Brain(MILK)
+        self.fixture_item_view(chat)
+        chat.conv.previewer.capture.return_value.update(ok=False, png=None, error='unavailable')
+        self.assertEqual(chat.say(TWO, base.JAR)[0], 'proposed')
+        (draft,) = chat.drafts()
+        self.fixture_item_view(chat)
+        chat.conv._live_reasons = lambda draft: ['protected sentences: contact']
+        _, (refused,) = chat.say('?')
+        self.assertIn("can't put this", refused)
+        self.assertNotIn("yes " + draft['code'], refused)
+        self.assertFalse(chat.cards)
+        chat.now += timedelta(seconds=chat.conv.settings['approvalTtlSeconds'])
+        self.assertEqual(chat.say('?')[0], 'help')
+        self.assertEqual(chat.drafts(), [draft])
+        self.assertFalse(chat.cards)
+        self.assert_not_applied(chat)
+
     def test_live_listing_in_text_only_owner_chat_gets_the_summary_without_a_card(self):
         owner = 'text-owner@example.invalid'
         recipient = f'iMessage;-;{owner}'

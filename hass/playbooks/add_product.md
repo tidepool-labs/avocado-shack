@@ -1,7 +1,7 @@
 # Add a product to the website
 
 ```json
-{"name": "add_product", "version": "1.1.0", "executor": "product_add",
+{"name": "add_product", "version": "1.2.0", "executor": "product_add",
  "tests": ["milk-two-sides", "towels-two-shots", "glue-dollar-sign", "private-cost-qty", "salt-bucks", "photo-only-then-price", "edit-price", "cf-yes-once"],
  "fields": {
   "name": {"type": "text", "required": true, "max": 60, "ask": "What should the product be called?"},
@@ -58,6 +58,9 @@ question).
 5. Two different products in one message -> ask_owner (one card each?), never one card for both.
 6. Photo + "add 100 of these to the inventory, sell at 2" -> this playbook: price 2.00, qty 100 private, till_too true.
 7. "figs are $6 now" (figs are listed) -> NOT this playbook: `change_price`.
+8. "New item" with front and side photos of one jar and no price -> ask_owner with this playbook and every field read from
+   the labels (`photo` = the front, name, brand, category, description, image_alt); "say" asks only the selling price.
+   Never ask him to describe a photo or say where it goes.
 
 ## Preview, apply, readback, undo, status
 Preview: the listing card. It is the real product page rendered privately, with the photo, name, brand, description and
@@ -69,5 +72,6 @@ Status: name the item, say whether it is on the website now, and say what he nee
 code).
 
 ## Change log
+- 1.2.0 2026-12-13: example 8, several photos of one new item and no price ask only the price (AGE-4148).
 - 1.1.0 2026-12-08: Brief 12 sections (Use when, Does NOT do, Examples, linked tests).
 - 1.0.0 2026-12-08: first version (AGE-2036).

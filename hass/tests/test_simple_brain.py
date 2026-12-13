@@ -587,15 +587,15 @@ class Simple(unittest.TestCase):
             self.assertEqual(fetch.call_args, mock.call("sb-2", 1))
         self.assertEqual(chat.commits(), 0)
 
-    def test_photo_fallback_preserves_duplicate_positions_for_classic(self):
+    def test_photo_fallback_keeps_the_fetched_batch_without_coded_drafts(self):
         chat, brain = self.chat(None)
         with mock.patch.object(chat.photos, "fetch", wraps=chat.photos.fetch) as fetch:
             disposition, said = self.say(chat, "", base.JAR, base.JAR)
         fetch.assert_called_once_with("sb-1", 2)
         self.assertEqual(len(brain.calls[0][1]), 1)  # simple deduplicates what it shows the model
-        self.assertEqual(disposition, "photo-drafts", said)
-        self.assertIn("Photo 2 out of 2: I already have that photo", "\n".join(said))
-        self.assertEqual(len(chat.drafts()), 1)
+        self.assertEqual((disposition, said), ("question", [route.KEPT_PHOTOS]))  # AGE-4148: never a code per photo
+        self.assertEqual(chat.drafts(), [])
+        self.assertEqual(len(route._load(chat.conv, testkit.CHAT, chat.now)["photos"]), 1)
         self.assertEqual(chat.commits(), 0)
 
     def test_hours_playbook_drafts_one_store_change_with_a_yes_code(self):
@@ -1493,6 +1493,64 @@ class Playbooks(unittest.TestCase):
             with self.subTest(wrong), self.assertRaises(host.HostConfigError):
                 load(**wrong)
         self.assertIsNone(brain_mod.brain_for({"api": "ollama", "model": "m"}, BOOKS))  # no cloud route: stays classic
+
+
+# AGE-4148: the owner's 12-13 chat, words as sent: "New item" with two photos of one jar (front and side). The real
+# photos stay local; two fixture shots of one jar stand in. The model reads the label and writes the photo description.
+JAR_SIDE = base.SYN + "jar-dark-wood.jpg"
+BOUILLON = dict(name="Organic roasted chicken base", brand="Better Than Bouillon", category="pantry", photo=1,
+                image_alt="Jar of Better Than Bouillon roasted chicken base",
+                description="A rich, roasted chicken base for soups, gravies and sauces. Stir a spoonful into hot water.")
+ASK_PRICE = act("ask_owner", "add_product", say="What price should it sell for?", **BOUILLON)
+PRICED = act(playbook="add_product", price="8.99", unit="each", **BOUILLON)
+CODE = r"\b(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{4}\b"  # a draft code such as 5df2 or 99ef
+
+
+class NewItemPhotos(unittest.TestCase):
+    """AGE-4148: 'New item' and several photos of one product is ONE new product: the label gives the name, Hass writes
+    the photo description itself, and the one question is the price. Never a code or a per-photo question."""
+    chat, say, waiting = Simple.chat, Simple.say, Simple.waiting
+
+    def assert_one_plain_question(self, said):
+        self.assertEqual(len(said), 1, said)
+        for word in ("Photo 1 out of 2", "caption", "home page", "cannot see", "code"):
+            self.assertNotIn(word, said[0])
+        self.assertNotRegex(said[0], CODE)
+
+    def assert_one_card(self, chat, brain):
+        (card,) = self.waiting(chat)
+        (op,) = json.loads(card["ops_json"])
+        self.assertEqual(op["op"], "product.add")
+        self.assertEqual((op["args"]["name"], op["args"]["sellingPrice"]), (BOUILLON["name"], "8.99 each"))
+        self.assertEqual(op["args"]["imageAlt"], BOUILLON["image_alt"])  # written by Hass, never asked of the owner
+        self.assertEqual(len(chat.drafts()), 1)  # no second, per-photo draft
+        self.assertEqual(len(brain.calls[-1][1]), 2)  # the model saw both photos when it made the card
+        self.assertEqual(chat.commits(), 0)  # preview only until yes
+        return card
+
+    def test_new_item_with_two_photos_asks_only_the_price_then_makes_one_card(self):
+        chat, brain = self.chat(ASK_PRICE, PRICED)
+        disposition, said = self.say(chat, "New item", base.JAR, JAR_SIDE)
+        self.assertEqual(disposition, "question", said)
+        self.assert_one_plain_question(said)
+        self.assertEqual(said[0], "What price should it sell for?")
+        self.assertEqual(len(brain.calls[0][1]), 2)
+        self.assertEqual(chat.drafts(), [])
+        disposition, said = self.say(chat, "$8.99")
+        self.assertEqual(disposition, "proposed", said)
+        self.assert_one_card(chat, brain)
+
+    def test_new_item_photos_are_kept_when_the_model_is_busy(self):
+        """12-13 live: the model call was rate-limited and the classic path asked a coded question for each photo."""
+        chat, brain = self.chat(None, PRICED)
+        disposition, said = self.say(chat, "New item", base.JAR, JAR_SIDE)
+        self.assertEqual(disposition, "question", said)
+        self.assert_one_plain_question(said)
+        self.assertEqual(chat.drafts(), [])  # no coded photo drafts
+        disposition, said = self.say(chat, "$8.99")
+        self.assertEqual(disposition, "proposed", said)
+        self.assert_one_card(chat, brain)
+        self.assertIn("New item", json.dumps(brain.calls[-1][0]["open_request"]["recent"]))
 
 
 if __name__ == "__main__":

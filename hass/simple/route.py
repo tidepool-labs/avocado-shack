@@ -329,8 +329,8 @@ def _resend_listing(conv, state, now, *, missing_only=False):
 
 
 # -- one message -------------------------------------------------------------------------------------------------------
-def take(conv, msg, now, command, last_try=False, *, fallback_photos):
-    """The simple disposition, or None for classic. Hand off any already-stored originals in their inbound order."""
+def take(conv, msg, now, command, last_try=False):
+    """The simple disposition, or None for classic (rail words, or no usable answer to words without photos)."""
     from hass import conversation as cmod
     if not enabled(conv) or not conv._is_owner(msg) or msg.from_me or msg.kind != "new":
         return None
@@ -397,8 +397,17 @@ def take(conv, msg, now, command, last_try=False, *, fallback_photos):
         stage("brain-end", msg.provider_id)
     if action is None:
         conv._problem("error", "simple-brain", excerpt=str(getattr(conv.simple_brain, "last_error", ""))[:40])
-        fallback_photos.extend(stored)
-        return None
+        if not stored:
+            return None  # words only: the classic path answers them
+        # AGE-4148 (12-13 live, model rate-limited): never the classic per-photo questions with codes. The photos and his
+        # words stay in the open request, so his next message reaches the model with them.
+        ask = KEPT_PHOTOS if msg.attachments > 1 else KEPT_PHOTO
+        state = {**state, "photos": photos, "question": ask,
+                 "turns": [*state.get("turns", []), {"owner": text or f"[{msg.attachments} photo(s)]"}][-MAX_TURNS:]}
+        _say(conv, state, ask)
+        state["turns"] = [*state["turns"], {"hass": ask}][-MAX_TURNS:]
+        _save(conv, msg.chat, state, now)
+        return "question"
     action = _evidenced(conv, now, action, payload, [img for _, img in shown], state, text, msg.attachments)
     originals = [row["sha256"] for row in stored]
     if (originals and action["action"] == "playbook" and action["playbook"] == "add_product"
@@ -678,7 +687,9 @@ def _act(conv, msg, now, action, state, content, *, originals):
                 state.update(playbook=pb.name, fields={**(state.get("fields") or {}), **clean} if pending == pb.name else clean)
             if not pending and not state.get("card"):
                 edit = pb and pb.name == "change_photo" and msg.attachments == 1 and originals == ctx["photos"]
-                pair = msg.attachments == 2 and (pb is None or pb.name == "add_product") and not brain_mod.only_asks(ctx["said"])
+                # AGE-4148: a model that read two photos as one product (add_product with its chosen photo) asks no pair question
+                pair = (msg.attachments == 2 and (pb is None or (pb.name == "add_product" and not clean.get("photo")))
+                        and not brain_mod.only_asks(ctx["said"]))
                 if edit or pair:
                     state["question_photos"] = originals
                     if pair:
@@ -818,6 +829,8 @@ PHOTO_CHECK = "Please confirm the selling price and purchase details for this ph
 PAIR_CHECK = "Are these two views of one product? Say 'one product', or give the photo number and selling price for one item."
 PICK_ITEM = "Which photo should I use first? Start with photo 1 or photo 2, then give its selling price and any purchase details."
 PAIR_MISSING = "I can't read both photos now. Please resend the photos with the price."
+KEPT_PHOTOS = "I couldn't look at the photos just now, so nothing changed yet. I kept them: send the selling price and I'll try again."
+KEPT_PHOTO = "I couldn't look at the photo just now, so nothing changed yet. I kept it: send the selling price and I'll try again."
 PRIVATE_LEAK = ("I couldn't write that listing without what you paid, how many you have or who you buy from showing, so nothing "
                 "changed. Please send it again.")
 

@@ -39,7 +39,7 @@ question).
 - `cost`, `qty` and `supplier` are PRIVATE. They are never put in the name, the description or the alt text.
 - `name`: short and in sentence case, the product as a shopper would say it ("Whole milk", "Shop towels"). Read it from the
   label, and add the size only if it helps to tell items apart. No brand at the front unless it is part of how people name
-  the product.
+  the product. Keep the variant printed on the front (a flavour, "Reduced sodium", "Unsweetened"): it tells items apart.
 - `brand`: as printed on the package (for example "O Organics", "Scott"). Use null when you cannot read it.
 - `description`: 2-3 warm, casual sentences about what it is and how people use it. It must not contain prices, money
   words, health, organic, origin ("local", "farm"), award or "free-from" claims, or package specs. If the label shows
@@ -58,9 +58,10 @@ question).
 5. Two different products in one message -> ask_owner (one card each?), never one card for both.
 6. Photo + "add 100 of these to the inventory, sell at 2" -> this playbook: price 2.00, qty 100 private, till_too true.
 7. "figs are $6 now" (figs are listed) -> NOT this playbook: `change_price`.
-8. "New item" with front and side photos of one jar and no price -> ask_owner with this playbook and every field read from
-   the labels (`photo` = the front, name, brand, category, description, image_alt); "say" asks only the selling price.
-   Never ask him to describe a photo or say where it goes.
+8. "New item" with the front label and the Nutrition Facts panel of one jar and no price -> ask_owner with this playbook
+   and every field read from the labels (`photo` = the front, the name with its variant such as "Reduced sodium", brand,
+   category, description, image_alt); "say" asks only the selling price. The panel photo is a supporting photo of the same
+   card, never a card of its own. Never ask him to describe a photo or say where it goes.
 
 ## Preview, apply, readback, undo, status
 Preview: the listing card. It is the real product page rendered privately, with the photo, name, brand, description and
@@ -72,6 +73,7 @@ Status: name the item, say whether it is on the website now, and say what he nee
 code).
 
 ## Change log
-- 1.2.0 2026-12-13: example 8, several photos of one new item and no price ask only the price (AGE-4148).
+- 1.2.0 2026-12-13: example 8, several photos of one new item and no price ask only the price; the front variant stays in
+  the name (AGE-4148).
 - 1.1.0 2026-12-08: Brief 12 sections (Use when, Does NOT do, Examples, linked tests).
 - 1.0.0 2026-12-08: first version (AGE-2036).

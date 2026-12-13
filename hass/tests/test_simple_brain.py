@@ -1495,10 +1495,11 @@ class Playbooks(unittest.TestCase):
         self.assertIsNone(brain_mod.brain_for({"api": "ollama", "model": "m"}, BOOKS))  # no cloud route: stays classic
 
 
-# AGE-4148: the owner's 12-13 chat, words as sent: "New item" with two photos of one jar (front and side). The real
-# photos stay local; two fixture shots of one jar stand in. The model reads the label and writes the photo description.
-JAR_SIDE = base.SYN + "jar-dark-wood.jpg"
-NAME, ALT = "Organic roasted chicken base", "Jar of Better Than Bouillon roasted chicken base"
+# AGE-4148: the owner's 12-13 chat, words as sent: "New item" with two photos of one jar: the front label (Organic Better
+# Than Bouillon REDUCED SODIUM Roasted Chicken Base) and its Nutrition Facts panel. The real photos stay local; two
+# fixture shots of one jar stand in. The model reads the label (variant included) and writes the photo description.
+JAR_PANEL = base.SYN + "jar-dark-wood.jpg"
+NAME, ALT = "Organic reduced sodium roasted chicken base", "Jar of Better Than Bouillon reduced sodium roasted chicken base"
 BOUILLON = dict(name=NAME, brand="Better Than Bouillon", category="pantry", photo=1, image_alt=ALT,
                 description="A rich, roasted chicken base for soups, gravies and sauces. Stir a spoonful into hot water.")
 ASK_PRICE = act("ask_owner", "add_product", say="What price should it sell for?", **BOUILLON)
@@ -1517,55 +1518,92 @@ class NewItemPhotos(unittest.TestCase):
             self.assertNotIn(word, said[0])
         self.assertNotRegex(said[0], CODE)
 
-    def assert_one_card(self, chat, brain, said):
+    def photos_after_first_turn(self, chat):
+        front, panel = route._load(chat.conv, testkit.CHAT, chat.now)["photos"]
+        return front, panel
+
+    def assert_one_card(self, chat, brain, said, front, panel):
         (card,) = self.waiting(chat)
         (op,) = json.loads(card["ops_json"])
         self.assertEqual(op["op"], "product.add")
         self.assertEqual((op["args"]["name"], op["args"]["sellingPrice"]), (NAME, "8.99 each"))
+        self.assertIn("reduced sodium", op["args"]["name"].lower())  # the front label's variant stays in the name
         self.assertEqual(op["args"]["imageAlt"], ALT)  # written by Hass, never asked of the owner
         self.assertIn("Picture description: " + ALT, "\n".join(said))  # shown, so he can change it
+        # The front is the website photo. The Nutrition Facts panel stays with this same card as a supporting photo
+        # (shown in the preview, kept in the card's private record), never a draft of its own and never published.
+        self.assertEqual(op["args"]["photo"], front)
+        self.assertNotIn(panel, card["ops_json"])
+        self.assertIn("Also kept with this item: 1 more photo of it", "\n".join(said))
+        saved = chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?", (card["code"],)).fetchone()
+        record = json.loads(saved[0])
+        self.assertEqual((record["photo"], record["supporting_photos"]), (front, [panel]))
         self.assertEqual(len(chat.drafts()), 1)  # no second, per-photo draft
         self.assertEqual(len(brain.calls[-1][1]), 2)  # the model saw both photos when it made the card
         self.assertEqual(chat.commits(), 0)  # preview only until yes
-        return card
+        return card, record
 
     def test_new_item_with_two_photos_asks_only_the_price_then_makes_one_card(self):
         chat, brain = self.chat(ASK_PRICE, PRICED)
-        disposition, said = self.say(chat, "New item", base.JAR, JAR_SIDE)
+        disposition, said = self.say(chat, "New item", base.JAR, JAR_PANEL)
         self.assertEqual(disposition, "question", said)
         self.assert_one_plain_question(said)
         self.assertEqual(said[0], "What price should it sell for?")
         self.assertEqual(len(brain.calls[0][1]), 2)
         self.assertEqual(chat.drafts(), [])
+        front, panel = self.photos_after_first_turn(chat)
         disposition, said = self.say(chat, "$8.99")
         self.assertEqual(disposition, "proposed", said)
-        self.assert_one_card(chat, brain, said)
+        self.assert_one_card(chat, brain, said, front, panel)
 
     def test_new_item_photos_are_kept_when_the_model_is_busy(self):
         """12-13 live: the model call was rate-limited and the classic path asked a coded question for each photo."""
         chat, brain = self.chat(None, PRICED)
-        disposition, said = self.say(chat, "New item", base.JAR, JAR_SIDE)
+        disposition, said = self.say(chat, "New item", base.JAR, JAR_PANEL)
         self.assertEqual(disposition, "question", said)
         self.assert_one_plain_question(said)
         self.assertEqual(chat.drafts(), [])  # no coded photo drafts
+        front, panel = self.photos_after_first_turn(chat)
         disposition, said = self.say(chat, "$8.99")
         self.assertEqual(disposition, "proposed", said)
-        self.assert_one_card(chat, brain, said)
+        self.assert_one_card(chat, brain, said, front, panel)
         self.assertIn("New item", json.dumps(brain.calls[-1][0]["open_request"]["recent"]))
+
+    def test_the_price_answer_is_kept_while_the_model_stays_busy(self):
+        """Two failed model calls in a row (the photos, then his price), then the model is back: his price is not lost and
+        he never repeats it. A purchase figure in the busy answer stays private on the retried card."""
+        private_priced = act(playbook="add_product", price="8.99", unit="each", cost="5.10", qty=12, **BOUILLON)
+        for answer, model, cost in (("$8.99", PRICED, None),
+                                    ("Sell for $8.99 each. Bought 12 at $5.10", private_priced, "5.10")):
+            with self.subTest(answer=answer):
+                chat, brain = self.chat(None, None, model)
+                disposition, said = self.say(chat, "New item", base.JAR, JAR_PANEL)
+                self.assertEqual((disposition, said), ("question", [route.KEPT_PHOTOS]))
+                front, panel = self.photos_after_first_turn(chat)
+                disposition, said = self.say(chat, answer)
+                self.assertEqual((disposition, said), ("question", [route.KEPT_ANSWER_PHOTOS]))  # not the classic path
+                self.assert_one_plain_question(said)
+                self.assertEqual(chat.drafts(), [])
+                disposition, said = self.say(chat, "try again")
+                self.assertEqual(disposition, "proposed", said)
+                card, record = self.assert_one_card(chat, brain, said, front, panel)
+                self.assertIn(answer, json.dumps(brain.calls[-1][0]["open_request"]["recent"]))  # the kept answer reached it
+                self.assertNotIn("5.10", card["ops_json"])  # never on the public product
+                self.assertEqual(record["answers"].get("cost"), cost)
 
     def test_private_purchase_words_from_the_busy_turn_never_reach_the_card(self):
         """The busy turn's own words carry a purchase figure: the kept reply echoes none, and the retried card keeps it
         private (or asks), never public."""
         private_priced = act(playbook="add_product", price="8.99", unit="each", cost="5.10", qty=12, **BOUILLON)
         chat, brain = self.chat(None, private_priced)
-        disposition, said = self.say(chat, "New item. Bought 12 at $5.10", base.JAR, JAR_SIDE)
+        disposition, said = self.say(chat, "New item. Bought 12 at $5.10", base.JAR, JAR_PANEL)
         self.assertEqual((disposition, said), ("question", [route.KEPT_PHOTOS]))
+        front, panel = self.photos_after_first_turn(chat)
         disposition, said = self.say(chat, "Sell for $8.99 each")
         self.assertEqual(disposition, "proposed", said)
-        card = self.assert_one_card(chat, brain, said)
+        card, record = self.assert_one_card(chat, brain, said, front, panel)
         self.assertNotIn("5.10", card["ops_json"])  # the public product never carries the purchase figure
-        saved = chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?", (card["code"],)).fetchone()
-        self.assertEqual(json.loads(saved[0])["answers"].get("cost"), "5.10")  # kept privately beside the card
+        self.assertEqual(record["answers"].get("cost"), "5.10")  # kept privately beside the card
 
 
 if __name__ == "__main__":

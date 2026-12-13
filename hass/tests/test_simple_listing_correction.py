@@ -145,12 +145,19 @@ class ListingCorrection(unittest.TestCase):
         self.assertFalse(chat.drafts())
         return route._load(chat.conv, fixtures.testkit.CHAT, chat.now)["photos"]
 
-    def check_sale_only(self, chat, photo, price):
+    def check_sale_only(self, chat, photo, price, supporting=None):
         (card,) = self.waiting(chat)
         (op,) = json.loads(card["ops_json"])
         self.assertEqual((op["args"]["photo"], op["args"]["sellingPrice"]), (photo, price))
         self.assertFalse({"cost", "qty", "supplier"} & op["args"].keys())
-        if chat.conv.db.execute("SELECT 1 FROM sqlite_master WHERE name='intake_pending'").fetchone():
+        if supporting:
+            # AGE-4148: the other side of ONE product stays with this card's private record, never a purchase figure
+            row = chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code=?", (card["code"],)).fetchone()
+            record = json.loads(row[0])
+            self.assertEqual((record["photo"], record["supporting_photos"]), (photo, supporting))
+            self.assertFalse({"cost", "qty"} & record["answers"].keys() or record.get("supplier"))
+            self.assertNotIn(supporting[0], card["ops_json"])  # never on the public product
+        elif chat.conv.db.execute("SELECT 1 FROM sqlite_master WHERE name='intake_pending'").fetchone():
             self.assertIsNone(chat.conv.db.execute("SELECT 1 FROM intake_pending WHERE code=?", (card["code"],)).fetchone())
         self.assertEqual(chat.commits(), 0)
 
@@ -222,7 +229,7 @@ class ListingCorrection(unittest.TestCase):
         self.assertEqual(self.say(chat, "One product. Use photo 2.")[0], "question")
         self.assertFalse(chat.drafts())
         self.assertEqual(self.say(chat, "Sell for $4 each.")[0], "proposed")
-        self.check_sale_only(chat, photos[1], "4.00 each")
+        self.check_sale_only(chat, photos[1], "4.00 each", supporting=[photos[0]])
 
     def test_unlabelled_pair_question_cannot_reuse_the_old_sale_or_photo(self):
         ask = fixtures.act("ask_owner", None, "Should I make one card for each?")
@@ -302,7 +309,7 @@ class ListingCorrection(unittest.TestCase):
                 result, _ = self.say(chat, "One product.")
                 if photo == 2:
                     self.assertEqual(result, "proposed")
-                    self.check_sale_only(chat, photos[1], "4.00 each")
+                    self.check_sale_only(chat, photos[1], "4.00 each", supporting=[photos[0]])
                 else:
                     self.assertEqual(result, "question")
                     self.assertFalse(chat.drafts())

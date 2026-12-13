@@ -41,6 +41,16 @@ def product_add(f, ctx):
                "intake": {"simple": True, "price": f["price"], "sold_by": "pound" if unit == "lb" else "item",
                           "cost": f.get("cost"), "qty": f.get("qty"), "supplier_private": f.get("supplier"),
                           "inventory_requested": bool(f.get("till_too"))}}
+    # AGE-4148: the other photos of this one product (its nutrition panel, the back of the pack) stay with this draft as
+    # supporting photos. They are never a draft of their own, and the website product shows only the chosen photo. They
+    # are an explicit list (a narrowed pair, a saved card), else the rest of the message that brought the chosen photo;
+    # never an earlier product's photo still in the request.
+    supporting = ctx.get("supporting")
+    if supporting is None:
+        batch = ctx.get("batch") or []
+        supporting = batch if sha in batch else []
+    if supporting := [s for s in dict.fromkeys(supporting) if s != sha]:
+        listing["supporting_photos"] = supporting
     return {"ops": [{"op": "product.add", "args": args}], "listing": listing}
 
 

@@ -886,9 +886,24 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
         if owner:
             words = " ".join(owner[-1].split())
             target = _CARD_CODE.search(words)
-            if target or (not msg.attachments and state.get("card") and state.get("playbook") == pb.name and any(
-                    r["code"] != state["card"] and '"product.add"' in (r["ops_json"] or "") and conv._mine(r)
-                    and conv._expiry(r) > now for r in conv._drafts("state = 'proposed' AND chat = ?", msg.chat))):
+            waiting = []
+            if not msg.attachments and state.get("card") and state.get("playbook") == pb.name:
+                waiting = [r for r in conv._drafts("state = 'proposed' AND chat = ?", msg.chat)
+                           if '"product.add"' in (r["ops_json"] or "") and conv._mine(r) and conv._expiry(r) > now]
+            prior = state.get("fields") or {}
+            if (not target and len(waiting) > 1 and asked == pb.fields["price"]["ask"] and not prior.get("price")
+                    and prior.get("photo") and prior.get("name")):
+                # A new photo can be waiting for its own sale while an earlier preview is still open.
+                # Require the same item and picture as the question and a fresh price from this answer.
+                state["question"] = asked  # keep the question open if either the identity or the price check fails
+                if (any(prior.get(k) != clean.get(k) for k in ("photo", "name", "cost", "qty", "supplier"))
+                        or clean.get("till_too") or not all(_other_item(r, plan) for r in waiting)):
+                    conv._reply("I couldn't match that price to the new photo. Please confirm its selling price.")
+                    return "question"
+                state = {**state, "card": None}
+                state.pop("question")
+                asked = PRICE_CHECK
+            elif target or any(r["code"] != state["card"] for r in waiting):
                 change = None if msg.attachments else _listing_edit(conv, now, state, words, target, pb, clean, plan)
                 if not change:
                     conv._reply("I couldn't match that edit. Nothing changed. Say 'status' for the codes, "

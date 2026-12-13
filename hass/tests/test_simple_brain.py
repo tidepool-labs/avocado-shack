@@ -1319,6 +1319,39 @@ class Simple(unittest.TestCase):
                 self.assertEqual(record(a["code"])["answers"], {**keep[a["code"]]["answers"], "price": "6.00"})
                 self.assertEqual(chat.commits(), 0)
 
+    def test_third_photo_can_answer_its_own_price_without_editing_either_card(self):
+        bag = act(playbook="add_product", name="Paper bag", category="general", photo=2, price="7.00",
+                  description="A sturdy paper bag for your groceries.")
+        bottle = dict(name="Maple syrup", category="pantry", photo=3, description="Maple syrup to drizzle over pancakes.")
+        for change, expected in (({}, "proposed"), ({"photo": 1}, "question"), ({"price": "7.00"}, "question"),
+                                 ({"cost": "2.00", "qty": 50}, "question")):
+            with self.subTest(change=change):
+                answer = {**bottle, "price": "8.00", **change}
+                chat, brain = self.chat(MILK, bag, act(playbook="add_product", **bottle), act(playbook="add_product", **answer))
+                self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")
+                self.assertEqual(self.say(chat, "This is $7 each.", base.BAG)[0], "proposed")
+                cards = self.waiting(chat)
+                self.assertEqual(len(cards), 2)
+                purchase = chat.conv.db.execute("SELECT code, record_json FROM intake_pending").fetchall()
+                result, replies = self.say(chat, "", base.TILTED)
+                self.assertEqual((result, replies), ("question", [BOOKS["add_product"].fields["price"]["ask"]]))
+                selected = route._load(chat.conv, testkit.CHAT, chat.now)["photos"][2]
+                self.assertEqual(self.say(chat, "8 bucks")[0], expected)
+                waiting = self.waiting(chat)
+                self.assertEqual(waiting[:2], cards)
+                self.assertEqual(chat.conv.db.execute("SELECT code, record_json FROM intake_pending").fetchall(), purchase)
+                self.assertEqual(len(waiting), 3 if expected == "proposed" else 2)
+                if expected == "question":
+                    brain.raws.append(act(playbook="add_product", price="8.00", **bottle))
+                    self.assertEqual(self.say(chat, "Sell for $8 each.")[0], "proposed")
+                    waiting = self.waiting(chat)
+                    self.assertEqual((len(waiting), waiting[:2]), (3, cards))
+                    self.assertEqual(chat.conv.db.execute("SELECT code, record_json FROM intake_pending").fetchall(), purchase)
+                self.assertNotIn(waiting[2]["code"], {row["code"] for row in cards})
+                args = json.loads(waiting[2]["ops_json"])[0]["args"]
+                self.assertEqual((args["name"], args["photo"], args["sellingPrice"]), ("Maple syrup", selected, "8.00 each"))
+                self.assertEqual(chat.commits(), 0)
+
     def test_an_edit_cannot_recreate_or_replace_an_unverified_purchase(self):
         chat, brain = self.chat(MILK, act(playbook="add_product", name="Paper bag", category="general", photo=2,
                                          price="7.00", description="A sturdy paper bag for your groceries."))

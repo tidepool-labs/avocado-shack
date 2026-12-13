@@ -48,7 +48,7 @@ env:
   PLAYWRIGHT_VERSION: "1.64.1"
   # SKILLS-PIC-2: the image library the house-style picture code needs (hass/newitem_render.py). One exact
   # version here and in docs/hass/PILLOW-HOST.md (the host install); change both together.
-  PILLOW_VERSION: "12.0.0"
+  PILLOW_VERSION: "13.0.0"
   # Hass shard jobs on the full tier. The suite is ~1150 s of measured module time (hass/tests/ci_weights.json),
   # so 4 shards are ~290 s each; 4 shards + quick + site are 6 concurrent hosted jobs (the free
   # public-repo limit is 20). Retune with the repo variable HASS_SHARD_JOBS (1-8) without a code change.

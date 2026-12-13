@@ -46,6 +46,29 @@ def _journal(repo, change_id, base_commit):
         "phase": "writing", "change_id": change_id, "base_commit": base_commit, "paths": ["hass/content/store.json"]})
 
 
+_BASE_BLOBS = {}  # "ab/cdef…" -> the stored bytes of each blob the first WriterRepo of this process added
+
+
+def _base_blobs(objects, *, keep):
+    """Hand the already stored (compressed) file blobs of this process's first WriterRepo to its later ones.
+
+    Every WriterRepo adds the same copied tree, and compressing those files anew is the largest part of a build
+    (`git add -A` took 0.30 s of 0.55 s). With the blobs present, the same `git add -A` still hashes every copied
+    file but stores only what is new. Git names an object by its content, so a file that differs is stored as before
+    and what gets committed cannot change.
+    Kept in memory (about 10 MB): no shared directory that another test could list, remove or outlive.
+    """
+    if keep:
+        if not _BASE_BLOBS:
+            _BASE_BLOBS.update({f"{fan.name}/{obj.name}": obj.read_bytes()
+                                for fan in objects.iterdir() if len(fan.name) == 2 for obj in fan.iterdir()})
+        return
+    for name, data in _BASE_BLOBS.items():
+        (objects / name).parent.mkdir(exist_ok=True)
+        with open(os.open(objects / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444), "wb") as blob:
+            blob.write(data)
+
+
 class WriterRepo:
     """Temp repo on main plus a linked writer worktree and an initialised 0700 state dir."""
 
@@ -67,7 +90,9 @@ class WriterRepo:
         git(self.main, "config", "gc.auto", "0")
         git(self.main, "config", "user.name", "hass-test")
         git(self.main, "config", "user.email", "hass-test@example.invalid")
+        _base_blobs(self.main / ".git" / "objects", keep=False)
         git(self.main, "add", "-A")
+        _base_blobs(self.main / ".git" / "objects", keep=True)
         git(self.main, "commit", "-q", "-m", "base")
         git(self.main, "worktree", "add", "-q", "-b", "hass/content", str(self.wt))
         self.state.mkdir(mode=0o700)

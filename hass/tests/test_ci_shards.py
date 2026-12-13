@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import cast
 from unittest import mock
 
 from hass.tests import ci_shards as cs
@@ -185,6 +186,35 @@ class ParallelRunTest(unittest.TestCase):
         self.assertEqual(self.untracked(), "")
         listed = subprocess.run(["git", "-C", str(self.root), "worktree", "list"], capture_output=True, text=True).stdout
         self.assertEqual(len(listed.splitlines()), 1)  # worker checkouts are removed after the run
+
+
+class TimedResultTest(unittest.TestCase):
+    def test_class_set_up_time_counts_for_its_module(self):
+        # The measured seconds become the shard weights. Bug: only the time inside each test was counted, so a module
+        # that does its work in setUpClass weighed almost nothing and its shard ran minutes longer than planned.
+        clock = [100.0]
+
+        class Slow(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls):
+                clock[0] += 190
+
+            def test_one(self):
+                clock[0] += 7
+
+            def test_two(self):
+                clock[0] += 1
+
+        class Quick(unittest.TestCase):
+            def test_one(self):
+                clock[0] += 2
+
+        Slow.__module__, Quick.__module__ = "hass.tests.test_zz_slow", "hass.tests.test_zz_quick"
+        suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case) for case in (Slow, Quick))
+        with mock.patch.object(cs.time, "perf_counter", lambda: clock[0]):
+            result = cast(cs.TimedResult, unittest.TextTestRunner(stream=io.StringIO(), resultclass=cs.TimedResult).run(suite))
+        self.assertEqual((result.testsRun, result.wasSuccessful()), (3, True))
+        self.assertEqual(result.seconds, {"hass.tests.test_zz_slow": 198.0, "hass.tests.test_zz_quick": 2.0})
 
 
 class InventoryTest(unittest.TestCase):

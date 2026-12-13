@@ -15,7 +15,7 @@ that came first: short answers, then the rules. Mike's side is in [the phone gui
    model (`storefront-mockup/image-generation-log.json`). That cannot run unattended. The only unattended pipeline is
    `hass/newitem_render.py` (Pillow only: an 800 x 800 ivory square, the item cut out of a plain background, a soft shadow,
    JPEG), wired into `photos.install` behind the setting `houseRender` (off unless the setting is the JSON value `true`). Its
-   pinned dependency is Pillow 12.0.0 (`PILLOW_VERSION` in `.github/workflows/check.yml`, [PILLOW-HOST.md](PILLOW-HOST.md));
+   pinned dependency is Pillow 13.0.0 (`PILLOW_VERSION` in `.github/workflows/check.yml`, [PILLOW-HOST.md](PILLOW-HOST.md));
    the venv `~/.local/share/hass/venv` has it, the system python does not.
 3. **Descriptions and maker stories.** Descriptions: 2 to 3 sentences, 59 to 167 characters, present tense, no digits, `!`,
    `?` or hype words, a serving suggestion in a calm voice. Maker stories: 3 to 4 sentences, third person, present tense,
@@ -62,7 +62,7 @@ that came first: short answers, then the rules. Mike's side is in [the phone gui
 * The maker story from a website is at most two short sentences written by code from facts on the page, not model prose and
   never a page sentence; Mike reads it, with its address and day, before he says yes.
 * The label text in the photo only helps with the name and brand question; it does not feed the description.
-* **Host setting (operator):** `houseRender: true` in the Hass writer settings and the services on the Pillow 12.0.0 venv
+* **Host setting (operator):** `houseRender: true` in the Hass writer settings and the services on the Pillow 13.0.0 venv
   python. Until then a photo goes on as sent, and Hass says so before the yes.
 * **Host setting `photo_polish` (operator, default off):** `photo_polish: true` next to `houseRender: true` in the Hass
   writer settings turns on the photo clean-up (`hass/photo_polish.py`). After Hass replies to a new photo, a background

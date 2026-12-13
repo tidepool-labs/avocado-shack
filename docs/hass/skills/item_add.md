@@ -73,7 +73,7 @@ want me to bring it back instead?"; a held twin is refused).
   advice is read-only (`hass/house_style.py`, `hass/newitem_render.py`); Mike may say yes knowingly. A photo the render refuses
   when the editor installs it (`photos.install` returns a `Retake`, a photo too big to open, ...) now reaches Mike in its own
   plain sentence ("Could you take it again on a plain surface ...", `conversation._plain`), not the generic "I couldn't make
-  that change". Nothing is drafted and nothing is written. The host needs `houseRender: true` and the Pillow 12.0.0 python
+  that change". Nothing is drafted and nothing is written. The host needs `houseRender: true` and the Pillow 13.0.0 python
   (`docs/hass/PILLOW-HOST.md`); `reports/hass/live-add-2/` is the rehearsal with the real render.
 
 ## The maker's story (HASS-LIVE-ADD-2 C, HASS-SEC-3)

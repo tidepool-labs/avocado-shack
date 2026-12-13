@@ -493,10 +493,11 @@ _SIDES = re.compile(rf"{_PAIR_PHOTO} is the (front|back),? (?:and )?{_PAIR_PHOTO
 
 
 def _pair_choice(text, fields, choosing):
-    """Return 'same' for two sides, an individual sale after a split, or a request to clarify."""
+    """Distinguish an unresolved grouping from a confirmed split that still needs a selection."""
     number = {"1": 1, "one": 1, "2": 2, "two": 2}
     text = " ".join(text.lower().split())
     selected = fields.get("photo")
+    split_confirmed = choosing
     if named := re.fullmatch(r"(?:just|only) (?:the )?([\w' -]+?)(?: for now)?, (.+)", text):
         # The owner can name one item instead of numbering it. Only that item's new sale applies.
         if (selected and re.search(r"\b" + re.escape(named[1]) + r"\b", fields.get("name", ""), re.I)
@@ -507,25 +508,34 @@ def _pair_choice(text, fields, choosing):
         if sides := _SIDES.fullmatch(text):
             first, second = number[sides[1]], number[sides[3]]
             if first == second or sides[2] == sides[4] or selected != (first if sides[2] == "front" else second):
-                return "ask", None
+                return "group", None
             return "same", None
         pair = _PAIR_ANSWER.fullmatch(text)
-        if not pair:
-            # The model's question can be worded freely. Only the owner's explicit choice resolves the pair.
+        if pair:
+            choosing = split_confirmed = bool(pair["many"])
+            text = pair["detail"] or ""
+            if not choosing and not text:
+                return "same", None
+        elif re.fullmatch(r"(?:yes[, ]+)?one(?: card)? (?:for )?each[.!]*", text):
             return "ask", None
-        choosing = bool(pair["many"])
-        text = pair["detail"] or ""
-        if not choosing and not text:
-            return "same", None
+        elif _SELECTED_PHOTO.match(text) or re.match(r"^(?:[12]|one|two)[:,] ", text):
+            choosing = True  # a numbered choice still needs its own price
+        else:
+            # The model's question can be worded freely. Only the owner's explicit choice resolves the pair.
+            return "group", None
     if choosing and re.match(r"^(?:[12]|one|two)[:,] ", text):
         text = "photo " + text  # the requested number, separate from the sale that follows it
     choice = _SELECTED_PHOTO.match(text)
     if not choice or not selected or selected != number.get(choice[1].lstrip("# ")):
-        return "ask", None
+        return ("ask" if split_confirmed else "group"), None
     rest = text[choice.end():].lstrip(" ,.;:!-")
     if choosing and not _SELECTED_PHOTO.search(rest):
+        if not split_confirmed and not rest:
+            return "group", None  # an image number alone does not say whether the two sides belong together
         return "split", rest
-    return ("ask" if rest else "same"), None
+    if rest:
+        return ("ask" if split_confirmed else "group"), None
+    return "same", None
 
 
 def _photo_answer(state, msg, ctx, listing_photos, fields):
@@ -546,16 +556,18 @@ def _photo_answer(state, msg, ctx, listing_photos, fields):
         if ctx["photos"] != listing_photos:
             return None, PAIR_MISSING
         pair, fresh = _pair_choice(ctx["said"], fields, choosing)
+        if pair == "group":
+            return None, PAIR_CHECK
         if pair == "ask":
             return None, PICK_ITEM
         if pair == "split":
             state["question"] = PICK_ITEM
             return fresh, None
     if replacement or correction or pair:
-        caption = next((t["owner"] for t in reversed(state["turns"][:-1])
-                        if "owner" in t and not (pair and brain_mod.only_asks(t["owner"]))), "")
+        caption = (state.get("pair_caption", "") if pair else
+                   next((t["owner"] for t in reversed(state["turns"][:-1]) if "owner" in t), ""))
         if pair and not _selected_photo_matches(caption, listing_photos, ctx["photos"], fields.get("photo")):
-            return None, PICK_ITEM
+            return None, PAIR_CHECK
         return caption, None
     return None, None
 
@@ -616,6 +628,8 @@ def _act(conv, msg, now, action, state, content, *, originals):
     # A model question or reply must not lose an explicit split or reopen the mixed batch.
     if (pb and pb.name == "add_product") or (not proposing and listing_photos):
         caption, clarify = _photo_answer(state, msg, ctx, listing_photos, clean if proposing else {})
+    if clarify != PAIR_CHECK:
+        state.pop("pair_caption", None)
     state.pop("question_photos", None)
     bound = [selected] if selected else listing_photos
     if bound and len(bound) == 1 and not msg.attachments and pb and pb.name == "add_product":
@@ -645,7 +659,7 @@ def _act(conv, msg, now, action, state, content, *, originals):
             state["selected_photo"] = ctx["photos"][0]
             clean["photo"] = 1
     if clarify:
-        if clarify == PICK_ITEM:
+        if clarify in (PICK_ITEM, PAIR_CHECK):
             state["question_photos"] = listing_photos
         elif clarify == PAIR_MISSING:
             state["photos"] = []
@@ -666,6 +680,8 @@ def _act(conv, msg, now, action, state, content, *, originals):
                 pair = msg.attachments == 2 and (pb is None or pb.name == "add_product") and not brain_mod.only_asks(ctx["said"])
                 if edit or pair:
                     state["question_photos"] = originals
+                    if pair:
+                        state["pair_caption"] = ctx["said"]
             state["question"] = action["say"]
         _say(conv, state, action["say"], again=ASK_AGAIN, long_ok=True)
         return "question"
@@ -798,6 +814,7 @@ NUMBER_WORDS = {**private.ONES, "twenty": private.TENS["twenty"]}
 PRICE_CHECK = "Just to check, so nothing private goes on the website: what price should it sell for?"
 CAPTION_CHECK = "I read conflicting amounts. Please confirm one selling price and unit, plus any purchase details."
 PHOTO_CHECK = "Please confirm the selling price and purchase details for this photo. Nothing changed."
+PAIR_CHECK = "Are these two views of one product? Say 'one product', or give the photo number and selling price for one item."
 PICK_ITEM = "Which photo should I use first? Start with photo 1 or photo 2, then give its selling price and any purchase details."
 PAIR_MISSING = "I can't read both photos now. Please resend the photos with the price."
 PRIVATE_LEAK = ("I couldn't write that listing without what you paid, how many you have or who you buy from showing, so nothing "

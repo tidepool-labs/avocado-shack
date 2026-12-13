@@ -236,6 +236,32 @@ class ListingCorrection(unittest.TestCase):
                 self.assertFalse(chat.kit.previewer.requests)
                 self.assertEqual(chat.commits(), 0)
 
+    def test_unclear_grouping_can_still_be_one_item_with_the_original_figures(self):
+        for unclear, reply, photo in (("They are the same.", "One product.", 2),
+                                      ("They are the same.", "Photo 1 is the front, photo 2 is the back.", 1),
+                                      ("Photo 1.", "One product. Use photo 1.", 1)):
+            with self.subTest(unclear=unclear, reply=reply):
+                chat, _ = self.chat(PAIR_ASK, fixtures.MILK, pictured(photo=photo, price=None, cost=None, qty=None))
+                photos = self.begin_pair(chat)
+                self.assertEqual(self.say(chat, unclear)[0], "question")
+                self.assertFalse(chat.drafts())
+                self.assertFalse(chat.kit.previewer.requests)
+                self.assertEqual(self.say(chat, reply)[0], "proposed")
+                self.assertEqual(self.priced_add(chat)["photo"], photos[photo - 1])
+                self.assertEqual(chat.commits(), 0)
+
+    def test_confirmed_split_cannot_revive_the_mixed_purchase(self):
+        for split in ("Two products.", "Yes, one for each."):
+            with self.subTest(split=split):
+                chat, _ = self.chat(PAIR_ASK, fixtures.MILK, fixtures.MILK, pictured(photo=2, price=None, cost=None, qty=None))
+                photos = self.begin_pair(chat)
+                for answer in (split, "One product."):
+                    self.assertEqual(self.say(chat, answer)[0], "question")
+                    self.assertFalse(chat.drafts())
+                    self.assertFalse(chat.kit.previewer.requests)
+                self.assertEqual(self.say(chat, "Photo 2, sell for $5 each.")[0], "proposed")
+                self.check_sale_only(chat, photos[1], "5.00 each")
+
     def test_each_product_needs_its_own_photo_and_sale_regardless_of_the_question(self):
         for question, reply in (
             ("Should I make one card for each?", "Yes, one for each."),

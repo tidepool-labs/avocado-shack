@@ -269,6 +269,9 @@ def preview(slots, code=None):
     lines.append("Category: " + voice.quote(category.title()) + (" (say 'category X' to change)" if category == "general" else ""))
     if slots.get("availability"):
         lines.append("Availability: " + {"yes": "in stock", "no": "sold out", "limited": "low on stock"}[slots["availability"]])
+    if more := len(slots.get("supporting_photos") or []):  # AGE-4148: the same product's other photos stay with this card
+        lines.append(f"Also kept with this item: {more} more photo{'s' if more > 1 else ''} of it, for its details. "
+                     "The website shows the main photo.")
     private = []
     if got.get("cost") is not None: private.append("cost " + ii.money_text(got["cost"]))
     if got.get("qty") is not None:

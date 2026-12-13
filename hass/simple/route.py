@@ -314,7 +314,7 @@ def _resend_listing(conv, state, now, *, missing_only=False):
         conv._reply("I'm not sure which preview you mean. Say 'status' to see what's waiting.")
         return "question"
     draft = conv._again_original(row)
-    ctx = {"photos": state.get("photos") or []}
+    ctx = {"photos": state.get("photos") or [], "supporting": state.get("supporting_photos"), "batch": state.get("batch") or []}
     fields, missing, bad = pb_mod.check(conv.simple_brain.playbooks["add_product"], state.get("fields"), ctx)
     plan = executors.product_add(fields, ctx) if not missing and not bad else None
     if not draft or not plan or plan["ops"] != draft["ops"]:
@@ -329,8 +329,8 @@ def _resend_listing(conv, state, now, *, missing_only=False):
 
 
 # -- one message -------------------------------------------------------------------------------------------------------
-def take(conv, msg, now, command, last_try=False, *, fallback_photos):
-    """The simple disposition, or None for classic. Hand off any already-stored originals in their inbound order."""
+def take(conv, msg, now, command, last_try=False):
+    """The simple disposition, or None for classic (rail words, or no usable answer to words without photos)."""
     from hass import conversation as cmod
     if not enabled(conv) or not conv._is_owner(msg) or msg.from_me or msg.kind != "new":
         return None
@@ -397,8 +397,24 @@ def take(conv, msg, now, command, last_try=False, *, fallback_photos):
         stage("brain-end", msg.provider_id)
     if action is None:
         conv._problem("error", "simple-brain", excerpt=str(getattr(conv.simple_brain, "last_error", ""))[:40])
-        fallback_photos.extend(stored)
-        return None
+        kept = _kept_photos(state) and photos
+        if not stored and not kept:
+            return None  # words only, with no kept photo request: the classic path answers them
+        # AGE-4148 (12-13 live, model rate-limited): never the classic per-photo questions with codes. The photos and his
+        # words stay in the open request, so his next message reaches the model with them. An answer sent while the
+        # model is still busy (his price) is kept with them too, so he never has to repeat it.
+        if stored:
+            ask = KEPT_PHOTOS if msg.attachments > 1 else KEPT_PHOTO
+        else:
+            ask = KEPT_ANSWER_PHOTOS if len(photos) > 1 else KEPT_ANSWER_PHOTO
+        state = {**state, "photos": photos, "question": ask,
+                 "turns": [*state.get("turns", []), {"owner": text or f"[{msg.attachments} photo(s)]"}][-MAX_TURNS:]}
+        if stored:
+            state["batch"] = [sha for sha in dict.fromkeys(row["sha256"] for row in stored) if sha in photos]
+        _say(conv, state, ask)
+        state["turns"] = [*state["turns"], {"hass": ask}][-MAX_TURNS:]
+        _save(conv, msg.chat, state, now)
+        return "question"
     action = _evidenced(conv, now, action, payload, [img for _, img in shown], state, text, msg.attachments)
     originals = [row["sha256"] for row in stored]
     if (originals and action["action"] == "playbook" and action["playbook"] == "add_product"
@@ -409,6 +425,8 @@ def take(conv, msg, now, command, last_try=False, *, fallback_photos):
         action = {"action": "ask_owner", "playbook": None, "fields": {}, "say": question, "evidence": None}
     prior = conv.db.execute("SELECT COALESCE(MAX(id), 0) FROM outbox").fetchone()[0]
     state = {**state, "photos": photos, "turns": [*state.get("turns", []), {"owner": text or f"[{msg.attachments} photo(s)]"}][-MAX_TURNS:]}
+    if originals:
+        state["batch"] = [sha for sha in dict.fromkeys(originals) if sha in photos]  # AGE-4148: this message's photos
     disposition = _act(conv, msg, now, action, state, content, originals=originals)
     said = [r[0] for r in conv.db.execute("SELECT text FROM outbox WHERE id > ? AND chat = ? ORDER BY id", (prior, msg.chat))]
     state = _load(conv, msg.chat, now) if disposition == "proposed" else state
@@ -477,6 +495,11 @@ def _typed_listing_numbers(text, clean):
 
 def _waiting_for_photo(state):
     return state.get("playbook") == "add_product" and state.get("question") == REPLACE_PHOTO and not state.get("card")
+
+
+def _kept_photos(state):
+    """AGE-4148: photos kept while the model was busy, still waiting for it to read them (no card yet)."""
+    return bool(state.get("photos")) and state.get("question") in KEPT and not state.get("card")
 
 
 def _listing_photos(state):
@@ -621,6 +644,8 @@ def _act(conv, msg, now, action, state, content, *, originals):
     proposing = action["action"] == "playbook" and pb is not None
     if msg.attachments or (proposing and pb.name != "add_product"):
         state.pop("selected_photo", None)
+        state.pop("supporting_photos", None)
+    ctx["supporting"], ctx["batch"] = state.get("supporting_photos"), state.get("batch") or []
     selected = state.get("selected_photo") if state.get("card") and state.get("playbook") == "add_product" else None
     if listing_photos and not proposing and not msg.attachments and brain_mod.only_asks(ctx["said"]):
         # An information request neither answers the photo question nor changes the pending figures.
@@ -656,8 +681,11 @@ def _act(conv, msg, now, action, state, content, *, originals):
         if (listing_photos and len(listing_photos) == 2 and not msg.attachments and clean.get("photo")
                 and clarify != PICK_ITEM):
             # Both sides informed this answer. A later price/name question must keep the chosen display photo.
-            state["photos"] = ctx["photos"] = [ctx["photos"][clean["photo"] - 1]]
-            state["selected_photo"] = ctx["photos"][0]
+            chosen = ctx["photos"][clean["photo"] - 1]
+            # AGE-4148: the other side of ONE product stays on this draft; a split's other product never does
+            state["supporting_photos"] = ctx["supporting"] = [] if split else [s for s in ctx["photos"] if s != chosen]
+            state["photos"] = ctx["photos"] = [chosen]
+            state["selected_photo"] = chosen
             clean["photo"] = 1
     if clarify:
         if clarify in (PICK_ITEM, PAIR_CHECK):
@@ -678,7 +706,9 @@ def _act(conv, msg, now, action, state, content, *, originals):
                 state.update(playbook=pb.name, fields={**(state.get("fields") or {}), **clean} if pending == pb.name else clean)
             if not pending and not state.get("card"):
                 edit = pb and pb.name == "change_photo" and msg.attachments == 1 and originals == ctx["photos"]
-                pair = msg.attachments == 2 and (pb is None or pb.name == "add_product") and not brain_mod.only_asks(ctx["said"])
+                # AGE-4148: a model that read two photos as one product (add_product with its chosen photo) asks no pair question
+                pair = (msg.attachments == 2 and (pb is None or (pb.name == "add_product" and not clean.get("photo")))
+                        and not brain_mod.only_asks(ctx["said"]))
                 if edit or pair:
                     state["question_photos"] = originals
                     if pair:
@@ -818,6 +848,13 @@ PHOTO_CHECK = "Please confirm the selling price and purchase details for this ph
 PAIR_CHECK = "Are these two views of one product? Say 'one product', or give the photo number and selling price for one item."
 PICK_ITEM = "Which photo should I use first? Start with photo 1 or photo 2, then give its selling price and any purchase details."
 PAIR_MISSING = "I can't read both photos now. Please resend the photos with the price."
+KEPT_PHOTOS = "I couldn't look at the photos just now, so nothing changed yet. I kept them: send the selling price and I'll try again."
+KEPT_PHOTO = "I couldn't look at the photo just now, so nothing changed yet. I kept it: send the selling price and I'll try again."
+KEPT_ANSWER_PHOTOS = ("I still couldn't look at the photos, so nothing changed yet. I kept them and your answer: say 'try again' "
+                      "in a few minutes.")
+KEPT_ANSWER_PHOTO = ("I still couldn't look at the photo, so nothing changed yet. I kept it and your answer: say 'try again' "
+                     "in a few minutes.")
+KEPT = (KEPT_PHOTOS, KEPT_PHOTO, KEPT_ANSWER_PHOTOS, KEPT_ANSWER_PHOTO)
 PRIVATE_LEAK = ("I couldn't write that listing without what you paid, how many you have or who you buy from showing, so nothing "
                 "changed. Please send it again.")
 
@@ -1020,7 +1057,9 @@ def _listing_edit(conv, now, state, words, target, pb, clean, plan):
     clean, missing, bad = pb_mod.check(pb, {**clean, **purchase}, state)
     if missing or bad:
         return None
-    return {**state, "playbook": pb.name, "card": code}, clean, executors.product_add(clean, state), words
+    # AGE-4148: that card's own supporting photos (kept in its private record), never this request's other photos
+    card_ctx = {**state, "supporting": (rec or {}).get("supporting_photos") or []}
+    return {**state, "playbook": pb.name, "card": code}, clean, executors.product_add(clean, card_ctx), words
 
 
 def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, caption=None):
@@ -1116,13 +1155,16 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
         conv._last_draft_code = row["code"]
         got = listing["intake"] if listing else {}
         rec = None
-        if listing and any(got.get(k) is not None for k in ("cost", "qty", "supplier_private")):
+        if listing and (any(got.get(k) is not None for k in ("cost", "qty", "supplier_private"))
+                        or listing.get("supporting_photos")):
             intake = {k: got.get(k) for k in ("price", "cost", "qty", "sold_by") if got.get(k) is not None}
             if "qty" in intake:
                 intake["qty_unit"] = "each"
             rec = item_intake.record(row["code"], listing["name"], listing.get("maker"), listing["shelf"], None, listing["photo"], intake, now)
             if got.get("supplier_private"):
                 rec["supplier"] = got["supplier_private"]  # RETURN 2: private, saved with the record when this card is applied
+            if listing.get("supporting_photos"):
+                rec["supporting_photos"] = listing["supporting_photos"]  # AGE-4148: the same product's other photos
             item_intake.keep_pending(conv.db, row["code"], rec, now)  # private: saved only when this card is applied
         conv._proposal_reply(row, draft, prefix=_check_note(conv, plan) + ((say + "\n") if say and not listing else ""))
     finally:

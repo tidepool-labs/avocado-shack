@@ -440,18 +440,18 @@ class Tee:
 
 
 class TimedResult(unittest.TextTestResult):
+    """Seconds per defining module. A test is charged from the end of the previous test, so the class and module
+    set-up that ran for it (setUpClass, setUpModule) counts for its module: a shard waits for that time too."""
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.seconds, self._t = {}, time.perf_counter()
 
-    def startTest(self, test):
-        self._t = time.perf_counter()
-        super().startTest(test)
-
     def stopTest(self, test):
         super().stopTest(test)
-        mod = type(test).__module__
-        self.seconds[mod] = self.seconds.get(mod, 0.0) + time.perf_counter() - self._t
+        mod, now = type(test).__module__, time.perf_counter()
+        self.seconds[mod] = self.seconds.get(mod, 0.0) + now - self._t
+        self._t = now
 
 
 def read_plan():

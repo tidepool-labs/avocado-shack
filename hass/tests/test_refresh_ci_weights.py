@@ -15,12 +15,12 @@ from scripts.hass import refresh_ci_weights
 from scripts.hass.refresh_ci_weights import reexported_keys, render_weights
 
 
-def run(root, run_id, changes=None):
+def run(root, run_id, changes=None, shards=4):
     records = [
         {"shard": str(i), "tier": "full", "modules": [f"test_m{i}"],
          "ok": True, "tests_run": 1, "errors": 0, "failures": 0,
          "unexpected_successes": 0, "module_seconds": {f"test_m{i}": 1.0}}
-        for i in range(4)
+        for i in range(shards)
     ]
     for i, fields in (changes or {}).items():
         records[i].update(fields)
@@ -48,6 +48,20 @@ class RefreshWeightsTest(unittest.TestCase):
             output = render_weights([first, second, latest], modules, set())
             self.assertEqual(json.loads(output)["seconds"], {"test_m0": 6, "test_m1": 1, "test_m2": 5})
             self.assertEqual(output, render_weights([latest, first, second], modules, set()))
+
+    def test_a_run_is_read_for_the_shard_count_it_used_or_refused(self):
+        # The shard count is a repository setting (HASS_SHARD_JOBS). Bug: only records 0 to 3 were read, so
+        # the modules of a six-shard run's last two shards silently kept the default weight.
+        with TemporaryDirectory() as tmp:
+            six = run(Path(tmp), "100", shards=6)
+            modules = {f"test_m{i}" for i in range(6)}
+            self.assertEqual(json.loads(render_weights([six], modules, set(), 6))["seconds"],
+                             {name: 1 for name in sorted(modules)})
+            with self.assertRaisesRegex(ValueError, "expected the records of 4 shards"):
+                render_weights([six], modules, set())
+            for wrong in (5, 7, 0, ci_shards.MAX_SHARDS + 1):
+                with self.subTest(shards=wrong), self.assertRaises(ValueError):
+                    render_weights([six], modules, set(), wrong)
 
     def test_same_shard_reexport_key_is_never_weighted(self):
         # Contract: a defining module whose test class another listed module

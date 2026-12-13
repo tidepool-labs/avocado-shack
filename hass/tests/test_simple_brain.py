@@ -1498,8 +1498,8 @@ class Playbooks(unittest.TestCase):
 # AGE-4148: the owner's 12-13 chat, words as sent: "New item" with two photos of one jar (front and side). The real
 # photos stay local; two fixture shots of one jar stand in. The model reads the label and writes the photo description.
 JAR_SIDE = base.SYN + "jar-dark-wood.jpg"
-BOUILLON = dict(name="Organic roasted chicken base", brand="Better Than Bouillon", category="pantry", photo=1,
-                image_alt="Jar of Better Than Bouillon roasted chicken base",
+NAME, ALT = "Organic roasted chicken base", "Jar of Better Than Bouillon roasted chicken base"
+BOUILLON = dict(name=NAME, brand="Better Than Bouillon", category="pantry", photo=1, image_alt=ALT,
                 description="A rich, roasted chicken base for soups, gravies and sauces. Stir a spoonful into hot water.")
 ASK_PRICE = act("ask_owner", "add_product", say="What price should it sell for?", **BOUILLON)
 PRICED = act(playbook="add_product", price="8.99", unit="each", **BOUILLON)
@@ -1517,12 +1517,13 @@ class NewItemPhotos(unittest.TestCase):
             self.assertNotIn(word, said[0])
         self.assertNotRegex(said[0], CODE)
 
-    def assert_one_card(self, chat, brain):
+    def assert_one_card(self, chat, brain, said):
         (card,) = self.waiting(chat)
         (op,) = json.loads(card["ops_json"])
         self.assertEqual(op["op"], "product.add")
-        self.assertEqual((op["args"]["name"], op["args"]["sellingPrice"]), (BOUILLON["name"], "8.99 each"))
-        self.assertEqual(op["args"]["imageAlt"], BOUILLON["image_alt"])  # written by Hass, never asked of the owner
+        self.assertEqual((op["args"]["name"], op["args"]["sellingPrice"]), (NAME, "8.99 each"))
+        self.assertEqual(op["args"]["imageAlt"], ALT)  # written by Hass, never asked of the owner
+        self.assertIn("Picture description: " + ALT, "\n".join(said))  # shown, so he can change it
         self.assertEqual(len(chat.drafts()), 1)  # no second, per-photo draft
         self.assertEqual(len(brain.calls[-1][1]), 2)  # the model saw both photos when it made the card
         self.assertEqual(chat.commits(), 0)  # preview only until yes
@@ -1538,7 +1539,7 @@ class NewItemPhotos(unittest.TestCase):
         self.assertEqual(chat.drafts(), [])
         disposition, said = self.say(chat, "$8.99")
         self.assertEqual(disposition, "proposed", said)
-        self.assert_one_card(chat, brain)
+        self.assert_one_card(chat, brain, said)
 
     def test_new_item_photos_are_kept_when_the_model_is_busy(self):
         """12-13 live: the model call was rate-limited and the classic path asked a coded question for each photo."""
@@ -1549,8 +1550,22 @@ class NewItemPhotos(unittest.TestCase):
         self.assertEqual(chat.drafts(), [])  # no coded photo drafts
         disposition, said = self.say(chat, "$8.99")
         self.assertEqual(disposition, "proposed", said)
-        self.assert_one_card(chat, brain)
+        self.assert_one_card(chat, brain, said)
         self.assertIn("New item", json.dumps(brain.calls[-1][0]["open_request"]["recent"]))
+
+    def test_private_purchase_words_from_the_busy_turn_never_reach_the_card(self):
+        """The busy turn's own words carry a purchase figure: the kept reply echoes none, and the retried card keeps it
+        private (or asks), never public."""
+        private_priced = act(playbook="add_product", price="8.99", unit="each", cost="5.10", qty=12, **BOUILLON)
+        chat, brain = self.chat(None, private_priced)
+        disposition, said = self.say(chat, "New item. Bought 12 at $5.10", base.JAR, JAR_SIDE)
+        self.assertEqual((disposition, said), ("question", [route.KEPT_PHOTOS]))
+        disposition, said = self.say(chat, "Sell for $8.99 each")
+        self.assertEqual(disposition, "proposed", said)
+        card = self.assert_one_card(chat, brain, said)
+        self.assertNotIn("5.10", card["ops_json"])  # the public product never carries the purchase figure
+        saved = chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?", (card["code"],)).fetchone()
+        self.assertEqual(json.loads(saved[0])["answers"].get("cost"), "5.10")  # kept privately beside the card
 
 
 if __name__ == "__main__":

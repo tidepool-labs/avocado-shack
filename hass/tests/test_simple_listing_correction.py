@@ -236,6 +236,27 @@ class ListingCorrection(unittest.TestCase):
                 self.assertFalse(chat.kit.previewer.requests)
                 self.assertEqual(chat.commits(), 0)
 
+    def test_each_product_needs_its_own_photo_and_sale_regardless_of_the_question(self):
+        for question, reply in (
+            ("Should I make one card for each?", "Yes, one for each."),
+            ("Should I make a card for each?", "Yes, one for each."),
+            ("Do you want to list these individually?", "Yes, please."),
+        ):
+            with self.subTest(question=question):
+                chat, _ = self.chat(fixtures.act("ask_owner", None, question), fixtures.MILK,
+                                    pictured(photo=2, price="4.00", cost=None, qty=None), pictured(photo=2, price="5.00"),
+                                    pictured(photo=2, price="5.00", cost=None, qty=None))
+                photos = self.begin_pair(chat)
+                sale = "Photo 2, sell for $5 each."
+                # No choice, the stale price, and the stale purchase must each stop before a card.
+                for answer in (reply, sale, sale):
+                    self.assertEqual(self.say(chat, answer)[0], "question")
+                    self.assertFalse(chat.drafts())
+                    self.assertFalse(chat.kit.previewer.requests)
+                    self.assertEqual(chat.commits(), 0)
+                self.assertEqual(self.say(chat, sale)[0], "proposed")
+                self.check_sale_only(chat, photos[1], "5.00 each")
+
     def test_naming_one_of_two_items_cannot_restore_the_mixed_sale_or_purchase(self):
         for stale in (pictured(price="4.00", cost=None, qty=None), pictured(price="5.00")):
             with self.subTest(stale=stale):

@@ -483,7 +483,6 @@ def _listing_photos(state):
     return state.get("question_photos") if state.get("playbook") in (None, "add_product") and not state.get("card") else None
 
 
-_GROUPING = re.compile(r"\b(?:(?:one|two|same|separate|different) (?:item|product|card)s?|front and back)\b", re.I)
 _PAIR_ANSWER = re.compile(
     r"(?:(?:yes|no)[, ]+)?(?:(?:they(?:['’]re| are)|these are|it(?:['’]s| is)|both (?:photos|pictures) (?:show|are(?: of)?)) )?"
     r"(?:(?:the )?front and back|(?:(?:the )?front and back of )?(?:one|(?:the )?same) (?:item|product)|"
@@ -512,7 +511,8 @@ def _pair_choice(text, fields, choosing):
             return "same", None
         pair = _PAIR_ANSWER.fullmatch(text)
         if not pair:
-            return ("ask" if re.search(r"\b(?:same|different|separate|front|back)\b", text) else None), None
+            # The model's question can be worded freely. Only the owner's explicit choice resolves the pair.
+            return "ask", None
         choosing = bool(pair["many"])
         text = pair["detail"] or ""
         if not choosing and not text:
@@ -546,7 +546,7 @@ def _photo_answer(state, msg, ctx, listing_photos, fields):
         if ctx["photos"] != listing_photos:
             return None, PAIR_MISSING
         pair, fresh = _pair_choice(ctx["said"], fields, choosing)
-        if pair == "ask" or (not pair and _GROUPING.search(state.get("question") or "")):
+        if pair == "ask":
             return None, PICK_ITEM
         if pair == "split":
             state["question"] = PICK_ITEM

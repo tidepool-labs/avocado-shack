@@ -759,13 +759,19 @@ class DispatcherHookTests(unittest.TestCase):
         self.assertIsNot(fake.RULES["no-price"], sp.RULES.get("no-price"))  # another group's rule is never replaced
 
     def test_without_the_dispatcher_nothing_happens(self):
-        real = sys.modules.pop("hass.skills.dispatch", None)
+        # ``from hass.skills import dispatch`` reads the package attribute before sys.modules, so both must be gone for the
+        # import to fail. The real registries, emptied of the specials entries first, show that nothing was handed over.
+        real = skills.__dict__.pop("dispatch")
         try:
-            with mock.patch.dict(sys.modules, {"hass.skills.dispatch": None}):
+            with mock.patch.dict(sys.modules, {"hass.skills.dispatch": None}), mock.patch.dict(dispatch.RULES, clear=True), \
+                    mock.patch.dict(dispatch.READ_ONLY), mock.patch.object(dispatch, "READ_ONLY_LONG", set()):
+                dispatch.READ_ONLY.pop("specials.show", None)
                 sp._register()  # an ImportError, swallowed
+                self.assertEqual(dispatch.RULES, {})
+                self.assertNotIn("specials.show", dispatch.READ_ONLY)
+                self.assertEqual(dispatch.READ_ONLY_LONG, set())
         finally:
-            if real is not None:
-                sys.modules["hass.skills.dispatch"] = real
+            skills.__dict__["dispatch"] = real
 
     def test_a_rule_answer_is_the_pair_the_dispatcher_reads(self):
         for rule in sp.RULES.values():

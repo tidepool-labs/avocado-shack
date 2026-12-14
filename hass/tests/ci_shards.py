@@ -690,7 +690,7 @@ def main(argv=None):
     r = sub.add_parser("run")
     r.add_argument("--shard", required=True)
     r.add_argument("--record-dir", required=True)
-    r.add_argument("--workers", type=int, choices=(1, 2), default=1)
+    r.add_argument("--workers", type=int, choices=(1, 2, 3, 4), default=1)
     v = sub.add_parser("verify")
     v.add_argument("--record-dir", required=True)
     v.add_argument("--base", default="HEAD^1")

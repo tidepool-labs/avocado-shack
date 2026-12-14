@@ -189,7 +189,7 @@ jobs:
         env:
           HASS_PLAN: ${{ needs.quick.outputs.plan }}
           SHARD: ${{ matrix.shard }}
-        run: python3 -u hass/tests/ci_shards.py run --shard "$SHARD" --workers 2 --record-dir "$RUNNER_TEMP/hass-records"
+        run: python3 -u hass/tests/ci_shards.py run --shard "$SHARD" --workers 4 --record-dir "$RUNNER_TEMP/hass-records"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

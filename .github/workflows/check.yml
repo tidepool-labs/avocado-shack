@@ -31,13 +31,17 @@ on:
   schedule:
     - cron: "23 10 * * *"  # nightly full suite on main, 02:23 PST
   workflow_dispatch:
+    inputs:
+      workers:
+        description: "TRIAL: test processes per shard (1 to 4)"
+        default: "4"
 
 permissions:
   contents: read
 
 concurrency:
   # The nightly run gets its own group, so it can never replace a pending main push run.
-  group: check-${{ github.event_name == 'schedule' && 'nightly-' || '' }}${{ github.ref }}
+  group: check-${{ github.event_name == 'schedule' && 'nightly-' || '' }}${{ github.ref }}-trial-${{ github.run_id }}
   # A superseded PR run is worth cancelling; a superseded main run is not. Cancelling main's
   # check left main with no verdict on 38 of 45 main runs measured 2026-11-02/03, and
   # bin/mainstate.py reads a cancelled check at HEAD as NO_VERDICT (CANCELMASK-1), which caps
@@ -189,7 +193,16 @@ jobs:
         env:
           HASS_PLAN: ${{ needs.quick.outputs.plan }}
           SHARD: ${{ matrix.shard }}
-        run: python3 -u hass/tests/ci_shards.py run --shard "$SHARD" --workers 4 --record-dir "$RUNNER_TEMP/hass-records"
+          TRIAL_WORKERS: ${{ inputs.workers || '4' }}
+        run: |
+          echo "TRIAL workers $TRIAL_WORKERS, cores $(nproc), $(awk '/MemTotal|MemAvailable|Shmem:/{printf "%s %d MB  ", $1, $2/1024}' /proc/meminfo)"
+          ( while sleep 5; do awk '/MemAvailable|Shmem:/{printf "%d ", $2/1024} END{print ""}' /proc/meminfo; done ) > "$RUNNER_TEMP/trial-mem.log" &
+          sampler=$!
+          rc=0
+          python3 -u hass/tests/ci_shards.py run --shard "$SHARD" --workers "$TRIAL_WORKERS" --record-dir "$RUNNER_TEMP/hass-records" || rc=$?
+          kill "$sampler" || true
+          awk '{if(low==""||$1<low)low=$1; if($2>high)high=$2} END{print "TRIAL-MEM workers '"$TRIAL_WORKERS"': lowest MemAvailable " low " MB, highest Shmem " high " MB, " NR " samples"}' "$RUNNER_TEMP/trial-mem.log"
+          exit "$rc"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

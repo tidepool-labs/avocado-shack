@@ -56,8 +56,8 @@ data directory. That file holds the database path and no mail keys.
 The community database is in the same private directory.
 The Git-ignored repo path community-data points to the private data directory.
 
-To start manually (stop the service first to avoid a port conflict):
-  AVOSHACK_COMMUNITY_DB=<path to the private community database> \
+To start manually from the repo root (stop the service first: same port):
+  AVOSHACK_COMMUNITY_DB=community-data/community.sqlite3 \
     python3 storefront-mockup/community-server.py --port 3101
 
 To view the preview from another computer, forward local port 3101 to the
@@ -93,10 +93,10 @@ Use Git history for source, and separate backups for SQLite and private assets.
 Do not delete the Mac original or its dated handoff backup.
 Before modifying the database, make a consistent SQLite backup using Python's
 sqlite3 backup API; do not copy an actively written database blindly.
-Example (choose a new dated filename each time):
+Example, from the repo root (choose a new dated filename each time):
   python3 reports/hermes-handoff/backup-community.py \
-    --database <private data directory>/community.sqlite3 \
-    --destination <private data directory>/backups/community-YYYYMMDD-HHMM.sqlite3
+    --database community-data/community.sqlite3 \
+    --destination community-data/backups/community-YYYYMMDD-HHMM.sqlite3
 The old PostgreSQL archive was copied while no commerce database process ran.
 It is an archival Mac snapshot, not a verified Linux migration.
 

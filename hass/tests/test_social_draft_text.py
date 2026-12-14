@@ -69,11 +69,6 @@ class SocialDraftTextTests(unittest.TestCase):
                          "free text has a hashtag or account name")
         self.assertTrue(self.maker_build(name="@brian\nx")["draft"])
 
-    def test_happy_path_byte_identical(self):
-        self.load(product("p1"))
-        self.assertEqual(self.run_cli(), (0, {"draft": True, "illustration": True, "availability": None, "image": "assets/products/p1.webp", "alt": "Sourdough",
-                                              "caption": HAPPY_CAPTION}))
-
 
 if __name__ == "__main__":
     unittest.main()

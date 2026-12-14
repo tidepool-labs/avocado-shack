@@ -196,3 +196,18 @@ class TrackedPrivateTests(unittest.TestCase):
                 self.assertRaisesRegex(AssertionError, "not a git checkout", scan, tmp)
                 with mock.patch("subprocess.run", side_effect=FileNotFoundError("git")):
                     self.assertRaises(AssertionError, scan, REPO)
+
+    def test_handoff_folder_holds_no_server_details(self):
+        # The October migration records that named the server's paths, unit and key arrangement left this public
+        # tree; what stays tracked in the folder (the brief, the backup helper, two checks) must not bring them back.
+        # Tracked files only: an operator's checkout may hold Git-ignored private files beside them.
+        try:
+            kept = [p for p in git(REPO, "ls-files", "-z", "--", "reports/hermes-handoff").split("\0") if p]
+        except NotACheckout:
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                raise AssertionError("not a git checkout (CI must not skip this check)") from None
+            raise unittest.SkipTest("not a git checkout") from None
+        self.assertIn("reports/hermes-handoff/backup-community.py", kept)  # the handoff's backup example runs it
+        for path in kept:
+            with self.subTest(page=path):
+                self.assertEqual(runbook_marks((REPO / path).read_text(encoding="utf-8", errors="replace")), [], path)

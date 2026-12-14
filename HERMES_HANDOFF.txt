@@ -104,8 +104,8 @@ CHECKS
 Previously saved QA: catalog-only-QA.json, community-api-QA.json,
 community-ui-QA.json. They cover 170 records, filters, details, duplicate-free
 scrolling, consent/RSVP persistence and capacity, mobile widths 320–1440.
-Do not call historical checks a new run. Migration checks are in
-reports/hermes-handoff/migration-verification.json and the private manifest.
+Do not call historical checks a new run. Migration checks are in the
+operator's private records (migration-verification.json) and the private manifest.
 Use isolated fixtures for real RSVP tests; do not add fake club history or people.
 Browser QA scripts need Playwright. Some older scripts hardcode the Mac's bundled
 runtime; adapt test-only paths or install approved Linux test tooling before reuse.
@@ -119,7 +119,7 @@ can review changes within the same Messages conversation; no second dashboard
 is required. No bridge or Hass editing service is connected by this handoff.
 
 Existing site operations still apply:
-1. Read migration-verification.json and check service/repository health.
+1. Read the migration checks in the operator's private records and check service/repository health.
 2. Confirm actual next hike details with Michael before enabling its RSVP.
 3. Confirm sender mailbox/domain access before connecting mail delivery and
    unsubscribe handling. Preserve separate newsletter/hiking consent.

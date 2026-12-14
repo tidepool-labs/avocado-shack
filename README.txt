@@ -9,10 +9,10 @@ Run from this folder:
   python3 storefront-mockup/community-server.py --port 3101
 Catalog: http://127.0.0.1:3101/
 Hiking club: http://127.0.0.1:3101/hike
-Open these on the server machine, or use the private SSH tunnel
-in HERMES_HANDOFF.txt from another computer.
+Open these on the server machine. Viewing them from another computer uses the
+operator's private remote access; ask the operator.
 
-Read HERMES_HANDOFF.txt for ownership, paths, operation, checks and remaining work.
+Read HERMES_HANDOFF.txt for ownership, scope, checks and remaining work.
 Read storefront-mockup/README.md for current implementation details.
 BUILD_LEDGER.md is chronological; its opening objective describes older work.
 
@@ -30,7 +30,7 @@ future direction, not an existing integration. Hass is the assistant name;
 older files say Astra. Michael Wolfe is the store owner.
 
 SECURITY / DATA
-This repository is private. Credentials, databases, old evidence, original
+This repository is public. Credentials, databases, old evidence, original
 photo caches and full-size product PNGs are stored separately in the private
 handoff archive. Optimized product WebP images are included in the repository.
 Do not publish, configure public routing, send email, or activate commerce as

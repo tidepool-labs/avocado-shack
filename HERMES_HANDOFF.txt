@@ -4,14 +4,14 @@ Read this before changing the project.
 
 OWNER AND REPOSITORY
 Store owner: Michael Wolfe. Assistant product name: Hass.
-Private GitHub: https://github.com/Grahammmm/avocado-shack
-GitHub account owner: Grahammmm. Do not transfer account ownership without direction.
-Agent Orange uses a repository-scoped write deploy key in the private data directory.
-Git core.sshCommand pins that key and GitHub host keys; no account-wide token copied.
-Mac original: /Users/owner/Documents/ChatGPT/Avo_Shack
-Agent Orange working copy: /home/user/repos/avocado-shack
-Private runtime data: /home/user/.local/share/avocado-shack
-Historical Mac archive: private runtime data /mac-archive
+GitHub: https://github.com/tidepool-labs/avocado-shack. This repository is public.
+Do not transfer ownership of the repository without direction.
+The operations runbook is not kept here. How the server reaches GitHub, where the
+working copy and private data sit, the service commands and the remote preview
+connection are in the operator's private notes. Ask the operator for them.
+Do not write host names, absolute paths, key arrangements or connection commands
+into this repository. The private runtime data directory and the original Mac
+project with its dated archive are kept outside GitHub.
 
 CURRENT SCOPE / SOURCE OF TRUTH
 The active site is storefront-mockup/, a catalog for in-person shopping with
@@ -48,26 +48,26 @@ Selected logo direction is not yet final; preserve the saved alternatives.
 
 PRIVATE SANDBOX
 Only bind to 127.0.0.1. No public proxy, tunnel URL, DNS change or publication.
-Service: avocado-shack-sandbox.service (user service).
-  systemctl --user status avocado-shack-sandbox.service
-  systemctl --user restart avocado-shack-sandbox.service
-  journalctl --user -u avocado-shack-sandbox.service -n 50 --no-pager
-Environment file: private runtime data /sandbox.env (contains DB path, no mail keys).
-Database: private runtime data /community.sqlite3
+The sandbox runs as a user service on the operator's server. Its unit name and
+the commands to check, restart and read its log are in the operator's private
+notes.
+The service reads its settings from an environment file in the private runtime
+data directory. That file holds the database path and no mail keys.
+The community database is in the same private directory.
 The Git-ignored repo path community-data points to the private data directory.
 
 To start manually (stop the service first to avoid a port conflict):
-  AVOSHACK_COMMUNITY_DB=/home/user/.local/share/avocado-shack/community.sqlite3 \
-    python3 /home/user/repos/avocado-shack/storefront-mockup/community-server.py --port 3101
+  AVOSHACK_COMMUNITY_DB=<path to the private community database> \
+    python3 storefront-mockup/community-server.py --port 3101
 
-From the Mac, when local port 3101 is free:
-  ssh -N -L 127.0.0.1:3101:127.0.0.1:3101 agentorange
-Then view http://127.0.0.1:3101/ on the Mac. This uses private SSH access.
-If a forwarding-only (-N) connection stalls, this session-backed connection
-returned HTML on October 27; a subsequent browser check loaded the full page.
-Stop the old local forward before trying this one:
-  ssh -T -L 127.0.0.1:3101:127.0.0.1:3101 agentorange 'sleep 3600'
-This alternate preview connection lasts one hour; the private service stays on.
+To view the preview from another computer, forward local port 3101 to the
+server's loopback port 3101 over the operator's private remote access, then
+view http://127.0.0.1:3101/ on that computer. The host name and the exact
+commands are in the operator's private notes, with the alternative that worked
+on October 27 when a forwarding-only connection stalled.
+Stop an old local forward before starting another.
+The preview connection is temporary; the private service stays on.
+Nothing here makes the site reachable from the public internet.
 Do not change the local port without adjusting server Host/Origin validation.
 
 FILES TO EDIT
@@ -85,8 +85,8 @@ Read storefront-mockup/README.md for event schema and run/check details.
 Read reports/hermes-handoff/OWNER_AND_PRODUCT_BRIEF.txt for business context.
 
 GIT AND DATA
-Commit reviewed source/content and optimized WebP assets. Private repository does
-not authorize committing passwords, participant data or full historical backups.
+Commit reviewed source/content and optimized WebP assets. This repository is public:
+never commit passwords, participant data or full historical backups.
 .gitignore excludes databases, .runtime, dependencies, historical evidence,
 intake photo caches and full-size product PNGs. These are in the private archive.
 Use Git history for source, and separate backups for SQLite and private assets.
@@ -95,8 +95,8 @@ Before modifying the database, make a consistent SQLite backup using Python's
 sqlite3 backup API; do not copy an actively written database blindly.
 Example (choose a new dated filename each time):
   python3 reports/hermes-handoff/backup-community.py \
-    --database /home/user/.local/share/avocado-shack/community.sqlite3 \
-    --destination /home/user/.local/share/avocado-shack/backups/community-YYYYMMDD-HHMM.sqlite3
+    --database <private data directory>/community.sqlite3 \
+    --destination <private data directory>/backups/community-YYYYMMDD-HHMM.sqlite3
 The old PostgreSQL archive was copied while no commerce database process ran.
 It is an archival Mac snapshot, not a verified Linux migration.
 

@@ -18,7 +18,7 @@ The working website is a food catalog for in-person visits, with the North Coast
 | The steps G does to connect the text channel | [Connecting the channel](docs/hass/CONNECT.md) |
 | Release steps and the decisions still open | [Release and handover](docs/hass/HANDOVER.md) |
 | Implementation and verification requirements | [Technical plan](docs/hass/IMPLEMENTATION.md) |
-| Existing site's operation and private data locations | [Project handoff](HERMES_HANDOFF.txt) |
+| Existing site's scope, rules and remaining work | [Project handoff](HERMES_HANDOFF.txt) |
 | Website files, event format and checks | [Storefront guide](storefront-mockup/README.md) |
 | Decisions and actual completed work | [Build ledger](BUILD_LEDGER.md) |
 
@@ -41,11 +41,11 @@ The active code is in [`storefront-mockup/`](storefront-mockup/). The `commerce/
 | Location | Purpose |
 | --- | --- |
 | This public GitHub repository | Shared source, plans, issues and source history |
-| Agent Orange: `/home/user/repos/avocado-shack` | Working checkout and private website service |
-| Agent Orange: `/home/user/.local/share/avocado-shack` | Private runtime, community database and archived data; outside Git |
-| Mac: `/Users/owner/Documents/ChatGPT/Avo_Shack` | Preserved original project and `handoff-backups/2026-10-20` |
+| The operator's server | Working checkout and private website service |
+| A private data directory on that server | Private runtime, community database and archived data; outside Git |
+| The original Mac | Preserved original project and its dated handoff backup |
 | Dedicated Mac for Hass | User confirms one is available; identity, account and bridge setup remain pending |
 
 Credentials, participant details, message history, original photo archives and private backups stay out of GitHub. Optimized images needed to render the website are already included. This repository is not a complete export of personal chats or external accounts.
 
-The preview remains bound to `127.0.0.1:3101` on Agent Orange. Use the private SSH instructions in [the handoff](HERMES_HANDOFF.txt). Do not enable GitHub Pages or public hosting as part of ordinary development.
+The preview remains bound to `127.0.0.1:3101` on the operator's server. Viewing it from another computer uses the operator's private remote access; the exact steps are kept in the operator's private notes, not in this repository. Do not enable GitHub Pages or public hosting as part of ordinary development.

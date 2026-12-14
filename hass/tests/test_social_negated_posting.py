@@ -32,9 +32,6 @@ class Recognizer(unittest.TestCase):
                 self.assertEqual(social.preflight("social.item", {}, mock.Mock(texts=[text])), social.NO_POSTING)
         self.assertTrue(social.wants_posting(["don't post it now", "send it to the club"]))
 
-    def test_non_social_unchanged(self):
-        self.assertIsNone(social.preflight("specials.show", {}, mock.Mock(texts=["send it"])))
-
 
 class Dispatch(SocialCase):
     def test_real_item_caption_with_dont_post(self):

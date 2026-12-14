@@ -15,6 +15,14 @@ runs:
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/install-playwright.sh"
 
+    # Hosted images list packages.microsoft.com as an apt source. No job here installs anything from it, but
+    # when it answers 403 `apt-get update` exits 100 and the job ends before a test runs (`hass shard 4` of
+    # run 49184883150). This runs before the first update of the job; the script explains what it leaves alone.
+    - name: Set aside apt sources no job uses (GitHub-hosted only)
+      if: runner.environment == 'github-hosted'
+      shell: bash
+      run: sudo bash "$GITHUB_ACTION_PATH/skip-unused-apt-sources.sh" /etc/apt/sources.list.d
+
     # The AgentOrange runners are unprivileged user services (no sudo), so
     # `--with-deps` / `install-deps` (which apt-get through sudo) only run on
     # GitHub-hosted runners. The self-hosted host already has Chromium's

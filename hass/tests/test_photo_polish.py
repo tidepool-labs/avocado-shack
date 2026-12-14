@@ -556,6 +556,61 @@ class BackgroundTests(unittest.TestCase):
                 after = record.stat()
                 self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
 
+    @mock.patch.object(photo_polish, "words", NO_LABEL)
+    def test_a_service_failure_is_asked_again_at_most_twice_and_every_record_is_kept(self):
+        """AGE-4148 (12-13 live: polish-auth in the rate-limit hour, never asked again): ``retry`` frees a TRANSIENT
+        decision so ``start`` asks again; the old record stays as <sha>.try-<n>.json, and the store still verifies."""
+        bare = Bare(self)
+        data = photo("jar-white-sheet")
+        sha = bare.store(data)
+        folder = photo_polish._folder(bare.media, sha)
+        no_sign_in = Stub(said={"ok": False, "code": "auth"})
+        self.assertEqual(photo_polish.run(bare.media, sha, transport=no_sign_in), "auth")
+        first = (folder / f"{sha}.json").read_bytes()
+        self.assertTrue(photo_polish.retry(bare.media, sha))
+        self.assertIsNone(photo_polish.decision(bare.media, sha))
+        self.assertEqual((folder / f"{sha}.try-1.json").read_bytes(), first)  # kept, byte for byte
+        self.assertEqual(photo_polish.run(bare.media, sha, transport=Stub(said={"ok": False, "code": "timeout"})), "timeout")
+        self.assertTrue(photo_polish.retry(bare.media, sha))
+        self.assertEqual(photo_polish.run(bare.media, sha, transport=Stub(edit_of(data))), "ok")
+        self.assertIsNotNone(photo_polish.polished(bare.media, sha))
+        self.assertFalse(photo_polish.retry(bare.media, sha))  # a published picture is never asked again
+        self.assertEqual(sorted(p.name for p in folder.iterdir() if p.name.startswith(sha)),
+                         [f"{sha}.jpg", f"{sha}.json", f"{sha}.try-1.json", f"{sha}.try-2.json"])
+        self.assertEqual(media.verify_store(bare.media)["result"], "ok")
+        media._write_new(bare.media / "originals" / sha[:2] / f"{sha}.try-1.json", first)  # only the polish store has them
+        self.assertIn(f"unknown entry: originals/{sha[:2]}/{sha[:12]}.try-1.json", media.verify_store(bare.media)["problems"])
+
+        bare = Bare(self)  # the budget: two new asks per photo, then the decision stays
+        sha = bare.store(data)
+        for _ in range(photo_polish.RETRIES):
+            photo_polish.run(bare.media, sha, transport=no_sign_in)
+            self.assertTrue(photo_polish.retry(bare.media, sha))
+        photo_polish.run(bare.media, sha, transport=no_sign_in)
+        self.assertFalse(photo_polish.retry(bare.media, sha))
+        self.assertEqual(photo_polish.decision(bare.media, sha)["code"], "auth")
+
+    def test_a_verdict_on_the_picture_or_a_running_job_is_never_asked_again(self):
+        """Nearest allowed cases: a gate verdict, a fallback install settled, or a job still running keeps its decision."""
+        data = photo("jar-white-sheet")
+        for code in ("match", "text", "colour", "late", "not-run"):
+            with self.subTest(code=code):
+                bare = Bare(self)
+                sha = bare.store(data)
+                photo_polish._settle(bare.media, sha, "house", code)
+                self.assertFalse(photo_polish.retry(bare.media, sha))
+                self.assertEqual(photo_polish.decision(bare.media, sha)["code"], code)
+        bare = Bare(self)
+        sha = bare.store(data)
+        photo_polish._settle(bare.media, sha, "house", "auth")
+        photo_polish._running.add(sha)
+        try:
+            self.assertFalse(photo_polish.retry(bare.media, sha))
+        finally:
+            photo_polish._running.discard(sha)
+        self.assertEqual(photo_polish.decision(bare.media, sha)["code"], "auth")
+        self.assertFalse(photo_polish.retry(bare.media, "not-a-sha"))
+
     def test_switch_off_or_without_house_render_installs_as_before(self):
         data = photo("jar-white-sheet")
         for settings in ({"photo_polish": False}, {"photo_polish": "true"}, {"houseRender": False}):

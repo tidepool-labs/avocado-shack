@@ -15,6 +15,7 @@ import io
 import json
 import time
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -234,7 +235,9 @@ class RetakeKeepsTheItem(unittest.TestCase):
         self.assertEqual((disposition, said), ("cancelled", [route.ITEM_DROPPED]))  # never an old draft's timeout
         self.assertEqual(route._load(chat.conv, testkit.CHAT, chat.now).get("fields"), None)
         self.assertEqual(len(brain.calls), 3)  # "No" is a rail word: never the model
-        self.assertEqual(self.edit.calls, 2)  # once per photo when it came; the clean-up is not sent the same photo again
+        # Once per photo when it came, then the listing photo once more on each turn that tried its card (AGE-4148:
+        # "auth" is the image service failing, not the photo), within photo_polish.RETRIES.
+        self.assertEqual(self.edit.calls, 2 + photo_polish.RETRIES)
 
     def test_a_bare_no_with_a_waiting_card_still_cancels_that_card(self):
         """Nearest allowed case: while a card waits for his yes, a bare no cancels the card (classic path, unchanged),
@@ -361,6 +364,43 @@ class RetakeKeepsTheItem(unittest.TestCase):
         record = self.record(chat, card["code"])
         self.assertEqual((record["answers"]["cost"], record["answers"]["qty"]), ("1.00", 20))
         self.assertEqual(chat.commits(), 0)
+
+    def test_do_your_best_asks_the_clean_up_again_and_shows_the_card(self):
+        """AGE-4148 (12-14 live): the clean-up that rescues a busy photo had failed only because the image service was
+        signed out (polish-auth, 12-13); settled once, it was never asked again, so "Just do your best" could only get
+        the retake. Now the turn that makes the card asks it again, and the card shows the styled picture."""
+        chat, brain = self.until_retake(self.PRICED, self.PRICED)
+        calls = self.edit.calls
+        self.edit = chat.conv.polish_transport = SlowEdit(0.0)  # the image service is back
+        with mock.patch.object(photo_polish, "gate", return_value={"ok": True, "code": "ok", "jpeg": styled_jpeg()}):
+            disposition, said = self.say(chat, self.BEST)
+        self.assertEqual(disposition, "proposed", said)
+        self.assertEqual(self.edit.calls, 1)  # the listing photo only, once
+        self.assertIn("Picture: styled from your photo.", "\n".join(said))
+        (card,) = [d for d in chat.drafts() if d["state"] == "proposed"]
+        (op,) = json.loads(card["ops_json"])
+        self.assertEqual((op["args"]["name"], op["args"]["sellingPrice"]), (NAME, "2.00 each"))
+        self.assertEqual((chat.commits(), len(brain.calls)), (0, 3))  # preview only until yes
+        root = chat.conv.settings["mediaRoot"]
+        self.assertEqual(photo_polish.decision(root, op["args"]["photo"])["use"], "polished")
+        self.assertGreater(calls, 2)  # the signed-out service was asked again before, within the budget
+
+    def test_a_card_that_shows_the_photo_keeps_its_picture(self):
+        """Nearest allowed case: while a card that shows the photo waits for yes (or is being applied), the clean-up is
+        not asked again, so prepare, apply and verify publish the picture the card showed."""
+        chat, brain = self.chat(MILK)
+        self.edit = chat.conv.polish_transport = SlowEdit(0.0)
+        with mock.patch.object(photo_polish, "gate", return_value={"ok": True, "code": "ok", "jpeg": styled_jpeg()}):
+            self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")
+        (card,) = [d for d in chat.drafts() if d["state"] == "proposed"]
+        ops = json.loads(card["ops_json"])
+        sha = ops[0]["args"]["photo"]
+        self.assertFalse(route._no_card_shows(chat.conv, sha))
+        self.assertTrue(route._no_card_shows(chat.conv, "0" * 64))
+        with mock.patch.object(photo_polish, "retry", side_effect=AssertionError("asked again under a waiting card")):
+            route._polish_wait(chat.conv, ops)
+        with mock.patch.object(chat.conv, "_now", return_value=chat.conv._expiry(card) + timedelta(seconds=1)):
+            self.assertTrue(route._no_card_shows(chat.conv, sha))  # a lapsed card can no longer be approved
 
 
 if __name__ == "__main__":

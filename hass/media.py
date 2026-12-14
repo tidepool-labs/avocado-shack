@@ -457,7 +457,7 @@ def verify_store(root) -> dict:
             entries = list(os.scandir(path))  # list() exhausts the iterator, which closes it
         except OSError: return problems.add(f"unreadable: {short(rel)}")
         for e in entries:
-            sub, m = e.name if depth == 0 else f"{rel}/{e.name}", depth == 2 and re.fullmatch(r"([0-9a-f]{64})\.(jpg|png|json)", e.name)
+            sub, m = e.name if depth == 0 else f"{rel}/{e.name}", depth == 2 and re.fullmatch(r"([0-9a-f]{64})\.(jpg|png|json|try-[1-9]\.json)", e.name)
             try:
                 if e.is_symlink(): problems.add(f"symlink: {short(sub)}")
                 elif depth < 2 and e.is_dir(follow_symlinks=False) and re.fullmatch(("originals|web|polish", "[0-9a-f]{2}")[depth], e.name):
@@ -465,7 +465,8 @@ def verify_store(root) -> dict:
                 elif depth == 2 and e.name.startswith(".tmp-") and e.is_file(follow_symlinks=False):
                     problems.add(f"leftover temp: {path.name}")
                 elif m and e.is_file(follow_symlinks=False) and m[1][:2] == path.name and not (rel[:3] == "web" and m[2] == "json") \
-                        and not (rel[:6] == "polish" and m[2] == "png"):  # HASS-IMAGE-1: polish/<aa>/<sha>.json + .jpg
+                        and not (rel[:6] == "polish" and m[2] == "png") \
+                        and (rel[:6] == "polish" or not m[2].startswith("try-")):  # HASS-IMAGE-1: polish/<aa>/<sha>.json + .jpg; AGE-4148: + .try-<n>.json
                     if stat.S_IMODE(e.stat(follow_symlinks=False).st_mode) != 0o600: problems.add(f"mode: {short(sub)}")
                     found[rel.split("/")[0]].setdefault(m[1], {})[m[2]] = e.path
                 else: problems.add(f"unknown entry: {short(sub)}")

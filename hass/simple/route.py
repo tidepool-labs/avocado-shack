@@ -170,6 +170,16 @@ def _polish_start(conv, shas):
             _POLISH[sha] = (worker, time.monotonic() + _budget())
 
 
+def _no_card_shows(conv, sha):
+    """AGE-4148: no open draft (waiting for details or a yes, or being applied) names this photo, so asking the clean-up
+    again cannot change a picture a card already showed (prepare, apply and verify must read the same decision)."""
+    now = conv._now()
+    for row in conv._drafts("state IN ('needs-details', 'proposed', 'approved')"):
+        if sha in (row["ops_json"] or "") and (row["state"] == "approved" or conv._expiry(row) > now):
+            return False
+    return True
+
+
 def _polish_wait(conv, ops):
     """Before a card that installs a photo is prepared, wait (bounded by the polish timeout) for that photo's
     house-style picture, so photos.install publishes it instead of settling the fallback while it is still running.
@@ -180,8 +190,8 @@ def _polish_wait(conv, ops):
     root = conv.settings["mediaRoot"]
     for sha in shas:
         try:
-            if photo_polish.decision(root, sha) is None:
-                _polish_start(conv, [sha])
+            if photo_polish.decision(root, sha) is None or (_no_card_shows(conv, sha) and photo_polish.retry(root, sha)):
+                _polish_start(conv, [sha])  # AGE-4148: a clean-up the image service failed is asked again for this card
         except Exception:  # noqa: BLE001 - an unusable polish store means the fallback, as install decides
             continue
     for sha in shas:

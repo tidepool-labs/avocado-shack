@@ -19,7 +19,9 @@ Credentials: Hass never sees, reads or stores a key. The image call runs inside 
 
 Determinism: ``photos.install`` runs at prepare, apply and verify and must give the same bytes each time. The decision
 is written once (never overwritten, ``media._write_new``); if install comes first it settles the fallback itself and a
-late answer is dropped (``polish-late``). Storage, all private, outside the repository and the site:
+late answer is dropped (``polish-late``). AGE-4148: a decision settled because the image service failed (``TRANSIENT``)
+may be set aside by ``retry`` (kept as ``<sha>.try-<n>.json``) when no open card shows the photo. Storage, all private,
+outside the repository and the site:
   <mediaRoot>/polish/<sha[:2]>/<sha>.json   {"use": "polished" | "house", "code", "model", "seconds", "jpeg_sha256"}
   <mediaRoot>/polish/<sha[:2]>/<sha>.jpg    the picture to publish, only for "polished"
 The original photo stays where media.py keeps it; only the settled JPEG is ever copied into the site.
@@ -92,6 +94,11 @@ REGISTER_STEPS = 80  # at most this many one-px refinement steps for the word ma
 REGISTER_WORK = 400  # ...and its last climb is on a copy this many px on its long side
 ALLOWED_STYLE = {"no photo background left inside the product (patterned cloth, planks)"}  # a white label panel on a
 # generated seamless background is not left-over photo background; every other house-style hard failure rejects
+
+# AGE-4148: codes where the image service failed, not the photo (12-13 live: "auth" in the rate-limit hour). Only these
+# may be asked again (``retry``); every gate verdict on the picture itself stays settled for good.
+TRANSIENT = ("auth", "api", "timeout", "no-hermes", "transport", "hermes")
+RETRIES = 2  # AGE-4148: at most this many new asks per photo, each on an owner turn that makes its card
 
 _running: set = set()
 _lock = threading.Lock()
@@ -281,6 +288,30 @@ def polished(root, sha):
         if jpeg is not None and hashlib.sha256(jpeg).hexdigest() == got.get("jpeg_sha256"):
             return jpeg
     return None
+
+
+def retry(root, sha) -> bool:
+    """AGE-4148: set aside a decision the image service settled by failing (``TRANSIENT``), so ``start`` asks it again;
+    True when it did. The record is never overwritten or removed: it is linked to ``<sha>.try-<n>.json`` (n = 1 ..
+    RETRIES, so at most RETRIES new asks per photo) before its own name is freed. A picture verdict (gate codes, late,
+    not-run, bad-record) and a running job are left alone. The caller makes sure no open card shows this photo, since
+    prepare, apply and verify of a card must read the same decision. Never raises."""
+    try:
+        if not isinstance(sha, str) or not media.SHA_RE.fullmatch(sha):
+            return False
+        with _lock:
+            got = decision(root, sha)
+            if sha in _running or not got or got.get("use") != "house" or got.get("code") not in TRANSIENT:
+                return False
+            folder = _folder(root, sha)
+            free = [n for n in range(1, RETRIES + 1) if media._existing(folder / f"{sha}.try-{n}.json") is None]
+            if not free:
+                return False
+            os.link(folder / f"{sha}.json", folder / f"{sha}.try-{free[0]}.json", follow_symlinks=False)  # never overwrites
+            os.unlink(folder / f"{sha}.json")
+            return True
+    except Exception:  # noqa: BLE001 - an unusable store keeps the settled decision, as before
+        return False
 
 
 # ---------------------------------------------------------------- the run

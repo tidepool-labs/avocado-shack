@@ -1,6 +1,7 @@
 """H21: fail, naming the path, if a private runtime file is tracked by Git (force-added or Hass-state-shaped).
 Reads `git ls-files` only. Outside a checkout the repo test skips, except with GITHUB_ACTIONS=true, where it fails.
-Also: the four root pages every reader opens first hold no operations runbook (this repository is public)."""
+Also: the five root pages every reader opens first hold no operations runbook, and no tracked page says this repository is
+private (it is public; a page that says otherwise invites the next operations note)."""
 
 import os
 import re
@@ -15,7 +16,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[2]
 STATE_NAMES = frozenset({"conversation.sqlite3", "inbox.sqlite3", "writer.lock"})
 BACKUP_RE = re.compile(r"hass-state-\d{8}T\d{6}Z")
-ROOT_PAGES = ("AGENTS.md", "HERMES_HANDOFF.txt", "README.md", "README.txt")
+ROOT_PAGES = ("AGENTS.md", "BUILD_LEDGER.md", "HERMES_HANDOFF.txt", "README.md", "README.txt")
 # What an operations runbook is made of. Scope, rules and the loopback preview address are not in this list.
 RUNBOOK_MARKS = (
     ("absolute home path", re.compile(r"(?:/home|/Users)/[\w.-]+")),
@@ -23,8 +24,9 @@ RUNBOOK_MARKS = (
     ("service command", re.compile(r"\b(?:systemctl|journalctl)\b")),
     ("unit name", re.compile(r"[\w@-]+\.(?:service|timer|socket)\b")),
     ("key arrangement", re.compile(r"deploy key|sshCommand|host keys?", re.I)),
-    ("says the repository is private", re.compile(r"repository is private|private (?:github|repository)", re.I)),
+    ("says the repository is private", re.compile(r"repo(?:sitory)? is private|private (?:github|repository)", re.I)),
 )
+PRIVATE_CLAIM = RUNBOOK_MARKS[-1][1]
 
 
 class NotACheckout(Exception):
@@ -91,9 +93,20 @@ def tracked_problems(repo):
     return [f"{p}: tracked but ignored by .gitignore" for p in ignored] + private_reasons(tracked)
 
 
-def scan(repo):
+def pages_claiming_private(repo):
+    """`<path>:<line>` for every line of a tracked .md or .txt page that says this repository is private."""
+    out = []
+    for path in git(repo, "ls-files", "-z", "--", "*.md", "*.txt").split("\0"):
+        page = Path(repo) / path
+        if path and page.is_file():
+            lines = page.read_text(encoding="utf-8", errors="replace").splitlines()
+            out += [f"{path}:{n}" for n, line in enumerate(lines, 1) if PRIVATE_CLAIM.search(line)]
+    return out
+
+
+def scan(repo, check=tracked_problems):
     try:
-        return tracked_problems(repo)
+        return check(repo)
     except NotACheckout:
         if os.environ.get("GITHUB_ACTIONS") == "true":
             raise AssertionError("not a git checkout (CI must not skip this check)") from None
@@ -109,6 +122,22 @@ class TrackedPrivateTests(unittest.TestCase):
         for page in ROOT_PAGES:
             with self.subTest(page=page):
                 self.assertEqual(runbook_marks((REPO / page).read_text(encoding="utf-8")), [], page)
+
+    def test_no_tracked_page_says_the_repository_is_private(self):
+        claims = scan(REPO, pages_claiming_private)
+        self.assertEqual(claims, [], "this repository is public; these lines say it is private:\n" + "\n".join(claims))
+
+    def test_private_claim_is_found_in_tracked_pages_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            git(tmp, "init", "-q")
+            pages = {"LEDGER.md": "## Entry\nPushed to private GitHub.\n", "docs/RUNBOOK.txt": "The repo is private.\n",
+                     "docs/PUBLISHING.md": "A gate-private repo is built from the verified commit.\n",
+                     "tool.py": "# this repository is private\n", "draft.md": "This repository is private.\n"}
+            for name, text in pages.items():
+                (Path(tmp) / name).parent.mkdir(exist_ok=True)
+                (Path(tmp) / name).write_text(text)
+            git(tmp, "add", "LEDGER.md", "docs", "tool.py")  # draft.md stays untracked
+            self.assertEqual(pages_claiming_private(tmp), ["LEDGER.md:2", "docs/RUNBOOK.txt:1"])
 
     def test_runbook_matcher_flags_each_mark_and_passes_what_the_pages_keep(self):
         # Synthetic lines: an invented host, user and unit.

@@ -1,8 +1,11 @@
 """H21: fail, naming the path, if a private runtime file is tracked by Git (force-added or Hass-state-shaped).
-Reads `git ls-files` only. Outside a checkout the repo test skips, except with GITHUB_ACTIONS=true, where it fails."""
+Reads `git ls-files` only. Outside a checkout the repo test skips, except with GITHUB_ACTIONS=true, where it fails.
+Also: the four root pages every reader opens first hold no operations runbook (this repository is public)."""
 
 import os
 import re
+import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -12,6 +15,16 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[2]
 STATE_NAMES = frozenset({"conversation.sqlite3", "inbox.sqlite3", "writer.lock"})
 BACKUP_RE = re.compile(r"hass-state-\d{8}T\d{6}Z")
+ROOT_PAGES = ("AGENTS.md", "HERMES_HANDOFF.txt", "README.md", "README.txt")
+# What an operations runbook is made of. Scope, rules and the loopback preview address are not in this list.
+RUNBOOK_MARKS = (
+    ("absolute home path", re.compile(r"(?:/home|/Users)/[\w.-]+")),
+    ("ssh command", re.compile(r"\bssh\s+-")),
+    ("service command", re.compile(r"\b(?:systemctl|journalctl)\b")),
+    ("unit name", re.compile(r"[\w@-]+\.(?:service|timer|socket)\b")),
+    ("key arrangement", re.compile(r"deploy key|sshCommand|host keys?", re.I)),
+    ("says the repository is private", re.compile(r"repository is private|private (?:github|repository)", re.I)),
+)
 
 
 class NotACheckout(Exception):
@@ -37,6 +50,24 @@ def private_reasons(paths):
         else:
             continue
         out.append(f"{path}: {reason}")
+    return out
+
+
+def runbook_marks(text):
+    """`line N: <mark>` for every line of a page that reads like an operations runbook."""
+    return [f"line {n}: {name}" for n, line in enumerate(text.splitlines(), 1)
+            for name, pattern in RUNBOOK_MARKS if pattern.search(line)]
+
+
+def command_examples(text):
+    """Each command a page shows: a line indented by exactly two spaces, joined with its backslash-continued lines."""
+    out, current = [], []
+    for line in text.splitlines():
+        if current or re.match(r"  \S", line):
+            current.append(line)
+            if not line.endswith("\\"):
+                out.append("\n".join(current))
+                current = []
     return out
 
 
@@ -73,6 +104,63 @@ class TrackedPrivateTests(unittest.TestCase):
     def test_repo_tracks_no_private_runtime_file(self):
         problems = scan(REPO)
         self.assertEqual(problems, [], "private runtime files are tracked:\n" + "\n".join(problems))
+
+    def test_root_pages_hold_no_operations_runbook(self):
+        for page in ROOT_PAGES:
+            with self.subTest(page=page):
+                self.assertEqual(runbook_marks((REPO / page).read_text(encoding="utf-8")), [], page)
+
+    def test_runbook_matcher_flags_each_mark_and_passes_what_the_pages_keep(self):
+        # Synthetic lines: an invented host, user and unit.
+        page = "\n".join([
+            "Working copy: /home/example/repos/site", "Mac original: /Users/example/Documents/Site",
+            "  ssh -N -L 127.0.0.1:3101:127.0.0.1:3101 examplehost", "  systemctl --user restart example.service",
+            "  journalctl --user -n 50", "The server uses a repository-scoped write deploy key.",
+            "Git core.sshCommand pins that key and GitHub host keys.", "This repository is private.",
+            "Private GitHub: https://example.invalid/site"])
+        self.assertEqual(runbook_marks(page), [
+            "line 1: absolute home path", "line 2: absolute home path", "line 3: ssh command",
+            "line 4: service command", "line 4: unit name", "line 5: service command", "line 6: key arrangement",
+            "line 7: key arrangement", "line 8: says the repository is private",
+            "line 9: says the repository is private"])
+        kept = "\n".join([
+            "Only bind to 127.0.0.1. No public proxy, tunnel URL, DNS change or publication.",
+            "Keep the site private and bound to loopback. Use SSH forwarding for previews.",
+            "    python3 storefront-mockup/community-server.py --port 3101", "view http://127.0.0.1:3101/ on that computer",
+            "The sandbox runs as a user service on the operator's server.", "This repository is public.",
+            "The Git-ignored repo path community-data points to the private data directory.",
+            "Keep work private until the user explicitly requests public deployment."])
+        self.assertEqual(runbook_marks(kept), [])
+
+    def test_handoff_command_examples_work_as_written_in_a_shell(self):
+        # A placeholder in angle brackets is a redirection to the shell, so each example is given to sh as written,
+        # from a repository root whose community-data holds a database: the start example must hand python3 the
+        # database path and its three words, and the backup example must make a readable copy with the real script.
+        start, backup = command_examples((REPO / "HERMES_HANDOFF.txt").read_text(encoding="utf-8"))
+        script = "reports/hermes-handoff/backup-community.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "community-data").mkdir()
+            (root / script).parent.mkdir(parents=True)
+            shutil.copy(REPO / script, root / script)
+            with sqlite3.connect(root / "community-data/community.sqlite3") as db:
+                db.execute("CREATE TABLE note (text TEXT)")
+                db.execute("INSERT INTO note VALUES ('kept')")
+            stub = 'python3() { printf "%s\\n" "$AVOSHACK_COMMUNITY_DB" "$@"; }\n'
+            run = subprocess.run(["sh", "-euc", stub + start], cwd=root, capture_output=True, encoding="utf-8")
+            self.assertEqual((run.returncode, run.stdout.splitlines(), run.stderr), (0, [
+                "community-data/community.sqlite3", "storefront-mockup/community-server.py", "--port", "3101"], ""))
+            run = subprocess.run(["sh", "-euc", backup], cwd=root, capture_output=True, encoding="utf-8")
+            self.assertEqual((run.returncode, run.stderr), (0, ""))
+            copy = "community-data/backups/community-YYYYMMDD-HHMM.sqlite3"
+            self.assertEqual(sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()),
+                             sorted(["community-data/community.sqlite3", copy, script]))
+            with sqlite3.connect(root / copy) as db:
+                self.assertEqual(db.execute("SELECT text FROM note").fetchall(), [("kept",)])
+
+    def test_command_examples_reads_continued_lines_as_one_command(self):
+        self.assertEqual(command_examples("Run:\n  A=1 \\\n    tool --x\ntext\n   3. a list item\n  tool two\n"),
+                         ["  A=1 \\\n    tool --x", "  tool two"])
 
     def test_matcher_flags_private_paths_with_reason(self):
         self.assertEqual(private_reasons([

@@ -520,6 +520,22 @@ def _retake_open(state):
     return bool(state.get("retake")) and state.get("playbook") == "add_product" and not state.get("card")
 
 
+def _retake_facts(state, clean, bad, said):
+    """AGE-4148 RETURN 1: what he said before the retake (price, unit, what he paid, how many, supplier) goes onto the
+    card made after it, whatever the new action leaves out. The new action may repeat a kept fact; it changes one only
+    when his own words this turn say the new figure. None: a disagreement, so he is asked (never the model's version)."""
+    if set(bad).intersection(_LISTING_FACTS):
+        return None
+    kept = {k: v for k, v in (state.get("fields") or {}).items() if k in _LISTING_FACTS and v is not None}
+    typed = _typed_listing_numbers(said, {}) or {}
+    for key, value in clean.items():
+        if key in kept and value is not None and value != kept[key]:
+            if typed.get(key) != value:
+                return None
+            kept[key] = value
+    return kept
+
+
 def _retake(conv, state, pb, clean, reason):
     """AGE-4148: the house style cannot use the listing's photo. The request keeps everything he said (price, purchase
     details) and what the label gave, so his next photo becomes the card without asking again."""
@@ -720,6 +736,12 @@ def _act(conv, msg, now, action, state, content, *, originals):
             state["photos"] = ctx["photos"] = [chosen]
             state["selected_photo"] = chosen
             clean["photo"] = 1
+    if proposing and pb.name == "add_product" and clarify is None and _retake_open(state):
+        kept = _retake_facts(state, clean, bad, ctx["said"])  # AGE-4148 RETURN 1: the card keeps what he said before
+        if kept is None:
+            clarify = PHOTO_CHECK
+        elif kept:
+            clean, missing, bad = pb_mod.check(pb, {**clean, **kept}, ctx)
     if clarify:
         if clarify in (PICK_ITEM, PAIR_CHECK):
             state["question_photos"] = listing_photos

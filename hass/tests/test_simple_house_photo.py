@@ -266,6 +266,44 @@ class RetakeKeepsTheItem(unittest.TestCase):
         self.assertEqual(chat.commits(), 0)  # preview only until yes
         self.assertNotIn("retake", route._load(chat.conv, testkit.CHAT, chat.now))
 
+    def record(self, chat, code):
+        return json.loads(chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?", (code,)).fetchone()[0])
+
+    def test_the_retake_card_keeps_what_he_paid_when_the_new_action_leaves_it_out(self):
+        """RETURN 1 (#836 @d785fa20): the model's action for the retake photo names the sale only; what he paid and how
+        many he bought, said before the retake, still reach the card's private record."""
+        sale_only = act(playbook="add_product", price="2.00", unit="each", **BOUILLON)
+        for best in (False, True):  # straight to the retake photo, or after "do your best" also named the sale only
+            with self.subTest(best=best):
+                chat, brain = self.until_retake(*[sale_only] * (2 if best else 1))
+                if best:
+                    self.assertEqual(self.say(chat, self.BEST), ("question", [route.RETAKE_AGAIN]))
+                disposition, said = self.say(chat, "", base.JAR)
+                self.assertEqual(disposition, "proposed", said)
+                (card,) = [d for d in chat.drafts() if d["state"] == "proposed"]
+                (op,) = json.loads(card["ops_json"])
+                self.assertEqual((op["args"]["name"], op["args"]["sellingPrice"]), (NAME, "2.00 each"))
+                record = self.record(chat, card["code"])
+                self.assertEqual((record["answers"]["cost"], record["answers"]["qty"]), ("1.00", 20))
+                self.assertNotIn("1.00", card["ops_json"])  # still private
+                self.assertEqual(chat.commits(), 0)
+
+    def test_a_retake_action_that_changes_what_he_said_is_asked_not_drafted(self):
+        """Nearest allowed case: a new action whose figure he did not say this turn never replaces his (cost 1.50 for
+        his 1.00); he is asked, nothing is drafted. His own new figure in this turn's words is used."""
+        changed = act(playbook="add_product", price="2.00", unit="each", cost="1.50", qty=20, **BOUILLON)
+        chat, brain = self.until_retake(changed)
+        disposition, said = self.say(chat, "", base.JAR)
+        self.assertEqual((disposition, said), ("question", [route.PHOTO_CHECK]))
+        self.assertEqual((chat.drafts(), chat.commits()), ([], 0))
+
+        repriced = act(playbook="add_product", price="3.00", unit="each", cost="1.00", qty=20, **BOUILLON)
+        chat, brain = self.until_retake(repriced)
+        disposition, said = self.say(chat, "$3 each", base.JAR)
+        self.assertEqual(disposition, "proposed", said)
+        (card,) = [d for d in chat.drafts() if d["state"] == "proposed"]
+        self.assertEqual(json.loads(card["ops_json"])[0]["args"]["sellingPrice"], "3.00 each")
+
 
 if __name__ == "__main__":
     unittest.main()

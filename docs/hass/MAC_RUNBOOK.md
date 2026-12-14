@@ -61,7 +61,7 @@ UI labels below are provisional; step 18 records actual versions/names. Taildrop
     ```
     Expected: all named merges at/before R and no real acceptance failure. Runtime stays clean/detached at R; writer starts at R. Never run services from the old live-site build commit. Commits are signed off.
     <!-- step 10 needs: - makes: R,runtime,writer -->
-11. **G / AgentOrange → Mac:** The repo is private; put no GitHub credential on the Mac. Transfer code without requiring an SSH server:
+11. **G / AgentOrange → Mac:** Put no GitHub credential on the Mac. Transfer code without requiring an SSH server:
     ```sh
     git -C ~/.local/share/hass/avocado-shack bundle create ~/hass-R.bundle hass/live
     tailscale file cp ~/hass-R.bundle <mac node>:

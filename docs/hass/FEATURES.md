@@ -10,7 +10,7 @@
 | Product stories, documented location/organic labels, expandable maker bios | Sources must remain attached; unknown origins remain unknown |
 | `/hike`, route maps, elevation display, labeled sample invitations | No real events confirmed; mock RSVP sends/saves nothing |
 | Local newsletter and real-event RSVP persistence | Email disconnected; newsletter/hiking consent separate; private data excluded from Git |
-| Private GitHub, Agent Orange service and preserved Mac backup | No iMessage bridge or Hass runtime connected |
+| GitHub repository, Agent Orange service and preserved Mac backup | No iMessage bridge or Hass runtime connected |
 
 ## Milestone 1 — working text demo
 

@@ -155,6 +155,16 @@ class FlowTests(ConversationTestCase):
         self.assertIn("timed out", self.replies()[0])
         self.assertEqual(self.commits(), 0)
 
+    def test_two_changes_that_timed_out_together_are_told_once(self):
+        """AGE-4148 (12-14 live): a bare no after two drafts lapsed at the same minute got the same sentence twice in one
+        message. The same line is said once."""
+        self.propose("hours")
+        self.propose("desc")
+        self.now = T0 + timedelta(seconds=600)
+        self.assertEqual(self.say("no"), "no-target")
+        self.assertEqual(self.replies(), ["That change timed out today at 9:10 am, so nothing changed. Tell me again if you still want it."])
+        self.assertEqual([d["state"] for d in self.drafts()], ["expired", "expired"])
+
     def assert_late_approvals_refused(self, old, closed_text, earlier):
         """After `old` closed, the same request repeats it: neither `yes <old code>` nor a bare `yes` applies it."""
         new, reply = self.propose("hours")

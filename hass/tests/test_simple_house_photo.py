@@ -19,8 +19,10 @@ from pathlib import Path
 from unittest import mock
 
 from hass import photo_polish
+from hass.ops import photos
+from hass.simple import route
 from hass.tests import test_item_add_dispatch as base
-from hass.tests.test_simple_brain import MILK, TWO, Brain, Photos, act
+from hass.tests.test_simple_brain import ASK_PRICE, BOUILLON, JAR_PANEL, MILK, NAME, TWO, Brain, Photos, act
 from hass.skills import testkit
 
 try:
@@ -166,6 +168,103 @@ class SlowGate(unittest.TestCase):
         self.assertEqual(disposition, "proposed", said)
         self.assertEqual(FaithfulEdit.calls, 1)
         self.assertIn("Picture: styled from your photo.", "\n".join(said))
+
+
+class NoSignIn:
+    """The image clean-up as it answered live on 12-13 (polish-auth): no edit, so the house render alone decides."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, src, out, timeout=None):
+        self.calls += 1
+        return {"ok": False, "code": "auth"}
+
+
+@unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
+class RetakeKeepsTheItem(unittest.TestCase):
+    """AGE-4148, the owner's 12-14 chat, words as sent: two photos of the Better Than Bouillon jar (no caption), Hass asks
+    only the price, he answers "2$ each. I bought 20 of them at 1$ per", and the house render cannot use the photo (busy
+    background; G 12-09: ask for a retake, never a raw-photo card). Live, his price was dropped, "Just do your best" got the
+    same retake sentence again, and "No" got a day-old timeout notice twice in one message. The real photos stay local: a
+    jar on dark wood (busy) and a bag on red cloth stand in, and a jar on a white sheet is the retake."""
+    PRICED = act(playbook="add_product", price="2.00", unit="each", cost="1.00", qty=20, **BOUILLON)
+    ANSWER = "2$ each. I bought 20 of them at 1$ per"
+    BEST = "Just do your best and see what you can done"
+
+    def chat(self, *raws):
+        chat = base.Chat([base.JAR, base.BAG], None, {"itemIntake": True, "approvalNeedsCode": True, **ON,
+                                                      photo_polish.OWNER_CHECK_SETTING: True})  # as live
+        chat.base_commits = int(testkit._git(chat.kit.wt, "rev-list", "--count", "HEAD"))
+        chat.conv.photos = chat.photos = Photos()
+        chat.conv.simple_brain = brain = Brain(*raws)
+        chat.conv.brain_mode = "simple"
+        chat.conv.polish_transport = self.edit = NoSignIn()
+        self.addCleanup(chat.close)
+        return chat, brain
+
+    def say(self, chat, text, *photos):
+        from hass.tests.test_simple_brain import Simple
+        return Simple.say(self, chat, text, *photos)
+
+    def until_retake(self, *more):
+        chat, brain = self.chat(ASK_PRICE, self.PRICED, *more)
+        disposition, said = self.say(chat, "", JAR_PANEL, base.BAG)
+        self.assertEqual((disposition, said), ("question", ["What price should it sell for?"]))
+        disposition, said = self.say(chat, self.ANSWER)
+        self.assertEqual((disposition, said), ("question", [photos.RETAKE["busy"]]))  # asked once, with its reason
+        self.assertEqual(chat.drafts(), [])
+        return chat, brain
+
+    def kept(self, chat):
+        fields = route._load(chat.conv, testkit.CHAT, chat.now)["fields"]
+        return {k: fields.get(k) for k in ("name", "price", "unit", "cost", "qty")}
+
+    def test_his_price_is_kept_and_the_retake_is_asked_once(self):
+        chat, brain = self.until_retake(self.PRICED)
+        want = {"name": NAME, "price": "2.00", "unit": "each", "cost": "1.00", "qty": 20}
+        self.assertEqual(self.kept(chat), want)  # nothing he said is lost while the photo waits
+        disposition, said = self.say(chat, self.BEST)
+        self.assertEqual(disposition, "question", said)
+        self.assertEqual(said, [route.RETAKE_AGAIN])  # not the same sentence again: what is kept and the one way on
+        self.assertNotIn(photos.RETAKE["busy"], said[0])
+        self.assertEqual(self.kept(chat), want)
+        self.assertEqual((chat.drafts(), chat.commits()), ([], 0))
+        disposition, said = self.say(chat, "No")
+        self.assertEqual((disposition, said), ("cancelled", [route.ITEM_DROPPED]))  # never an old draft's timeout
+        self.assertEqual(route._load(chat.conv, testkit.CHAT, chat.now).get("fields"), None)
+        self.assertEqual(len(brain.calls), 3)  # "No" is a rail word: never the model
+        self.assertEqual(self.edit.calls, 2)  # once per photo when it came; the clean-up is not sent the same photo again
+
+    def test_a_bare_no_with_a_waiting_card_still_cancels_that_card(self):
+        """Nearest allowed case: while a card waits for his yes, a bare no cancels the card (classic path, unchanged),
+        never the new item's drop line."""
+        chat, brain = self.chat(MILK, ASK_PRICE)
+        self.edit = chat.conv.polish_transport = SlowEdit(0.0)  # the milk card's picture is styled at once
+        self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")
+        (milk,) = [d for d in chat.drafts() if d["state"] == "proposed"]
+        disposition, said = self.say(chat, "", JAR_PANEL, base.BAG)
+        self.assertEqual(disposition, "question", said)
+        disposition, said = self.say(chat, "No")
+        self.assertNotIn(route.ITEM_DROPPED, said)
+        self.assertEqual([d["state"] for d in chat.drafts() if d["code"] == milk["code"]], ["rejected"])
+        self.assertEqual((len(brain.calls), chat.commits()), (2, 0))
+
+    def test_the_retake_photo_becomes_the_card_without_asking_again(self):
+        chat, brain = self.until_retake(self.PRICED, self.PRICED)
+        self.say(chat, self.BEST)
+        disposition, said = self.say(chat, "", base.JAR)
+        self.assertEqual(disposition, "proposed", said)
+        self.assertEqual(len(brain.calls[-1][1]), 1)  # the model sees only the new photo, never the refused ones
+        (card,) = [d for d in chat.drafts() if d["state"] == "proposed"]
+        (op,) = json.loads(card["ops_json"])
+        self.assertEqual((op["args"]["name"], op["args"]["sellingPrice"]), (NAME, "2.00 each"))
+        self.assertNotIn("1.00", card["ops_json"])  # what he paid stays private
+        record = json.loads(chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?",
+                                                 (card["code"],)).fetchone()[0])
+        self.assertEqual((record["answers"]["cost"], record["answers"]["qty"]), ("1.00", 20))
+        self.assertEqual(chat.commits(), 0)  # preview only until yes
+        self.assertNotIn("retake", route._load(chat.conv, testkit.CHAT, chat.now))
 
 
 if __name__ == "__main__":

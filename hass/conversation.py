@@ -2039,7 +2039,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             waiting = [r for r in self._drafts("state = 'proposed'") if self._mine(r)]
             return "I don't have a change with that code." + ("\nThese are waiting for you:\n" + self._choices(waiting) if waiting else "")
         named = [self._by_code(code)] if code else [self._row(r["row_id"]) for r in expired if self._visible(r)]
-        return "\n".join(self._state_text(r) for r in named if r is not None) or NOTHING
+        return "\n".join(dict.fromkeys(self._state_text(r) for r in named if r is not None)) or NOTHING  # AGE-4148: each line once
 
     def _state_text(self, row) -> str:
         state = row["state"]

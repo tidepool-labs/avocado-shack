@@ -94,6 +94,22 @@ def forget(conv, chat) -> None:
         pass
 
 
+def _drop_new_item(conv, chat, now):
+    """AGE-4148 (12-14 live): a bare no while a new item is still being asked about (no card yet) drops that item and
+    says so. Before, the classic path answered it with an older draft's timeout notice. Anything the classic no can
+    target (a waiting or detail-waiting draft, its own open question, the shelf question) stays with the classic path."""
+    state = _load(conv, chat, now)
+    if state.get("playbook") != "add_product" or not state.get("question") or state.get("card"):
+        return None
+    if any(conv._mine(r) and conv._expiry(r) > now for r in conv._drafts("state IN ('proposed', 'needs-details')")):
+        return None
+    if conv._open_question(now) is not None or conv._shelf_ask(now) is not None:
+        return None
+    forget(conv, chat)
+    conv._reply(ITEM_DROPPED)
+    return "cancelled"
+
+
 # -- photos: fetched, checked and stored as the classic photo path does -----------------------------------------------
 def _store_photos(conv, msg, now, last_try):
     from hass import conversation as cmod
@@ -343,6 +359,8 @@ def take(conv, msg, now, command, last_try=False):
         from hass.conversation import parse_keyword
         kw = parse_keyword(text) if msg.attachments <= 0 else None
         if kw is not None and kw[0] == "reject":
+            if kw[1] is None and (dropped := _drop_new_item(conv, msg.chat, now)) is not None:
+                return dropped
             forget(conv, msg.chat)
         return None
     if (busy := conv._writer_busy(now)) is not None:
@@ -365,8 +383,8 @@ def take(conv, msg, now, command, last_try=False):
         conv._reply(cmod.DAILY_LIMIT)
         return "daily-limit"
     photos = list(state.get("photos") or [])
-    if msg.attachments and (_waiting_for_photo(state) or _listing_photos(state)):
-        photos = []  # a leftover reverse side must never take the replacement's position
+    if msg.attachments and (_waiting_for_photo(state) or _listing_photos(state) or _retake_open(state)):
+        photos = []  # a leftover reverse side (or the photo the house style refused) must never take the new one's position
     stored = []
     if msg.attachments > 0:
         stored = _store_photos(conv, msg, now, last_try)
@@ -495,6 +513,37 @@ def _typed_listing_numbers(text, clean):
 
 def _waiting_for_photo(state):
     return state.get("playbook") == "add_product" and state.get("question") == REPLACE_PHOTO and not state.get("card")
+
+
+def _retake_open(state):
+    """AGE-4148: a new item waiting for a photo the house style can use; his figures and the label details are kept."""
+    return bool(state.get("retake")) and state.get("playbook") == "add_product" and not state.get("card")
+
+
+def _retake_facts(state, clean, bad, said):
+    """AGE-4148 RETURN 1: what he said before the retake (price, unit, what he paid, how many, supplier) goes onto the
+    card made after it, whatever the new action leaves out. The new action may repeat a kept fact; it changes one only
+    when his own words this turn say the new figure. None: a disagreement, so he is asked (never the model's version)."""
+    if set(bad).intersection(_LISTING_FACTS):
+        return None
+    kept = {k: v for k, v in (state.get("fields") or {}).items() if k in _LISTING_FACTS and v is not None}
+    typed = _typed_listing_numbers(said, {}) or {}
+    for key, value in clean.items():
+        if key in kept and value is not None and value != kept[key]:
+            if typed.get(key) != value:
+                return None
+            kept[key] = value
+    return kept
+
+
+def _retake(conv, state, pb, clean, reason):
+    """AGE-4148: the house style cannot use the listing's photo. The request keeps everything he said (price, purchase
+    details) and what the label gave, so his next photo becomes the card without asking again."""
+    again = _retake_open(state)
+    state.update(playbook=pb.name, fields=clean, question=reason, retake=True)
+    conv._problem("could-not-do", "photo-retake")
+    _say(conv, state, RETAKE_AGAIN if again else reason)
+    return "question"
 
 
 def _kept_photos(state):
@@ -670,7 +719,9 @@ def _act(conv, msg, now, action, state, content, *, originals):
             return "question"
         if prior is None:
             clarify = PHOTO_CHECK
-    if proposing and caption is not None:
+    # AGE-4148 RETURN 2: his answer to a retake's check question is held to his kept figures by _retake_facts below
+    retake_check = _retake_open(state) and state.get("question") == PHOTO_CHECK and not msg.attachments
+    if proposing and caption is not None and not retake_check:
         prior = state.get("fields", {}) if _waiting_for_photo(state) else {}
         split = state.get("question") == PICK_ITEM and not msg.attachments
         typed = _photo_numbers(caption, prior, clean, split=split) if not set(bad).intersection(_LISTING_FACTS) else None
@@ -687,12 +738,21 @@ def _act(conv, msg, now, action, state, content, *, originals):
             state["photos"] = ctx["photos"] = [chosen]
             state["selected_photo"] = chosen
             clean["photo"] = 1
+    if proposing and pb.name == "add_product" and clarify is None and _retake_open(state):
+        kept = _retake_facts(state, clean, bad, ctx["said"])  # AGE-4148 RETURN 1: the card keeps what he said before
+        if kept is None:
+            clarify = PHOTO_CHECK
+        elif kept:
+            clean, missing, bad = pb_mod.check(pb, {**clean, **kept}, ctx)
     if clarify:
         if clarify in (PICK_ITEM, PAIR_CHECK):
             state["question_photos"] = listing_photos
         elif clarify == PAIR_MISSING:
             state["photos"] = []
         keep = {k: v for k, v in clean.items() if k not in _LISTING_FACTS} if clarify == PHOTO_CHECK else {}
+        if clarify == PHOTO_CHECK and _retake_open(state):
+            # AGE-4148 RETURN 2: only the model disagreed; what he said before the retake stays for his answer
+            keep.update((k, v) for k, v in (state.get("fields") or {}).items() if k in _LISTING_FACTS)
         state.update(playbook="add_product", fields=keep, question=clarify)
         _say(conv, state, clarify, again=ASK_AGAIN)
         return "question"
@@ -857,6 +917,12 @@ KEPT_ANSWER_PHOTO = ("I still couldn't look at the photo, so nothing changed yet
 KEPT = (KEPT_PHOTOS, KEPT_PHOTO, KEPT_ANSWER_PHOTOS, KEPT_ANSWER_PHOTO)
 PRIVATE_LEAK = ("I couldn't write that listing without what you paid, how many you have or who you buy from showing, so nothing "
                 "changed. Please send it again.")
+# AGE-4148 (12-14 live): a new item whose photo the house style cannot use (G 12-09: ask for a retake, never a raw-photo
+# card). The retake is asked once; asked again it says what is kept and the one way on, never the same sentence twice.
+RETAKE_AGAIN = ("I still can't make a clean picture from that photo, and I don't put photos on the website as they come. "
+                "I kept your price and details: send one photo of it on a plain surface, like a counter or a sheet, and "
+                "I'll show you the card.")
+ITEM_DROPPED = "Okay, I've dropped that new item, so nothing changed."
 
 
 _NUMBER = rf"(?:\d+|(?:{'|'.join(private.TENS)})(?:[- ](?:{'|'.join(private.ONES)}))?|{'|'.join(NUMBER_WORDS)})"
@@ -1066,7 +1132,7 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
     """The executor's ops through the ordinary editor.prepare, then the ordinary proposal: draft row, preview card, exact
     yes code. A waiting card of the same playbook is replaced (a listing keeps its code)."""
     from hass import conversation as cmod
-    from hass.ops import catalog
+    from hass.ops import catalog, photos as photos_mod
     from hass.skills import item_intake
     if "listing" in plan:
         owner = ["" if PHOTO_TURN.fullmatch(t["owner"]) else t["owner"] for t in state.get("turns", []) if "owner" in t]
@@ -1136,6 +1202,8 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
     if out.get("result") == "refused" and out.get("reason") == catalog.NOT_CHECKED_TODAY:
         return conv._ask_shelf(msg, now, {"ops": plan["ops"]}, [])  # the shelf question first, as on the classic path
     if out.get("result") != "ok":
+        if "listing" in plan and (reason := cmod._reason(out)) in photos_mod.RETAKE.values():
+            return _retake(conv, state, pb, clean, reason)
         conv._reply(conv._plain(cmod._reason(out)))
         return "not-drafted"
     draft = out["draft"]
@@ -1170,6 +1238,7 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
     finally:
         conv._intake_listing = None
     state.update(playbook=pb.name, fields=clean, card=row["code"])
+    state.pop("retake", None)  # AGE-4148: the retake is answered by this card
     if listing:
         # Same four-card limit as the conversation. These references are never sent to the model.
         peers = [item["code"] for item in _waiting(conv, msg.chat, now) if item["code"] != row["code"]][-3:]

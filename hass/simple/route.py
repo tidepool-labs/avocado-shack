@@ -719,7 +719,9 @@ def _act(conv, msg, now, action, state, content, *, originals):
             return "question"
         if prior is None:
             clarify = PHOTO_CHECK
-    if proposing and caption is not None:
+    # AGE-4148 RETURN 2: his answer to a retake's check question is held to his kept figures by _retake_facts below
+    retake_check = _retake_open(state) and state.get("question") == PHOTO_CHECK and not msg.attachments
+    if proposing and caption is not None and not retake_check:
         prior = state.get("fields", {}) if _waiting_for_photo(state) else {}
         split = state.get("question") == PICK_ITEM and not msg.attachments
         typed = _photo_numbers(caption, prior, clean, split=split) if not set(bad).intersection(_LISTING_FACTS) else None
@@ -748,6 +750,9 @@ def _act(conv, msg, now, action, state, content, *, originals):
         elif clarify == PAIR_MISSING:
             state["photos"] = []
         keep = {k: v for k, v in clean.items() if k not in _LISTING_FACTS} if clarify == PHOTO_CHECK else {}
+        if clarify == PHOTO_CHECK and _retake_open(state):
+            # AGE-4148 RETURN 2: only the model disagreed; what he said before the retake stays for his answer
+            keep.update((k, v) for k, v in (state.get("fields") or {}).items() if k in _LISTING_FACTS)
         state.update(playbook="add_product", fields=keep, question=clarify)
         _say(conv, state, clarify, again=ASK_AGAIN)
         return "question"

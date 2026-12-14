@@ -304,6 +304,64 @@ class RetakeKeepsTheItem(unittest.TestCase):
         (card,) = [d for d in chat.drafts() if d["state"] == "proposed"]
         self.assertEqual(json.loads(card["ops_json"])[0]["args"]["sellingPrice"], "3.00 each")
 
+    def test_his_figures_survive_the_check_question_through_to_the_card(self):
+        """RETURN 2 (#836 @9b58f98a): only the model disagreed (cost 1.50 for his 1.00), so the check question keeps what he
+        said. His answer that names the sale, with a sale-only action or one that repeats his figures, makes the card with
+        his cost and count in the private record. A bare "what I told you" is asked the price (the check question's own
+        rule, unchanged) and his cost and count still reach the card. The model saying 1.50 again, which he never wrote,
+        is asked again with his figures kept."""
+        changed = act(playbook="add_product", price="2.00", unit="each", cost="1.50", qty=20, **BOUILLON)
+        sale_only = act(playbook="add_product", price="2.00", unit="each", **BOUILLON)
+        want = {"name": NAME, "price": "2.00", "unit": "each", "cost": "1.00", "qty": 20}
+        for case, turns in (("sale only", [("$2 each", sale_only)]),
+                            ("his figures", [("$2 each", self.PRICED)]),
+                            ("no figure, then the price", [("Yes, what I told you", sale_only), ("2", sale_only)]),
+                            ("model's 1.50 again", [("$2 each", changed)])):
+            with self.subTest(case):
+                chat, brain = self.until_retake(changed, *[answer for _, answer in turns])
+                self.assertEqual(self.say(chat, "", base.JAR), ("question", [route.PHOTO_CHECK]))
+                self.assertEqual(self.kept(chat), want)  # the question keeps his figures, not the model's
+                if case == "model's 1.50 again":
+                    disposition, said = self.say(chat, turns[0][0])
+                    self.assertEqual(disposition, "question", said)
+                    self.assertIn(route.PHOTO_CHECK, said[0])
+                    self.assertEqual(self.kept(chat), want)
+                    self.assertEqual((chat.drafts(), chat.commits()), ([], 0))
+                    continue
+                if len(turns) == 2:
+                    self.assertEqual(self.say(chat, turns[0][0]), ("question", [route.PRICE_CHECK]))
+                    self.assertEqual(self.kept(chat), {**want, "price": None})
+                disposition, said = self.say(chat, turns[-1][0])
+                self.assertEqual(disposition, "proposed", said)
+                (card,) = [d for d in chat.drafts() if d["state"] == "proposed"]
+                (op,) = json.loads(card["ops_json"])
+                self.assertEqual((op["args"]["name"], op["args"]["sellingPrice"]), (NAME, "2.00 each"))
+                self.assertNotIn("1.00", card["ops_json"])  # what he paid stays private
+                record = self.record(chat, card["code"])
+                self.assertEqual((record["answers"]["cost"], record["answers"]["qty"]), ("1.00", 20))
+                self.assertEqual(chat.commits(), 0)
+
+    def test_his_figures_survive_a_check_question_asked_before_the_retake_photo(self):
+        """RETURN 2, other order: the disagreement comes on the "do your best" turn, before any new photo. The check
+        question keeps his figures. The retake photo alone does not answer it, so the price is asked (check_listing,
+        unchanged), and his "2" then makes the card with his cost and count."""
+        changed = act(playbook="add_product", price="2.00", unit="each", cost="1.50", qty=20, **BOUILLON)
+        sale_only = act(playbook="add_product", price="2.00", unit="each", **BOUILLON)
+        chat, brain = self.until_retake(changed, sale_only, sale_only)
+        want = {"name": NAME, "price": "2.00", "unit": "each", "cost": "1.00", "qty": 20}
+        self.assertEqual(self.say(chat, self.BEST), ("question", [route.PHOTO_CHECK]))
+        self.assertEqual(self.kept(chat), want)
+        self.assertEqual(self.say(chat, "", base.JAR), ("question", [route.PRICE_CHECK]))
+        self.assertEqual(self.kept(chat), {**want, "price": None})
+        disposition, said = self.say(chat, "2")
+        self.assertEqual(disposition, "proposed", said)
+        (card,) = [d for d in chat.drafts() if d["state"] == "proposed"]
+        self.assertEqual(json.loads(card["ops_json"])[0]["args"]["sellingPrice"], "2.00 each")
+        self.assertNotIn("1.00", card["ops_json"])
+        record = self.record(chat, card["code"])
+        self.assertEqual((record["answers"]["cost"], record["answers"]["qty"]), ("1.00", 20))
+        self.assertEqual(chat.commits(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

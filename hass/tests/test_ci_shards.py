@@ -149,10 +149,10 @@ class ParallelRunTest(unittest.TestCase):
             subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
                            check=True, capture_output=True)
 
-    def run_scenario(self, scenario):
+    def run_scenario(self, scenario, workers="2"):
         rec = self.root.parent / f"record-{scenario}"
         run = subprocess.run([sys.executable, "-B", str(self.root / "hass" / "tests" / "ci_shards.py"), "run", "--shard", "0",
-                              "--workers", "2", "--record-dir", str(rec)],
+                              "--workers", workers, "--record-dir", str(rec)],
                              cwd=self.root, capture_output=True, text=True, timeout=60,
                              env={**os.environ, "CI20_TEST_ROOT": str(self.shared), "CI20_SCENARIO": scenario,
                                   "HASS_PLAN": json.dumps({"tier": "full", "shards": [self.names]})})
@@ -186,6 +186,26 @@ class ParallelRunTest(unittest.TestCase):
         self.assertEqual(self.untracked(), "")
         listed = subprocess.run(["git", "-C", str(self.root), "worktree", "list"], capture_output=True, text=True).stdout
         self.assertEqual(len(listed.splitlines()), 1)  # worker checkouts are removed after the run
+
+    def test_three_lanes_each_get_their_own_checkout_and_temporary_root(self):
+        # check.yml asks for three lanes per shard. Bugs that fail it: a parser or a packer that stops at two (the third
+        # module then runs in a sibling's lane and reports that lane's checkout), a lane without its own TMPDIR.
+        self.names.append("test_c")
+        (self.root / "hass" / "tests" / "test_c.py").write_text(PARALLEL_MODULE, encoding="utf-8")
+        for args in (("add", "-A"), ("commit", "-q", "-m", "third module")):
+            subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                           check=True, capture_output=True)
+        run, result, _, seen = self.run_scenario("sibling", workers="3")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual((result["modules"], result["tests_run"], result["ok"]), (self.names, 3, True))
+        self.assertEqual(len({tmp for tmp, _, _ in seen.values()}), 3, seen)
+        self.assertEqual(len({checkout for _, checkout, _ in seen.values()}), 3, seen)
+        for _, checkout, cwd in seen.values():
+            self.assertEqual(cwd, checkout)
+            self.assertNotEqual(checkout, str(self.root))
+        self.assertEqual(self.untracked(), "")
+        listed = subprocess.run(["git", "-C", str(self.root), "worktree", "list"], capture_output=True, text=True).stdout
+        self.assertEqual(len(listed.splitlines()), 1)
 
 
 class TimedResultTest(unittest.TestCase):

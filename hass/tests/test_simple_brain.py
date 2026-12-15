@@ -1393,6 +1393,44 @@ class Simple(unittest.TestCase):
         self.assertIn("no new photos", line)
         self.assertEqual((len(brain.calls), chat.drafts(), chat.commits()), (1, [], 0))
 
+    def test_discard_the_first_proposed_pair_retires_its_code(self):
+        for number, photos in ((1, (base.JAR, JAR_PANEL)), (2, (JAR_PANEL, base.JAR))):
+            for later in (False, True):
+                with self.subTest(front=number, price_later=later):
+                    fields = {**BOUILLON, "photo": number}
+                    chat, brain = self.chat()
+                    if later:
+                        brain.raws.append(act("ask_owner", "add_product", say="What price should it sell for?", **fields))
+                        self.assertEqual(self.say(chat, "New item", *photos)[0], "question")
+                    brain.raws.append(act(playbook="add_product", price="8.99", **fields))
+                    pictures = () if later else photos
+                    self.assertEqual(self.say(chat, "$8.99 each", *pictures)[0], "proposed")
+                    card, = self.waiting(chat)
+                    purchase = chat.conv.db.execute("SELECT record_json FROM intake_pending").fetchone()[0]
+                    calls = len(brain.calls)
+                    result, (line,) = self.say(chat, "Disregard those last two pictures")
+                    self.assertEqual(result, "cancelled", line)
+                    self.assertEqual(line, "OK, I dropped those two photos.")
+                    self.assertFalse(chat.out.sent[-1]["attachments"])
+                    self.assertFalse(route._load(chat.conv, testkit.CHAT, chat.now))
+                    self.assertEqual(self.waiting(chat), [])
+                    self.assertEqual(chat.drafts()[0]["state"], "rejected")
+                    self.assertEqual(chat.conv.db.execute("SELECT record_json FROM intake_pending").fetchone()[0], purchase)
+                    self.assertEqual(self.say(chat, "yes " + card["code"])[0], "no-target")
+                    self.assertEqual((len(brain.calls), chat.commits()), (calls, 0))
+
+    def test_a_second_discard_cannot_reach_the_restored_pair(self):
+        chat, brain = self.chat(PRICED, MILK)
+        self.assertEqual(self.say(chat, "$8.99 each", base.JAR, JAR_PANEL)[0], "proposed")
+        first, = self.waiting(chat)
+        self.assertEqual(self.say(chat, TWO, base.BAG)[0], "proposed")
+        self.assertEqual(self.say(chat, "Disregard those last two pictures")[0], "cancelled")
+        self.assertEqual(self.waiting(chat), [first])
+        result, (line,) = self.say(chat, "Disregard those last two pictures")
+        self.assertEqual(result, "simple-reply", line)
+        self.assertIn("unchanged", line)
+        self.assertEqual((self.waiting(chat), len(brain.calls), chat.commits()), ([first], 2, 0))
+
     def test_discard_verifies_both_recent_drafts_before_rejecting_either(self):
         bag = act(playbook="add_product", name="Paper bag", category="general", photo=1, price="3.00",
                   description="A sturdy bag for the trip home.")

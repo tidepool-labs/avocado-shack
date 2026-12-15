@@ -625,6 +625,7 @@ def take(conv, msg, now, command, last_try=False):
     earlier_batch = state.get("batch") or []
     if originals:
         state["batch"] = [sha for sha in dict.fromkeys(originals) if sha in photos]  # AGE-4148: this message's photos
+    had_card = bool(state.get("card"))
     disposition = _act(conv, msg, now, action, state, content, originals=originals, earlier_batch=earlier_batch)
     said = [r[0] for r in conv.db.execute("SELECT text FROM outbox WHERE id > ? AND chat = ? ORDER BY id", (prior, msg.chat))]
     state = _load(conv, msg.chat, now) if disposition == "proposed" else state
@@ -635,6 +636,11 @@ def take(conv, msg, now, command, last_try=False):
             state["photo_history"][-1]["code"] = state["card"]
         state["photos"] = [*state.pop("prior_photos"), *state["photos"]][-MAX_PHOTOS:]
         state["fields"]["photo"] = state["photos"].index(selected) + 1
+    elif (disposition == "proposed" and not had_card and state.get("playbook") == "add_product"
+          and len(photos) == 2 and state.get("batch") == photos == state.get("photos")):
+        # The first item can already have two views. Bind its code once, never on a resend
+        # or when restoring an older pair after a discard.
+        state["photo_history"] = [{"before": {}, "photos": photos, "code": state["card"]}]
     if said:
         state["turns"] = [*state.get("turns", []), {"hass": " ".join(said)[:300]}][-MAX_TURNS:]
     _save(conv, msg.chat, state, now)

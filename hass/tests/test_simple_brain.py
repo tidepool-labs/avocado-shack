@@ -1288,6 +1288,31 @@ class Simple(unittest.TestCase):
                 answers = json.loads(records[new["code"]])["answers"]
                 self.assertEqual((answers["cost"], answers["qty"], chat.commits()), ("1.00", 37, 0))
 
+    def test_retry_after_a_busy_photo_keeps_its_purchase_even_if_the_model_drops_it(self):
+        for facts, expected in (({}, "proposed"), ({"qty": 50, "cost": "2.00"}, "question")):
+            with self.subTest(conflict=bool(facts)):
+                item = act(playbook="add_product", name="Crisp crackers", photo=1, category="pantry",
+                           description="Try these crisp crackers with a soft cheese.", price="3.00", **facts)
+                chat, brain = self.chat(MILK, None, None, item)
+                self.say(chat, TWO, base.JAR)
+                old, = self.waiting(chat)
+                words = "I bought 37 of these at a dollar each and will sell them at three dollars"
+                self.assertEqual(self.say(chat, words, base.BAG)[0], "question")
+                self.assertEqual(self.say(chat, "Try again")[0], "question")
+                result, (line,) = self.say(chat, "Try again")
+                self.assertEqual(result, expected, line)
+                self.assertEqual(self.waiting(chat)[0], old)
+                self.assertEqual(chat.commits(), 0)
+                if result == "proposed":
+                    new = self.waiting(chat)[1]
+                    records = dict(chat.conv.db.execute("SELECT code, record_json FROM intake_pending"))
+                    self.assertIn(new["code"], records)
+                    answers = json.loads(records[new["code"]])["answers"]
+                    self.assertEqual((answers["cost"], answers["qty"]), ("1.00", 37))
+                    self.assertNotIn("1.00", new["ops_json"])
+                else:
+                    self.assertEqual(self.waiting(chat), [old])
+
     def test_listed_product_sale_offers_help_once_without_a_change(self):
         for answer in (act(playbook="change_price", product="photo-product-011", price="3.00"),
                        act(playbook="add_product", name="Sweet Hickory BBQ sauce", brand="Cal Poly", photo=1,

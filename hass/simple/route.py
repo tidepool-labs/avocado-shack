@@ -971,8 +971,17 @@ def _act(conv, msg, now, action, state, content, *, originals, earlier_batch=())
            # AGE-2237: his own words this turn (a till delete needs his word "permanently", never the model's)
            "said": next((t["owner"] for t in reversed(state.get("turns", [])) if "owner" in t), "")}
     clean, missing, bad = pb_mod.check(pb, action["fields"], ctx) if pb else ({}, [], [])
+    retry_caption = None
     if state.get("prior_photos"):
-        sale = _typed_listing_numbers(ctx["said"], {})
+        words = ctx["said"]
+        if not originals and len(ctx["photos"]) == 1 and _kept_photos(state) and _try_picture(words):
+            # An outage can span several retries. Only the last substantive owner message in
+            # this isolated request can supply the sale, even if the model omits the purchase.
+            words = next((t["owner"] for t in reversed(state["turns"][:-1])
+                          if "owner" in t and not _try_picture(t["owner"])), "")
+        sale = _typed_listing_numbers(words, {})
+        if sale and words != ctx["said"]:
+            retry_caption = words
         if (sale or PHOTO_TURN.fullmatch(ctx["said"])) and (listed := _listed_product(action, content.products)):
             conv._reply(f'{listed["name"]} is already on the site. I can help with its till price or stock.')
             return "simple-reply"
@@ -999,6 +1008,8 @@ def _act(conv, msg, now, action, state, content, *, originals, earlier_batch=())
     # A model question or reply must not lose an explicit split or reopen the mixed batch.
     if (pb and pb.name == "add_product") or (not proposing and listing_photos):
         caption, clarify = _photo_answer(state, msg, ctx, listing_photos, clean if proposing else {})
+        if retry_caption and not clarify:
+            caption = retry_caption
     if clarify != PAIR_CHECK:
         state.pop("pair_caption", None)
     state.pop("question_photos", None)

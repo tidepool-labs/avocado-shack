@@ -23,7 +23,7 @@ class LateYesTests(ConversationTestCase):
         self.conv = self.open()
         self.base = self.count()
         self.draft, _reply = self.propose("hours")
-        self.expired_reply = "That change timed out today at 9:10 am, so nothing changed. Tell me again if you still want it."
+        self.expired_reply = self.expired_text(self.draft)
 
     def late(self, text, received_at, now=LATE, attachments=0):
         self.now, self.n = now, self.n + 1
@@ -65,7 +65,7 @@ class LateYesTests(ConversationTestCase):
         for value in ("2026-11-02T17:09:00", "not a time", "2026-11-02 09:09 PST"):
             with self.subTest(received_at=value):
                 self.assertEqual(self.late(f"yes {self.draft['code']}", value), "no-target")
-                self.assertEqual(self.replies(), [self.expired_reply])
+                self.assertEqual(self.replies(), [self.closed_text(self.draft)])
                 self.assertEqual((self.approvals(), self.commits()), ([], 0))
 
     def test_no_sent_in_time_and_handled_late_cancels(self):

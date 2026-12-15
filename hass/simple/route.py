@@ -177,6 +177,14 @@ def _polish_wait(conv, ops):
     shas = {op["args"]["photo"]: op.get("op") == "product.add" for op in ops
             if isinstance(op.get("args"), dict) and isinstance(op["args"].get("photo"), str)}
     for sha, retry in shas.items():
+        # An answer to the price question may arrive while the first edit
+        # is still in flight. Give this turn its retry if that edit failed.
+        if retry and sha in _POLISH:
+            prior, until = _POLISH.pop(sha)
+            prior.join(max(0.0, until - time.monotonic()))
+            if prior.is_alive():
+                _POLISH[sha] = (prior, until)
+                continue
         _polish_start(conv, [sha], retry=retry)
     for sha in shas:
         worker, deadline = _POLISH.pop(sha, (None, time.monotonic() + _budget()))
@@ -311,11 +319,13 @@ _TRY_PICTURE = re.compile(
 
 def _try_picture(text):
     words = " ".join(text.split())
+    words = re.sub(r"\b(?:exisiting|exisitng|existng|exsting)\b", "existing", words, flags=re.I)
+    words = re.sub(r"\b(?:phtos|phots|fot[o]s|pictuers)\b", "photos", words, flags=re.I)
     return bool(_TRY_PICTURE.fullmatch(words) or _RESEND.fullmatch(words))
 
 
 def _resend_listing(conv, state, now, *, missing_only=False):
-    """Show only this owner's single waiting listing. No new proposal, private record or approval clock."""
+    """Show only this owner's single waiting listing. Keep the code, private record and original cutoff."""
     if state.get("playbook") != "add_product" or not state.get("card"):
         return None
     row = conv._by_code(state["card"], ("proposed",))
@@ -347,6 +357,27 @@ def _resend_listing(conv, state, now, *, missing_only=False):
         return "not-drafted"
     conv._intake_listing = plan["listing"]
     try:
+        if not missing_only and fields.get("photo_view") in ("front", "loose") and photo_polish.enabled(conv.settings):
+            # The local house render can succeed during a service outage.
+            # Retry on request. Only a better, verified asset gets a new
+            # preview and receipt. Never silently change the frozen draft.
+            root, sha = conv.settings["mediaRoot"], plan["listing"]["photo"]
+            try:
+                pinned = photo_polish.decision(root, sha, attempt=draft.get("photo_attempts", {}).get(sha, 0))
+            except (OSError, media.Refused):
+                pinned = None
+            if photo_polish.retryable(pinned) and _spend(conv, now):
+                _polish_wait(conv, plan["ops"])
+                candidate = _prepare(conv, plan["ops"]).get("draft")
+                if (candidate and candidate.get("assets") != draft.get("assets")
+                        and all(candidate.get(k) == draft.get(k) for k in ("ops", "records", "environment", "base"))):
+                    conv._audit("refused", row, "replaced")
+                    row = conv._propose(candidate, row["sender"], now, row=row, keep_expiry=True)
+                    revision = state.get("listing_revisions", {}).get(row["code"])
+                    if revision and revision[0] == draft["draft_hash"]:
+                        revision[0] = row["draft_hash"]
+                    _save(conv, row["chat"], state, now)
+                    draft = candidate
         conv._proposal_reply(row, draft)
     finally:
         conv._intake_listing = None
@@ -761,15 +792,15 @@ def _front_missing(conv, state, clean, ctx):
         state.update(playbook="add_product", fields={}, question=question)
         _say(conv, state, question)
         return True
-    if number and view in ("front", "loose"):
-        if state.get("needs_front"):
+    waiting = state.get("needs_front")
+    if number and view in ("front", "loose") and (not waiting or ctx["photos"][number - 1] not in waiting):
+        if waiting:
             # The reverse views are detail sources for this same item.
             ctx["batch"] = state["batch"] = ctx["photos"]
         return False
-    if not number and not view:
+    if not number and not view and not waiting:
         return False  # missing/invalid photo number follows the existing selection question
-    again = state.get("needs_front")
-    answer = FRONT_WAIT if again else FRONT_NEEDED
+    answer = FRONT_WAIT if waiting else FRONT_NEEDED
     # No number is carried forward as the display choice. Revalidate the new
     # front on the next turn and retain the owner's figures independently.
     prior = state.get("fields") or {} if state.get("playbook") == "add_product" and not state.get("card") else {}
@@ -777,7 +808,7 @@ def _front_missing(conv, state, clean, ctx):
     saved.update({k: prior[k] for k in _LISTING_FACTS if k in prior})
     saved.update(_purchase_facts(ctx["said"]))
     saved.update(_typed_listing_numbers(ctx["said"], {}) or {})
-    state.update(playbook="add_product", question=answer, fields=saved, needs_front=True)
+    state.update(playbook="add_product", question=answer, fields=saved, needs_front=ctx["photos"])
     _say(conv, state, answer)
     return True
 
@@ -987,7 +1018,7 @@ CHECK_LABEL = ("The new picture is styled from your photo. Please check the labe
                "you say yes.\n")
 
 
-def _check_note(conv, plan):
+def _check_note(conv, plan, draft):
     """AGE-2408 (G: A): a change-photo card whose styled picture the label check could not confirm says so first (a new
     product's listing card says it in its own Picture line)."""
     if "listing" in plan or conv.settings.get(photo_polish.OWNER_CHECK_SETTING) is not True:
@@ -995,8 +1026,9 @@ def _check_note(conv, plan):
     for op in plan.get("ops", []):
         sha = (op.get("args") or {}).get("photo") if op.get("op") == "product.set_photo" else None
         try:
-            if isinstance(sha, str) and photo_polish.polished(conv.settings["mediaRoot"], sha) is None \
-                    and photo_polish.to_check(conv.settings["mediaRoot"], sha) is not None:
+            attempt = draft.get("photo_attempts", {}).get(sha, 0)
+            if isinstance(sha, str) and photo_polish.polished(conv.settings["mediaRoot"], sha, attempt=attempt) is None \
+                    and photo_polish.to_check(conv.settings["mediaRoot"], sha, attempt=attempt) is not None:
                 return CHECK_LABEL
         except Exception:  # noqa: BLE001 - no note is the card as before
             continue
@@ -1290,7 +1322,10 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
                                 "then tell me the card code and its new price or name.")
                     return "question"
                 state, clean, plan, caption = change
-        if (stop := check_listing(plan["listing"], "\n".join(owner), confirmed=asked in (PRICE_CHECK, CAPTION_CHECK, PHOTO_CHECK),
+        # Keep the original owner evidence for this one open request even
+        # after repeated photo retries push it out of the model's last turns.
+        evidence = state.get("listing_evidence", []) if _retake_open(state) else []
+        if (stop := check_listing(plan["listing"], "\n".join([*evidence, *owner]), confirmed=asked in (PRICE_CHECK, CAPTION_CHECK, PHOTO_CHECK),
                                   latest=caption or (owner[-1] if owner else ""))) is not None:
             reply, keep = stop
             conv._reply(reply)
@@ -1331,6 +1366,7 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
         return conv._ask_shelf(msg, now, {"ops": plan["ops"]}, [])  # the shelf question first, as on the classic path
     if out.get("result") != "ok":
         if "listing" in plan and (reason := cmod._reason(out)) in photos_mod.RETAKE.values():
+            state.setdefault("listing_evidence", owner)
             return _retake(conv, state, pb, clean, plan["listing"], reason)
         conv._reply(conv._plain(cmod._reason(out)))
         return "not-drafted"
@@ -1362,11 +1398,11 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
             if listing.get("supporting_photos"):
                 rec["supporting_photos"] = listing["supporting_photos"]  # AGE-4148: the same product's other photos
             item_intake.keep_pending(conv.db, row["code"], rec, now)  # private: saved only when this card is applied
-        conv._proposal_reply(row, draft, prefix=_check_note(conv, plan) + ((say + "\n") if say and not listing else ""))
+        conv._proposal_reply(row, draft, prefix=_check_note(conv, plan, draft) + ((say + "\n") if say and not listing else ""))
     finally:
         conv._intake_listing = None
     state.update(playbook=pb.name, fields=clean, card=row["code"])
-    for key in ("retake", "asked_retake", "declined_retake", "needs_front"):
+    for key in ("retake", "asked_retake", "declined_retake", "needs_front", "listing_evidence"):
         state.pop(key, None)
     if listing:
         # Same four-card limit as the conversation. These references are never sent to the model.

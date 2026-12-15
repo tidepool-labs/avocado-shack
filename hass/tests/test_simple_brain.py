@@ -259,6 +259,7 @@ class Simple(unittest.TestCase):
             self.assertNotIn(private, card["ops_json"])
         rec = json.loads(chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?", (card["code"],)).fetchone()[0])
         self.assertEqual((rec["answers"]["cost"], rec["answers"]["qty"]), ("2.00", 50))
+        self.assertNotRegex("\n".join(said), r"\b(?:50|2\.00|cost|quantity)\b")
         self.assertIn("yes " + card["code"], "\n".join(said))
         self.assertEqual(chat.commits(), 0)
 
@@ -1215,9 +1216,7 @@ class Simple(unittest.TestCase):
                 self.assertIn("yes " + fresh["code"], preview)
                 self.assertEqual(chat.drafts()[0], old)
                 if photos:
-                    public = preview.splitlines()
-                    public.remove("Private (not shown on the website): cost $2.00, quantity 50")
-                    self.assertNotRegex("\n".join(public), r"\b(?:50|2\.00)\b")
+                    self.assertNotRegex(preview, r"\b(?:50|2\.00|cost|quantity)\b")
                     self.assertIsNotNone(pending)
                     self.assertEqual(chat.conv.db.execute(pending_record, (old["code"],)).fetchone(), pending)
                 self.assertEqual(self.say(chat, "yes " + old["code"])[0], "no-target")
@@ -1557,6 +1556,28 @@ class NewItemPhotos(unittest.TestCase):
         chat, _ = self.chat(loose)
         result, said = self.say(chat, "sell for 3", base.BAG)
         self.assertEqual(result, "proposed", said)
+
+    def test_a_missing_front_cannot_be_relabelled_by_a_words_only_followup(self):
+        reverse = act(playbook="add_product", price="8.99", photo_view="back", **BOUILLON)
+        chat, _ = self.chat(reverse, PRICED)
+        self.assertEqual(self.say(chat, "sell for 8.99", JAR_PANEL), ("question", [route.FRONT_NEEDED]))
+        self.assertEqual(self.say(chat, "just use it"), ("question", [route.FRONT_WAIT]))
+        self.assertFalse(chat.drafts())
+
+    def test_expired_card_names_the_product_once_even_across_days(self):
+        chat, _ = self.chat(PRICED)
+        self.assertEqual(self.say(chat, "sell for 8.99", base.JAR)[0], "proposed")
+        card, = self.waiting(chat)
+        chat.now += timedelta(days=1)
+        self.assertEqual(self.say(chat, "no"), ("no-target", [conversation.NOTHING]))
+        for repeat in (False, True):
+            result, (said,) = self.say(chat, "yes " + card["code"])
+            self.assertEqual(result, "no-target")
+            self.assertEqual("timed out" in said, not repeat)
+            if not repeat:
+                self.assertIn(NAME, said)
+            chat.now += timedelta(days=1)
+        self.assertEqual(chat.commits(), 0)
 
     def test_phone_prices_after_price_check_and_private_purchase_typo(self):
         for answer in ("$2 each", "2$", "2$ each", "2$ eahc", "2 bucks", "SELL FOR 2"):

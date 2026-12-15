@@ -13,6 +13,7 @@ Run: python3 -B -m unittest hass.tests.test_simple_house_photo -v
 import hashlib
 import io
 import json
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -103,6 +104,26 @@ class HousePhoto(unittest.TestCase):
         self.say(chat, "yes " + self.card(chat)["code"])
         self.assertEqual(self.edit.calls, 0)
         self.assertNotEqual(self.picture(chat, self.product(chat, "Whole milk")), self.styled)
+
+    def test_explicit_preview_can_improve_a_local_render_without_extending_approval(self):
+        chat, brain = self.chat(MILK, settings={**ON, "photoOwnerCheck": True})
+        chat.conv.polish_transport = NoSignIn()
+        self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")
+        before = self.card(chat)
+        pending = "SELECT record_json FROM intake_pending"
+        private = chat.conv.db.execute(pending).fetchone()[0]
+        edit = chat.conv.polish_transport = SlowEdit(0)
+        self.assertEqual(self.say(chat, "use the existing photos")[0], "proposed")
+        after = self.card(chat)
+        self.assertNotEqual(before["draft_hash"], after["draft_hash"])
+        for field in ("code", "row_id", "ops_json", "expires_at"):
+            self.assertEqual(before[field], after[field])
+        self.assertEqual(chat.conv.db.execute(pending).fetchone()[0], private)
+        self.assertEqual(self.say(chat, "show me the preview")[0], "proposed")
+        self.assertEqual(self.card(chat), after)
+        self.assertEqual((len(brain.calls), edit.calls, chat.commits()), (1, 1, 0))
+        self.assertEqual(self.say(chat, "yes " + after["code"])[0], "approved")
+        self.assertEqual(self.picture(chat, self.product(chat, "Whole milk")), self.styled)
 
     def test_retry_between_prepare_and_propose_cannot_change_the_earlier_approval(self):
         """One original, two genuine editor drafts, a successful retry while the first is still in memory."""
@@ -307,6 +328,37 @@ class RetakeKeepsTheItem(unittest.TestCase):
                 self.assertEqual(json.loads(card["ops_json"])[0]["args"]["sellingPrice"], "2.00 each")
                 self.assertEqual(self.record(chat, card["code"])["answers"]["qty"], 20)
                 self.assertEqual(chat.commits(), 0)
+
+    def test_fast_price_reply_still_retries_the_running_cleanup_if_it_fails(self):
+        chat, _ = self.chat(ASK_PRICE, self.PRICED)
+        started, finish = threading.Event(), threading.Event()
+
+        def first(src, out, timeout):
+            started.set()
+            finish.wait(5)
+            return {"ok": False, "code": "timeout"}
+
+        chat.conv.polish_transport = first
+        self.assertEqual(self.say(chat, "New item", JAR_PANEL)[0], "question")
+        self.assertTrue(started.wait(2))
+        chat.conv.polish_transport = retry = SlowEdit(0)
+        timer = threading.Timer(.2, finish.set)
+        timer.start()
+        with mock.patch.object(photo_polish, "gate", return_value={"ok": True, "jpeg": styled_jpeg()}):
+            result, said = self.say(chat, self.ANSWER)
+        timer.join()
+        self.assertEqual((result, retry.calls), ("proposed", 1), said)
+
+    def test_preview_retries_outlast_the_model_history_without_losing_the_price(self):
+        chat, brain = self.chat(self.PRICED)
+        self.assertEqual(self.say(chat, self.ANSWER, JAR_PANEL)[0], "question")
+        for _ in range(route.MAX_TURNS):
+            disposition, (answer,) = self.say(chat, "show a previw with the exisiting phtos")
+            self.assertEqual(disposition, "question")
+            self.assertIn("Price: $2.00", answer)
+            self.assertNotIn("another front photo", answer)
+        self.assertEqual((len(brain.calls), self.edit.calls), (1, route.MAX_TURNS + 1))
+        self.assertFalse(chat.drafts())
 
     def test_a_bare_no_with_a_waiting_card_still_cancels_that_card(self):
         """Nearest allowed case: while a card waits for his yes, a bare no cancels the card (classic path, unchanged),

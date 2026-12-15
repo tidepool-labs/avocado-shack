@@ -71,6 +71,12 @@ PROMPT = (
     "large and centred, on a smooth seamless warm ivory background (about RGB 245 240 230) with soft even diffuse light "
     "from the upper left and a soft natural contact shadow under it. Remove the room, wall, counter and any clutter. "
     "True, natural colours; no stylising. Square picture.")
+RETRY_PROMPT = (
+    "Extract the main front-facing product from this shop photograph, as a careful cutout. Other stock on the shelf, "
+    "including separate packages of the same product beside it, is background. Keep a packaged set together. "
+    "Copy the complete product at the original angle and perspective, preserving the visible face, true colours, "
+    "proportions and every letter and logo. Do not turn, redraw, retouch or recolour it. Replace only the background "
+    "with plain warm ivory (RGB 245 240 230) and a soft contact shadow. Centre the item large in a square picture.")
 
 MATCH_MIN = 0.55  # grey-level correlation of the edited product with the best place in Mike's photo
 HUE_SHIFT_MAX = 30  # degrees the product's mean hue may move (relighting moves it a little; a recolour a lot)
@@ -132,6 +138,9 @@ class HermesTransport:
 
     def __call__(self, src, out, timeout=TIMEOUT_S):
         return self._invoke(src, out, PROMPT, timeout)
+
+    def retry_edit(self, src, out, timeout=TIMEOUT_S):
+        return self._invoke(src, out, RETRY_PROMPT, timeout)
 
     def generate(self, prompt, out, timeout=TIMEOUT_S):
         return self._invoke("-", out, prompt, timeout)
@@ -314,12 +323,13 @@ def polished(root, sha, *, attempt=None):
 def retryable(got):
     """Temporary service failures and unusable edits can be retried. Never replace a usable picture."""
     return bool(got and got.get("use") == "house" and isinstance(got.get("code"), str)
-                and got["code"] not in (*OWNER_CHECK, "bad-record", "ok"))
+                and (got.get("verdict") is False or got["code"] not in (*OWNER_CHECK, "bad-record", "ok")))
 
 
 def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, retry=False):
     """Polish one stored photo in a daemon thread; the thread, or None when it is settled or running already.
     Never raises and never waits."""
+    claimed = False
     try:
         if not isinstance(sha, str) or not media.SHA_RE.fullmatch(sha):
             return None
@@ -329,19 +339,31 @@ def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, retry=False
             if not retry or not retryable(got):
                 return None
             attempt += 1
+            if got.get("verdict") is True and got["code"] in ("style", "colour", "match"):
+                # Ask for a closer cutout after the tool changed the product.
+                # Service failures have no image verdict and use the first prompt.
+                editor = transport or HermesTransport()
+                transport = getattr(editor, "retry_edit", editor)
+        # A crash between linking the image and linking its record can
+        # leave an incomplete attempt. Never overwrite or adopt its bytes.
+        folder = _folder(root, sha)
+        while any(os.path.lexists(folder / (_stem(sha, attempt) + suffix)) for suffix in (".jpg", ".check.jpg")):
+            attempt += 1
         media.web_copy(root, sha)  # made here, in the caller's thread: install never races the worker writing it
         with _lock:
             if sha in _running:
                 return None
             _running.add(sha)
+            claimed = True
         worker = threading.Thread(target=run, args=(root, sha), kwargs={"log": log, "transport": transport,
                                                                        "timeout": timeout, "attempt": attempt},
                                   daemon=True, name=f"polish-{sha[:8]}")
         worker.start()
         return worker
     except Exception:  # noqa: BLE001 - a store problem means no polish, never a failed reply
-        with _lock:
-            _running.discard(sha)
+        if claimed:
+            with _lock:
+                _running.discard(sha)
         return None
 
 
@@ -557,7 +579,7 @@ def match(original, framed):
     tchans = _channels(rgb)
     grey_only = ImageStat.Stat(tchans[1], mask).stddev[0] < 8  # a colourless product: grey only
     score, templates = _scorer(photo, rgb, mask, grey_only)
-    best = (-2.0, None)
+    best = large = (-2.0, None)
     # On a portrait/landscape phone frame the product can occupy most of the
     # long axis. Keep the same small candidates but search up to the full frame.
     steps = max(16, math.ceil(math.log(max(w, h) / (min(w, h) * 0.22), 1.11)))
@@ -570,25 +592,32 @@ def match(original, framed):
                 continue
             tms, tss = templates(tw, th)
             step = max(2, min(tw, th) // 8)
-            for y in range(0, h - th + 1, step):
-                for x in range(0, w - tw + 1, step):
+            # Always sample both edges. A shelf package can end exactly
+            # at the edge of a portrait frame, between two grid points.
+            xs = [*range(0, w - tw, step), w - tw]
+            for y in [*range(0, h - th, step), h - th]:
+                for x in xs:
                     s = score(x, y, tms, tss)
                     if s > best[0]:
                         best = (s, (x, y, tw, th, step))
+                    if s > large[0] and max(tw, th) >= min(w, h) / 2:
+                        large = (s, (x, y, tw, th, step))
     if best[1] is None:
         return None
-    x0, y0, tw, th, step = best[1]
-    tms, tss = templates(tw, th)
-    for y in range(max(0, y0 - step), min(h - th, y0 + step) + 1):  # refine around the coarse best, one px at a time
-        for x in range(max(0, x0 - step), min(w - tw, x0 + step) + 1):
-            s = score(x, y, tms, tss)
-            if s > best[0]:
-                best = (s, (x, y, tw, th, step))
-    # A tall phone shot can land halfway between two 11% size steps. Try the
-    # intervening sizes at the same centre before rejecting a near match. Score
-    # the whole product with the original metric, independently of the word map.
-    if MATCH_MIN - 0.10 <= best[0] < MATCH_MIN:
-        x, y, tw, th, _ = best[1]
+    # Small patches (a logo on a neighbouring box, for instance) produce
+    # noisier correlations. Compare the best full-size candidate as well.
+    # The size penalty only ranks positions. It never boosts a match or
+    # changes a threshold. Neither colour nor label words choose the winner.
+    def refine(candidate):
+        x0, y0, tw, th, step = candidate[1]
+        trial = templates(tw, th)
+        for y in range(max(0, y0 - step), min(h - th, y0 + step) + 1):
+            for x in range(max(0, x0 - step), min(w - tw, x0 + step) + 1):
+                s = score(x, y, *trial)
+                if s > candidate[0]:
+                    candidate = (s, (x, y, tw, th, step))
+        # A tall phone shot can land halfway between two 11% size steps.
+        x, y, tw, th, _ = candidate[1]
         for sw in (0.95, 0.975, 1, 1.025, 1.05):
             for sh in (0.95, 0.975, 1, 1.025, 1.05):
                 cw, ch = round(tw * sw), round(th * sh)
@@ -599,10 +628,16 @@ def match(original, framed):
                 for cy in range(max(0, top - 1), min(h - ch, top + 1) + 1):
                     for cx in range(max(0, left - 1), min(w - cw, left + 1) + 1):
                         s = score(cx, cy, *trial)
-                        if s > best[0]:
-                            best = (s, (cx, cy, cw, ch, step))
-        tms, tss = templates(*best[1][2:4])
+                        if s > candidate[0]:
+                            candidate = (s, (cx, cy, cw, ch, step))
+        return candidate
+
+    choices = [refine(best)]
+    if large[1] and large != best:
+        choices.append(refine(large))
+    best = max(choices, key=lambda c: c[0] - 1 / math.sqrt(min(c[1][2:4])))
     x, y, tw, th, _ = best[1]
+    tms, tss = templates(tw, th)
     aspect, coarse = rgb.width / rgb.height, (x, y, tw, th)
     _fit, place = _register(score, templates, coarse, (w, h), coarse, aspect, best[0], spread=True)
     fine = upright.copy()  # then once more on a larger copy, where one px is a smaller part of a label word

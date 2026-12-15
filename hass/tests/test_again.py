@@ -336,7 +336,7 @@ class ApprovalTests(AgainTestCase):
         old = self.lapse()
         self.again(old["code"], "proposed")
         self.assertEqual(self.say(f"yes {old['code']}"), "no-target")
-        self.assertEqual(self.replies(), [f"That change timed out {self.conv._when(old['expires_at'])}, so nothing changed. Tell me again if you still want it."])
+        self.assertEqual(self.replies(), [self.expired_text(old)])
         self.assertEqual(self.say("no"), "rejected")  # cancelling the new one is ordinary
         self.assertEqual((self.drafts()[0]["state"], self.drafts()[-1]["state"]), ("expired", "rejected"))
         self.assertEqual(self.say("yes"), "no-target")

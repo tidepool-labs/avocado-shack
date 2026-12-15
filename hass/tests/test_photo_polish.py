@@ -513,6 +513,23 @@ class BackgroundTests(unittest.TestCase):
         for p, ident in before.items():
             self.assertEqual((p.stat().st_ino, p.read_bytes()), ident)
 
+    def test_interrupted_retry_and_unverified_check_bytes_are_never_adopted(self):
+        bare = Bare(self, photoOwnerCheck=True)
+        sha = bare.store(photo("jar-white-sheet"))
+        folder = photo_polish._folder(bare.media, sha)
+        photo_polish.run(bare.media, sha, transport=Stub(said={"ok": False, "code": "timeout"}))
+        orphan = folder / f"{sha}.try-1.jpg"
+        media._write_new(orphan, b"partial")
+        with mock.patch.object(photo_polish, "gate", return_value={"ok": False, "code": "text", "check_jpeg": b"check"}):
+            worker = photo_polish.start(bare.media, sha, transport=Stub(b"edited"), retry=True)
+            worker.join(5)
+        self.assertEqual(photo_polish.latest(bare.media, sha), 2)
+        self.assertEqual(orphan.read_bytes(), b"partial")
+        self.assertIsNone(photo_polish.decision(bare.media, sha, attempt=1))
+        self.assertEqual(photo_polish.to_check(bare.media, sha), b"check")
+        with mock.patch.object(media, "_existing", side_effect=lambda p: b"wrong" if p.name.endswith(".jpg") else p.read_bytes()):
+            self.assertIsNone(photo_polish.to_check(bare.media, sha))
+
     def test_start_never_waits_and_a_late_answer_is_dropped(self):
         bare = Bare(self)
         data = photo("jar-white-sheet")

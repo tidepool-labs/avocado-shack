@@ -23,7 +23,7 @@ from hass.tests.test_editor import WriterRepo
 FIXTURES = REPO_ROOT / "hass" / "tests" / "fixtures"
 TRANSCRIPT, MAPPING = FIXTURES / "conversation-demo-negative.jsonl", FIXTURES / "conversation-demo-negative-interpreter.json"
 DISPOSITIONS = ["ignored", "proposed", "rejected", "duplicate", "proposed", "no-target", "question", "status"]
-KINDS = ["Here's the change I'd make:", "Okay, I've cancelled that.", "Here's the change I'd make:", "That change timed out", "Which product", "Everything is ready."]
+KINDS = ["Here's the change I'd make:", "Okay, I've cancelled that.", "Here's the change I'd make:", "timed out", "Which product", "Everything is ready."]
 ASK = "Which product or maker should I change, and what should it say?"
 
 
@@ -96,7 +96,7 @@ class NegativeDemoTests(unittest.TestCase):
         # none carries the delayed reply prefix (that path is covered by the outbox tests)
         self.assertEqual(texts[1], "Okay, I've cancelled that. Nothing changed.")
         self.assertFalse(any(t.startswith("Sorry for the wait.") for t in texts), texts)
-        self.assertEqual(texts[3], "That change timed out today at 9:14 am, so nothing changed. Tell me again if you still want it.")  # 09:04 + 600 s
+        self.assertEqual(texts[3], f"Your request for {b['summary']} ({b['code']}) timed out. Nothing changed.")
         self.assertEqual(texts[4], ASK)
         self.assertNotIn(b["code"], "".join(texts[4:]))  # the question and status name no draft code
         self.assertIn(conversation.NOTHING, texts[5])  # status: nothing pending, no last change

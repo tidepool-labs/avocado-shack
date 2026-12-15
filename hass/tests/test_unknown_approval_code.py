@@ -90,7 +90,7 @@ class UnknownCodeTestCase(ConversationTestCase):
         expired, _r = self.propose("hours")
         self.now = T0 + timedelta(seconds=600)  # exactly at expires_at: expired
         waiting, _r = self.propose("desc")
-        self.assertEqual(self.unknown(f"yes {expired['code']}"), ["That change timed out today at 9:10 am, so nothing changed. Tell me again if you still want it."])
+        self.assertEqual(self.unknown(f"yes {expired['code']}"), [self.expired_text(expired)])
         self.assertEqual(self.say("no"), "rejected")  # cancels the only waiting proposal
         self.replies()
         self.assertEqual(self.unknown(f"yes {waiting['code']}"), ["That one was cancelled, so nothing changed."])

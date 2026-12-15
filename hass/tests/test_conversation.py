@@ -58,6 +58,14 @@ class CountingEditor(conversation.Editor):
 
 
 class ConversationTestCase(unittest.TestCase):
+    @staticmethod
+    def expired_text(draft):
+        return f"Your request for {draft['summary']} ({draft['code']}) timed out. Nothing changed."
+
+    @staticmethod
+    def closed_text(draft):
+        return f"{draft['code']} is no longer waiting. Nothing changed."
+
     def setUp(self):
         self.repo = WriterRepo()
         self.addCleanup(self.repo.cleanup)
@@ -149,20 +157,18 @@ class FlowTests(ConversationTestCase):
         draft, _reply = self.propose("hours")
         self.now = T0 + timedelta(seconds=600)
         self.assertEqual(self.say("yes"), "no-target")
-        self.assertEqual(self.replies(), ["That change timed out today at 9:10 am, so nothing changed. Tell me again if you still want it."])
+        self.assertEqual(self.replies(), [self.expired_text(draft)])
         self.assertEqual((self.drafts()[0]["state"], self.commits()), ("expired", 0))
         self.assertEqual(self.say(f"yes {draft['code']}"), "no-target")
-        self.assertIn("timed out", self.replies()[0])
+        self.assertEqual(self.replies(), [self.closed_text(draft)])
         self.assertEqual(self.commits(), 0)
 
-    def test_two_changes_that_timed_out_together_are_told_once(self):
-        """AGE-4148 (12-14 live): a bare no after two drafts lapsed at the same minute got the same sentence twice in one
-        message. The same line is said once."""
+    def test_bare_no_does_not_choose_between_two_lapsed_changes(self):
         self.propose("hours")
         self.propose("desc")
         self.now = T0 + timedelta(seconds=600)
         self.assertEqual(self.say("no"), "no-target")
-        self.assertEqual(self.replies(), ["That change timed out today at 9:10 am, so nothing changed. Tell me again if you still want it."])
+        self.assertEqual(self.replies(), [conversation.NOTHING])
         self.assertEqual([d["state"] for d in self.drafts()], ["expired", "expired"])
 
     def assert_late_approvals_refused(self, old, closed_text, earlier):
@@ -188,7 +194,7 @@ class FlowTests(ConversationTestCase):
     def test_expired_code_is_never_reused_by_a_repeat(self):
         old, _reply = self.propose("hours")
         self.now = T0 + timedelta(seconds=601)
-        self.assert_late_approvals_refused(old, "That change timed out today at 9:10 am, so nothing changed. Tell me again if you still want it.", "timed out")
+        self.assert_late_approvals_refused(old, self.expired_text(old), "timed out")
 
     def test_ambiguous_yes_and_revision(self):
         one, _r = self.propose("hours")

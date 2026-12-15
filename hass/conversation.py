@@ -1067,7 +1067,16 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                     notice = f"I couldn't show the preview for {name}. Reply 'again {row['code']}' to retry."
                     preview_retry = (row["row_id"], notice)
             else:
-                text = (head + "\n" if head else "") + intake_simple.preview(listing)
+                # Only public listing fields belong in a simple-brain text
+                # preview, even when the policy gate declined the picture.
+                copy_for_preview = listing
+                if simple_route.enabled(self):
+                    public = {k: listing.get("intake", {}).get(k) for k in ("price", "sold_by")}
+                    copy_for_preview = {**listing, "intake": public}
+                    if live_bound and reasons:
+                        shots = []  # no untracked card for a refused listing
+                        head = "This text preview can't be posted."
+                text = (head + "\n" if head else "") + intake_simple.preview(copy_for_preview)
                 text += self._listing_public_notes(listing, product)
                 if shot and shot.get("ok") and shot.get("cardText"):
                     text += "\nAll website card text:\n" + q(shot["cardText"])
@@ -1323,10 +1332,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                         (msg.provider_id, disposition, msg.received_at if owner else None))
         if owner: self.db.execute("INSERT OR IGNORE INTO message_chats(provider_id, chat) VALUES (?, ?)", (msg.provider_id, msg.chat))
 
-    def _propose(self, draft, sender, now, row=None, like=None, undo_of=None):
+    def _propose(self, draft, sender, now, row=None, like=None, undo_of=None, *, keep_expiry=False):
         """Insert a proposed draft (or fill a needs-details row) bound to the A2 hash, base and expiry. AVB-10: `like` is the
         draft this one re-writes (same request, same audit action); `undo_of` the audit action an undo takes back."""
-        expires = _iso(now + timedelta(seconds=self.settings["approvalTtlSeconds"]))
+        expires = row["expires_at"] if keep_expiry else _iso(now + timedelta(seconds=self.settings["approvalTtlSeconds"]))
         fields = dict(change_id=draft["change_id"], draft_hash=draft["draft_hash"], base=draft["base"],
                       ops_json=json.dumps(draft["ops"], sort_keys=True), summary=_summary(draft), expires_at=expires,
                       proposed_at=_iso(now), missing_json=None)  # AVB-03: the proposal instant itself; a filled question has nothing missing
@@ -2037,12 +2046,24 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         if code and self._by_code(code) is None:  # AV2152-01 (H05/H17): a code that matches no draft; never guessed
             waiting = [r for r in self._drafts("state = 'proposed'") if self._mine(r)]
             return "I don't have a change with that code." + ("\nThese are waiting for you:\n" + self._choices(waiting) if waiting else "")
-        named = [self._by_code(code)] if code else [self._row(r["row_id"]) for r in expired if self._visible(r)]
-        return "\n".join(dict.fromkeys(self._state_text(r) for r in named if r is not None)) or NOTHING  # AGE-4148: each line once
+        if code:
+            return self._state_text(self._by_code(code))
+        # A bare answer doesn't identify an old request, or choose among several.
+        recent = [r for r in expired if self._mine(r) and self._now() - self._expiry(r) <= timedelta(minutes=RECENT_MINUTES)]
+        return self._state_text(self._row(recent[0]["row_id"])) if len(recent) == 1 else NOTHING
 
     def _state_text(self, row) -> str:
         state = row["state"]
-        if state == "expired": return f"That change timed out {self._when(row['expires_at'])}, so nothing changed. Tell me again if you still want it."
+        if state == "expired":
+            # Stable across midnight and restarts. The outbox already records
+            # the exact notice in this transaction, including queued replies.
+            # A read-only "show" need not change the draft or its deadline.
+            code = q(row["code"])
+            notice = f"Your request for {q(_value(row['summary']))} ({code}) timed out. Nothing changed."
+            if self.db.execute("SELECT 1 FROM outbox WHERE chat = ? AND instr(text, ?) > 0 LIMIT 1",
+                               (self._chat(), voice.plain(notice))).fetchone():
+                return f"{code} is no longer waiting. Nothing changed."
+            return notice
         if state == "rejected" and row["replaced_by"]: return "That one was replaced by a newer one."
         if state == "rejected": return "That one was cancelled, so nothing changed."
         return {"approved": "That one is being saved.", "applied": "That one is already saved.", "verified": "That one is already saved.",

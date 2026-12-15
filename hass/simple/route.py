@@ -1541,7 +1541,7 @@ def _listing_revision(row, record):
     return [row["draft_hash"], private_hash]
 
 
-def _card_purchase(conv, state, row, *, discard=False):
+def _card_purchase(conv, state, row, *, discard=False, description=False):
     """The public revision and its private record must both match this owner's waiting card."""
     code = row["code"]
     pending = None
@@ -1553,10 +1553,17 @@ def _card_purchase(conv, state, row, *, discard=False):
             return None
         saved = state.get("listing_revisions", {}).get(code)
         expected = _listing_revision(row, rec)
+        fixed = {}
+        # A description edit can carry forward the same availability, never set it.
+        # Keep older discard-only references ineligible for any edit.
+        if ((discard or description) and isinstance(saved, list) and len(saved) == 3
+                and saved[2] in ("yes", "no", "limited")):
+            fixed["availability"] = saved[2]
+            expected.append(saved[2])
         if saved != expected and not (discard and saved == [*expected, "discard-only"]):
             return None
         facts = rec["answers"] if rec else {}
-        return rec, {"cost": facts.get("cost"), "qty": facts.get("qty"), "supplier": (rec or {}).get("supplier")}
+        return rec, {"cost": facts.get("cost"), "qty": facts.get("qty"), "supplier": (rec or {}).get("supplier"), **fixed}
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return None
 
@@ -1572,7 +1579,7 @@ def _listing_edit(conv, now, state, words, target, pb, clean, plan, *, descripti
         words = words[target.end():].lstrip(" ,:-")
     edit = intake_simple.PRICE_EDIT.fullmatch(words)
     row = conv._by_code(code, ("proposed",)) if code else None
-    if not row or conv._expiry(row) <= now or clean.get("till_too") or clean.get("availability"):
+    if not row or conv._expiry(row) <= now or clean.get("till_too") or (clean.get("availability") and not description):
         return None
     draft = conv._again_original(row)
     if not draft or len(draft["ops"]) != 1 or draft["ops"][0]["op"] != "product.add":
@@ -1600,10 +1607,10 @@ def _listing_edit(conv, now, state, words, target, pb, clean, plan, *, descripti
     else:
         return None
     # Look up only the verified owner card. The current conversation fields can be for the other product.
-    if (bound := _card_purchase(conv, state, row)) is None:
+    if (bound := _card_purchase(conv, state, row, description=description)) is None:
         return None
     rec, purchase = bound
-    if any(clean.get(k) not in (None, purchase.get(k)) for k in ("cost", "qty", "supplier")):
+    if any(clean.get(k) not in (None, purchase.get(k)) for k in ("cost", "qty", "supplier", "availability")):
         return None
     clean, missing, bad = pb_mod.check(pb, {**clean, **purchase}, state)
     if missing or bad:
@@ -1611,8 +1618,10 @@ def _listing_edit(conv, now, state, words, target, pb, clean, plan, *, descripti
     # AGE-4148: that card's own supporting photos (kept in its private record), never this request's other photos
     card_ctx = {**state, "supporting": (rec or {}).get("supporting_photos") or []}
     plan = executors.product_add(clean, card_ctx)
-    if description and plan["ops"][0]["args"] != {**args, "description": clean["description"]}:
-        return None
+    if description:
+        revised = {**args, "description": clean["description"]}
+        if plan["ops"] != [{"op": "product.add", "args": revised}]:
+            return None
     return {**state, "playbook": pb.name, "card": code}, clean, plan, words
 
 
@@ -1770,8 +1779,8 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
         if not clean.get("till_too"):
             refs[row["code"]] = _listing_revision(row, rec)
             if clean.get("availability"):
-                # Its two hashes permit rejection only. Never reuse this purchase for an edit.
-                refs[row["code"]].append("discard-only")
+                # These cards still cannot supply figures for a price, name or photo change.
+                refs[row["code"]].append(clean["availability"])
         state["listing_revisions"] = refs
     _save(conv, msg.chat, state, now)
     return "proposed"

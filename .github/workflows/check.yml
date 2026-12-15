@@ -1,328 +1,104 @@
 name: check
 
-# Offline checks only: no secrets, no deploy, no network beyond installing the
-# pinned Playwright test tool. All servers bind 127.0.0.1 with a temporary
-# community database; the private runtime data directory is never used.
-#
-# AV-CI-SHARD-1 (2026-11-06): one 23-minute job became parallel jobs. The required check is still
-# the job named `check`, which now only aggregates: it is green only when every other job did its part.
-#   quick           syntax + commerce unit tests, plans the hass tests (hass/tests/ci_shards.py plan)
-#                   and, on the affected tier, runs the affected hass test modules itself
-#   hass shard N    full tier only: one stable shard of hass/tests (HASS_SHARD_JOBS shards, default 4)
-#   site            catalog + community loopback checks and the published static-site check
-#   check           re-derives the plan, proves every planned module ran exactly once (shard union ==
-#                   module list, test count == plan), and reprints any failing shard's unittest output
-#
-# WHICH HASS TESTS RUN (the full rule is in the docstring of hass/tests/ci_shards.py):
-#   push to main, the nightly schedule and manual runs: ALWAYS THE FULL SUITE, sharded.
-#   pull_request: only the test modules the changed files can reach (Python imports plus references to the
-#   file's name in code), run in the quick job. A PR runs the FULL suite instead when it touches
-#   .github/, hass/tests/ infrastructure (anything but a test module), hass/__init__.py, hass/ops/,
-#   hass/content/, hass/templates/ or package-lock.json; a hass module reached by more than half of the
-#   test modules (a shared library); any hass/ path no test reaches; or any unmapped path outside the
-#   known areas (docs, planning, reports, branding, commerce, storefront-mockup, inventory-intake, *.md).
-#   It also runs FULL above 480 seconds of measured selected-test time (the affected-tier budget).
-#   The site and commerce checks run on every event.
+# TRIAL ONLY (AGE-4166, branch claude/age-4166-trial-apt-debs, never merged): does a hosted job keep the package
+# files apt downloaded, does apt skip the download when they are handed back, and does apt check a file it is
+# handed. Three small jobs instead of the real workflow; manual runs only.
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
-  push:
-    branches: [main]
-  schedule:
-    - cron: "23 10 * * *"  # nightly full suite on main, 02:23 PST
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  # The nightly run gets its own group, so it can never replace a pending main push run.
-  group: check-${{ github.event_name == 'schedule' && 'nightly-' || '' }}${{ github.ref }}
-  # A superseded PR run is worth cancelling; a superseded main run is not. Cancelling main's
-  # check left main with no verdict on 38 of 45 main runs measured 2026-11-02/03, and
-  # bin/mainstate.py reads a cancelled check at HEAD as NO_VERDICT (CANCELMASK-1), which caps
-  # ship-queue at one merge per pass. Same pattern as DeFlock-Campaign-Tool offline.yml.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 env:
   PLAYWRIGHT_VERSION: "1.64.1"
-  # SKILLS-PIC-2: the image library the house-style picture code needs (hass/newitem_render.py). One exact
-  # version here and in docs/hass/PILLOW-HOST.md (the host install); change both together.
-  PILLOW_VERSION: "13.0.0"
-  # Hass shard jobs on the full tier. The suite is ~1150 s of measured module time (hass/tests/ci_weights.json),
-  # so 4 shards are ~290 s each; 4 shards + quick + site are 6 concurrent hosted jobs (the free
-  # public-repo limit is 20). Retune with the repo variable HASS_SHARD_JOBS (1-8) without a code change.
-  HASS_SHARD_JOBS: ${{ vars.HASS_SHARD_JOBS || 4 }}
 
-# GitHub-hosted (AVO-PUBLIC-1, 2026-11-17). The repository is PUBLIC: hosted minutes are free and
-# every job runs on a fresh GitHub VM. NEVER add a self-hosted job to this repository: a fork's
-# pull_request runs the fork's own copy of the workflow files, so no `if:` guard here can stop a
-# fork from targeting a self-hosted label. The AgentOrange runners are deregistered from this repo.
 jobs:
-  quick:
-    name: quick
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+  seed:
+    name: trial seed
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    outputs:
-      plan: ${{ steps.plan.outputs.plan }}
-      tier: ${{ steps.plan.outputs.tier }}
-      shards: ${{ steps.plan.outputs.shards }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-          fetch-depth: 2  # a PR checks out its merge commit: HEAD^1 is the base branch tip
-
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: "3.12"
-
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
-
-      - name: Public tree privacy scan (report only)
-        continue-on-error: true
-        run: python3 tools/check_public_tree.py
-
-      - name: Install pinned Pillow (per job, no shared files)
+      - name: Archive folder at job start
         run: |
-          dir="$RUNNER_TEMP/pillow"
-          python3 -m pip install --quiet --disable-pip-version-check --no-input --only-binary=:all: --target "$dir" "Pillow==$PILLOW_VERSION"
-          echo "PYTHONPATH=$dir" >> "$GITHUB_ENV"
-
-      - name: Pillow is installed at the pinned version (fails, never skips, without it)
-        run: python3 -m unittest discover -s tests -p test_pillow_ci.py -v
-
-      # Cross-cutting writer contracts must not depend on changed-path selection.
-      - name: Attended-write invariants (offline fixtures only)
-        run: python3 -m hass.tests.attended_invariants
-
-      # Discovery imports test modules, so use the same dependencies as the shards.
-      - name: Plan hass tests (tier, shards, union proof)
-        id: plan
-        run: python3 hass/tests/ci_shards.py plan --event "$GITHUB_EVENT_NAME" --base HEAD^1 --shards "$HASS_SHARD_JOBS"
-
-      - name: Python syntax check
-        run: python3 -m compileall -q storefront-mockup reports/hermes-handoff
-
-      - name: Commerce gateway unit tests (pure logic, no dependencies)
-        # owner-photo needs the sharp image library; the commerce prototype is
-        # historical, so only dependency-free tests run here.
-        run: |
-          tests=$(ls commerce/gateway/*.test.mjs | grep -v '/owner-photo\.test\.mjs$')
-          node --test $tests
-
+          ls -la /var/cache/apt/archives | head -20
+          ls /etc/apt/apt.conf.d/
+          apt-config dump | grep -i -E "Keep-Downloaded|Archives|Post-Invoke" || true
+          apt-get --version | head -1
       - uses: ./.github/actions/test-env
-        if: steps.plan.outputs.tier == 'affected'
-
-      # The NPP replay runs the real local OCR privacy gate, even with taped captures.
-      - name: Install Tesseract for Hass replay
-        if: steps.plan.outputs.tier == 'affected'
-        run: sudo apt-get update && sudo apt-get install -y tesseract-ocr
-
-      - name: Affected hass tests
-        if: steps.plan.outputs.tier == 'affected'
-        env:
-          HASS_PLAN: ${{ steps.plan.outputs.plan }}
-        run: python3 -u hass/tests/ci_shards.py run --shard quick --record-dir "$RUNNER_TEMP/hass-records"
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always() && steps.plan.outputs.tier == 'affected'
-        with:
-          name: hass-record-quick
-          path: ${{ runner.temp }}/hass-records/*.json
-          retention-days: 1
-          if-no-files-found: ignore
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: failure() && steps.plan.outputs.tier == 'affected'
-        with:
-          name: hass-log-quick
-          path: ${{ runner.temp }}/hass-records/*.log
-          retention-days: 1
-          if-no-files-found: ignore
-
-      - name: Remove private TMPDIR
-        if: always()
-        run: if [ -n "${AVO_CI_TMPDIR:-}" ]; then rm -rf "$AVO_CI_TMPDIR"; fi
-
-  hass:
-    name: hass shard ${{ matrix.shard }}
-    needs: quick
-    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.quick.outputs.tier == 'full'
-    runs-on: ubuntu-latest
-    # Hosted shard jobs reached 30:16 at the old limit; allow 1.5x that time, rounded up.
-    timeout-minutes: 46
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJSON(needs.quick.outputs.shards || '["0"]') }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: "3.12"
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: "22"
-
-      - uses: ./.github/actions/test-env
-
       - name: Install Tesseract for Hass replay
         run: sudo apt-get update && sudo apt-get install -y tesseract-ocr
-
-      - name: Install pinned Pillow (per job, no shared files)
+      - name: Archive folder after the installs
         run: |
-          dir="$RUNNER_TEMP/pillow"
-          python3 -m pip install --quiet --disable-pip-version-check --no-input --only-binary=:all: --target "$dir" "Pillow==$PILLOW_VERSION"
-          echo "PYTHONPATH=$dir" >> "$GITHUB_ENV"
-
-      # Three timing-packed unittest processes share the existing hosted job (4 cores), not additional runner slots.
-      # Replay complete worker logs so FAIL:/ERROR: headers stay with their unittest separators.
-      - name: Hass tests
-        env:
-          HASS_PLAN: ${{ needs.quick.outputs.plan }}
-          SHARD: ${{ matrix.shard }}
-        run: python3 -u hass/tests/ci_shards.py run --shard "$SHARD" --workers 3 --record-dir "$RUNNER_TEMP/hass-records"
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
+          ls /var/cache/apt/archives | wc -l
+          du -sh /var/cache/apt/archives
+      - name: List the package files apt downloaded
+        id: apt-debs
+        run: |
+          sudo apt-get autoclean -y
+          bash .github/actions/test-env/apt-debs.sh keep "$RUNNER_TEMP/apt-debs" | tee -a "$GITHUB_OUTPUT"
+          ls "$RUNNER_TEMP/apt-debs" | wc -l
+          du -sh "$RUNNER_TEMP/apt-debs"
+      - name: Save them for later runs
+        if: steps.apt-debs.outputs.changed == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          name: hass-record-${{ matrix.shard }}
-          path: ${{ runner.temp }}/hass-records/*.json
-          retention-days: 1
-          if-no-files-found: ignore
+          path: ${{ runner.temp }}/apt-debs
+          key: apt-debs-v1-${{ steps.apt-debs.outputs.key }}
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: failure()
-        with:
-          name: hass-log-${{ matrix.shard }}
-          path: ${{ runner.temp }}/hass-records/*.log
-          retention-days: 1
-          if-no-files-found: ignore
-
-      - name: Remove private TMPDIR
-        if: always()
-        run: if [ -n "${AVO_CI_TMPDIR:-}" ]; then rm -rf "$AVO_CI_TMPDIR"; fi
-
-  site:
-    name: site
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+  use:
+    name: trial use
+    needs: seed
     runs-on: ubuntu-latest
-    # Measured inside the old single job: catalog + community 5.7 min, static site 3.8 min.
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: "3.12"
-
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
-
       - uses: ./.github/actions/test-env
-        id: site-env
-
-      # community-ui-qa.cjs also reads the normal site at PREVIEW_URL (read-only;
-      # it asserts the sample RSVP makes no POST), so one temp-DB server backs
-      # both the catalog check and that part of the community check.
-      # Several check jobs share one host, so the server binds port 0: the OS hands it a free port
-      # atomically, and the server prints the port it actually bound. (The old "first port nothing
-      # answers on" scan raced when two jobs probed the same port before either bound it.)
-      - name: Catalog + community checks (loopback server, temporary databases)
+      - name: Install Tesseract for Hass replay
+        run: sudo apt-get update && sudo apt-get install -y tesseract-ocr
+      - name: Second list (the same files were offered, so nothing to save)
         run: |
-          TMPDIR="$(mktemp -d "${AVO_CI_TMPDIR:?}/community.XXXXXX")"
-          export TMPDIR
-          export QA_OUT_DIR="$TMPDIR/qa"
-          mkdir -p "$QA_OUT_DIR"
-          log="$TMPDIR/server.log"
-          AVOSHACK_COMMUNITY_DB="$TMPDIR/site.sqlite3" \
-            python3 -u storefront-mockup/community-server.py --port 0 >"$log" 2>&1 &
-          server_pid=$!
-          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
-          port=
-          for _ in $(seq 1 100); do
-            port="$(grep -o 'http://127\.0\.0\.1:[0-9]*/' "$log" | head -1 | grep -o '[0-9]*/$' | tr -d /)" || true
-            [ -n "$port" ] && break
-            kill -0 "$server_pid" 2>/dev/null || break
-            sleep 0.1
-          done
-          [ -n "$port" ] || { echo "server did not report a port"; cat "$log"; exit 1; }
-          export PREVIEW_URL="http://127.0.0.1:$port"
-          echo "PREVIEW_URL=$PREVIEW_URL"
-          curl -fsS --max-time 10 "$PREVIEW_URL/" >/dev/null
-          kill -0 "$server_pid" || { cat "$log"; exit 1; }
-          node storefront-mockup/catalog-only-qa.cjs
-          python3 storefront-mockup/community-qa.py
+          sudo apt-get autoclean -y
+          bash .github/actions/test-env/apt-debs.sh keep "$RUNNER_TEMP/apt-debs"
+          tesseract --version | head -1
 
-      # AVO-LAUNCH-1: the publishable build (allowlist only) on a plain static host, every page checked.
-      - name: Static published site check
-        # Keep independent diagnostics after a community failure, but require successful setup.
-        if: ${{ !cancelled() && steps.site-env.outcome == 'success' }}
-        run: |
-          TMPDIR="$(mktemp -d "${AVO_CI_TMPDIR:?}/static.XXXXXX")"
-          export TMPDIR
-          export QA_OUT_DIR="$TMPDIR/qa"
-          mkdir -p "$QA_OUT_DIR"
-          site="$(mktemp -d "$TMPDIR/published-site.XXXXXX")"
-          python3 hass/sitegen.py --publish "$site"
-          node storefront-mockup/static-site-qa.cjs "$site"
-
-      - name: Remove private TMPDIR
-        if: always()
-        run: if [ -n "${AVO_CI_TMPDIR:-}" ]; then rm -rf "$AVO_CI_TMPDIR"; fi
-
-  # The required check. bin/mainstate.py and bin/mergegate.py count every check run (keyed by id, not by
-  # name), so the shard and site checks also count on their own; `check` keeps the one name a person or a
-  # branch rule can require, and fails closed when any job failed, was skipped where it should have run, or
-  # the executed modules differ from the full list.
-  check:
-    name: check
-    needs: [quick, hass, site]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+  damaged:
+    name: trial damaged file
+    needs: seed
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-          fetch-depth: 2
-
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          python-version: "3.12"
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        id: records
-        continue-on-error: true  # nothing to download is reported below as a missing shard record
-        with:
-          pattern: hass-*
-          path: ${{ runner.temp }}/hass-records
-          merge-multiple: true
-
-      # One more try when the download itself failed. Run 49042117640: five of six shard records arrived, the
-      # sixth died on "Failed to ListArtifacts: ECONNRESET", and this check went red on a head whose shards were
-      # all green. A second failure still ends below as a missing shard record.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        if: steps.records.outcome == 'failure'
-        continue-on-error: true
-        with:
-          pattern: hass-*
-          path: ${{ runner.temp }}/hass-records
-          merge-multiple: true
-
-      - name: Every planned hass module ran exactly once, and every job passed
-        env:
-          HASS_PLAN: ${{ needs.quick.outputs.plan }}
-          HASS_NEEDS: ${{ toJSON(needs) }}
-        run: python3 hass/tests/ci_shards.py verify --record-dir "$RUNNER_TEMP/hass-records" --base HEAD^1 --shards "$HASS_SHARD_JOBS"
+          path: ${{ runner.temp }}/apt-debs
+          key: apt-debs-v1-newest
+          restore-keys: apt-debs-v1-
+      - name: One byte of one Tesseract file changed, same size, then handed to apt
+        run: |
+          set -x
+          sudo apt-get update
+          sudo bash .github/actions/test-env/apt-debs.sh offer "$RUNNER_TEMP/apt-debs"
+          file="$(ls /var/cache/apt/archives/tesseract-ocr_*.deb | head -1)"
+          size="$(stat -c %s "$file")"
+          sha256sum "$file"
+          printf '\377' | sudo dd of="$file" bs=1 seek=$((size / 2)) conv=notrunc status=none
+          sha256sum "$file"
+          test "$(stat -c %s "$file")" = "$size"
+          rc=0
+          sudo apt-get install -y tesseract-ocr || rc=$?
+          echo "apt-get install exit code with the damaged file: $rc"
+          ls -la /var/cache/apt/archives | grep -i tesseract || true
+          tesseract --version | head -1 || echo "tesseract is not installed"

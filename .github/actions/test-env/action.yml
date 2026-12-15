@@ -23,6 +23,26 @@ runs:
       shell: bash
       run: sudo bash "$GITHUB_ACTION_PATH/skip-unused-apt-sources.sh" /etc/apt/sources.list.d
 
+    # Every hosted job downloaded the same package files from the Ubuntu mirror (Chromium's system libraries
+    # below, Tesseract in the test jobs), and on 2026-12-14 the mirror stalled: four shard jobs spent 610 to
+    # 781 s in set-up. The files one job of a main run downloaded (the save step in check.yml) are restored
+    # here and handed to apt, which then asks the mirror for its index only. apt-debs.sh says what apt still
+    # decides. Nothing to restore, or a restore that fails: apt downloads as before.
+    - name: Restore the package files a main run downloaded (GitHub-hosted only)
+      if: runner.environment == 'github-hosted'
+      continue-on-error: true
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/apt-debs
+        # Never an exact hit: the newest saved list is taken through restore-keys.
+        key: apt-debs-v1-newest
+        restore-keys: apt-debs-v1-
+
+    - name: Hand the restored package files to apt (GitHub-hosted only)
+      if: runner.environment == 'github-hosted'
+      shell: bash
+      run: sudo bash "$GITHUB_ACTION_PATH/apt-debs.sh" offer "$RUNNER_TEMP/apt-debs"
+
     # The AgentOrange runners are unprivileged user services (no sudo), so
     # `--with-deps` / `install-deps` (which apt-get through sudo) only run on
     # GitHub-hosted runners. The self-hosted host already has Chromium's

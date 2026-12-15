@@ -57,16 +57,22 @@ FOLDER = "polish"
 MAX_OUTPUT_BYTES = 25 * 1024 * 1024  # the plugin's own input cap; a bigger answer is refused unread
 SIDE = (512, 4096)  # the edited picture's smallest and largest side in px
 SQUARE = 0.9  # shorter side / longer side at least this: the cards are square
-PROMPT = (
+_KEEP_PRODUCT = (
     "Clean up this product photo for a small shop's online catalog. Keep the product exactly as it is: the same single "
     "item or group, the same shape, size proportions, colours, materials, lid or cap, and every letter of the label "
     "exactly as printed. Do not add, remove or change any item, label, text, logo, sticker or packaging, and add no "
-    "props, hands, text, watermark, border or price. Preserve the original product pixels, camera angle, visible face, "
-    "perspective and label positions. Do not turn the package or redraw the label. Change only the background. "
-    "Place the complete product "
+    "props, hands, text, watermark, border or price. ")
+_SETTING = (
     "large and centred, on a smooth seamless warm ivory background (about RGB 245 240 230) with soft even diffuse light "
     "from the upper left and a soft natural contact shadow under it. Remove the room, wall, counter and any clutter. "
     "True, natural colours; no stylising. Square picture.")
+# The shared edit is also the pinned NPP asset. A new-item chat has
+# specifically selected the display face and needs to preserve that angle.
+PROMPT = _KEEP_PRODUCT + "Only change the setting: place the product, upright and complete, " + _SETTING
+LISTING_PROMPT = (
+    _KEEP_PRODUCT + "Preserve the original product pixels, camera angle, visible face, "
+    "perspective and label positions. Do not turn the package or redraw the label. Change only the background. "
+    "Place the complete product " + _SETTING)
 RETRY_PROMPT = (
     "Extract the main front-facing product from this shop photograph, as a careful cutout. Other stock on the shelf, "
     "including separate packages of the same product beside it, is background. Keep a packaged set together. "
@@ -140,6 +146,9 @@ class HermesTransport:
 
     def __call__(self, src, out, timeout=TIMEOUT_S):
         return self._invoke(src, out, PROMPT, timeout)
+
+    def listing_edit(self, src, out, timeout=TIMEOUT_S):
+        return self._invoke(src, out, LISTING_PROMPT, timeout)
 
     def retry_edit(self, src, out, timeout=TIMEOUT_S):
         return self._invoke(src, out, RETRY_PROMPT, timeout)
@@ -331,8 +340,9 @@ def retryable(got):
                 and (got.get("verdict") is False or got["code"] not in (*OWNER_CHECK, "bad-record", "ok")))
 
 
-def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, retry=False, single=False):
+def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, new_item=False, single=False):
     """Polish one stored photo in a daemon thread; the thread, or None when it is settled or running already.
+    Only a simple new-item listing uses the selected-front edit and may retry an unusable result.
     Never raises and never waits."""
     claimed = False
     try:
@@ -340,9 +350,9 @@ def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, retry=False
             return None
         attempt = latest(root, sha)
         got = decision(root, sha, attempt=attempt)
-        method = "retry_edit" if single else None
+        method = "retry_edit" if single else "listing_edit" if new_item else None
         if got is not None:
-            if not retry or not retryable(got):
+            if not new_item or not retryable(got):
                 return None
             attempt += 1
             # Alternate a rejected edit with a targeted cutout. An outage

@@ -98,6 +98,22 @@ class HousePhoto(unittest.TestCase):
         self.assertEqual(chat.commits(), 1)
         self.assertEqual(self.picture(chat, self.product(chat, "Whole milk")), self.styled)
 
+    def test_new_item_preserves_the_front_without_changing_the_shared_edit(self):
+        chat, _ = self.chat(MILK, settings=ON)
+        chat.conv.polish_transport = None
+        seen = []
+
+        def edit(src, out, prompt, timeout):
+            seen.append(prompt)
+            return SlowEdit(0)(src, out, timeout)
+
+        with mock.patch.object(photo_polish.HermesTransport, "_invoke", side_effect=edit):
+            disposition, said = self.say(chat, TWO, base.JAR)
+        self.assertEqual(disposition, "proposed", said)
+        self.assertEqual(len(seen), 1)
+        self.assertIn("camera angle, visible face", seen[0])
+        self.assertNotEqual(seen[0], photo_polish.PROMPT)
+
     def test_switch_off_publishes_the_phone_photo_and_never_calls_the_image_model(self):
         chat, _ = self.chat(MILK)
         self.say(chat, TWO, base.JAR)
@@ -147,7 +163,7 @@ class HousePhoto(unittest.TestCase):
             seen["a"] = picture(a)
             self.assertNotIn("photo_attempts", a)
             self.assertFalse(chat.drafts())
-            worker = photo_polish.start(root, sha, retry=True, transport=SlowEdit(0))
+            worker = photo_polish.start(root, sha, new_item=True, transport=SlowEdit(0))
             worker.join(5)
             b = prepare(ops)["draft"]
             self.assertEqual(b["photo_attempts"], {sha: 1})

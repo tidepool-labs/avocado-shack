@@ -520,7 +520,7 @@ class BackgroundTests(unittest.TestCase):
                 normal.retry_edit, normal.colour_edit = Stub(b"isolated"), Stub(b"colour-preserved")
                 with mock.patch.object(photo_polish, "gate", return_value={"ok": False, "code": code}) as gate:
                     for attempt in range(3):
-                        worker = photo_polish.start(bare.media, sha, transport=normal, retry=True)
+                        worker = photo_polish.start(bare.media, sha, transport=normal, new_item=True)
                         worker.join(5)
                         self.assertEqual(photo_polish.latest(bare.media, sha), attempt)
                         self.assertIsNone(photo_polish.polished(bare.media, sha))
@@ -535,7 +535,7 @@ class BackgroundTests(unittest.TestCase):
         failures = ("auth", "timeout", "no-hermes", "refused", "transport", "api")
         for attempt, code in enumerate(failures):
             stub = Stub(said={"ok": False, "code": code})
-            thread = photo_polish.start(bare.media, sha, transport=stub, retry=True)
+            thread = photo_polish.start(bare.media, sha, transport=stub, new_item=True)
             thread.join(5)
             self.assertEqual(stub.calls, 1)
             self.assertEqual(photo_polish.latest(bare.media, sha), attempt)
@@ -544,11 +544,11 @@ class BackgroundTests(unittest.TestCase):
         before = {p: (p.stat().st_ino, p.read_bytes()) for p in folder.iterdir()}
         edited = edit_of(photo("jar-white-sheet"))
         with mock.patch.object(photo_polish, "gate", return_value={"ok": False, "code": "text", "check_jpeg": edited}):
-            thread = photo_polish.start(bare.media, sha, transport=Stub(edited), retry=True)
+            thread = photo_polish.start(bare.media, sha, transport=Stub(edited), new_item=True)
             thread.join(5)
         self.assertEqual(photo_polish.to_check(bare.media, sha), edited)
         self.assertIsNone(photo_polish.to_check(bare.media, sha, attempt=0))
-        self.assertIsNone(photo_polish.start(bare.media, sha, transport=Stub(), retry=True))
+        self.assertIsNone(photo_polish.start(bare.media, sha, transport=Stub(), new_item=True))
         self.assertEqual(media.verify_store(bare.media)["result"], "ok")
         for p, ident in before.items():
             self.assertEqual((p.stat().st_ino, p.read_bytes()), ident)
@@ -561,7 +561,7 @@ class BackgroundTests(unittest.TestCase):
         orphan = folder / f"{sha}.try-1.jpg"
         media._write_new(orphan, b"partial")
         with mock.patch.object(photo_polish, "gate", return_value={"ok": False, "code": "text", "check_jpeg": b"check"}):
-            worker = photo_polish.start(bare.media, sha, transport=Stub(b"edited"), retry=True)
+            worker = photo_polish.start(bare.media, sha, transport=Stub(b"edited"), new_item=True)
             worker.join(5)
         self.assertEqual(photo_polish.latest(bare.media, sha), 2)
         self.assertEqual(orphan.read_bytes(), b"partial")

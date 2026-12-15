@@ -159,13 +159,13 @@ def _budget():
     return photo_polish.TIMEOUT_S + photo_polish.GATE_S + 5
 
 
-def _polish_start(conv, shas, *, retry=False, single=False):
+def _polish_start(conv, shas, *, new_item=False, single=False):
     """Start the house-style picture (photo_polish) for each photo that has none settled yet; never waits, never raises."""
     if not photo_polish.enabled(conv.settings):
         return
     for sha in shas:
         worker = photo_polish.start(conv.settings["mediaRoot"], sha, log=conv.log, transport=conv.polish_transport,
-                                    retry=retry, single=single)
+                                    new_item=new_item, single=single)
         if worker is not None:
             _POLISH[sha] = (worker, time.monotonic() + _budget())
 
@@ -178,16 +178,16 @@ def _polish_wait(conv, ops, *, single=False):
         return
     shas = {op["args"]["photo"]: op.get("op") == "product.add" for op in ops
             if isinstance(op.get("args"), dict) and isinstance(op["args"].get("photo"), str)}
-    for sha, retry in shas.items():
+    for sha, new_item in shas.items():
         # An answer to the price question may arrive while the first edit
         # is still in flight. Give this turn its retry if that edit failed.
-        if retry and sha in _POLISH:
+        if new_item and sha in _POLISH:
             prior, until = _POLISH.pop(sha)
             prior.join(max(0.0, until - time.monotonic()))
             if prior.is_alive():
                 _POLISH[sha] = (prior, until)
                 continue
-        _polish_start(conv, [sha], retry=retry, single=single)
+        _polish_start(conv, [sha], new_item=new_item, single=single)
     for sha in shas:
         worker, deadline = _POLISH.pop(sha, (None, time.monotonic() + _budget()))
         if worker is not None:
@@ -212,7 +212,7 @@ def _retry_colour(conv, sha, deadline):
             return
     except (OSError, media.Refused):
         return  # unable to read the stored decision, use the usual fallback
-    retry = photo_polish.start(root, sha, log=conv.log, transport=conv.polish_transport, retry=True,
+    retry = photo_polish.start(root, sha, log=conv.log, transport=conv.polish_transport, new_item=True,
                                timeout=min(remaining, photo_polish.TIMEOUT_S))
     if retry is not None:
         retry.join(max(0.0, deadline - time.monotonic()))
@@ -1037,7 +1037,7 @@ def _act(conv, msg, now, action, state, content, *, originals, earlier_batch=())
                 if facts and not bad:
                     clean, missing, bad = pb_mod.check(pb, {**clean, **facts}, ctx)
             if (not proposing or missing) and not clean.get("price"):
-                _polish_start(conv, [ctx["photos"][clean["photo"] - 1]], retry=True, single=clean["photo_view"] == "shelf_front")
+                _polish_start(conv, [ctx["photos"][clean["photo"] - 1]], new_item=True, single=clean["photo_view"] == "shelf_front")
     if action["action"] == "ask_owner" or pb is None:
         if (pb and pb.name == "add_product" and not state.get("card") and not listing_photos
                 and not clean.get("till_too") and not state.get("needs_front")):

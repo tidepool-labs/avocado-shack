@@ -1623,20 +1623,40 @@ class NewItemPhotos(unittest.TestCase):
                 self.assert_one_card(chat, brain, said, saved[number - 1], saved[2 - number])
 
     def test_a_new_item_pair_uses_its_own_numbering_when_an_older_card_waits(self):
-        fields = {**BOUILLON, "photo": 2}
-        chat, brain = self.chat(MILK, act("ask_owner", "add_product", say="What price should it sell for?", **fields),
-                                act(playbook="add_product", price="8.99", **fields))
-        self.say(chat, TWO, base.BAG)
-        original, = self.waiting(chat)
-        self.assertEqual(self.say(chat, "New item", JAR_PANEL, base.JAR)[0], "question")
-        self.assertEqual(self.say(chat, "$8.99 each")[0], "proposed")
-        self.assertEqual([len(images) for _, images in brain.calls], [1, 2, 2])
-        older, card = self.waiting(chat)
-        self.assertEqual(older, original)
-        self.assertEqual(json.loads(card["ops_json"])[0]["args"]["photo"], hashlib.sha256((REPO_ROOT / base.JAR).read_bytes()).hexdigest())
-        saved = chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?", (card["code"],)).fetchone()
-        self.assertEqual(json.loads(saved[0])["supporting_photos"], [hashlib.sha256((REPO_ROOT / JAR_PANEL).read_bytes()).hexdigest()])
-        self.assertEqual(chat.commits(), 0)
+        sale = "Bought 37 of these at $1.25 each, sell for $8.99 each"
+        front, back = [hashlib.sha256((REPO_ROOT / name).read_bytes()).hexdigest() for name in (base.JAR, JAR_PANEL)]
+        for number, photos in ((1, (base.JAR, JAR_PANEL)), (2, (JAR_PANEL, base.JAR))):
+            for caption in ((sale, "New item", "", None) if number == 1 else (None, "", "New item", sale)):
+                with self.subTest(front=number, caption=caption):
+                    fields = {**BOUILLON, "photo": number}
+                    chat, brain = self.chat(MILK)
+                    self.say(chat, TWO, base.BAG)
+                    original, = self.waiting(chat)
+                    before = chat.conv.db.execute("SELECT record_json FROM intake_pending").fetchone()[0]
+                    if caption is None:  # unavailable on the priced pair, then a retry without the purchase fields
+                        brain.raws.append(None)
+                        self.assertEqual(self.say(chat, sale, *photos)[0], "question")
+                    elif caption != sale:
+                        brain.raws.append(act("ask_owner", "add_product", say="What price should it sell for?", **fields))
+                        self.assertEqual(self.say(chat, caption, *photos)[0], "question")
+                    brain.raws.append(act(playbook="add_product", price="8.99", **fields))
+                    result, replies = self.say(chat, "Try again" if caption is None else sale, *(photos if caption == sale else ()))
+                    views = [route._web(chat.conv, sha) for sha in ((front, back) if number == 1 else (back, front))]
+                    for request, images in brain.calls[1:]:
+                        self.assertEqual(request["photos"], ["photo 1", "photo 2"])
+                        self.assertTrue(images == views)
+                        self.assertIsNone(request["open_request"]["waiting_card"])
+                        self.assertNotIn(TWO, json.dumps(request["open_request"]))
+                    self.assertEqual(result, "proposed", replies)
+                    older, card = self.waiting(chat)
+                    self.assertEqual(older, original)
+                    args = json.loads(card["ops_json"])[0]["args"]
+                    self.assertEqual((args["photo"], args["sellingPrice"]), (front, "8.99 each"))
+                    saved = dict(chat.conv.db.execute("SELECT code, record_json FROM intake_pending"))
+                    self.assertEqual(saved[original["code"]], before)
+                    purchase = json.loads(saved[card["code"]])
+                    self.assertEqual(purchase["supporting_photos"], [back])
+                    self.assertEqual((purchase["answers"]["cost"], purchase["answers"]["qty"], chat.commits()), ("1.25", 37, 0))
 
     def test_a_reverse_view_arrives_separately_while_waiting_for_the_sale(self):
         chat, brain = self.chat(ASK_PRICE, ASK_PRICE, PRICED)

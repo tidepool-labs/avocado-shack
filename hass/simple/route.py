@@ -421,8 +421,6 @@ def _fresh_product(state, stored, text):
         return False
     if re.match(r"(?:a )?new (?:item|product)\b", text, re.I):
         return True  # keep several views of the same new item together
-    if len(stored) != 1:
-        return False
     # A reverse view while waiting for a price still belongs with the most recent front.
     if not text:
         return bool(waiting or not state.get("question"))
@@ -974,7 +972,7 @@ def _act(conv, msg, now, action, state, content, *, originals, earlier_batch=())
     retry_caption = None
     if state.get("prior_photos"):
         words = ctx["said"]
-        if not originals and len(ctx["photos"]) == 1 and _kept_photos(state) and _try_picture(words):
+        if not originals and _kept_photos(state) and ctx["photos"] == state.get("batch") and _try_picture(words):
             # An outage can span several retries. Only the last substantive owner message in
             # this isolated request can supply the sale, even if the model omits the purchase.
             words = next((t["owner"] for t in reversed(state["turns"][:-1])

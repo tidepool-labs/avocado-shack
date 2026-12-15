@@ -200,6 +200,13 @@ def _counted(projection, window, now):
     return [e for e in _within(projection, window).events if any(e.at in part for part in cov.spans)], cov
 
 
+def counted(projection, window, now):
+    """(lines counted in net item sales over `window`, its coverage, None), or (None, coverage, why) when net item sales
+    may not be shown. Costed margin (margin.py, T019) costs exactly these lines."""
+    events, cov = _counted(projection, window, now)
+    return events, cov, None if events is not None else _why(cov)
+
+
 def _amount(event):
     if event.kind == "completed-sale":
         return event.merchandise_cents - event.discount_cents

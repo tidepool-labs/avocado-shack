@@ -69,6 +69,18 @@ def refund_record(event, at, refund_cents, *, original=None, item=None, unit="ea
             "refund_cents": refund_cents, "units": None if units is None else Decimal(units)}
 
 
+COST_SOURCE = "fixture-cost-ledger"     # an invented cost source: none exists (docs/hass/OWNER-DASHBOARD-COSTS.md)
+
+
+def cost_record(record, item, unit, unit_cost_cents, effective_from, *, effective_to=None, verified=True,
+                forgotten=None, currency="USD", source=COST_SOURCE):
+    """One cost record (hass.owner_dashboard.margin.COST_FIELDS), invented. `unit_cost_cents` is text (exact cents per
+    sold unit); `effective_from` None is an undated note."""
+    return {"source": source, "record": record, "item": item, "unit": unit, "unit_cost_cents": Decimal(unit_cost_cents),
+            "effective_from": effective_from, "effective_to": effective_to, "verified": verified,
+            "forgotten": forgotten, "currency": currency}
+
+
 @contextmanager
 def till_state(*pulls, identity=IDENTITY, failure=None):
     """A private, temporary Hass state folder holding a till cache.

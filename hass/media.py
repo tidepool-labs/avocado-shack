@@ -458,6 +458,8 @@ def verify_store(root) -> dict:
         except OSError: return problems.add(f"unreadable: {short(rel)}")
         for e in entries:
             sub, m = e.name if depth == 0 else f"{rel}/{e.name}", depth == 2 and re.fullmatch(r"([0-9a-f]{64})\.(jpg|png|json)", e.name)
+            if depth == 2 and rel.startswith("polish/") and not m:
+                m = re.fullmatch(r"([0-9a-f]{64})\.((?:try-[1-9][0-9]*\.)?(?:check\.jpg|jpg|json))", e.name)
             try:
                 if e.is_symlink(): problems.add(f"symlink: {short(sub)}")
                 elif depth < 2 and e.is_dir(follow_symlinks=False) and re.fullmatch(("originals|web|polish", "[0-9a-f]{2}")[depth], e.name):

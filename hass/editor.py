@@ -176,7 +176,7 @@ def _serialize(content, name: str) -> bytes:
            "community": {"schemaVersion": 1, **content.community}, "store": content.store}[name]
     return (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
-def _compute(ops, wt: Path, settings, registry, now, sdir=None) -> dict:
+def _compute(ops, wt: Path, settings, registry, now, sdir=None, *, photo_attempts=None) -> dict:
     site, registry = wt / "storefront-mockup", load_registry() if registry is None else registry
     content = load_and_validate(wt / "hass" / "content", site)
     problems, missing = [], []
@@ -193,6 +193,11 @@ def _compute(ops, wt: Path, settings, registry, now, sdir=None) -> dict:
         return {"result": "needs-details", "missing": missing, "question": "Please provide: " + field_list(missing)}
     base, new = content_revision(wt), copy.deepcopy(content)
     ctx = OpContext(now or datetime.now(timezone.utc), site, MappingProxyType(dict(settings)), state_dir=sdir)
+    if photo_attempts is not None:
+        # Old drafts predate retries. They always use the original immutable decision.
+        for call in ops:
+            if isinstance(sha := call["args"].get("photo"), str):
+                ctx.photo_attempts[sha] = photo_attempts.get(sha, 0)
     records, summary = [], []
     for i, call in enumerate(ops):
         found, absent = check_args(registry[call["op"]], call["args"], new.makers, site)  # against what earlier ops really did
@@ -226,6 +231,7 @@ def _compute(ops, wt: Path, settings, registry, now, sdir=None) -> dict:
     if not writes: return {"result": "refused", "reason": "the operations change nothing"}
     assets = {p: "sha256:" + hashlib.sha256(data).hexdigest() for p, data in sorted(ctx.assets.items())}  # SKILLS-PIC-1
     return {"result": "ok", "base": base, "records": records, "generated": generated, "assets": assets,
+            "photo_attempts": {sha: n for sha, n in ctx.photo_attempts.items() if n},
             "warnings": list(ctx.warnings), "summary": summary, "writes": writes, "files": files, "store": new.store}
 
 def _design_call(sdir: Path, ops):
@@ -273,7 +279,7 @@ def _design_compute(call, wt: Path, sdir: Path) -> dict:
 
 def _draft_hash(draft):
     seed = {k: draft[k] for k in ('base', 'ops')}
-    for key in ('environment', 'assets'):
+    for key in ('environment', 'assets', 'photo_attempts'):
         if key in draft: seed[key] = draft[key]
     if 'hash_attempt' in draft: seed['attempt'] = draft['hash_attempt']
     core = json.dumps(seed, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
@@ -319,6 +325,8 @@ def candidate(request, *, state=None, registry=None, now=None, environment=None)
     draft = {"base": out["base"], "ops": ops,
              "records": out["records"], "generated": out["generated"], "warnings": out["warnings"],
              "created_at": _now(now), **({"assets": out["assets"]} if out["assets"] else {})}
+    if out.get("photo_attempts"):
+        draft["photo_attempts"] = out["photo_attempts"]
     if environment is not None: draft["environment"] = copy.deepcopy(environment)
     while True:  # a recorded change id is never reused
         draft_hash = _draft_hash(draft)
@@ -517,7 +525,8 @@ def _apply_locked(sdir, cfg, wt, change_id, draft_hash, registry, now, guard=Non
     if (rev := content_revision(wt)) != draft["base"] and draft["base"] != content_revision(wt, previous=True): return {"result": "stale", "base": draft["base"], "current": rev}
     design = _design_call(sdir, draft["ops"])
     try:
-        out = _design_compute(design, wt, sdir) if design else _compute(draft["ops"], wt, cfg.get("settings", {}), registry, now, sdir)
+        out = _design_compute(design, wt, sdir) if design else _compute(
+            draft["ops"], wt, cfg.get("settings", {}), registry, now, sdir, photo_attempts=draft.get("photo_attempts", {}))
     except ContentError as exc:
         return {"result": "invalid", "problems": exc.problems}
     if design and out["result"] != "ok": return out  # the design check's own refusal (a moved look branch, a moved HEAD)
@@ -574,9 +583,12 @@ def render_candidate(draft, *, state=None, registry=None, now=None) -> dict:
 
 def _render_candidate(draft, sdir, cfg, wt, registry, now):
     try:
-        out = _compute(draft["ops"], wt, cfg.get("settings", {}), registry, now, sdir)
+        out = _compute(draft["ops"], wt, cfg.get("settings", {}), registry, now, sdir,
+                       photo_attempts=draft.get("photo_attempts", {}))
     except ContentError as exc:
         return {"result": "invalid", "problems": exc.problems}
+    if out["result"] == "ok" and "draft_hash" in draft and out["assets"] != draft.get("assets", {}):
+        return {"result": "stale", "problems": ["the preview picture changed"]}
     return {"result": "ok", "files": out["files"], "records": out["records"], "store": out["store"],
                            "assets": {k: v for k, v in out["writes"].items() if k.startswith(sitegen.SITE_PREFIX + "assets/")}} if out["result"] == "ok" else out
 

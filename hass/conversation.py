@@ -1028,7 +1028,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             from hass.skills import intake_simple
             product = next((r["after"] for r in reversed(draft["records"]) if r.get("collection") == "products" and r.get("after")), {})
             # Public copy comes from the frozen draft, not the unsanitized input slots.
-            listing = {**listing, "name": product.get("name", listing.get("name")),
+            listing = {**listing, "photo_attempt": draft.get("photo_attempts", {}).get(listing.get("photo"), 0),
+                       "name": product.get("name", listing.get("name")),
                        "maker": product.get("brand", listing.get("maker")),
                        "description": product.get("description", listing.get("description"))}
             item_page = bool(shot and shot.get("ok") and shot.get("png") and shot.get("checks", {}).get("itemPage"))
@@ -1253,9 +1254,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         sha, root = listing.get("photo"), self.settings.get("mediaRoot")
         if sha and root and not got.get('generated_picture'):
             try:
-                decision = photo_polish.decision(root, sha) if photo_polish.enabled(self.settings) else None
+                attempt = listing.get("photo_attempt", 0)
+                decision = photo_polish.decision(root, sha, attempt=attempt) if photo_polish.enabled(self.settings) else None
                 if photo_polish.enabled(self.settings):
-                    if decision and decision.get("use") == "polished" and photo_polish.polished(root, sha) is not None:
+                    if decision and decision.get("use") == "polished" and photo_polish.polished(root, sha, attempt=attempt) is not None:
                         lines.append("Picture: styled from your photo.")
                     elif self._owner_check_picture(listing):  # AGE-2408 (G: A)
                         lines.append(OWNER_CHECK_LINE)
@@ -1274,10 +1276,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         if not (sha and root and photo_polish.enabled(self.settings)
                 and self.settings.get(photo_polish.OWNER_CHECK_SETTING) is True):
             return False
-        decision = photo_polish.decision(root, sha)
-        if decision and decision.get("use") == "polished" and photo_polish.polished(root, sha) is not None:
-            return False
-        return photo_polish.to_check(root, sha) is not None
+        return photo_polish.to_check(root, sha, attempt=listing.get("photo_attempt", 0)) is not None
 
     PREVIEW_RETRY = ("CREATE TABLE IF NOT EXISTS preview_retry (row_id INTEGER PRIMARY KEY, change_id TEXT NOT NULL, chat TEXT NOT NULL,"
                      " due_at TEXT NOT NULL)")

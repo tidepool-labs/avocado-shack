@@ -145,8 +145,6 @@ def _store_photos(conv, msg, now, last_try):
         return conv._photos_refused([(exc.position, exc)], count)
     except media.Refused as exc:
         return conv._photos_refused([(1, exc)], count)
-    shas = list(dict.fromkeys(s["sha256"] for s in stored))
-    _polish_start(conv, shas)  # AGE-2408: runs while the brain reads the message
     return stored
 
 
@@ -160,12 +158,12 @@ def _budget():
     return photo_polish.TIMEOUT_S + photo_polish.GATE_S + 5
 
 
-def _polish_start(conv, shas):
+def _polish_start(conv, shas, *, retry=False):
     """Start the house-style picture (photo_polish) for each photo that has none settled yet; never waits, never raises."""
     if not photo_polish.enabled(conv.settings):
         return
     for sha in shas:
-        worker = photo_polish.start(conv.settings["mediaRoot"], sha, log=conv.log, transport=conv.polish_transport)
+        worker = photo_polish.start(conv.settings["mediaRoot"], sha, log=conv.log, transport=conv.polish_transport, retry=retry)
         if worker is not None:
             _POLISH[sha] = (worker, time.monotonic() + _budget())
 
@@ -176,14 +174,10 @@ def _polish_wait(conv, ops):
     A photo stored before the switch was on (a change-photo card for an older photo) is started here."""
     if not photo_polish.enabled(conv.settings):
         return
-    shas = [op["args"]["photo"] for op in ops if isinstance(op.get("args"), dict) and isinstance(op["args"].get("photo"), str)]
-    root = conv.settings["mediaRoot"]
-    for sha in shas:
-        try:
-            if photo_polish.decision(root, sha) is None:
-                _polish_start(conv, [sha])
-        except Exception:  # noqa: BLE001 - an unusable polish store means the fallback, as install decides
-            continue
+    shas = {op["args"]["photo"]: op.get("op") == "product.add" for op in ops
+            if isinstance(op.get("args"), dict) and isinstance(op["args"].get("photo"), str)}
+    for sha, retry in shas.items():
+        _polish_start(conv, [sha], retry=retry)
     for sha in shas:
         worker, deadline = _POLISH.pop(sha, (None, time.monotonic() + _budget()))
         if worker is not None:
@@ -304,6 +298,21 @@ _RESEND = re.compile(
     rf"(?:(?:re-?send|show|send) (?:me )?{_CARD}|re-?send it|(?:send|show)(?: me)?(?: (?:it|{_CARD}))? again)"
     r"(?: please)?[.!?]*", re.I)
 
+# Only redisplay or retry this request's already checked facts. A number, a
+# correction, a product name or an approval stays with its usual handler.
+_TRY_PICTURE = re.compile(
+    r"(?:(?:can|could|would) (?:you|u) )?(?:(?:please|pls|just|try and|try to) )*"
+    r"(?:(?:do (?:your|ur) best|(?:re)?try (?:it|again)|use (?:it|them)|go with (?:it|them))|"
+    r"(?:show|send|give|use|make)(?: me)?(?: a| the| my)?(?: previ?ew| previw| render| rendering| card)?"
+    r"(?: (?:with|using|of|from))?(?: (?:these|those|the|my|our|same|existing|original|current|old|here|already|sent|i|you|have|we|got|ones|provided|pictures?|photos?|pics?|images?|shots?))+|"
+    r"show(?: me)? (?:what )?(?:(?:the|a) )?(?:previ?ew|previw|render(?:ing)?|card|it)(?: looks? lik[e]?)?)"
+    r"(?: (?:with (?:the |these )?(?:pictures|photos)(?: here)?|please|pls|again))?[.!?]*", re.I)
+
+
+def _try_picture(text):
+    words = " ".join(text.split())
+    return bool(_TRY_PICTURE.fullmatch(words) or _RESEND.fullmatch(words))
+
 
 def _resend_listing(conv, state, now, *, missing_only=False):
     """Show only this owner's single waiting listing. No new proposal, private record or approval clock."""
@@ -351,7 +360,7 @@ def take(conv, msg, now, command, last_try=False):
     if not enabled(conv) or not conv._is_owner(msg) or msg.from_me or msg.kind != "new":
         return None
     text = msg.text.replace("\ufffc", "").strip()
-    resend = not msg.attachments and _RESEND.fullmatch(" ".join(text.split()))
+    resend = not msg.attachments and _try_picture(text)
     # "show it again" is parsed as show <invalid code>. Bare show and show CODE stay commands.
     if rail_words(conv, msg, None if resend and command and command[0] == "show" else command):
         if text == "?" and conv.settings.get("liveSite"):
@@ -372,13 +381,17 @@ def take(conv, msg, now, command, last_try=False):
         conv._reply(cmod.HOSTILE_REPLY)
         return "unsupported"
     state = _load(conv, msg.chat, now)
+    retry = resend and _retake_open(state) and state["question"] not in (PHOTO_CHECK, PRICE_CHECK, CAPTION_CHECK)
     if resend:
         if _waiting_for_photo(state):
             _say(conv, state, REPLACE_PHOTO, again=ASK_AGAIN)
             return "question"
         result = _resend_listing(conv, state, now)
-        if result is not None or command:
+        if result is not None or command and not retry:
             return result
+        if retry and conv._paused():
+            conv._reply("Changes are paused. Say 'resume changes' before asking for the card again.")
+            return "paused"
     if not _spend(conv, now):  # H22: every model call is counted (and refused at the cap) before it is made
         conv._reply(cmod.DAILY_LIMIT)
         return "daily-limit"
@@ -408,7 +421,13 @@ def take(conv, msg, now, command, last_try=False):
     stage = getattr(conv, "stage", None) or (lambda *a: None)
     stage("brain-start", msg.provider_id)
     try:
-        action = conv.simple_brain(payload, [img for _, img in shown], again=lambda: _spend(conv, now))
+        if retry and photos == state.get("photos"):
+            # An explicit re-render of a validated, unpublishable listing. The
+            # owner has not requested any edits. Never ask a model to invent one.
+            action = {"action": "playbook", "playbook": "add_product", "fields": state["fields"], "say": ""}
+        else:
+            retry = False
+            action = conv.simple_brain(payload, [img for _, img in shown], again=lambda: _spend(conv, now))
     except Exception:  # noqa: BLE001 - a broken brain is the classic path, never a lost message
         action = None
     finally:
@@ -433,7 +452,8 @@ def take(conv, msg, now, command, last_try=False):
         state["turns"] = [*state["turns"], {"hass": ask}][-MAX_TURNS:]
         _save(conv, msg.chat, state, now)
         return "question"
-    action = _evidenced(conv, now, action, payload, [img for _, img in shown], state, text, msg.attachments)
+    if not retry:
+        action = _evidenced(conv, now, action, payload, [img for _, img in shown], state, text, msg.attachments)
     originals = [row["sha256"] for row in stored]
     if (originals and action["action"] == "playbook" and action["playbook"] == "add_product"
             and not _selected_photo_matches(text, originals, photos, action["fields"].get("photo"))):
@@ -487,15 +507,27 @@ def _evidenced(conv, now, action, payload, images, state, text, attachments):
     return {"action": "ask_owner", "playbook": None, "fields": {}, "say": brain_mod.EVIDENCE_ASK, "evidence": None}
 
 
+def _listing_words(text):
+    """Normalize only unambiguous phone spellings before the existing finance and privacy checks."""
+    text = re.sub(r"^new item\b[ ,.!:-]*(?=\$|\d|(?:bought|boght|sell|paid|got)\b)", "", text, flags=re.I | re.M)
+    text = re.sub(r"(?<![\w.$])(\d{1,6}(?:\.\d{1,2})?) +bucks?\b(?=[.! ,]*$)", r"$\1", text, flags=re.I | re.M)
+    text = re.sub(r"(?<![\w.$])(\d{1,6}(?:\.\d{1,2})?)\$(?![\w$])", r"$\1", text)
+    text = re.sub(r"\beahc\b", "each", text, flags=re.I)
+    text = re.sub(r"\bboght\b", "bought", text, flags=re.I)
+    text = re.sub(r"\b(bought|purchased|got)\s+(\d+)(?:\s+units?)?\s*(?:@|\b(at|for)\b)\s*(?=\$?\d)",
+                  r"\1 \2 at ", text, flags=re.I)
+    return re.sub(r"(\$\d+(?:\.\d{1,2})?)\s+per(?=\s*(?:$|[.,!]))", r"\1 each", text, flags=re.I)
+
+
 def _typed_listing_numbers(text, clean):
     """Recover an explicit sale and keep parsed purchase facts private. None means a private mismatch."""
     from hass.skills import item_intake
 
-    rest, typed = item_intake.caption_answers(text, require_consistent=True)
+    rest, typed = item_intake.caption_answers(_listing_words(text), require_consistent=True)
     if typed is None:
         return {}  # leave missing fields blank; check_listing refuses a model's choice between two figures
     price = typed.get("price")
-    unit = {"item": "each", "pound": "lb"}.get(typed.get("sold_by"))
+    unit = {"item": "each", "pound": "lb"}.get(typed.get("sold_by", "item"))
     qty = typed.get("qty")
     if (not price or not unit or typed.get("price_unit") or clean.get("unit") not in (None, unit)
             or clean.get("price") not in (None, price)
@@ -509,6 +541,16 @@ def _typed_listing_numbers(text, clean):
             or any(clean.get(key) not in (None, value) for key, value in purchase.items())):
         return None
     return {"price": price, "unit": unit, **purchase}
+
+
+def _purchase_facts(text):
+    """An explicit purchase can precede either the sale or the photos."""
+    from hass.skills import item_intake
+    rest, typed = item_intake.caption_answers(_listing_words(text), require_consistent=True)
+    if (not typed or "cost" not in typed or typed.get("qty_unit") not in (None, "each")
+            or private.BUYING.search(rest) or item_intake.unresolved_finance(rest)):
+        return {}
+    return {k: typed[k] for k in ("cost", "qty") if k in typed}
 
 
 def _waiting_for_photo(state):
@@ -536,13 +578,39 @@ def _retake_facts(state, clean, bad, said):
     return kept
 
 
-def _retake(conv, state, pb, clean, reason):
+def _retake(conv, state, pb, clean, listing, reason):
     """AGE-4148: the house style cannot use the listing's photo. The request keeps everything he said (price, purchase
     details) and what the label gave, so his next photo becomes the card without asking again."""
-    again = _retake_open(state)
+    from hass.skills import intake_simple
+    said = state["turns"][-1]["owner"]
+    if _try_picture(said) or re.search(r"\b(?:no|do (?:your|ur) best|just (?:use|post) (?:it|them))\b", said, re.I):
+        state["declined_retake"] = True
     state.update(playbook=pb.name, fields=clean, question=reason, retake=True)
-    conv._problem("could-not-do", "photo-retake")
-    _say(conv, state, RETAKE_AGAIN if again else reason)
+    root, sha = conv.settings["mediaRoot"], listing["photo"]
+    ask, problem = not photo_polish.enabled(conv.settings), "I couldn't clean up the photo."
+    if not ask:
+        try:
+            attempt = photo_polish.latest(root, sha)
+            got = photo_polish.decision(root, sha, attempt=attempt) or {}
+            ask = attempt > 0 and got.get("verdict") is True and got.get("code") in ("style", "match", "colour")
+            problem = {"match": "The cleaned picture didn't match the product closely enough.",
+                       "colour": "The cleanup changed the product's colour.",
+                       "style": "The cleaned picture didn't fit the shop's photo style."}.get(
+                           got.get("code"), "Photo cleanup isn't available right now.")
+        except Exception:  # noqa: BLE001 - a store problem is never the owner's photo problem
+            problem = "I couldn't read the stored picture right now."
+    if ask and not (state.get("asked_retake") or state.get("declined_retake")):
+        state["asked_retake"] = True
+        conv._problem("could-not-do", "photo-retake")
+        answer = reason if not photo_polish.enabled(conv.settings) else problem + " Could you send another front photo?"
+    else:
+        # No raw or rejected pixels, approval, cost or stock in a fallback preview.
+        public = {k: listing["intake"].get(k) for k in ("price", "sold_by")}
+        answer = (problem + " I kept your photo. Say “try again” for another look.\n"
+                  + intake_simple.preview({**listing, "intake": public}) + "\nThis text preview can't be posted.")
+        conv._problem("could-not-do", "photo-preview")
+    state["question"] = answer
+    _say(conv, state, answer, long_ok=True)
     return "question"
 
 
@@ -670,13 +738,48 @@ def _selected_facts(state, ctx, clean, bad, photos):
     if ctx["photos"] != photos or clean.get("till_too") or set(bad).intersection((*_LISTING_FACTS, "photo")):
         return None
     facts = {k: v for k, v in (state.get("fields") or {}).items() if k in _LISTING_FACTS}
-    if edit := intake_simple.PRICE_EDIT.fullmatch(" ".join(ctx["said"].split())):
+    if edit := intake_simple.PRICE_EDIT.fullmatch(" ".join(_listing_words(ctx["said"]).split())):
         facts["price"] = item_intake._parse_money(edit["amount"])
         if edit["unit"]:
             facts["unit"] = "lb" if re.search(r"lb|pound", edit["unit"], re.I) else "each"
     if not facts.get("price") or any(clean.get(k) not in (None, facts.get(k)) for k in _LISTING_FACTS if k != "till_too"):
         return None
     return facts
+
+
+def _front_missing(conv, state, clean, ctx):
+    """Only a positively identified front (or unpackaged item) may become a listing picture."""
+    if not ctx["photos"]:
+        return False
+    view, number = clean.get("photo_view"), clean.get("photo")
+    if view == "different":
+        if len(ctx["photos"]) > 1:
+            state["question_photos"] = ctx["photos"]
+            question = PICK_ITEM
+        else:
+            question = "Which item in this photo should I list first?"
+        state.update(playbook="add_product", fields={}, question=question)
+        _say(conv, state, question)
+        return True
+    if number and view in ("front", "loose"):
+        if state.get("needs_front"):
+            # The reverse views are detail sources for this same item.
+            ctx["batch"] = state["batch"] = ctx["photos"]
+        return False
+    if not number and not view:
+        return False  # missing/invalid photo number follows the existing selection question
+    again = state.get("needs_front")
+    answer = FRONT_WAIT if again else FRONT_NEEDED
+    # No number is carried forward as the display choice. Revalidate the new
+    # front on the next turn and retain the owner's figures independently.
+    prior = state.get("fields") or {} if state.get("playbook") == "add_product" and not state.get("card") else {}
+    saved = {k: v for k, v in {**prior, **clean}.items() if k not in ("photo", "image_alt", "photo_view")}
+    saved.update({k: prior[k] for k in _LISTING_FACTS if k in prior})
+    saved.update(_purchase_facts(ctx["said"]))
+    saved.update(_typed_listing_numbers(ctx["said"], {}) or {})
+    state.update(playbook="add_product", question=answer, fields=saved, needs_front=True)
+    _say(conv, state, answer)
+    return True
 
 
 def _act(conv, msg, now, action, state, content, *, originals):
@@ -738,7 +841,7 @@ def _act(conv, msg, now, action, state, content, *, originals):
             state["photos"] = ctx["photos"] = [chosen]
             state["selected_photo"] = chosen
             clean["photo"] = 1
-    if proposing and pb.name == "add_product" and clarify is None and _retake_open(state):
+    if proposing and pb.name == "add_product" and clarify is None and (_retake_open(state) or state.get("needs_front")):
         kept = _retake_facts(state, clean, bad, ctx["said"])  # AGE-4148 RETURN 1: the card keeps what he said before
         if kept is None:
             clarify = PHOTO_CHECK
@@ -759,6 +862,28 @@ def _act(conv, msg, now, action, state, content, *, originals):
     if action["action"] == "reply":
         _say(conv, state, action["say"], long_ok=True)
         return "simple-reply"
+    if pb and pb.name == "add_product":
+        prior = state.get("fields") or {} if state.get("playbook") == pb.name and not state.get("card") else {}
+        if not (state.get("card") or listing_photos or state.get("question") in (PICK_ITEM, PAIR_CHECK)):
+            for k, v in _purchase_facts(ctx["said"]).items():
+                if k not in clean and k not in bad:
+                    clean[k] = v
+        if _front_missing(conv, state, clean, ctx):
+            return "question"
+        if clean.get("photo") and clean.get("photo_view") in ("front", "loose"):
+            if state.pop("needs_front", False):
+                clean, missing, bad = pb_mod.check(pb, {**prior, **clean}, ctx)
+            if not (state.get("card") or listing_photos or state.get("question") in (PICK_ITEM, PAIR_CHECK)):
+                # Owner figures survive a price-first turn or another photo.
+                # A conflicting model answer still goes to the existing checks.
+                facts = {k: prior[k] for k in _LISTING_FACTS if k in prior and k not in clean}
+                typed = _typed_listing_numbers(ctx["said"], clean)
+                if typed:
+                    facts.update(typed)
+                if facts:
+                    clean, missing, bad = pb_mod.check(pb, {**clean, **facts}, ctx)
+            if (not proposing or missing) and not clean.get("price"):
+                _polish_start(conv, [ctx["photos"][clean["photo"] - 1]], retry=True)
     if action["action"] == "ask_owner" or pb is None:
         pending = state.get("playbook")
         if not (pending and pending not in brain_mod.READ_ONLY and brain_mod.only_asks(ctx["said"])):
@@ -879,7 +1004,6 @@ def _check_note(conv, plan):
 
 
 def _prepare(conv, ops):
-    _polish_wait(conv, ops)  # AGE-2408
     return conv.editor.prepare(ops, skills=()) if hasattr(conv.editor, "gate") else conv.editor.prepare(ops)
 
 
@@ -919,9 +1043,8 @@ PRIVATE_LEAK = ("I couldn't write that listing without what you paid, how many y
                 "changed. Please send it again.")
 # AGE-4148 (12-14 live): a new item whose photo the house style cannot use (G 12-09: ask for a retake, never a raw-photo
 # card). The retake is asked once; asked again it says what is kept and the one way on, never the same sentence twice.
-RETAKE_AGAIN = ("I still can't make a clean picture from that photo, and I don't put photos on the website as they come. "
-                "I kept your price and details: send one photo of it on a plain surface, like a counter or a sheet, and "
-                "I'll show you the card.")
+FRONT_NEEDED = "Could you send the front of the package showing the brand and product name?"
+FRONT_WAIT = "I saved the details. The front of the package is still missing."
 ITEM_DROPPED = "Okay, I've dropped that new item, so nothing changed."
 
 
@@ -1006,6 +1129,7 @@ def check_listing(listing, owner_words, confirmed=False, latest=""):
     - a price equal to what he paid or to his count is asked back once (it may be the private number in the wrong place);
     - no public text (name, brand, description, picture words) carries the cost, the count, the supplier or money words."""
     from hass.skills import item_intake
+    owner_words, latest = _listing_words(owner_words), _listing_words(latest)
     got = listing["intake"]
     price, cost, qty, supplier = got.get("price"), got.get("cost"), got.get("qty"), got.get("supplier_private")
     try:
@@ -1135,6 +1259,9 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
     from hass.ops import catalog, photos as photos_mod
     from hass.skills import item_intake
     if "listing" in plan:
+        if clean.get("photo_view") not in ("front", "loose"):
+            _say(conv, state, FRONT_NEEDED)
+            return "question"
         owner = ["" if PHOTO_TURN.fullmatch(t["owner"]) else t["owner"] for t in state.get("turns", []) if "owner" in t]
         if owner:
             words = " ".join(owner[-1].split())
@@ -1191,6 +1318,7 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
         conv._proposal_reply(same[0], same[1], prefix=(SAME_CARD_ONCE_MORE if last.startswith(SAME_CARD) else SAME_CARD) + "\n")
         _save(conv, msg.chat, state, now)
         return "proposed"
+    _polish_wait(conv, plan["ops"])  # at most one attempt per photo and turn, even if copy needs fixing
     out = _prepare(conv, plan["ops"])
     if out.get("result") == "ok" and "listing" in plan and (fixed := _drop_claims(plan, out["draft"])) is not None:
         plan, out = fixed, _prepare(conv, fixed["ops"])
@@ -1203,7 +1331,7 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
         return conv._ask_shelf(msg, now, {"ops": plan["ops"]}, [])  # the shelf question first, as on the classic path
     if out.get("result") != "ok":
         if "listing" in plan and (reason := cmod._reason(out)) in photos_mod.RETAKE.values():
-            return _retake(conv, state, pb, clean, reason)
+            return _retake(conv, state, pb, clean, plan["listing"], reason)
         conv._reply(conv._plain(cmod._reason(out)))
         return "not-drafted"
     draft = out["draft"]
@@ -1238,7 +1366,8 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
     finally:
         conv._intake_listing = None
     state.update(playbook=pb.name, fields=clean, card=row["code"])
-    state.pop("retake", None)  # AGE-4148: the retake is answered by this card
+    for key in ("retake", "asked_retake", "declined_retake", "needs_front"):
+        state.pop(key, None)
     if listing:
         # Same four-card limit as the conversation. These references are never sent to the model.
         peers = [item["code"] for item in _waiting(conv, msg.chat, now) if item["code"] != row["code"]][-3:]

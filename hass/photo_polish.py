@@ -3,7 +3,7 @@
 What it does: when Mike sends a new photo, ``start`` runs in the background (a daemon thread, started after the reply is
 queued, so the interview never waits). It asks Hermes to edit the photo into a catalog picture (plain warm ivory
 background, even light, centred, true colours), checks that the product is still the same product (``gate``) and settles
-ONE decision for the photo in the private media store. ``photos.install`` then publishes the settled picture: the
+one immutable decision per attempt in the private store. The editor pins the attempt when it prepares the picture: the
 cleaned one when it passed the gate (placed and scaled to the catalog's square by ``frame``, 800x800 JPEG, no
 metadata; nothing is cut out), otherwise exactly what it
 published before this card (the house-style render of Mike's own photo, or the retake ask when that cannot be made).
@@ -22,6 +22,8 @@ is written once (never overwritten, ``media._write_new``); if install comes firs
 late answer is dropped (``polish-late``). Storage, all private, outside the repository and the site:
   <mediaRoot>/polish/<sha[:2]>/<sha>.json   {"use": "polished" | "house", "code", "model", "seconds", "jpeg_sha256"}
   <mediaRoot>/polish/<sha[:2]>/<sha>.jpg    the picture to publish, only for "polished"
+Retries append <sha>.try-N.json and their own .jpg or .check.jpg. Earlier records, including legacy drafts' attempt
+zero, stay readable. Only the new-item path requests a retry. Rendering, approving and verifying never start one.
 The original photo stays where media.py keeps it; only the settled JPEG is ever copied into the site.
 
 The fidelity gate (``gate``) needs no model: the edited product, cut from its clean background, must be found again in
@@ -63,7 +65,9 @@ PROMPT = (
     "Clean up this product photo for a small shop's online catalog. Keep the product exactly as it is: the same single "
     "item or group, the same shape, size proportions, colours, materials, lid or cap, and every letter of the label "
     "exactly as printed. Do not add, remove or change any item, label, text, logo, sticker or packaging, and add no "
-    "props, hands, text, watermark, border or price. Only change the setting: place the product, upright and complete, "
+    "props, hands, text, watermark, border or price. Preserve the original product pixels, camera angle, visible face, "
+    "perspective and label positions. Do not turn the package or redraw the label. Change only the background. "
+    "Place the complete product "
     "large and centred, on a smooth seamless warm ivory background (about RGB 245 240 230) with soft even diffuse light "
     "from the upper left and a soft natural contact shadow under it. Remove the room, wall, counter and any clutter. "
     "True, natural colours; no stylising. Square picture.")
@@ -241,61 +245,97 @@ def _decision_members(pairs):
     return record
 
 
-def decision(root, sha):
-    """The settled decision dict for a stored photo, or None when nothing is settled yet."""
-    raw = media._existing(_folder(root, sha) / f"{sha}.json")
+def _stem(sha, attempt):
+    if not isinstance(sha, str) or not media.SHA_RE.fullmatch(sha) or type(attempt) is not int or attempt < 0:
+        raise media.Refused("corrupt-store")
+    return f"{sha}.try-{attempt}" if attempt else sha
+
+
+def latest(root, sha):
+    """Last completed attempt. The JSON is always linked last, after its own image."""
+    _stem(sha, 0)
+    folder = _folder(root, sha)
+    return max((int(m[1]) for name in os.listdir(folder)
+                if (m := re.fullmatch(rf"{sha}\.try-([1-9][0-9]*)\.json", name))), default=0)
+
+
+def decision(root, sha, *, attempt=None):
+    """Read one immutable decision, defaulting to the latest for a new request."""
+    stem = _stem(sha, latest(root, sha) if attempt is None else attempt)
+    raw = media._existing(_folder(root, sha) / f"{stem}.json")
     if raw is None:
         return None
     try:
         got = json.loads(raw, object_pairs_hook=_decision_members) if len(raw) <= media.SIDECAR_MAX else None
-    except ValueError:
+    except (ValueError, RecursionError):
         got = None
     return got if isinstance(got, dict) and got.get("use") in ("polished", "house") else {"use": "house", "code": "bad-record"}
 
 
-def _settle(root, sha, use, code, *, jpeg=None, seconds=None) -> bool:
-    """Write the decision once. False when one was already there (a later answer never replaces it)."""
+def _settle(root, sha, use, code, *, jpeg=None, seconds=None, attempt=0, check=None, verdict=False) -> bool:
+    """Link one answer under the store's writer lock. A late answer never replaces earlier bytes."""
+    stem = _stem(sha, attempt)
     folder = _folder(root, sha)
     record = {"use": use, "code": code, "model": MODEL, "seconds": seconds,
-              "jpeg_sha256": hashlib.sha256(jpeg).hexdigest() if jpeg else None}
-    if media._existing(folder / f"{sha}.json") is not None:
-        return False
-    if jpeg is not None and media._existing(folder / f"{sha}.jpg") is None:
-        media._write_new(folder / f"{sha}.jpg", jpeg)
+              "jpeg_sha256": hashlib.sha256(jpeg).hexdigest() if jpeg else None, "verdict": verdict}
+    if check:
+        record["check_sha256"] = hashlib.sha256(check).hexdigest()
+    fd = media._lock_root(folder)
     try:
-        media._write_new(folder / f"{sha}.json", json.dumps(record, sort_keys=True).encode("utf-8") + b"\n")
-    except media.Refused:  # the other side settled between the check and the link
-        return False
+        path = folder / f"{stem}.json"
+        if media._existing(path) is not None:
+            return False
+        if jpeg is not None:
+            media._write_new(folder / f"{stem}.jpg", jpeg)
+        if check is not None:
+            media._write_new(folder / f"{stem}.check.jpg", check)
+        media._write_new(path, json.dumps(record, sort_keys=True).encode("utf-8") + b"\n")
+    finally:
+        os.close(fd)
     return True
 
 
-def polished(root, sha):
+def polished(root, sha, *, attempt=None):
     """The cleaned picture ``photos.install`` publishes for this photo, or None for the fallback. Settles the fallback
     when nothing is settled yet, so prepare, apply and verify always agree."""
-    got = decision(root, sha)
-    if got is None:
+    attempt = latest(root, sha) if attempt is None else attempt
+    got = decision(root, sha, attempt=attempt)
+    if got is None and attempt == 0:
         _settle(root, sha, "house", "late" if sha in _running else "not-run")
-        got = decision(root, sha)
+        got = decision(root, sha, attempt=0)
     if got and got.get("use") == "polished":
-        jpeg = media._existing(_folder(root, sha) / f"{sha}.jpg")
+        jpeg = media._existing(_folder(root, sha) / f"{_stem(sha, attempt)}.jpg")
         if jpeg is not None and hashlib.sha256(jpeg).hexdigest() == got.get("jpeg_sha256"):
             return jpeg
     return None
 
 
 # ---------------------------------------------------------------- the run
-def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S):
+def retryable(got):
+    """Temporary service failures and unusable edits can be retried. Never replace a usable picture."""
+    return bool(got and got.get("use") == "house" and isinstance(got.get("code"), str)
+                and got["code"] not in (*OWNER_CHECK, "bad-record", "ok"))
+
+
+def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, retry=False):
     """Polish one stored photo in a daemon thread; the thread, or None when it is settled or running already.
     Never raises and never waits."""
     try:
-        if not isinstance(sha, str) or not media.SHA_RE.fullmatch(sha) or decision(root, sha) is not None:
+        if not isinstance(sha, str) or not media.SHA_RE.fullmatch(sha):
             return None
+        attempt = latest(root, sha)
+        got = decision(root, sha, attempt=attempt)
+        if got is not None:
+            if not retry or not retryable(got):
+                return None
+            attempt += 1
         media.web_copy(root, sha)  # made here, in the caller's thread: install never races the worker writing it
         with _lock:
             if sha in _running:
                 return None
             _running.add(sha)
-        worker = threading.Thread(target=run, args=(root, sha), kwargs={"log": log, "transport": transport, "timeout": timeout},
+        worker = threading.Thread(target=run, args=(root, sha), kwargs={"log": log, "transport": transport,
+                                                                       "timeout": timeout, "attempt": attempt},
                                   daemon=True, name=f"polish-{sha[:8]}")
         worker.start()
         return worker
@@ -305,15 +345,15 @@ def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S):
         return None
 
 
-def run(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S) -> str:
+def run(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, attempt=0) -> str:
     """The whole step for one photo, in the caller's thread; returns the code settled (or "late")."""
     began = time.monotonic()
     with _lock:
         _running.add(sha)
     try:
-        code, jpeg = _attempt(root, sha, transport or HermesTransport(), timeout)
+        code, jpeg, check, verdict = _attempt(root, sha, transport or HermesTransport(), timeout)
         if not _settle(root, sha, "polished" if jpeg else "house", code, jpeg=jpeg,
-                       seconds=round(time.monotonic() - began, 1)):
+                       seconds=round(time.monotonic() - began, 1), attempt=attempt, check=check, verdict=verdict):
             code = "late"
     except Exception:  # noqa: BLE001 - never crash the worker; install falls back on its own
         code = "error"
@@ -326,7 +366,7 @@ def run(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S) -> str:
 
 
 def _attempt(root, sha, transport, timeout):
-    """(code, picture to publish or None)."""
+    """Return code, approved bytes, owner-check bytes and whether the fidelity gate saw an edit."""
     web = media.web_copy(root, sha)
     original = Path(web["path"]).read_bytes()
     with tempfile.TemporaryDirectory(prefix="work-", dir=_folder(root, sha).parent) as work:
@@ -334,36 +374,37 @@ def _attempt(root, sha, transport, timeout):
         try:
             said = transport(Path(web["path"]), out, timeout)
         except Exception:  # noqa: BLE001
-            return "transport", None
+            return "transport", None, None, False
         if not isinstance(said, dict) or said.get("ok") is not True:
             code = said.get("code") if isinstance(said, dict) else None
-            return (code if isinstance(code, str) and re.fullmatch(r"[a-z-]{1,20}", code) else "failed"), None
+            return (code if isinstance(code, str) and re.fullmatch(r"[a-z-]{1,20}", code) else "failed"), None, None, False
         try:
             st = os.lstat(out)
             if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
-                return "empty", None
+                return "empty", None, None, False
             if st.st_size > MAX_OUTPUT_BYTES:
-                return "huge", None
+                return "huge", None, None, False
             edited = out.read_bytes()
         except OSError:
-            return "empty", None
+            return "empty", None, None, False
     result = gate(original, edited)
-    if not result["ok"] and result.get("check_jpeg"):
-        try:  # AGE-2408: the framed edit whose label the gate could not confirm, for an owner check by eye only
-            media._write_new(_folder(root, sha) / f"{sha}.check.jpg", result["check_jpeg"])
-        except (OSError, media.Refused):
-            pass
-    return ("ok", result["jpeg"]) if result["ok"] else (result["code"], None)
+    if result["ok"]:
+        return "ok", result["jpeg"], None, True
+    return result["code"], None, result.get("check_jpeg") if result["code"] in OWNER_CHECK else None, True
 
 
-def to_check(root, sha):
+def to_check(root, sha, *, attempt=None):
     """AGE-2408 (G decision A, setting ``photoOwnerCheck``): the styled picture the gate rejected ONLY because the label
     words could not be confirmed (``OWNER_CHECK`` codes; product match and colour passed), or None. The card then shows
     it and asks the owner to check the label; his exact yes publishes it. Nothing else ever uses this file."""
-    got = decision(root, sha)
+    attempt = latest(root, sha) if attempt is None else attempt
+    got = decision(root, sha, attempt=attempt)
     if not got or got.get("use") != "house" or got.get("code") not in OWNER_CHECK:
         return None
-    return media._existing(_folder(root, sha) / f"{sha}.check.jpg")
+    jpeg = media._existing(_folder(root, sha) / f"{_stem(sha, attempt)}.check.jpg")
+    if jpeg and ("check_sha256" not in got and not attempt or hashlib.sha256(jpeg).hexdigest() == got.get("check_sha256")):
+        return jpeg
+    return None
 
 
 # ---------------------------------------------------------------- the fidelity gate
@@ -543,6 +584,24 @@ def match(original, framed):
             s = score(x, y, tms, tss)
             if s > best[0]:
                 best = (s, (x, y, tw, th, step))
+    # A tall phone shot can land halfway between two 11% size steps. Try the
+    # intervening sizes at the same centre before rejecting a near match. Score
+    # the whole product with the original metric, independently of the word map.
+    if MATCH_MIN - 0.10 <= best[0] < MATCH_MIN:
+        x, y, tw, th, _ = best[1]
+        for sw in (0.95, 0.975, 1, 1.025, 1.05):
+            for sh in (0.95, 0.975, 1, 1.025, 1.05):
+                cw, ch = round(tw * sw), round(th * sh)
+                if not (8 <= cw <= w and 8 <= ch <= h and STRETCH[0] <= cw * rgb.height / (ch * rgb.width) <= STRETCH[-1]):
+                    continue
+                trial = templates(cw, ch)
+                left, top = x + (tw - cw) // 2, y + (th - ch) // 2
+                for cy in range(max(0, top - 1), min(h - ch, top + 1) + 1):
+                    for cx in range(max(0, left - 1), min(w - cw, left + 1) + 1):
+                        s = score(cx, cy, *trial)
+                        if s > best[0]:
+                            best = (s, (cx, cy, cw, ch, step))
+        tms, tss = templates(*best[1][2:4])
     x, y, tw, th, _ = best[1]
     aspect, coarse = rgb.width / rgb.height, (x, y, tw, th)
     _fit, place = _register(score, templates, coarse, (w, h), coarse, aspect, best[0], spread=True)

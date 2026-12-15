@@ -33,6 +33,8 @@ TWO = "Got 50 of these at 2 each, selling them for 4 each"
 
 
 def act(what="playbook", playbook=None, say="", **fields):
+    if playbook == "add_product" and fields.get("photo"):
+        fields.setdefault("photo_view", "front")  # scripted display photos, overridden for side or missing-view tests
     return json.dumps({"action": what, "playbook": playbook, "fields": fields, "say": say})
 
 
@@ -1511,6 +1513,64 @@ class NewItemPhotos(unittest.TestCase):
     """AGE-4148: 'New item' and several photos of one product is ONE new product: the label gives the name, Hass writes
     the photo description itself, and the one question is the price. Never a code or a per-photo question."""
     chat, say, waiting = Simple.chat, Simple.say, Simple.waiting
+
+    def test_back_first_and_front_first_choose_the_same_front(self):
+        for number, photos in ((1, (base.JAR, JAR_PANEL)), (2, (JAR_PANEL, base.JAR))):
+            with self.subTest(number=number):
+                fields = {**BOUILLON, "photo": number, "photo_view": "front"}
+                chat, brain = self.chat(act("ask_owner", "add_product", say="What price should it sell for?", **fields),
+                                        act(playbook="add_product", price="8.99", unit="each", **fields))
+                _, said = self.say(chat, "New item", *photos)
+                self.assert_one_plain_question(said)
+                saved = self.photos_after_first_turn(chat)
+                result, said = self.say(chat, "8.99$ each")
+                self.assertEqual(result, "proposed", said)
+                self.assert_one_card(chat, brain, said, saved[number - 1], saved[2 - number])
+
+    def test_no_front_one_ask_then_keep_price_and_private_facts_for_new_photo(self):
+        for view in ("back", "side", "unknown", None):
+            with self.subTest(view=view):
+                wrong = act(playbook="add_product", price="8.99", photo_view=view, **BOUILLON)
+                chat, brain = self.chat(wrong, wrong, act(playbook="add_product", **{**BOUILLON, "photo": 3}))
+                self.assertEqual(self.say(chat, "Bought 37 at $1.25, sell for $8.99", JAR_PANEL, base.BAG),
+                                 ("question", [route.FRONT_NEEDED]))
+                self.assertEqual(self.say(chat, "Use those"), ("question", [route.FRONT_WAIT]))
+                self.assertEqual(chat.drafts(), [])
+                result, said = self.say(chat, "", base.JAR)
+                self.assertEqual(result, "proposed", said)
+                (row,) = self.waiting(chat)
+                args = json.loads(row["ops_json"])[0]["args"]
+                self.assertEqual(args["photo"], hashlib.sha256((REPO_ROOT / base.JAR).read_bytes()).hexdigest())
+                self.assertEqual(args["sellingPrice"], "8.99 each")
+                rec = json.loads(chat.conv.db.execute("SELECT record_json FROM intake_pending").fetchone()[0])
+                self.assertEqual((rec["answers"]["cost"], rec["answers"]["qty"]), ("1.25", 37))
+                self.assertEqual(len(rec["supporting_photos"]), 2)
+                self.assertNotIn("1.25", row["ops_json"])
+
+    def test_different_products_do_not_make_one_card_and_loose_produce_needs_no_front(self):
+        raw = act(playbook="add_product", price="8.99", photo_view="different", **BOUILLON)
+        chat, _ = self.chat(raw)
+        self.assertEqual(self.say(chat, "Add at $8.99 each", base.JAR, base.BAG), ("question", [route.PICK_ITEM]))
+        self.assertEqual(chat.drafts(), [])
+        loose = act(playbook="add_product", name="Pears", category="fruit", description="Ripe, juicy pears.",
+                    photo=1, photo_view="loose", image_alt="A bowl of pears", price="3.00")
+        chat, _ = self.chat(loose)
+        result, said = self.say(chat, "sell for 3", base.BAG)
+        self.assertEqual(result, "proposed", said)
+
+    def test_phone_prices_after_price_check_and_private_purchase_typo(self):
+        for answer in ("$2 each", "2$", "2$ each", "2$ eahc", "2 bucks", "SELL FOR 2"):
+            with self.subTest(answer=answer):
+                sale = act(playbook="add_product", price="2.00", unit="each", **BOUILLON)
+                chat, _ = self.chat(sale, sale)
+                self.assertEqual(self.say(chat, "New item, boght 37 @ 1", base.JAR), ("question", [route.PRICE_CHECK]))
+                result, said = self.say(chat, answer)
+                self.assertEqual(result, "proposed", said)
+                (row,) = self.waiting(chat)
+                self.assertEqual(json.loads(row["ops_json"])[0]["args"]["sellingPrice"], "2.00 each")
+                self.assertNotIn("1.00", row["ops_json"])
+                rec = json.loads(chat.conv.db.execute("SELECT record_json FROM intake_pending").fetchone()[0])
+                self.assertEqual((rec["answers"]["cost"], rec["answers"]["qty"]), ("1.00", 37))
 
     def assert_one_plain_question(self, said):
         self.assertEqual(len(said), 1, said)

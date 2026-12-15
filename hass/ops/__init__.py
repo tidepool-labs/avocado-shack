@@ -53,6 +53,7 @@ class OpContext:
     warnings: list = field(default_factory=list)
     state_dir: Path | None = None
     assets: dict = field(default_factory=dict)  # site-relative assets/products path -> bytes the editor writes (H10)
+    photo_attempts: dict = field(default_factory=dict)  # original SHA -> immutable polish attempt for this draft
 
     def change(self, change_id):
         """Read-only: the recorded change ``<state>/changes/<id>.json`` as a dict, or None (H06 undo); regular, non-link

@@ -488,6 +488,31 @@ class OCRFailureTests(unittest.TestCase):
 @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
 @mock.patch.object(photo_polish, "words", NO_LABEL)
 class BackgroundTests(unittest.TestCase):
+    def test_failed_cleanups_are_immutable_and_a_retry_never_replaces_a_success(self):
+        bare = Bare(self, photoOwnerCheck=True)
+        sha = bare.store(photo("jar-white-sheet"))
+        folder = photo_polish._folder(bare.media, sha)
+        failures = ("auth", "timeout", "no-hermes", "refused", "transport", "api")
+        for attempt, code in enumerate(failures):
+            stub = Stub(said={"ok": False, "code": code})
+            thread = photo_polish.start(bare.media, sha, transport=stub, retry=True)
+            thread.join(5)
+            self.assertEqual(stub.calls, 1)
+            self.assertEqual(photo_polish.latest(bare.media, sha), attempt)
+            self.assertEqual(photo_polish.decision(bare.media, sha)["code"], code)
+            self.assertFalse(photo_polish.decision(bare.media, sha)["verdict"])
+        before = {p: (p.stat().st_ino, p.read_bytes()) for p in folder.iterdir()}
+        edited = edit_of(photo("jar-white-sheet"))
+        with mock.patch.object(photo_polish, "gate", return_value={"ok": False, "code": "text", "check_jpeg": edited}):
+            thread = photo_polish.start(bare.media, sha, transport=Stub(edited), retry=True)
+            thread.join(5)
+        self.assertEqual(photo_polish.to_check(bare.media, sha), edited)
+        self.assertIsNone(photo_polish.to_check(bare.media, sha, attempt=0))
+        self.assertIsNone(photo_polish.start(bare.media, sha, transport=Stub(), retry=True))
+        self.assertEqual(media.verify_store(bare.media)["result"], "ok")
+        for p, ident in before.items():
+            self.assertEqual((p.stat().st_ino, p.read_bytes()), ident)
+
     def test_start_never_waits_and_a_late_answer_is_dropped(self):
         bare = Bare(self)
         data = photo("jar-white-sheet")

@@ -36,7 +36,7 @@ jobs:
       - name: Archive folder after the installs
         run: |
           ls /var/cache/apt/archives | wc -l
-          du -sh /var/cache/apt/archives
+          sudo du -sh /var/cache/apt/archives || true
       - name: List the package files apt downloaded
         id: apt-debs
         run: |

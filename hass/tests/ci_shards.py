@@ -537,12 +537,16 @@ def run_worker(names, log_path, checkout):
 
 def run_parallel(names, stream, rec, workers):
     groups = partition(names, workers, load_weights())
+    spawn = multiprocessing.get_context("spawn")
     # Merge only after every subprocess returns; a crash cannot yield a successful shard record.
     with tempfile.TemporaryDirectory(prefix="workers-", dir=rec) as tmp:
         logs = [Path(tmp) / f"{i}.log" for i in range(len(groups))]
-        with worker_checkouts(len(groups)) as checkouts, \
-                ProcessPoolExecutor(max_workers=len(groups), mp_context=multiprocessing.get_context("spawn")) as pool:
-            results = list(pool.map(run_worker, groups, logs, checkouts))
+        with worker_checkouts(len(groups)) as checkouts, contextlib.ExitStack() as stack:
+            # One process per lane. A shared pool hands a waiting lane to whichever process is free, and a process
+            # that ran a lane has already imported hass from that lane's checkout.
+            pools = [stack.enter_context(ProcessPoolExecutor(max_workers=1, mp_context=spawn)) for _ in groups]
+            lanes = [pool.submit(run_worker, *lane) for pool, lane in zip(pools, zip(groups, logs, checkouts))]
+            results = [lane.result() for lane in lanes]
         for path in logs:
             with path.open(encoding="utf-8") as log:
                 for part in iter(lambda: log.read(64 * 1024), ""):

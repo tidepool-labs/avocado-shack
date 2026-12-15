@@ -9,17 +9,20 @@ function organic(p){return /\borganic\b/i.test(p.name)||['Ocean Ranch','Straus',
 // AV1352-01: only an installed owner photo (same shape as content_model.HOME_IMAGE_RE) is not an illustration; JS $ without the m flag is a true end.
 const installedImage=s=>typeof s==='string'&&/^assets\/products\/photo-[0-9a-f]{16}\.(jpg|png)$/.test(s);
 function photo(p){return `<img loading=\"lazy\" width=\"800\" height=\"800\" src=\"${esc(p.image)}\" alt=\"${esc((p.imageAlt||p.name)+(installedImage(p.image)?'':' (illustration)'))}\">`}
-function origin(p){return p.supplier?`From ${p.supplier}`:maker(p)?`Based in ${maker(p).place}`:'Ask us about the source in store.'}
-function badges(p){const tags=(organic(p)?'<span>Organic</span>':'')+(isNew(p,pinNow||undefined)?'<span>New</span>':'');return (tags?`<div class="food-badges">${tags}</div>`:'')+(p.availability?`<p class="product-meta availability">${esc(p.availability)}</p>`:'')}
-function brand(p){return p.displayBrand||(p.brand==='Producer not identified'?'From the market':p.brand)}
+function origin(p){return p.supplier?`From ${p.supplier}`:maker(p)?.place?`Based in ${maker(p).place}`:''}
+function badges(p){return (organic(p)?'<div class="food-badges"><span>Organic</span></div>':'')+(p.availability?`<p class="product-meta availability">${esc(p.availability)}</p>`:'')}
+function brand(p){const name=p.displayBrand||p.brand;return name==='Producer not identified'||name==='From the market'?'':name}
 // AV0222-10: a maker's story is optional. Story: story paragraph; no story but a link: place only; neither: no panel at all.
 function makerStory(p){const m=maker(p);if(!m)return'';const story=typeof m.story==='string'&&m.story.trim()!=='',link=typeof m.url==='string'&&m.url!=='';if(!story&&!link)return'';
  return `<details class="maker-story"><summary>Meet the maker<span class="sr-only">: ${esc(m.name)}</span></summary><div class="maker-story-content">${story?`<p>${esc(m.story)}</p>`:`<p class="maker-place">Based in ${esc(m.place)}</p>`}${link?`<a href="${esc(m.url)}" target="_blank" rel="noopener">Visit ${esc(m.name)} <span aria-hidden="true">↗</span></a>`:''}${makerCounts.get(p.producerKey)>=2?`<button type="button" class="text-link" data-from="${esc(p.producerKey)}">See all ${makerCounts.get(p.producerKey)} from ${esc(m.name)}</button>`:''}</div></details>`}
 // The maker's key and name are always on the card (screen-reader only), so a preview finds the card with or without the panel.
 function card(p){
- const m=maker(p);
+ const m=maker(p),caption=brand(p),source=origin(p);
  const amount=p.sellingPrice?`<p class="product-meta product-price">$${esc(p.sellingPrice)}</p>`:'';
- return `<article${p.id===linkedItem?' class="item-deep-link"':''} data-product-id="${esc(p.id)}" data-category="${esc(p.category)}"${m?` data-maker-key="${esc(p.producerKey)}"`:''}><div class="food-card-top"><div class="product-image">${photo(p)}</div><div class="food-identity"><p class="product-meta">${esc(brand(p))}</p><h3>${esc(p.name)}</h3>${amount}<p class="origin-label">${esc(origin(p))}</p>${m?`<span class="sr-only maker-name">${esc(m.name)}</span>`:''}${badges(p)}</div></div><p class="food-description">${esc(p.description)}</p>${makerStory(p)}<a class="text-link card-link" href="?item=${esc(encodeURIComponent(p.id))}#market">Link to this</a></article>`;
+ const brandLine=caption?`<p class="product-meta">${esc(caption)}</p>`:'';
+ const sourceLine=source?`<p class="origin-label">${esc(source)}</p>`:'';
+ const picture=`<a class="card-link" href="?item=${esc(encodeURIComponent(p.id))}#market" aria-label="${esc(p.name)}">${photo(p)}</a>`;
+ return `<article${p.id===linkedItem?' class="item-deep-link"':''} data-product-id="${esc(p.id)}" data-category="${esc(p.category)}"${m?` data-maker-key="${esc(p.producerKey)}"`:''}><div class="food-card-top"><div class="product-image">${picture}</div><div class="food-identity">${brandLine}<h3>${esc(p.name)}</h3>${amount}${sourceLine}${m?`<span class="sr-only maker-name">${esc(m.name)}</span>`:''}${badges(p)}</div></div><p class="food-description">${esc(p.description)}</p>${makerStory(p)}</article>`;
 }
 [...new Set(catalog.map(p=>p.brand))].sort().forEach(b=>{const o=document.createElement('option');o.value=b;o.textContent=b==='Producer not identified'?'Other market selections':b;$('#brand-filter').append(o)});
 // AV1622-04: shelf-check words and the selection line are worked out here, in the visitor's browser, from the recorded dates
@@ -45,10 +48,9 @@ function refreshFreshness(now=new Date()){const today=pacificDay(now),checked=ty
  catalog.forEach(p=>{const w=availabilityWord(p.availabilityState,p.availabilityCheckedOn,checked,today);if(w===null)delete p.availability;else p.availability=w});
  const note=document.querySelector('.selection-checked'),line=note&&selectionLine(note.dataset.checkedOn,today,note.dataset.phone);if(line)note.textContent=line}
 // FRESHNESS-END
-// AV1622-06: a product Hass added shows New for its first NEW_BADGE_DAYS Pacific calendar days (addedOn, same day rule as above);
-// a missing, invalid or future date shows nothing. Worked out each time a card is drawn, from the visitor's clock.
+// AV1622-06: recent items still sort first for 14 Pacific days, without a visible badge.
 const NEW_BADGE_DAYS=14;
-let renderNow=new Date(),pinNow=null;  // pinNow: the render day, set only while cards are drawn
+let renderNow=new Date();
 const isNew=(p,now=new Date())=>{const a=dayNumber(p.addedOn),t=dayNumber(pacificDay(now));return a!==null&&t!==null&&t-a>=0&&t-a<NEW_BADGE_DAYS};
 // AV1102-03: the words match sitegen.AVAILABILITY_WORDS (pinned by a test); "Last confirmed ..." is never current.
 refreshFreshness();
@@ -71,13 +73,12 @@ function setView(v){activeView=v;document.querySelectorAll('[data-view]').forEac
 shelfButtons();
 // One search normalization for filtering, the address and restore: trimmed, at most 80 characters (code points).
 const searchText=s=>[...String(s||'').trim()].slice(0,80).join('').trim();
-// AV0222-09: products the badge shows as New come first, newest addedOn first (ties and every other product keep catalog sequence).
-// A new array each time; the day is renderNow's, so badges and sequence agree for one render.
+// AV0222-09: recent products come first, newest addedOn first (ties and other products keep catalog sequence).
 function orderedProducts(now=renderNow){const d=catalog.map((p,i)=>({p,i,n:isNew(p,now)}));
  d.sort((x,y)=>x.n!==y.n?(x.n?-1:1):x.n&&x.p.addedOn!==y.p.addedOn?(x.p.addedOn>y.p.addedOn?-1:1):x.i-y.i);return d.map(x=>x.p)}
 // AV1104-02: cards whose current word is exactly Sold out go last; other positions stay stable (new array, nothing mutated).
 const soldLast=l=>l.filter(p=>p.availability!=='Sold out').concat(l.filter(p=>p.availability==='Sold out'));
-function drawCards(l){pinNow=renderNow;try{return l.map(card).join('')}finally{pinNow=null}}
+function drawCards(l){return l.map(card).join('')}
 // AV1052-01: a search term also matches the description, after the card's own words. One stable pass splits the ordered list:
 // name, brand, town, shelf or Organic badge first, then description hits (a card in both groups appears once, in the first).
 // AV1104-01: the term is split into words; a card matches when EVERY word is found, regardless of sequence, each in any searched field. A word is found

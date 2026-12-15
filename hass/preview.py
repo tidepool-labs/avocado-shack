@@ -195,6 +195,32 @@ def _write_private(path: Path, data: bytes) -> None:
         raise
 
 
+def counter_card_layout(site: Path) -> dict[str, bytes]:
+    """Layout changes for a copy of the separately versioned compact counter.
+
+    Apply only to a preview or an explicit design candidate. Ordinary site builds
+    must reproduce the existing release until its operator accepts the design.
+    """
+    shop, style = site / "shop.js", site / "style.css"
+    if any(p.is_symlink() or not p.is_file() for p in (shop, style)):
+        return {}
+    js, css = shop.read_bytes(), style.read_bytes()
+    if b"counter-generic" not in js or b".counter-home #catalog-grid" not in css:
+        return {}
+    changes = {}
+    gallery = b".counter-home #catalog-grid a.food-card-top .counter-generic { display: none; }"
+    both = (b".counter-home #catalog-grid .counter-generic { display: none; }\n"
+            b".counter-home #catalog-grid .item-deep-link { scroll-margin-top: var(--market-nav-height); }")
+    if css.count(gallery) == 1:
+        changes[SITE + "/" + style.name] = css.replace(gallery, both)
+    # Remove only the automatic badge. Organic, availability, visitor price
+    # protection and the isNew() ordering rule all belong to the counter.
+    badge = b"+(isNew(p,pinNow||undefined)?'<span>New</span>':'')"
+    if js.count(badge) == 1:
+        changes[SITE + "/" + shop.name] = js.replace(badge, b"")
+    return changes
+
+
 def _write_overlay(tmp: Path, files: dict) -> None:
     """Lay ``files`` over the copy: every key is checked before any is written, and no link is ever written through."""
     root, plan = tmp.resolve(), []
@@ -326,7 +352,8 @@ class Previewer:
             _link_assets(site / "assets", real_assets, _asset_plan(assets))
         else:
             (site / "assets").symlink_to(real_assets, target_is_directory=True)
-        _write_overlay(tmp, files)
+        # Explicit design files still win over the older counter's defaults.
+        _write_overlay(tmp, {**counter_card_layout(site), **files})
         return site
 
     def _capture(self, files: dict, target: dict, out_png: Path, assets: dict | None = None, viewports=None) -> dict:

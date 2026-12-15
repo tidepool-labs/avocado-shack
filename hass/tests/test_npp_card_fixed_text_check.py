@@ -72,7 +72,7 @@ class FixedCardTextCheckTests(unittest.TestCase):
         # Repeated snippets are still present; the check must not require uniqueness.
         self.copy_shop()
         with self.shop.open('a', encoding='utf-8') as source:
-            source.write('\n// <span>New</span>\n')
+            source.write('\n// <span>Organic</span>\n')
         self.assert_pass(self.invoke())
 
     def test_c2_findings_trailer(self):
@@ -150,7 +150,7 @@ class FixedCardTextCheckTests(unittest.TestCase):
 
     def test_c2_6_js_text_missing(self):
         # Multiple missing snippets in one row must produce one finding, in row order.
-        self.copy_shop("'From the market'", '<span>New</span>', '<span>Organic</span>', '>Link to this</a>')
+        self.copy_shop("'From the market'", '<div class="food-badges">', '<span>Organic</span>', 'class="card-link"')
         self.assert_findings(self.invoke(), 'js-text-missing link', 'js-text-missing badges',
                              'js-text-missing market-brand')
 
@@ -192,7 +192,7 @@ class FixedCardTextCheckTests(unittest.TestCase):
 
     def test_c5_output_shape(self):
         # The report must not expose input text or mismatched values as extra output.
-        self.copy_shop('>Link to this</a>')
+        self.copy_shop('class="card-link"')
         with patch.object(CHECK.validate, 'ORIGIN_UNKNOWN', 'Synthetic detail\nextra line'):
             code, lines = self.invoke()
         self.assertEqual(code, 1)

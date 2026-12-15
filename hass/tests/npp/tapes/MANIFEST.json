@@ -1,6 +1,6 @@
 {
   "assets_sha256": "8b44adfa71b40280d2279cccf803787080e9b17dea42182b8b62e2d8dcf439a6",
-  "cases_sha256": "0fd2520a2632bb9fcaac97d9dddafbf71f59834866dc7a0bd6eec3921bb877c7",
+  "cases_sha256": "888f411d7c56bddd92e4fff01d979c61098abffbe73384e7853cfe29e1477c86",
   "models": {
     "copy_select": [
       "gpt-6.2-sol",
@@ -36,7 +36,7 @@
   "renderer_sha256": "7cf6b9c138512b642fbc02dbc5eae28aea703f28e1520642b73a6630ad230fc5",
   "runner_version": 2,
   "tape_files": {
-    "capture.json": "fd3d8fb2758ac50cf853605c81d8cd0ed842283a7ae45d33dd9a637e9e20ae34",
+    "capture.json": "2b7539835c777182c2e9ff6089ab6ac2437bd156238cbbfa17407a80e763c9ee",
     "s2.json": "b55ae96f242eba4fd9988739ccad69cf4acbc240f82dab893fa5546b5ee1ed37"
   }
 }

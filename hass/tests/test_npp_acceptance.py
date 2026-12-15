@@ -566,8 +566,8 @@ class GenericObserverTests(unittest.TestCase):
         self.assertEqual(run_npp.listing_findings(want, product, makers), ([], set()))
         unknown_maker = {**product, "producerKey": None, "brand": "Producer not identified", "sellingPrice": "4.50 per lb"}
         bad, unknown = run_npp.listing_findings(
-            {"brand": "From the market", "maker_panel": False, "price": "$4.50 per lb",
-             "origin": "Ask us about the source in store.", "label_size_kept": "2 fl oz"}, unknown_maker, makers)
+            {"brand": "", "maker_panel": False, "price": "$4.50 per lb",
+             "origin": "", "label_size_kept": "2 fl oz"}, unknown_maker, makers)
         self.assertEqual((bad, unknown), ([], {"label_size_kept"}))
         bad, _ = run_npp.listing_findings({**want, "price": "$7.00", "name_tolerance_words": 0, "maker_panel": False,
                                            "description_sentences": [3, 3]}, product, makers)

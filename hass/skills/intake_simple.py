@@ -253,8 +253,9 @@ def preview(slots, code=None):
             description = re.sub(re.escape(shown) + r"[.!]?(?:,\s*)?", "", description, flags=re.I)
     description = " ".join(description.split()).strip(" ,;.")
     if description: description += "."
-    lines = ["Here's the listing:", "Name: " + voice.quote(slots.get("name") or "Not read yet"),
-             "Brand: " + voice.quote(slots.get("maker") or "Producer not identified")]
+    lines = ["Here's the listing:", "Name: " + voice.quote(slots.get("name") or "Not read yet")]
+    if (maker := slots.get("maker")) and maker not in ("Producer not identified", "From the market"):
+        lines.append("Brand: " + voice.quote(maker))
     if size: lines.append("Size: " + voice.quote(size))
     lines.append("Description: " + voice.quote(description or slots.get("name") or "Not read yet"))
     if features: lines.append("Features: " + voice.quote(", ".join(dict.fromkeys(features))))

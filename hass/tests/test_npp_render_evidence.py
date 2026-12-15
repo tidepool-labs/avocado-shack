@@ -9,13 +9,13 @@ from hass.npp.validate import captured_dom, dom_problem
 from hass.tests import test_preview
 
 
-def _assert_fixed_label(label, role):
-    # A matching string is not enough: it must be in the exact renderer element.
+def _assert_retired_label(label, role):
+    # A retired label is extra copy, even when it comes from its former UI element.
     nodes = ['Jam', '$7.00 each', 'Plum jam.']
     def check(fragment, price_index=1):
         return dom_problem([*nodes, fragment], price_index, '7.00 each', 'Jam',
                            allowed={'Jam', 'Plum jam.'}, required=['Jam', 'Plum jam.'])
-    assert check({'text': label, 'role': role}) is None
+    assert check({'text': label, 'role': role}) == 'card-copy'
     assert check({'text': label, 'role': None}) == 'card-copy'
     assert check({'text': label, 'role': '.food-description'}) == 'card-copy'
     assert check({'text': label, 'role': role}, price_index=2) == 'card-price'
@@ -41,7 +41,7 @@ class TestFixedUI(unittest.TestCase):
     def test_fixed_label_is_not_a_listing_copy_allowlist(self):
         for label, role in [('Link to this', ':scope > .card-link'), ('New', '.food-badges > span')]:
             with self.subTest(label=label):
-                _assert_fixed_label(label, role)
+                _assert_retired_label(label, role)
 
     def test_maker_count_exemption_and_organic_claim_are_source_bound(self):
         _assert_source_bound_maker_count_and_claim()
@@ -55,13 +55,25 @@ class TestBrowserEvidence(test_preview.BrowserCase):
         browser = preview.Previewer(self.repo.wt)
         target = dict(kind='product', id='fixture', name='Fixture Jam', status='active',
                       description='Plum jam.', price='$7.00', itemPage=True, cardOnly=True)
-        page = '''<!doctype html><meta charset="utf-8"><section id="market" class="counter-detail">
+        # This writer still hides placeholders only on gallery links. Its selected
+        # item should drop generic text and New without losing Organic or the price.
+        site = self.repo.wt / 'storefront-mockup'
+        css = '.counter-home #catalog-grid a.food-card-top .counter-generic { display: none; }'
+        js = """const p={},pinNow=null,organic=()=>true,isNew=()=>true;
+          const tags=(organic(p)?'<span>Organic</span>':'')+(isNew(p,pinNow||undefined)?'<span>New</span>':'');
+          document.querySelector('.food-badges').innerHTML=tags;
+          document.querySelector('.counter-generic').textContent='Ask us about the source in store.';"""
+        (site / 'shop.js').write_text(js)
+        (site / 'style.css').write_text(css)
+        page = '''<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="style.css">
+          <body class="counter-home"><section id="market" class="counter-detail">
           <button id="back">Back</button><div id="catalog-grid">
             <article class="item-deep-link" data-product-id="fixture">
               <div class="food-identity"><h3 tabindex="-1">Fixture Jam</h3></div>
+              <p class="counter-generic"></p><div class="food-badges"></div>
               <p class="product-price">$7.00</p><p class="food-description">Plum jam.</p>
               <img alt="Jar" src="assets/products/photo-product-001.webp">
-            </article></div></section><script>
+            </article></div></section><script src="shop.js"></script><script>
               // The compact counter removes the legacy #market fragment before it focuses.
               history.replaceState(null, '', location.pathname + location.search);
               document.querySelector(FOCUS).focus({preventScroll: true});
@@ -74,6 +86,10 @@ class TestBrowserEvidence(test_preview.BrowserCase):
 
         accepted = capture('h3', target)
         self.assertTrue(accepted['ok'], accepted)
+        self.assertEqual([f['text'] for f in accepted['cardEvidence']['fragments']],
+                         ['Fixture Jam', 'Organic', '$7.00', 'Plum jam.'])
+        self.assertEqual((site / 'shop.js').read_text(), js)
+        self.assertEqual((site / 'style.css').read_text(), css)
         self.assertEqual(struct.unpack('>I', out.read_bytes()[16:20]), (390,))
         for selector, expected in (('#back', target), ('h3', target | {'name': 'Other Jam'})):
             with self.subTest(selector=selector, name=expected['name']):
@@ -109,6 +125,7 @@ class TestBrowserEvidence(test_preview.BrowserCase):
                 nodes, index, _ = captured_dom(first, first_png, item['id'])
                 assert nodes is not None and index is not None
                 assert nodes[index] == {'text': '$7.00 each', 'role': None}
-                assert {'text': 'Link to this', 'role': ':scope > .card-link'} in nodes
-                assert {'text': 'New', 'role': '.food-badges > span'} in nodes
+                assert not {'Link to this', 'New', 'Ask us about the source in store.'}.intersection(
+                    n['text'] for n in nodes)
+                assert any(n['text'] == item['name'] for n in nodes)
                 assert captured_dom(first, later_png, item['id']) == (None, None, None)

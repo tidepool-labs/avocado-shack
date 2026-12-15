@@ -12,6 +12,9 @@ Migration passed. Completion report and evidence: reports/hermes-handoff/.
 The content check separates ordinary sentences about grinding beans at home from disguised email addresses.
 The live policy tests cover the edited coffee description, direct addresses and obfuscated contact details.
 
+Chat and product cards show a source only when one is known. The cards keep the Organic badge and date
+ordering, and the product photo opens the item link. The private preview also supports the counter layout.
+
 ## AGE-4148 — New item photos (December 14, 2026)
 
 The listing uses the product front and keeps other views with the private intake. A cleanup failure can be retried

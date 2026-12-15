@@ -227,7 +227,9 @@ class PanelMatrixTests(unittest.TestCase):
             self.assertNotIn("data-maker-key", cards[pid])
             self.assertNotIn("maker-name", cards[pid])
             self.assertNotIn("maker-story", cards[pid])
-            self.assertIn("Ask us about the source in store.", cards[pid])
+            self.assertNotIn("Ask us about the source", cards[pid])
+            self.assertNotIn("origin-label", cards[pid])
+            self.assertNotIn("Link to this", cards[pid])
 
     def test_maker_filter_still_lists_its_cards_without_a_panel(self):
         shown = drive(CATALOG, PRODUCERS, **{"from": "NO"})

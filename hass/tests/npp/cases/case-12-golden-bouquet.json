@@ -95,8 +95,8 @@
     "listing": {
       "name_close_to": "Mixed flower bouquet",
       "name_tolerance_words": 1,
-      "brand": "From the market",
-      "origin": "Ask us about the source in store.",
+      "brand": "",
+      "origin": "",
       "category": "flowers",
       "price": "$11.00",
       "maker_panel": false,
@@ -105,7 +105,7 @@
         3
       ],
       "description_max_chars": 200,
-      "note": "no maker said: brand is From the market, origin is the renderer's own source line, no maker panel, no research call"
+      "note": "No known maker. Omit the brand, source line and maker panel. No research call."
     },
     "commits": 1,
     "calls": {

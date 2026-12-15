@@ -128,9 +128,11 @@ class ValidateTests(unittest.TestCase):
         self.assertIn('card-copy', self.verdict(card_nodes=swapped).problems)
         self.assertIn('card-copy', self.verdict(card_nodes=[*self.nodes, 'Handmade with love.']).problems)
         self.assertIn('card-copy', self.verdict(card_nodes=[self.nodes[0], self.nodes[1]]).problems)
-        # Whitespace folding and the checked origin line stay legal.
+        # Neither an invented source line nor a stored fallback belongs on the card.
+        for stale in ('Ask us about the source in store.', 'From the market', claims.PLACEHOLDER):
+            self.assertIn('card-copy', self.verdict(card_nodes=[*self.nodes, stale]).problems)
         self.assertEqual(self.verdict(card_nodes=[self.nodes[0], self.nodes[1], ' '.join(description.split()) + ' ',
-                                                  validate.ORIGIN_UNKNOWN, 'From the market']).problems, ())
+                                                  validate.ORIGIN_UNKNOWN]).problems, ())
 
     def test_existing_maker_story_is_shown_only_when_it_carries_no_protected_claim(self):
         # Contract: the card-copy gate binds maker-panel text too. Bug caught: an existing maker's catalog story

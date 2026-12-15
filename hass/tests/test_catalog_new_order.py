@@ -1,4 +1,4 @@
-"""AV0222-09: products the browser shows as New come first (newest first); everything else keeps catalog order.
+"""AV0222-09: recently added products come first (newest first); everything else keeps catalog order.
 Runs the real storefront-mockup/shop.js in node:vm with synthetic catalogs and a fixed Pacific clock."""
 
 import copy, json, shutil, subprocess, unittest  # noqa: E401
@@ -40,7 +40,7 @@ class NewOrderTests(unittest.TestCase):
         for c in (cat, [], cat[:1]):
             self.assertEqual(drive(c)["ids"], [p["id"] for p in c])
 
-    def test_pacific_boundary_matches_badge(self):
+    def test_pacific_boundary_controls_order(self):
         # Pacific day is 2026-11-07: age 14 and a future date are not New; ages 0 and 13 are.
         cat = [rec("age14", "2026-10-24"), rec("age13", "2026-10-25"), rec("age0", "2026-11-07"), rec("future", "2026-11-08")]
         self.assertEqual(drive(cat)["ids"], ["age0", "age13", "age14", "future"])
@@ -91,7 +91,7 @@ class NewOrderTests(unittest.TestCase):
         self.assertEqual(r["ids"][:3], ["n_new", "o0", "o1"])
         self.assertEqual(r["rendered"], r["ids"][:24])
         self.assertEqual(len(set(r["rendered"])), len(r["rendered"]))
-        self.assertEqual(r["newBadges"], 1)
+        self.assertEqual(r["newBadges"], 0)
 
     def test_item_uses_sorted_index(self):
         cat = [rec(f"o{i}") for i in range(30)] + [rec(f"n{i:02d}", f"2026-11-0{1 + i % 7}") for i in range(14)]

@@ -19,10 +19,10 @@ NAME = 'npp_card_fixed_text_check'
 
 # Row ID, Python role (if any), expected Python value, literal JS snippets.
 ROWS = (
-    ('link', ':scope > .card-link', ('Link to this',),
-     ('class="text-link card-link"', '>Link to this</a>')),
-    ('badges', '.food-badges > span', ('New', 'Organic'),
-     ('<div class="food-badges">', '<span>New</span>', '<span>Organic</span>')),
+    ('link', ':scope > .card-link', (),
+     ('class="card-link"', 'aria-label="${esc(p.name)}">${photo(p)}</a>')),
+    ('badges', '.food-badges > span', ('Organic',),
+     ('<div class="food-badges">', '<span>Organic</span>', 'organic(p)?')),
     ('summary', '.maker-story > summary', ('Meet the maker',),
      ('<details class="maker-story">', '<summary>Meet the maker')),
     ('visit', '.maker-story-content > a', ('Visit MAKERX ↗',),
@@ -31,7 +31,7 @@ ROWS = (
     ('see-all', '.maker-story-content > button.text-link[data-from]', ('See all 2 from MAKERX',),
      ('class="text-link" data-from=', 'See all ${makerCounts.get(p.producerKey)} from ${esc(m.name)}</button>')),
     ('availability', '.availability', (), ('class="product-meta availability"',)),
-    ('origin-unknown', None, 'Ask us about the source in store.', ("'Ask us about the source in store.'",)),
+    ('origin-unknown', None, '', ('source?`<p class="origin-label">${esc(source)}</p>`:\'\'',)),
     ('origin-forms', None, None, ('`From ${p.supplier}`', '`Based in ${maker(p).place}`')),
     ('market-brand', None, None, ("'From the market'",)),
 )

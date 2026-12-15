@@ -47,7 +47,11 @@ URL = re.compile(r"(?:https?://|www\.)\S+"
                  r"|(?<![\w@.\-])[a-z0-9][a-z0-9\-]*[a-z0-9](?:\.[a-z0-9\-]+)*\." + _TLDS + r"(?![\w\-])"   # a name of 2+ characters
                  r"|(?<![\w@.\-])[a-z0-9](?:\.[a-z0-9\-]+)*\." + _TLDS + r"(?![\w\-])", re.I)            # a 1-character name: any registered ending (x.pizza)
 _AT, _DOT = r"\s*[\[(]?\s*(?:@|\bat\b)\s*[\])]?\s*", r"\s*[\[(]?\s*(?:\.|\bdot\b)\s*[\])]?\s*"
-SPELLED_ADDRESS = re.compile(r"\b[\w.+\-]+" + _AT + r"[\w\-]+(?:" + _DOT + r"[\w\-]+)*?" + _DOT + _TLDS + r"\b", re.I)
+# "fresh at home. It tastes" crosses a sentence boundary. Limit the exception to plain words
+# and an English sentence opener with more prose. Even "john at gmail. com" stays protected.
+_PROSE_STOP = r"[a-z]+\s+at\s+[a-z]+\.\s+(?:it(?:['’]s)?|so|in|to)\s+(?!dot\b)[a-z]"
+SPELLED_ADDRESS = re.compile(r"\b(?!" + _PROSE_STOP + r")[\w.+\-]+" + _AT + r"[\w\-]+(?:"
+                             + _DOT + r"[\w\-]+)*?" + _DOT + _TLDS + r"\b", re.I)
 SPELLED_HOST = re.compile(r"\b[\w\-]+\s*[\[(]?\s*\bdot\b\s*[\])]?\s*" + _TLDS + r"\b", re.I)
 HANDLE = re.compile(r"(?<![\w@.])@[a-z0-9_](?:[a-z0-9_.]*[a-z0-9_])?", re.I)
 CONTACT = (EMAIL, PHONE, URL, SPELLED_ADDRESS, SPELLED_HOST, HANDLE)

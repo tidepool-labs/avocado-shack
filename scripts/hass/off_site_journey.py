@@ -201,7 +201,7 @@ def tracked_inputs_only(root):
     """Refuse unless the trees the inherited sandbox copies are exactly Git's tracked files.
 
     The PhotoRepo/WriterRepo harness copies all of hass/ (skipping only
-    __pycache__), listed storefront files and every assets/products entry. Any
+    __pycache__ and hass/tests), listed storefront files and every assets/products entry. Any
     untracked or ignored file in those trees (for example a local .env or a
     private photo), or a tracked file changed from HEAD, stops the run before
     anything is copied. Only interpreter caches outside storefront assets (CI's

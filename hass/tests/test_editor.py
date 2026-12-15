@@ -69,14 +69,31 @@ def _base_blobs(objects, *, keep):
             blob.write(data)
 
 
+def _not_copied(folder, names):
+    """What a WriterRepo leaves out of its copy of hass/: bytecode folders, and hass/tests itself.
+
+    hass/tests is 1,499 of the 1,777 files under hass/; copying, adding, checking out and removing it was most
+    of the time of a build. Only the top-level folder is left out: a `tests` entry anywhere deeper is still copied.
+    """
+    skip = {"__pycache__"} & set(names)
+    if Path(folder) == REPO_ROOT / "hass":
+        skip |= {"tests"} & set(names)
+    return skip
+
+
 class WriterRepo:
-    """Temp repo on main plus a linked writer worktree and an initialised 0700 state dir."""
+    """Temp repo on main plus a linked writer worktree and an initialised 0700 state dir.
+
+    The repo holds hass/ without hass/tests. A release build with checks and hass/look_change.py run three
+    hass.tests modules from the writer commit: a test of those paths builds its own copy with them in it
+    (test_live_add.FullRepo, test_real_archive_build_checks in test_publish_live, test_look_change).
+    """
 
     def __init__(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="hass-h02-")
         tmp = Path(self._tmp.name)
         self.main, self.wt, self.state = tmp / "main", tmp / "writer", tmp / "state"
-        shutil.copytree(REPO_ROOT / "hass", self.main / "hass", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(REPO_ROOT / "hass", self.main / "hass", ignore=_not_copied)
         (self.main / "storefront-mockup" / "hike").mkdir(parents=True)
         for rel in SITE_FILES:
             (self.main / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -124,6 +141,16 @@ class EditorTestCase(unittest.TestCase):
         repo = WriterRepo()
         self.addCleanup(repo.cleanup)
         return repo
+
+
+class WriterRepoCopyTests(EditorTestCase):
+    def test_copy_holds_hass_without_its_test_suite_and_bytecode(self):
+        hass = REPO_ROOT / "hass"
+        self.assertEqual(_not_copied(str(hass), ["tests", "__pycache__", "editor.py"]), {"tests", "__pycache__"})
+        self.assertEqual(_not_copied(str(hass / "skills"), ["tests", "__pycache__"]), {"__pycache__"})  # only hass/tests
+        copied = self.repo().main / "hass"
+        self.assertEqual(set(os.listdir(copied)), set(os.listdir(hass)) - {"tests", "__pycache__"})
+        self.assertTrue((copied / "editor.py").is_file() and (copied / "content").is_dir())
 
 
 class TypedInputTests(EditorTestCase):

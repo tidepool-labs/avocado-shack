@@ -86,19 +86,20 @@ jobs:
           path: ${{ runner.temp }}/apt-debs
           key: apt-debs-v1-newest
           restore-keys: apt-debs-v1-
-      - name: One byte of one Tesseract file changed, same size, then handed to apt
+      - name: One byte of one Tesseract file changed in the restored folder, same size, then handed to apt
         run: |
           set -x
           sudo apt-get update
-          sudo bash .github/actions/test-env/apt-debs.sh offer "$RUNNER_TEMP/apt-debs"
-          file="$(ls /var/cache/apt/archives/tesseract-ocr_*.deb | head -1)"
+          file="$(ls "$RUNNER_TEMP"/apt-debs/tesseract-ocr_*.deb | head -1)"
           size="$(stat -c %s "$file")"
-          sha256sum "$file"
-          printf '\377' | sudo dd of="$file" bs=1 seek=$((size / 2)) conv=notrunc status=none
-          sha256sum "$file"
+          printf '\377' | dd of="$file" bs=1 seek=$((size / 2)) conv=notrunc status=none
           test "$(stat -c %s "$file")" = "$size"
+          sudo bash .github/actions/test-env/apt-debs.sh offer "$RUNNER_TEMP/apt-debs"
+          ls /var/cache/apt/archives | grep -c tesseract-ocr_ || true
           rc=0
           sudo apt-get install -y tesseract-ocr || rc=$?
-          echo "apt-get install exit code with the damaged file: $rc"
-          ls -la /var/cache/apt/archives | grep -i tesseract || true
+          echo "apt-get install exit code after the damaged file was withheld: $rc"
           tesseract --version | head -1 || echo "tesseract is not installed"
+          sudo apt-get autoclean -y
+          bash .github/actions/test-env/apt-debs.sh keep "$RUNNER_TEMP/apt-debs"
+          (cd "$RUNNER_TEMP/apt-debs" && sha256sum --quiet -c SHA256SUMS && echo "every kept file matches its saved checksum")

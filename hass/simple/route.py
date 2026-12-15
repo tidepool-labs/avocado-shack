@@ -312,17 +312,19 @@ _RESEND = re.compile(
 # correction, a product name or an approval stays with its usual handler.
 _TRY_PICTURE = re.compile(
     r"(?:(?:can|could|would) (?:you|u) )?(?:(?:please|pls|just|try and|try to) )*"
-    r"(?:(?:do (?:your|ur) best|(?:re)?try (?:it|again)|use (?:it|them)|go with (?:it|them))|"
-    r"(?:show|send|give|use|make)(?: me)?(?: a| the| my)?(?: previ?ew| previw| render| rendering| card)?"
-    r"(?: (?:with|using|of|from))?(?: (?:these|those|the|my|our|same|existing|original|current|old|here|already|sent|i|you|have|we|got|ones|provided|pictures?|photos?|pics?|images?|shots?))+|"
-    r"show(?: me)? (?:what )?(?:(?:the|a) )?(?:previ?ew|previw|render(?:ing)?|card|it)(?: looks? lik[e]?)?)"
+    r"(?:(?:do (?:your|ur) best|retry|try (?:it|again)|use (?:it|them)|go with (?:it|them))|"
+    r"(?:show|send|give|use|make)(?: me)?(?: a| the| my)?(?: preview| render| rendering| card)?"
+    r"(?: (?:with|using|of|from))?(?: (?:these|those|the|my|our|same|existing|original|current|old))*"
+    r" (?:ones|pictures?|photos?|pics?|images?|shots?)(?: here| (?:i|we|you)(?:['’]ve)? (?:already )?(?:sent|have|got|provided))?|"
+    r"show(?: me)? (?:what )?(?:(?:the|a) )?(?:preview|render(?:ing)?|card|it)(?: looks? lik[e]?)?)"
     r"(?: (?:with (?:the |these )?(?:pictures|photos)(?: here)?|please|pls|again))?[.!?]*", re.I)
 
 
 def _try_picture(text):
-    words = " ".join(text.split())
+    words = " ".join(text.split()).rstrip(" 🙏👍🙂😊🤞\ufe0f🏻🏼🏽🏾🏿")
+    words = re.sub(r"\b(?:preveiw|previw|prevew|preiew)\b", "preview", words, flags=re.I)
     words = re.sub(r"\b(?:exisiting|exisitng|existng|exsting)\b", "existing", words, flags=re.I)
-    words = re.sub(r"\b(?:phtos|phots|fotos|pictuers)\b", "photos", words, flags=re.I)
+    words = re.sub(r"\b(?:phtos|phots|fotos|pictuers|pix)\b", "photos", words, flags=re.I)
     return bool(_TRY_PICTURE.fullmatch(words) or _RESEND.fullmatch(words))
 
 
@@ -609,6 +611,32 @@ def _retake_facts(state, clean, bad, said):
                 return None
             kept[key] = value
     return kept
+
+
+def _replacement_card(conv, state, clean, ctx, now):
+    """An explicit new picture for the sole pending product can reuse that card's figures.
+    A different item, a different card, or a bare batch of photos cannot inherit them."""
+    code = state.get("card")
+    if (not code or state.get("question") or state.get("playbook") != "add_product"
+            or not re.fullmatch(r"(?:please )?(?:use|try) this (?:front|photo|picture|one)(?: instead)?[.!]?",
+                                ctx["said"], re.I)
+            or not clean.get("photo") or clean.get("photo_view") not in _DISPLAY_VIEWS
+            or ctx["photos"][clean["photo"] - 1] not in ctx["batch"]
+            or len(_waiting(conv, conv._chat(), now)) != 1):
+        return False
+    row = conv._by_code(code, ("proposed",))
+    if not row or conv._expiry(row) <= now or not conv._mine(row):
+        return False
+    draft = conv._again_original(row)
+    prior = state.get("fields") or {}
+    bound = _card_purchase(conv, state, row)
+    if not bound or not draft or len(draft["ops"]) != 1 or draft["ops"][0]["op"] != "product.add":
+        return False
+    basis = " per lb" if prior.get("unit") == "lb" else " each"
+    return bool(clean.get("name") and not clean.get("till_too")
+                and draft["ops"][0]["args"].get("sellingPrice") == prior.get("price", "") + basis
+                and all(prior.get(k) == v for k, v in bound[1].items())
+                and all(clean.get(k) == prior.get(k) for k in ("name", "brand", "category")))
 
 
 def _retake(conv, state, pb, clean, listing):
@@ -902,7 +930,9 @@ def _act(conv, msg, now, action, state, content, *, originals):
             state["photos"] = ctx["photos"] = [chosen]
             state["selected_photo"] = chosen
             clean["photo"] = 1
-    if proposing and pb.name == "add_product" and clarify is None and (_retake_open(state) or state.get("needs_front")):
+    if (proposing and pb.name == "add_product" and clarify is None
+            and (_retake_open(state) or state.get("needs_front")
+                 or originals and _replacement_card(conv, state, clean, ctx, now))):
         kept = _retake_facts(state, clean, bad, ctx["said"])  # AGE-4148 RETURN 1: the card keeps what he said before
         if kept is None:
             clarify = PHOTO_CHECK
@@ -929,6 +959,10 @@ def _act(conv, msg, now, action, state, content, *, originals):
             for k, v in _purchase_facts(ctx["said"]).items():
                 if k not in clean and k not in bad:
                     clean[k] = v
+            if not ctx["photos"] and not bad and (sale := _typed_listing_numbers(ctx["said"], clean)):
+                # The owner can give a price before the first photo, even
+                # when the model asks for that photo without copying the sale.
+                clean, missing, bad = pb_mod.check(pb, {**clean, **sale}, ctx)
         # A price answer for an unchanged batch cannot move the verified
         # front to a different panel if the model numbers them differently.
         if (not originals and not bad and not listing_photos and ctx["photos"] == ctx["batch"]
@@ -1269,6 +1303,24 @@ def _listing_revision(row, record):
     return [row["draft_hash"], private_hash]
 
 
+def _card_purchase(conv, state, row):
+    """The public revision and its private record must both match this owner's waiting card."""
+    code = row["code"]
+    pending = None
+    if conv.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake_pending'").fetchone():
+        pending = conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?", (code,)).fetchone()
+    try:
+        rec = json.loads(pending[0]) if pending else None
+        if pending and not isinstance(rec, dict):
+            return None
+        if state.get("listing_revisions", {}).get(code) != _listing_revision(row, rec):
+            return None
+        facts = rec["answers"] if rec else {}
+        return rec, {"cost": facts.get("cost"), "qty": facts.get("qty"), "supplier": (rec or {}).get("supplier")}
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+
+
 def _listing_edit(conv, now, state, words, target, pb, clean, plan):
     """Match the correction to one of this owner's waiting listings. Never edit the other or add a third."""
     from hass.skills import intake_simple, item_intake
@@ -1303,19 +1355,9 @@ def _listing_edit(conv, now, state, words, target, pb, clean, plan):
     else:
         return None
     # Look up only the verified owner card. The current conversation fields can be for the other product.
-    pending = None
-    if conv.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake_pending'").fetchone():
-        pending = conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?", (code,)).fetchone()
-    try:
-        rec = json.loads(pending[0]) if pending else None
-        if pending and not isinstance(rec, dict):
-            return None
-        if state.get("listing_revisions", {}).get(code) != _listing_revision(row, rec):
-            return None
-        facts = rec["answers"] if rec else {}
-        purchase = {"cost": facts.get("cost"), "qty": facts.get("qty"), "supplier": (rec or {}).get("supplier")}
-    except (ValueError, KeyError, TypeError, RecursionError):
+    if (bound := _card_purchase(conv, state, row)) is None:
         return None
+    rec, purchase = bound
     if any(clean.get(k) not in (None, purchase.get(k)) for k in ("cost", "qty", "supplier")):
         return None
     clean, missing, bad = pb_mod.check(pb, {**clean, **purchase}, state)

@@ -17,6 +17,9 @@ a standard set of procedures so that routine work always runs the same way.
    - reply without changing anything.
 4. **Code checks** the fields against the playbook's schema (`hass/simple/playbooks.py`). A missing field asks that
    field's own question. Then the playbook's executor (`hass/simple/executors.py`) turns the fields into editor ops.
+   For a new listing the model identifies the product front by its contents, even if a side arrived first.
+   Other views stay with that item as private source material. A missing or uncertain front needs one question.
+   Loose produce has no package front. Different products need an owner choice before a card can be made.
 5. Those ops go through the **same rails as every change**:
    - `editor.prepare`
    - the live content gate (claims, protected fields, operations allowed live)
@@ -28,7 +31,8 @@ a standard set of procedures so that routine work always runs the same way.
    Cost, quantity and supplier are kept only in the private intake record beside the card. That record is saved when the
    card is applied. Till changes go to the till desk, which keeps its attended session, caps and code. Every chat is
    recorded in the transcript, as before.
-6. If the brain call fails or its answer cannot be used, the message goes **the classic way**, so nothing is lost.
+6. When the model is unavailable during photo intake, Hass keeps the photos and any price reply together
+   for another attempt. Other messages can still fall back to the classic path.
 
 The procedures live in `hass/playbooks/*.md`, one file per task. A new task type is a new file, not a new branch in the
 conversation (see `hass/playbooks/README.md`).

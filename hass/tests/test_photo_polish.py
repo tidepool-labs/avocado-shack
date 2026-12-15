@@ -488,6 +488,23 @@ class OCRFailureTests(unittest.TestCase):
 @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
 @mock.patch.object(photo_polish, "words", NO_LABEL)
 class BackgroundTests(unittest.TestCase):
+    def test_retries_target_the_rejected_edit_and_never_skip_the_gate(self):
+        for code in ("colour", "match"):
+            with self.subTest(code=code):
+                bare = Bare(self)
+                sha = bare.store(photo("jar-white-sheet"))
+                normal = Stub(b"ordinary")
+                normal.retry_edit, normal.colour_edit = Stub(b"isolated"), Stub(b"colour-preserved")
+                with mock.patch.object(photo_polish, "gate", return_value={"ok": False, "code": code}) as gate:
+                    for attempt in range(3):
+                        worker = photo_polish.start(bare.media, sha, transport=normal, retry=True)
+                        worker.join(5)
+                        self.assertEqual(photo_polish.latest(bare.media, sha), attempt)
+                        self.assertIsNone(photo_polish.polished(bare.media, sha))
+                        self.assertIsNone(photo_polish.to_check(bare.media, sha))
+                target = b"colour-preserved" if code == "colour" else b"isolated"
+                self.assertEqual([call.args[1] for call in gate.call_args_list], [b"ordinary", target, b"ordinary"])
+
     def test_failed_cleanups_are_immutable_and_a_retry_never_replaces_a_success(self):
         bare = Bare(self, photoOwnerCheck=True)
         sha = bare.store(photo("jar-white-sheet"))

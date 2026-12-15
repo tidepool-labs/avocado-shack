@@ -58,27 +58,25 @@ that came first: short answers, then the rules. Mike's side is in [the phone gui
 
 ## Honest limits
 
-* The render needs a plain background. A shelf photo gets a retake request, not a picture.
+* The local render works best on a plain background. With image cleanup enabled, the simple brain can also
+  prepare a product from a busy shelf. It selects the brand and product-name face for the website and preview.
 * The maker story from a website is at most two short sentences written by code from facts on the page, not model prose and
   never a page sentence; Mike reads it, with its address and day, before he says yes.
 * The label text in the photo only helps with the name and brand question; it does not feed the description.
 * **Host setting (operator):** `houseRender: true` in the Hass writer settings and the services on the Pillow 13.0.0 venv
   python. Until then a photo goes on as sent, and Hass says so before the yes.
-* **Host setting `photo_polish` (operator, default off):** `photo_polish: true` next to `houseRender: true` in the Hass
-  writer settings turns on the photo clean-up (`hass/photo_polish.py`). After Hass replies to a new photo, a background
-  thread asks Hermes (its `openai-codex` image plugin, ChatGPT/Codex sign-in; Hass holds no key) to edit the photo with
-  `gpt-image-2` at quality high onto the house ivory background, with a 90 s limit. A model-free fidelity gate (the product found
-  again in Mike's photo, same colour, label words unchanged both ways: no word on the edit that is not on the photo at
-  that spot, and no word occurrence read on the photo missing from its own spot on the edit) decides. The gate reads labels with the host's
-  `tesseract`; if it is missing, fails or times out, the edit is unverified and the house render is published
-  (`polish-ocr`). A passing picture is placed and scaled to the
-  catalog's 800 x 800 square (JPEG, no metadata; nothing is cut out, so label print on cream paper is kept) and published
-  in place of the house render of the photo. Any failure, timeout or
-  rejection publishes the house render as before, logs one `polish-<code>` row to the correspondence log, and is never
-  mentioned to Mike. The original photo stays in the private media store; decisions live under
-  `<mediaRoot>/polish/`. `photo_polish` without `houseRender: true` is refused at load. The model is the single line
-  `MODEL` in `hass/photo_polish.py` (`<Hermes image plugin>:<model id>`). The card shows no caption, badge or wording
-  about how the picture was made. Test evidence: `reports/hass-image-1/`.
+* **Image cleanup** requires both `houseRender` and `photo_polish`. Both switches default to off.
+  The selected front can start processing while the owner answers the price question. Hermes uses its existing
+  sign-in for a high-quality `gpt-image-2` edit with a 90-second timeout. The product, colour and label checks run
+  separately. With `photoOwnerCheck`, a label-only uncertainty asks the owner to check the picture before approval.
+  A product, colour or style mismatch rules out that edit.
+* The simple brain can retry a failed cleanup from the stored original on the next listing turn or preview request.
+  It can use a passing local render in the meantime. Where neither picture works, it explains the problem and can
+  show an unpostable text preview. Only a rejected image after a retry can prompt a retake, once per item.
+  A service outage alone never prompts a retake. The owner can decline or drop the item.
+* Each attempt has its own private record under `<mediaRoot>/polish/`. The draft binds the selected attempt and
+  image digest. An improved picture requires a new preview and delivery receipt. Replaying a preview keeps its
+  original approval deadline. Approval and readback use the exact picture the owner saw.
 * A page about a different maker would be rewritten under the name Mike gave; he sees the story and the address first.
 
 ## Rehearsal

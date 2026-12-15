@@ -1635,6 +1635,25 @@ class NewItemPhotos(unittest.TestCase):
                 rec = json.loads(chat.conv.db.execute("SELECT record_json FROM intake_pending").fetchone()[0])
                 self.assertEqual((rec["answers"]["cost"], rec["answers"]["qty"]), ("1.00", 37))
 
+    def test_price_first_and_replacement_photo_keep_the_sale_even_when_the_action_omits_it(self):
+        ask = act("ask_owner", "add_product", say="Can you send a photo?")
+        first = act(playbook="add_product", **BOUILLON)
+        second = act(playbook="add_product", **{**BOUILLON, "photo": 2})
+        chat, _ = self.chat(ask, first, second)
+        self.assertEqual(self.say(chat, "New item. Bought 37 at $1.25, sell for $8.99")[0], "question")
+        self.assertEqual(self.say(chat, "", base.JAR)[0], "proposed")
+        before, = self.waiting(chat)
+        result, said = self.say(chat, "Use this front instead", base.BAG)
+        self.assertEqual(result, "proposed", said)
+        after, = self.waiting(chat)
+        self.assertEqual(after["code"], before["code"])
+        args = json.loads(after["ops_json"])[0]["args"]
+        self.assertEqual(args["sellingPrice"], "8.99 each")
+        self.assertEqual(args["photo"], hashlib.sha256((REPO_ROOT / base.BAG).read_bytes()).hexdigest())
+        rec = json.loads(chat.conv.db.execute("SELECT record_json FROM intake_pending").fetchone()[0])
+        self.assertEqual((rec["photo"], rec["answers"]["cost"], rec["answers"]["qty"]), (args["photo"], "1.25", 37))
+        self.assertNotIn("1.25", after["ops_json"])
+
     def assert_one_plain_question(self, said):
         self.assertEqual(len(said), 1, said)
         for word in ("Photo 1 out of 2", "caption", "home page", "cannot see", "code"):

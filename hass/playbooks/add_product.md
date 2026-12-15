@@ -42,7 +42,8 @@ cannot establish that they are the same. A plain reverse panel on a matching pac
   clearest FRONT showing the brand and product name. A large brand alone, barcode, ingredients or Nutrition Facts
   panel is a side or back. A nutrition or barcode panel under a repeated product name on the same face is STILL
   the back. A visible sliver of a neighbouring side is fine. Use reverse views for facts only.
-  If other separate boxes or copies are visible beside the main front, use "shelf_front" to isolate one unit.
+  Use "shelf_front" for one unit among adjacent products on a shelf. A single package held close to the
+  camera is "front" even when there are shelves or other groceries in the background.
   When the front is missing, set "back", "side" or "unknown" and ask for the front once.
   Use "loose" only for goods with no package front, such as loose fruit.
 - Write `image_alt` about the selected front. Never ask for a caption. Background clutter is handled by the photo tool.

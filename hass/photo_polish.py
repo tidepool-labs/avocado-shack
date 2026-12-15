@@ -1,14 +1,10 @@
 """HASS-IMAGE-1: a new-item photo cleaned up by OpenAI gpt-image-2 through Hermes, behind the ``photo_polish`` switch.
 
-What it does: when Mike sends a new photo, ``start`` runs in the background (a daemon thread, started after the reply is
-queued, so the interview never waits). It asks Hermes to edit the photo into a catalog picture (plain warm ivory
-background, even light, centred, true colours), checks that the product is still the same product (``gate``) and settles
-one immutable decision per attempt in the private store. The editor pins the attempt when it prepares the picture: the
-cleaned one when it passed the gate (placed and scaled to the catalog's square by ``frame``, 800x800 JPEG, no
-metadata; nothing is cut out), otherwise exactly what it
-published before this card (the house-style render of Mike's own photo, or the retake ask when that cannot be made).
-Every failure (no Hermes, timeout after ``TIMEOUT_S``, refusal, wrong size or type, huge file, gate rejection) ends in
-that fallback, silently for Mike; a short ``polish-<code>`` row goes to the correspondence log.
+``start`` asks Hermes for a catalog edit in a background thread. The simple brain can start the front while waiting
+for a price, then waits for the edit and fidelity checks before preparing the card. Each attempt has one immutable
+decision. The editor pins its choice of an 800x800 catalog picture, an eligible owner label check, or a local render.
+Failures log a short ``polish-<code>`` row. When no usable image is available the chat can explain why and retain
+the owner's figures for a retry.
 
 The switch: settings ``photo_polish`` (JSON true/false, absent = false). It only has an effect together with
 ``houseRender`` true (the polished picture replaces the house render); conversation.load_settings refuses it alone.
@@ -29,7 +25,7 @@ The original photo stays where media.py keeps it; only the settled JPEG is ever 
 The fidelity gate (``gate``) needs no model: the edited product, cut from its clean background, must be found again in
 Mike's photo (grey-level correlation over position and scale), with the same colour there, and the label words that
 tesseract reads must not change either way: no word on the edit that is not in the photo at that spot, no word of the
-photo's product missing from the edit. Without a working tesseract read the edit is unverified and never published.
+photo's product missing from the edit. A failed tesseract read requires the separate owner label check or a fallback.
 Thresholds were calibrated on real gpt-image-2 edits and deliberate bad outputs (HASS-IMAGE-1 T2/T3).
 """
 from __future__ import annotations
@@ -77,6 +73,12 @@ RETRY_PROMPT = (
     "Copy the complete product at the original angle and perspective, preserving the visible face, true colours, "
     "proportions and every letter and logo. Do not turn, redraw, retouch or recolour it. Replace only the background "
     "with plain warm ivory (RGB 245 240 230) and a soft contact shadow. Centre the item large in a square picture.")
+COLOUR_PROMPT = (
+    "Only mask away the background around the main packaged product. Keep every pixel inside its outline, "
+    "including the original shadows, reflections, angled edges, label, lid, print and texture. Especially preserve "
+    "the exact muted colours, brightness and saturation of the photograph. No colour correction, relighting, "
+    "vibrance boost, redrawing or perspective correction. Place that intact cutout at the same angle in the "
+    "centre of a plain warm ivory square (RGB 245 240 230). Add a faint contact shadow outside the cutout only.")
 
 MATCH_MIN = 0.55  # grey-level correlation of the edited product with the best place in Mike's photo
 HUE_SHIFT_MAX = 30  # degrees the product's mean hue may move (relighting moves it a little; a recolour a lot)
@@ -141,6 +143,9 @@ class HermesTransport:
 
     def retry_edit(self, src, out, timeout=TIMEOUT_S):
         return self._invoke(src, out, RETRY_PROMPT, timeout)
+
+    def colour_edit(self, src, out, timeout=TIMEOUT_S):
+        return self._invoke(src, out, COLOUR_PROMPT, timeout)
 
     def generate(self, prompt, out, timeout=TIMEOUT_S):
         return self._invoke("-", out, prompt, timeout)
@@ -335,16 +340,21 @@ def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, retry=False
             return None
         attempt = latest(root, sha)
         got = decision(root, sha, attempt=attempt)
+        method = "retry_edit" if single else None
         if got is not None:
             if not retry or not retryable(got):
                 return None
             attempt += 1
-            single |= got.get("verdict") is True and got["code"] in ("style", "colour", "match")
-        if single:
-            # Isolate one sellable unit on a shelf, or ask for a closer
-            # cutout after an edit that changed the product.
+            # Alternate a rejected edit with a targeted cutout. An outage
+            # tells us nothing about the picture. Keep the ordinary prompt.
+            if got.get("verdict") is True and attempt % 2:
+                if got["code"] == "colour":
+                    method = "colour_edit"
+                elif got["code"] in ("style", "match"):
+                    method = "retry_edit"
+        if method:
             editor = transport or HermesTransport()
-            transport = getattr(editor, "retry_edit", editor)
+            transport = getattr(editor, method, editor)
         # A crash between linking the image and linking its record can
         # leave an incomplete attempt. Never overwrite or adopt its bytes.
         folder = _folder(root, sha)
@@ -580,7 +590,7 @@ def match(original, framed):
     tchans = _channels(rgb)
     grey_only = ImageStat.Stat(tchans[1], mask).stddev[0] < 8  # a colourless product: grey only
     score, templates = _scorer(photo, rgb, mask, grey_only)
-    best = large = (-2.0, None)
+    best = large = centre = (-2.0, None)
     # On a portrait/landscape phone frame the product can occupy most of the
     # long axis. Keep the same small candidates but search up to the full frame.
     steps = max(16, math.ceil(math.log(max(w, h) / (min(w, h) * 0.22), 1.11)))
@@ -600,55 +610,36 @@ def match(original, framed):
                 for x in xs:
                     s = score(x, y, tms, tss)
                     if s > best[0]:
-                        best = (s, (x, y, tw, th, step))
-                    if s > large[0] and min(tw, th) >= min(w, h) / 2:
-                        large = (s, (x, y, tw, th, step))
+                        best = (s, (x, y, tw, th))
+                    if min(tw, th) >= min(w, h) / 2:
+                        if s > large[0] and max(tw, th) >= max(w, h) * 0.75:
+                            large = (s, (x, y, tw, th))
+                        if s > centre[0] and x <= w / 2 <= x + tw and y <= h / 2 <= y + th:
+                            centre = (s, (x, y, tw, th))
     if best[1] is None:
         return None
     # Small patches (a logo on a neighbouring box, for instance) produce
-    # noisier correlations. Compare the best full-size candidate as well.
-    # The size penalty only ranks positions. It never boosts a match or
-    # changes a threshold. Neither colour nor label words choose the winner.
-    def refine(candidate):
-        x0, y0, tw, th, step = candidate[1]
-        trial = templates(tw, th)
-        for y in range(max(0, y0 - step), min(h - th, y0 + step) + 1):
-            for x in range(max(0, x0 - step), min(w - tw, x0 + step) + 1):
-                s = score(x, y, *trial)
-                if s > candidate[0]:
-                    candidate = (s, (x, y, tw, th, step))
-        # A tall phone shot can land halfway between two 11% size steps.
-        x, y, tw, th, _ = candidate[1]
-        for sw in (0.95, 0.975, 1, 1.025, 1.05):
-            for sh in (0.95, 0.975, 1, 1.025, 1.05):
-                cw, ch = round(tw * sw), round(th * sh)
-                if not (8 <= cw <= w and 8 <= ch <= h and STRETCH[0] <= cw * rgb.height / (ch * rgb.width) <= STRETCH[-1]):
-                    continue
-                trial = templates(cw, ch)
-                left, top = x + (tw - cw) // 2, y + (th - ch) // 2
-                for cy in range(max(0, top - 1), min(h - ch, top + 1) + 1):
-                    for cx in range(max(0, left - 1), min(w - cw, left + 1) + 1):
-                        s = score(cx, cy, *trial)
-                        if s > candidate[0]:
-                            candidate = (s, (cx, cy, cw, ch, step))
-        return candidate
-
-    choices = [refine(best)]
-    if large[1] and large != best:
-        choices.append(refine(large))
-    best = max(choices, key=lambda c: c[0] - 1 / math.sqrt(min(c[1][2:4])))
-    x, y, tw, th, _ = best[1]
+    # noisy correlations. Refine full-product alternatives before choosing.
+    # The size penalty only ranks positions. Neither colour nor label
+    # words choose the winner, and no score or threshold is boosted.
+    aspect = rgb.width / rgb.height
+    choices = [_register(score, templates, pos, (w, h), pos, aspect, value)
+               for value, pos in dict.fromkeys((best, large, centre)) if pos]
+    best = max(choices, key=lambda c: c[0] - 1 / math.sqrt(min(c[1][2:])))
+    x, y, tw, th = best[1]
     tms, tss = templates(tw, th)
     # A phone may be a few degrees off level. Check the same complete
-    # product at a slight tilt, leaving the location, colours and the
-    # independent label checks on the original, unrotated pixels.
+    # product at a slight tilt (allow one pixel of rounding in its size).
+    # Colour and label checks still use the original, unrotated pixels.
     matched = best[0]
     if MATCH_MIN - .05 <= matched < MATCH_MIN and min(tw, th) >= min(w, h) / 2:
         for angle in (-3, -2, -1, 1, 2, 3):
             rotated = photo.rotate(angle, resample=Image.Resampling.BICUBIC)
             tilted, _ = _scorer(rotated, rgb, mask, grey_only)
-            matched = max(matched, tilted(x, y, tms, tss))
-    aspect, coarse = rgb.width / rgb.height, (x, y, tw, th)
+            for width in range(tw - 1, min(tw + 1, w - x) + 1):
+                for height in range(th - 1, min(th + 1, h - y) + 1):
+                    matched = max(matched, tilted(x, y, *templates(width, height)))
+    coarse = (x, y, tw, th)
     _fit, place = _register(score, templates, coarse, (w, h), coarse, aspect, best[0], spread=True)
     fine = upright.copy()  # then once more on a larger copy, where one px is a smaller part of a label word
     fine.thumbnail((REGISTER_WORK, REGISTER_WORK), Image.Resampling.BOX)
@@ -688,7 +679,7 @@ def _scorer(photo, rgb, mask, grey_only):
 
 
 def _register(score, templates, start, bounds, coarse, aspect, start_score=None, *, spread=False):
-    """(score, (x, y, tw, th)): the product's place in Mike's photo, refined for mapping label words only.
+    """(score, (x, y, tw, th)): refine a candidate product position or its higher-resolution label map.
 
     ``match`` searches size in 11 % steps and width in five stretches: plenty to find the product, too coarse to say
     where each label word sits (a jar a size step too tall and a stretch too narrow puts a word at the label's left
@@ -696,9 +687,8 @@ def _register(score, templates, start, bounds, coarse, aspect, start_score=None,
     position at a time from ``start`` while the product's own correlation improves, and keeps the best fit. With
     ``spread`` it also climbs from each STRETCH of the ``coarse`` height at the same centre (a ridge between width and
     position can stop a single climb short of the true width). Height stays within REGISTER_SPAN of the coarse one,
-    width within the STRETCH range widened by it. It only moves the word map: the ``match`` score, colour and place
-    reported stay the coarse ones, and no word is looked at, so a changed or erased word cannot pull the map onto
-    itself."""
+    width within the STRETCH range widened by it. No word is looked at, so a changed or erased word cannot pull
+    the map onto itself. The final, higher resolution pass affects only label locations."""
     (w, h), (cx0, _cy0, ctw, cth) = bounds, coarse
     base = cth * aspect  # the product's width at the coarse height, unstretched
     lo_w, hi_w = base * STRETCH[0] / REGISTER_SPAN, base * STRETCH[-1] * REGISTER_SPAN

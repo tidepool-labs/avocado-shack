@@ -309,7 +309,8 @@ class RetakeKeepsTheItem(unittest.TestCase):
 
     def test_service_failure_keeps_a_private_draft_and_retries_at_the_next_preview(self):
         for request in ("Show a previw with the existing photos", "use the original pictures", "do your best",
-                        "can you show me what the render looks like?", "just use it"):
+                        "can you show me what the render looks like?", "just use it",
+                        "can u show me a previw with the existing photos 🙏", "Use the pics I've already sent"):
             with self.subTest(request):
                 chat, brain = self.chat(self.PRICED)
                 disposition, said = self.say(chat, self.ANSWER, JAR_PANEL)
@@ -328,6 +329,13 @@ class RetakeKeepsTheItem(unittest.TestCase):
                 self.assertEqual(json.loads(card["ops_json"])[0]["args"]["sellingPrice"], "2.00 each")
                 self.assertEqual(self.record(chat, card["code"])["answers"]["qty"], 20)
                 self.assertEqual(chat.commits(), 0)
+
+    def test_only_redisplay_words_are_replayed_without_consulting_the_model(self):
+        for words in ("yes abcd", "show abcd", "use photo 2", "show me the preview and change it",
+                      "use these photos for a new item", "show my card at $5", "do your best and post it"):
+            self.assertFalse(route._try_picture(words), words)
+        for words in ("Can you use the exsting phtos?", "use the ones we already sent", "show me my preveiw 🙏🏼"):
+            self.assertTrue(route._try_picture(words), words)
 
     def test_fast_price_reply_still_retries_the_running_cleanup_if_it_fails(self):
         chat, _ = self.chat(ASK_PRICE, self.PRICED)

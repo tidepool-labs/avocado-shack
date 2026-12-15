@@ -10,7 +10,8 @@ import unittest
 from hass import media, voice
 
 AUDIO = "That looks like a voice note. I can't understand voice notes yet, so nothing was saved. Could you type the change instead?"
-UNSUPPORTED = "I can't use that kind of photo, so nothing was saved. Could you send a screenshot of it instead? On an iPhone you can also set Camera, then Formats, to Most Compatible."
+UNSUPPORTED = ("I can't use that attachment, so nothing was saved. For a voice note, please type the message instead. "
+               "For a photo, send a screenshot or set iPhone Camera Formats to Most Compatible.")
 from hass.tests import test_photo_limits as limits
 from hass.tests.test_photo_draft import ANSWER
 from hass.tests.test_set_photo import PhotoRepo

@@ -11,7 +11,7 @@
   "price": {"type": "money", "required": true, "ask": "What price should it sell for? For example: $4 each."},
   "unit": {"type": "enum", "choices": ["each", "lb"]},
   "photo": {"type": "photo", "required": true, "ask": "Please send a photo of the product."},
-  "photo_view": {"type": "enum", "choices": ["front", "back", "side", "loose", "unknown", "different"]},
+  "photo_view": {"type": "enum", "choices": ["front", "shelf_front", "back", "side", "loose", "unknown", "different"]},
   "image_alt": {"type": "text", "max": 120},
   "availability": {"type": "enum", "choices": ["yes", "limited", "no"]},
   "till_too": {"type": "bool"},
@@ -42,8 +42,9 @@ cannot establish that they are the same. A plain reverse panel on a matching pac
   clearest FRONT showing the brand and product name. A large brand alone, barcode, ingredients or Nutrition Facts
   panel is a side or back. A nutrition or barcode panel under a repeated product name on the same face is STILL
   the back. A visible sliver of a neighbouring side is fine. Use reverse views for facts only.
-  If the front is missing, set "back", "side" or "unknown"
-  and ask for the front once. Use "loose" only for goods with no package front, such as loose fruit.
+  If other separate boxes or copies are visible beside the main front, use "shelf_front" to isolate one unit.
+  When the front is missing, set "back", "side" or "unknown" and ask for the front once.
+  Use "loose" only for goods with no package front, such as loose fruit.
 - Write `image_alt` about the selected front. Never ask for a caption. Background clutter is handled by the photo tool.
   If asked to use the existing pictures or try again, keep the selected front and all previously supplied details.
 - Keep marketing claims off every public field, including the name and image description. Skip wording like

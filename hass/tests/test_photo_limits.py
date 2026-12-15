@@ -20,7 +20,8 @@ from hass.tests.test_set_photo import PhotoRepo, _settings
 
 # The exact owner texts (pinned here in full so a reply edit is a visible test change).
 TOO_LARGE = 'That photo is too big for me. Could you send a smaller copy, or a screenshot of it?'
-UNSUPPORTED = "I can't use that kind of photo, so nothing was saved. Could you send a screenshot of it instead? On an iPhone you can also set Camera, then Formats, to Most Compatible."
+UNSUPPORTED = ("I can't use that attachment, so nothing was saved. For a voice note, please type the message instead. "
+               "For a photo, send a screenshot or set iPhone Camera Formats to Most Compatible.")
 UNREADABLE = "I couldn't read that photo safely, so nothing changed. Could you send it again as a screenshot?"
 SIDEWAYS = "That photo is sideways and I can't turn it, so nothing changed. Could you send it again as a screenshot?"
 EMPTY, INCOMPLETE = 'That photo came through empty. Could you send it again?', 'That photo only came through partly. Could you send it again?'

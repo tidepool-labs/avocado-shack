@@ -1564,6 +1564,48 @@ class NewItemPhotos(unittest.TestCase):
         self.assertEqual(self.say(chat, "just use it"), ("question", [route.FRONT_WAIT]))
         self.assertFalse(chat.drafts())
 
+    def test_a_third_product_can_be_selected_without_keeping_unrelated_photos_or_amounts(self):
+        mixed = act(playbook="add_product", price="8.99", photo_view="different", **BOUILLON)
+        selected = act(playbook="add_product", price="3.50", **{**BOUILLON, "photo": 3})
+        chat, _ = self.chat(mixed, selected)
+        self.assertEqual(self.say(chat, "New item, 8.99 each", base.BAG, JAR_PANEL, base.JAR),
+                         ("question", [route.PICK_ITEM]))
+        result, said = self.say(chat, "Photo 3, $3.50 each")
+        self.assertEqual(result, "proposed", said)
+        (card,) = self.waiting(chat)
+        args = json.loads(card["ops_json"])[0]["args"]
+        self.assertEqual(args["photo"], hashlib.sha256((REPO_ROOT / base.JAR).read_bytes()).hexdigest())
+        self.assertEqual(args["sellingPrice"], "3.50 each")
+        self.assertEqual(route._load(chat.conv, testkit.CHAT, chat.now)["photos"], [args["photo"]])
+        if chat.conv.db.execute("SELECT 1 FROM sqlite_master WHERE name='intake_pending'").fetchone():
+            self.assertIsNone(chat.conv.db.execute("SELECT 1 FROM intake_pending").fetchone())
+
+    def test_followup_cannot_turn_the_nutrition_panel_into_the_display_photo(self):
+        wrong = act(playbook="add_product", price="8.99", **{**BOUILLON, "photo": 2})
+        chat, _ = self.chat(ASK_PRICE, wrong)
+        with mock.patch.object(route.photo_polish, "enabled", return_value=True), \
+                mock.patch.object(route.photo_polish, "package_marks", side_effect=[set(), {"NUTRITION", "FACTS"}]) as read, \
+                mock.patch.object(route.photo_polish, "start"):
+            self.assertEqual(self.say(chat, "New item", base.JAR, JAR_PANEL)[0], "question")
+            result, said = self.say(chat, "$8.99 each")
+            self.assertEqual(result, "proposed", said)
+            self.assertEqual(read.call_count, 2)
+            (card,) = self.waiting(chat)
+            (op,) = json.loads(card["ops_json"])
+            self.assertEqual(op["args"]["photo"], hashlib.sha256((REPO_ROOT / base.JAR).read_bytes()).hexdigest())
+
+    def test_reverse_panel_or_different_cut_overrules_a_confident_front_prediction(self):
+        for marks, ask in (([{"NUTRITION", "FACTS"}, set()], route.FRONT_NEEDED),
+                           ([{"DICED"}, {"SLICED"}], route.PAIR_CHECK), ([set(), {"SHAVED"}], route.PAIR_CHECK)):
+            with self.subTest(marks):
+                chat, _ = self.chat(PRICED)
+                with mock.patch.object(route.photo_polish, "enabled", return_value=True), \
+                        mock.patch.object(route.photo_polish, "package_marks", side_effect=marks), \
+                        mock.patch.object(route.photo_polish, "start") as polish:
+                    self.assertEqual(self.say(chat, "sell for 8.99", base.JAR, JAR_PANEL), ("question", [ask]))
+                    polish.assert_not_called()
+                    self.assertFalse(chat.drafts())
+
     def test_expired_card_names_the_product_once_even_across_days(self):
         chat, _ = self.chat(PRICED)
         self.assertEqual(self.say(chat, "sell for 8.99", base.JAR)[0], "proposed")

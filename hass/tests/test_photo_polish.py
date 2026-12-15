@@ -55,7 +55,7 @@ def edit_of(data, size=1024, change=None):
     return png(change(im) if change else im)
 
 
-NO_LABEL = lambda framed, scale=2: []  # noqa: E731 - tesseract read the picture and found no label words
+NO_LABEL = lambda framed, scale=2, *, timeout=30: []  # noqa: E731 - label reader worked and found no words
 REAL_WORDS = photo_polish.words  # the real reader, kept before the class-wide stubs replace it
 TSV_HEAD = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
 

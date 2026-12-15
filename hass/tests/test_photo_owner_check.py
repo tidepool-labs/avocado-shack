@@ -188,9 +188,8 @@ class OwnerCheck(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
 class Retake(unittest.TestCase):
-    """G 12-09 answer 1 ("Ask for a retake"), with photoOwnerCheck: a new item whose photo cannot be styled (the edit is
-    not the same product and the house render refuses the busy background) gets the plain retake sentence, no card and
-    no raw photo. Without the setting the new item goes up as it came, as before (itemIntake owner fallback)."""
+    """With owner checks, a mismatched edit and busy original get a safe text preview.
+    Only a second failed edit can prompt a retake. Without the setting the fallback is unchanged."""
     chat, say = OwnerCheck.chat, OwnerCheck.say
 
     def setUp(self):
@@ -201,13 +200,22 @@ class Retake(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def test_with_the_setting_a_photo_that_cannot_be_styled_asks_for_a_retake(self):
-        chat, _ = self.chat(MILK, settings=CHECK)
+    def test_a_retake_needs_two_bad_edits_and_never_repeats_or_exposes_the_original(self):
+        chat, _ = self.chat(MILK, MILK, settings=CHECK)
         disposition, said = self.say(chat, TWO, base.JAR)
-        self.assertNotEqual(disposition, "proposed", said)
-        self.assertIn(photos.RETAKE["busy"], "\n".join(said))
-        self.assertNotIn("Picture: your photo", "\n".join(said))
-        self.assertEqual([d for d in chat.drafts() if d["state"] == "proposed"], [])
+        self.assertEqual(disposition, "question", said)
+        self.assertIn("text preview", said[0])
+        self.assertNotIn("another front photo", said[0])
+        _, again = self.say(chat, "It is whole milk")
+        self.assertIn("another front photo?", again[0])
+        _, best = self.say(chat, "just use it")
+        self.assertIn("text preview", best[0])
+        self.assertNotIn("another front photo", best[0])
+        for reply in said + again + best:
+            self.assertNotIn(photos.RETAKE["busy"], reply)
+            self.assertNotIn("Picture: your photo", reply)
+            self.assertNotIn("$2.00", reply)
+        self.assertEqual(chat.drafts(), [])
         self.assertEqual(chat.commits(), 0)
 
     def test_without_the_setting_the_photo_goes_up_as_it_came(self):

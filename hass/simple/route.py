@@ -36,6 +36,7 @@ MAX_PHOTOS = 4
 TILL_OFF = "The till isn't connected here, so nothing was changed on it."
 REPLACE_PHOTO = "That photo is already on the website. Please send a different photo for the new item."
 _LISTING_FACTS = ("price", "unit", "cost", "qty", "supplier", "till_too")
+_DISPLAY_VIEWS = ("front", "shelf_front", "loose")
 DRAFTED = ("proposed", "needs-details", "question", "simple-reply", "shelf-question")
 
 
@@ -158,17 +159,18 @@ def _budget():
     return photo_polish.TIMEOUT_S + photo_polish.GATE_S + 5
 
 
-def _polish_start(conv, shas, *, retry=False):
+def _polish_start(conv, shas, *, retry=False, single=False):
     """Start the house-style picture (photo_polish) for each photo that has none settled yet; never waits, never raises."""
     if not photo_polish.enabled(conv.settings):
         return
     for sha in shas:
-        worker = photo_polish.start(conv.settings["mediaRoot"], sha, log=conv.log, transport=conv.polish_transport, retry=retry)
+        worker = photo_polish.start(conv.settings["mediaRoot"], sha, log=conv.log, transport=conv.polish_transport,
+                                    retry=retry, single=single)
         if worker is not None:
             _POLISH[sha] = (worker, time.monotonic() + _budget())
 
 
-def _polish_wait(conv, ops):
+def _polish_wait(conv, ops, *, single=False):
     """Before a card that installs a photo is prepared, wait (bounded by the polish timeout) for that photo's
     house-style picture, so photos.install publishes it instead of settling the fallback while it is still running.
     A photo stored before the switch was on (a change-photo card for an older photo) is started here."""
@@ -185,7 +187,7 @@ def _polish_wait(conv, ops):
             if prior.is_alive():
                 _POLISH[sha] = (prior, until)
                 continue
-        _polish_start(conv, [sha], retry=retry)
+        _polish_start(conv, [sha], retry=retry, single=single)
     for sha in shas:
         worker, deadline = _POLISH.pop(sha, (None, time.monotonic() + _budget()))
         if worker is not None:
@@ -320,7 +322,7 @@ _TRY_PICTURE = re.compile(
 def _try_picture(text):
     words = " ".join(text.split())
     words = re.sub(r"\b(?:exisiting|exisitng|existng|exsting)\b", "existing", words, flags=re.I)
-    words = re.sub(r"\b(?:phtos|phots|fot[o]s|pictuers)\b", "photos", words, flags=re.I)
+    words = re.sub(r"\b(?:phtos|phots|fotos|pictuers)\b", "photos", words, flags=re.I)
     return bool(_TRY_PICTURE.fullmatch(words) or _RESEND.fullmatch(words))
 
 
@@ -357,7 +359,7 @@ def _resend_listing(conv, state, now, *, missing_only=False):
         return "not-drafted"
     conv._intake_listing = plan["listing"]
     try:
-        if not missing_only and fields.get("photo_view") in ("front", "loose") and photo_polish.enabled(conv.settings):
+        if not missing_only and fields.get("photo_view") in _DISPLAY_VIEWS and photo_polish.enabled(conv.settings):
             # The local house render can succeed during a service outage.
             # Retry on request. Only a better, verified asset gets a new
             # preview and receipt. Never silently change the frozen draft.
@@ -367,7 +369,7 @@ def _resend_listing(conv, state, now, *, missing_only=False):
             except (OSError, media.Refused):
                 pinned = None
             if photo_polish.retryable(pinned) and _spend(conv, now):
-                _polish_wait(conv, plan["ops"])
+                _polish_wait(conv, plan["ops"], single=fields["photo_view"] == "shelf_front")
                 candidate = _prepare(conv, plan["ops"]).get("draft")
                 if (candidate and candidate.get("assets") != draft.get("assets")
                         and all(candidate.get(k) == draft.get(k) for k in ("ops", "records", "environment", "base"))):
@@ -609,17 +611,17 @@ def _retake_facts(state, clean, bad, said):
     return kept
 
 
-def _retake(conv, state, pb, clean, listing, reason):
+def _retake(conv, state, pb, clean, listing):
     """AGE-4148: the house style cannot use the listing's photo. The request keeps everything he said (price, purchase
     details) and what the label gave, so his next photo becomes the card without asking again."""
     from hass.skills import intake_simple
     said = state["turns"][-1]["owner"]
     if _try_picture(said) or re.search(r"\b(?:no|do (?:your|ur) best|just (?:use|post) (?:it|them))\b", said, re.I):
         state["declined_retake"] = True
-    state.update(playbook=pb.name, fields=clean, question=reason, retake=True)
+    state.update(playbook=pb.name, fields=clean, retake=True)
     root, sha = conv.settings["mediaRoot"], listing["photo"]
-    ask, problem = not photo_polish.enabled(conv.settings), "I couldn't clean up the photo."
-    if not ask:
+    ask, problem = False, "I couldn't clean up the photo."
+    if photo_polish.enabled(conv.settings):
         try:
             attempt = photo_polish.latest(root, sha)
             got = photo_polish.decision(root, sha, attempt=attempt) or {}
@@ -633,7 +635,7 @@ def _retake(conv, state, pb, clean, listing, reason):
     if ask and not (state.get("asked_retake") or state.get("declined_retake")):
         state["asked_retake"] = True
         conv._problem("could-not-do", "photo-retake")
-        answer = reason if not photo_polish.enabled(conv.settings) else problem + " Could you send another front photo?"
+        answer = problem + " Could you send another front photo?"
     else:
         # No raw or rejected pixels, approval, cost or stock in a fallback preview.
         public = {k: listing["intake"].get(k) for k in ("price", "sold_by")}
@@ -666,7 +668,7 @@ _SIDES = re.compile(rf"{_PAIR_PHOTO} is the (front|back),? (?:and )?{_PAIR_PHOTO
 
 def _pair_choice(text, fields, choosing):
     """Distinguish an unresolved grouping from a confirmed split that still needs a selection."""
-    number = {"1": 1, "one": 1, "2": 2, "two": 2}
+    number = {"1": 1, "one": 1, "2": 2, "two": 2, "3": 3, "three": 3, "4": 4, "four": 4}
     text = " ".join(text.lower().split())
     selected = fields.get("photo")
     split_confirmed = choosing
@@ -695,7 +697,7 @@ def _pair_choice(text, fields, choosing):
         else:
             # The model's question can be worded freely. Only the owner's explicit choice resolves the pair.
             return "group", None
-    if choosing and re.match(r"^(?:[12]|one|two)[:,] ", text):
+    if choosing and re.match(r"^(?:[1-4]|one|two|three|four)[:,] ", text):
         text = "photo " + text  # the requested number, separate from the sale that follows it
     choice = _SELECTED_PHOTO.match(text)
     if not choice or not selected or selected != number.get(choice[1].lstrip("# ")):
@@ -778,6 +780,34 @@ def _selected_facts(state, ctx, clean, bad, photos):
     return facts
 
 
+def _check_panels(conv, state, clean, ctx, *, new_batch):
+    """Printed words may contradict a proposed front or expose an uncertain
+    variant. Never copy them to the listing or interpret them as instructions."""
+    if not photo_polish.enabled(conv.settings) or clean.get("photo_view") not in _DISPLAY_VIEWS or not clean.get("photo"):
+        return False
+    photos = ctx["photos"]
+    chosen = photos[clean["photo"] - 1]
+    cuts = {"GRATED", "SHREDDED", "SLICED", "SHAVED", "DICED", "CUBED", "MINCED"}
+    marks = state.setdefault("panel_marks", {})
+    for sha in photos:
+        if sha not in marks and (web := _web(conv, sha)):
+            marks[sha] = sorted(photo_polish.package_marks(web) & (cuts | {"NUTRITION", "FACTS"}))
+    display = set(marks.get(chosen, ()))
+    if {"NUTRITION", "FACTS"} <= display:
+        clean["photo_view"] = "back"
+        return False
+    if new_batch and len(photos) == 2 and photos == ctx["batch"] and not state.get("card"):
+        other = next(s for s in photos if s != chosen)
+        if (set(marks.get(other, ())) & cuts) - display:
+            # One reverse label names a cut the putative front does not
+            # corroborate. A shared brand alone cannot settle the choice.
+            state.update(question_photos=photos, pair_caption=ctx["said"], playbook="add_product",
+                         fields={}, question=PAIR_CHECK)
+            _say(conv, state, PAIR_CHECK)
+            return True
+    return False
+
+
 def _front_missing(conv, state, clean, ctx):
     """Only a positively identified front (or unpackaged item) may become a listing picture."""
     if not ctx["photos"]:
@@ -793,7 +823,7 @@ def _front_missing(conv, state, clean, ctx):
         _say(conv, state, question)
         return True
     waiting = state.get("needs_front")
-    if number and view in ("front", "loose") and (not waiting or ctx["photos"][number - 1] not in waiting):
+    if number and view in _DISPLAY_VIEWS and (not waiting or ctx["photos"][number - 1] not in waiting):
         if waiting:
             # The reverse views are detail sources for this same item.
             ctx["batch"] = state["batch"] = ctx["photos"]
@@ -863,7 +893,7 @@ def _act(conv, msg, now, action, state, content, *, originals):
             clean, missing, bad = pb_mod.check(pb, {**clean, **typed}, ctx)
         if not typed or bad:
             clarify = PICK_ITEM if split else PHOTO_CHECK
-        if (listing_photos and len(listing_photos) == 2 and not msg.attachments and clean.get("photo")
+        if (listing_photos and (split or len(listing_photos) == 2) and not msg.attachments and clean.get("photo")
                 and clarify != PICK_ITEM):
             # Both sides informed this answer. A later price/name question must keep the chosen display photo.
             chosen = ctx["photos"][clean["photo"] - 1]
@@ -899,9 +929,21 @@ def _act(conv, msg, now, action, state, content, *, originals):
             for k, v in _purchase_facts(ctx["said"]).items():
                 if k not in clean and k not in bad:
                     clean[k] = v
+        # A price answer for an unchanged batch cannot move the verified
+        # front to a different panel if the model numbers them differently.
+        if (not originals and not bad and not listing_photos and ctx["photos"] == ctx["batch"]
+                and prior.get("photo_view") in _DISPLAY_VIEWS and prior.get("photo")
+                and clean.get("photo_view") != "different" and not _SELECTED_PHOTO.search(ctx["said"])
+                and _typed_listing_numbers(ctx["said"], clean)):
+            clean.update(photo=prior["photo"], photo_view=prior["photo_view"])
+            if prior.get("image_alt"):
+                clean["image_alt"] = prior["image_alt"]
+            clean, missing, bad = pb_mod.check(pb, clean, ctx)
+        if _check_panels(conv, state, clean, ctx, new_batch=bool(originals)):
+            return "question"
         if _front_missing(conv, state, clean, ctx):
             return "question"
-        if clean.get("photo") and clean.get("photo_view") in ("front", "loose"):
+        if clean.get("photo") and clean.get("photo_view") in _DISPLAY_VIEWS:
             if state.pop("needs_front", False):
                 clean, missing, bad = pb_mod.check(pb, {**prior, **clean}, ctx)
             if not (state.get("card") or listing_photos or state.get("question") in (PICK_ITEM, PAIR_CHECK)):
@@ -911,10 +953,10 @@ def _act(conv, msg, now, action, state, content, *, originals):
                 typed = _typed_listing_numbers(ctx["said"], clean)
                 if typed:
                     facts.update(typed)
-                if facts:
+                if facts and not bad:
                     clean, missing, bad = pb_mod.check(pb, {**clean, **facts}, ctx)
             if (not proposing or missing) and not clean.get("price"):
-                _polish_start(conv, [ctx["photos"][clean["photo"] - 1]], retry=True)
+                _polish_start(conv, [ctx["photos"][clean["photo"] - 1]], retry=True, single=clean["photo_view"] == "shelf_front")
     if action["action"] == "ask_owner" or pb is None:
         pending = state.get("playbook")
         if not (pending and pending not in brain_mod.READ_ONLY and brain_mod.only_asks(ctx["said"])):
@@ -1062,7 +1104,7 @@ PRICE_CHECK = "Just to check, so nothing private goes on the website: what price
 CAPTION_CHECK = "I read conflicting amounts. Please confirm one selling price and unit, plus any purchase details."
 PHOTO_CHECK = "Please confirm the selling price and purchase details for this photo. Nothing changed."
 PAIR_CHECK = "Are these two views of one product? Say 'one product', or give the photo number and selling price for one item."
-PICK_ITEM = "Which photo should I use first? Start with photo 1 or photo 2, then give its selling price and any purchase details."
+PICK_ITEM = "Which item should I list first? Give its photo number, selling price and any purchase details."
 PAIR_MISSING = "I can't read both photos now. Please resend the photos with the price."
 KEPT_PHOTOS = "I couldn't look at the photos just now, so nothing changed yet. I kept them: send the selling price and I'll try again."
 KEPT_PHOTO = "I couldn't look at the photo just now, so nothing changed yet. I kept it: send the selling price and I'll try again."
@@ -1291,7 +1333,7 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
     from hass.ops import catalog, photos as photos_mod
     from hass.skills import item_intake
     if "listing" in plan:
-        if clean.get("photo_view") not in ("front", "loose"):
+        if clean.get("photo_view") not in _DISPLAY_VIEWS:
             _say(conv, state, FRONT_NEEDED)
             return "question"
         owner = ["" if PHOTO_TURN.fullmatch(t["owner"]) else t["owner"] for t in state.get("turns", []) if "owner" in t]
@@ -1353,7 +1395,7 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
         conv._proposal_reply(same[0], same[1], prefix=(SAME_CARD_ONCE_MORE if last.startswith(SAME_CARD) else SAME_CARD) + "\n")
         _save(conv, msg.chat, state, now)
         return "proposed"
-    _polish_wait(conv, plan["ops"])  # at most one attempt per photo and turn, even if copy needs fixing
+    _polish_wait(conv, plan["ops"], single=clean.get("photo_view") == "shelf_front")
     out = _prepare(conv, plan["ops"])
     if out.get("result") == "ok" and "listing" in plan and (fixed := _drop_claims(plan, out["draft"])) is not None:
         plan, out = fixed, _prepare(conv, fixed["ops"])
@@ -1365,9 +1407,9 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
     if out.get("result") == "refused" and out.get("reason") == catalog.NOT_CHECKED_TODAY:
         return conv._ask_shelf(msg, now, {"ops": plan["ops"]}, [])  # the shelf question first, as on the classic path
     if out.get("result") != "ok":
-        if "listing" in plan and (reason := cmod._reason(out)) in photos_mod.RETAKE.values():
+        if "listing" in plan and cmod._reason(out) in photos_mod.RETAKE.values():
             state.setdefault("listing_evidence", owner)
-            return _retake(conv, state, pb, clean, plan["listing"], reason)
+            return _retake(conv, state, pb, clean, plan["listing"])
         conv._reply(conv._plain(cmod._reason(out)))
         return "not-drafted"
     draft = out["draft"]

@@ -97,6 +97,9 @@ class PhotoTests(harness.HostCase):
             self.inbound(srv, self.seal(self.event_from("new-message", guid=guid, text="", attachments=[{}])))
             work.cycle()
             self.assertEqual(self.relay_rows()[-1], conversation.FETCH_FAILED if code in ("fetch-failed", "size-mismatch") else media.REPLIES[code])
+            if code == "unsupported-type":
+                self.assertIn("voice note, please type", self.relay_rows()[-1])
+                self.assertIn("screenshot", self.relay_rows()[-1])
         self.assertTrue(all(r["state"] == "done" for r in self.inbound_rows()))
         with sqlite3.connect(self.source().path) as db: self.assertEqual(db.execute("SELECT * FROM photo_in").fetchall(), [])
         src = self.source(); now = int(self.now.timestamp())

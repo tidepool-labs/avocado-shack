@@ -326,7 +326,7 @@ def retryable(got):
                 and (got.get("verdict") is False or got["code"] not in (*OWNER_CHECK, "bad-record", "ok")))
 
 
-def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, retry=False):
+def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, retry=False, single=False):
     """Polish one stored photo in a daemon thread; the thread, or None when it is settled or running already.
     Never raises and never waits."""
     claimed = False
@@ -339,11 +339,12 @@ def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, retry=False
             if not retry or not retryable(got):
                 return None
             attempt += 1
-            if got.get("verdict") is True and got["code"] in ("style", "colour", "match"):
-                # Ask for a closer cutout after the tool changed the product.
-                # Service failures have no image verdict and use the first prompt.
-                editor = transport or HermesTransport()
-                transport = getattr(editor, "retry_edit", editor)
+            single |= got.get("verdict") is True and got["code"] in ("style", "colour", "match")
+        if single:
+            # Isolate one sellable unit on a shelf, or ask for a closer
+            # cutout after an edit that changed the product.
+            editor = transport or HermesTransport()
+            transport = getattr(editor, "retry_edit", editor)
         # A crash between linking the image and linking its record can
         # leave an incomplete attempt. Never overwrite or adopt its bytes.
         folder = _folder(root, sha)
@@ -600,7 +601,7 @@ def match(original, framed):
                     s = score(x, y, tms, tss)
                     if s > best[0]:
                         best = (s, (x, y, tw, th, step))
-                    if s > large[0] and max(tw, th) >= min(w, h) / 2:
+                    if s > large[0] and min(tw, th) >= min(w, h) / 2:
                         large = (s, (x, y, tw, th, step))
     if best[1] is None:
         return None
@@ -638,6 +639,15 @@ def match(original, framed):
     best = max(choices, key=lambda c: c[0] - 1 / math.sqrt(min(c[1][2:4])))
     x, y, tw, th, _ = best[1]
     tms, tss = templates(tw, th)
+    # A phone may be a few degrees off level. Check the same complete
+    # product at a slight tilt, leaving the location, colours and the
+    # independent label checks on the original, unrotated pixels.
+    matched = best[0]
+    if MATCH_MIN - .05 <= matched < MATCH_MIN and min(tw, th) >= min(w, h) / 2:
+        for angle in (-3, -2, -1, 1, 2, 3):
+            rotated = photo.rotate(angle, resample=Image.Resampling.BICUBIC)
+            tilted, _ = _scorer(rotated, rgb, mask, grey_only)
+            matched = max(matched, tilted(x, y, tms, tss))
     aspect, coarse = rgb.width / rgb.height, (x, y, tw, th)
     _fit, place = _register(score, templates, coarse, (w, h), coarse, aspect, best[0], spread=True)
     fine = upright.copy()  # then once more on a larger copy, where one px is a smaller part of a label word
@@ -654,7 +664,7 @@ def match(original, framed):
     ha, hb = _hue(here, m), _hue(there, m)
     shift = round(min(abs(ha - hb), 360 - abs(ha - hb)), 1) if ha is not None and hb is not None else None
     fw, fh = fine.size
-    return {"match": round(best[0], 3), "hue_shift": shift, "chroma": round(max(abs(a[0] - b[0]), abs(a[1] - b[1])), 4),
+    return {"match": round(matched, 3), "hue_shift": shift, "chroma": round(max(abs(a[0] - b[0]), abs(a[1] - b[1])), 4),
             "where": [round(x / w, 3), round(y / h, 3), round(tw / w, 3), round(th / h, 3)],
             "map_fit": round(fit, 3),  # the product's correlation at the refined word map (diagnostic only)
             "_map": (full, (fx / fw, fy / fh, fw_ / fw, fh_ / fh), tuple(v * 2 for v in box))}  # framed 800 px -> photo px
@@ -748,7 +758,7 @@ def _hue(rgb, mask):
 TSV_HEADER = "level page_num block_num par_num line_num word_num left top width height conf text".split()
 
 
-def words(framed, scale=2):
+def words(framed, scale=2, *, timeout=30):
     """[(word, (left, top, width, height))] for the label words tesseract reads on the house-framed 800 px edited picture
     (read at ``scale`` times the size, where small label print is still legible; boxes in the picture's own coordinates;
     capital letters and digits, 3+ long, at least TEXT_CONF sure), or None without tesseract."""
@@ -762,7 +772,7 @@ def words(framed, scale=2):
         big.save(fh, "PNG")
         fh.flush()
         try:
-            done = subprocess.run([exe, fh.name, "-", "--psm", "11", "tsv"], capture_output=True, text=True, timeout=30,
+            done = subprocess.run([exe, fh.name, "-", "--psm", "11", "tsv"], capture_output=True, text=True, timeout=timeout,
                                   check=False)
         except (OSError, subprocess.TimeoutExpired):
             return None
@@ -901,6 +911,20 @@ def _spot_fit(src, box, dst, at, step, *, slide=WORD_SEARCH):
                 if score > best[0]:
                     best = (score, area[0] + x * per_x - cx, area[1] + y * per_y - cy)
     return (round(best[0], 3), best[1], best[2])
+
+
+def package_marks(web):
+    """Optional second check of package panels. Only ambiguity can be inferred
+    from these words. They cannot select a front or authorise a listing."""
+    try:
+        photo = newitem_render._upright(web)[0].convert("L")
+        photo.thumbnail((1600, 1600))
+        buf = io.BytesIO()
+        photo.save(buf, "PNG")
+        found = words(buf.getvalue(), scale=2 if max(photo.size) <= 1280 else 1, timeout=3)
+    except (OSError, media.Refused, newitem_render.Refused, hs.PillowMissing):
+        return set()
+    return {word for word, _ in found or ()}
 
 
 def photo_words(original):

@@ -98,6 +98,123 @@ class HousePhoto(unittest.TestCase):
         self.assertEqual(chat.commits(), 1)
         self.assertEqual(self.picture(chat, self.product(chat, "Whole milk")), self.styled)
 
+    def copy_chat(self, words, correction, *, cap=3, evidence=TWO):
+        """A real simple brain with a scripted response. Record exactly what any copy repair saw."""
+        from hass.simple.brain import Brain as Model
+        chat, scripted = self.chat(settings={**ON, "interpreterDailyCap": cap})
+        self.edit.delay = 0
+        first = json.loads(MILK)
+        first["evidence"] = evidence
+        first["fields"]["description"] = words
+        calls = []
+
+        def runner(request):
+            calls.append(request)
+            if len(calls) > 1 and isinstance(correction, str):
+                return {"ok": True, "text": correction}
+            return {"ok": True, "text": json.dumps(first if len(calls) == 1 else correction)}
+
+        chat.conv.simple_brain = Model("fixture", scripted.playbooks, runner=runner, profile="fixture")
+        return chat, calls
+
+    def test_only_description_is_repaired_before_showing_the_card(self):
+        good = json.loads(MILK)["fields"]["description"]
+        for text in ("A glass of milk for breakfast.", "Milk in a 3 litre bottle. Pour it into cereal or serve with cookies.",
+                     "Keep this milk in the fridge for when you're making hot chocolate or whisking up a pancake batter. "
+                     "Enjoy it with a bowl of cereal or a slice of toast at breakfast. "
+                     "This milk is also handy when it is time to make a creamy sauce for pasta."):
+            with self.subTest(text=text):
+                chat, calls = self.copy_chat(text, {"description": good})
+                outcome, replies = self.say(chat, TWO, base.JAR)
+                self.assertEqual(outcome, "proposed", replies)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[1]["profile"], calls[0]["profile"])
+                self.assertEqual(calls[1]["images"], [])
+                self.assertEqual(json.loads(calls[1]["text"]), {"name": "Whole milk", "description": text})
+                card = self.card(chat)
+                (op,) = json.loads(card["ops_json"])
+                self.assertEqual(op["args"]["description"], good)
+                self.assertEqual(op["args"]["sellingPrice"], "4.00 each")
+                self.assertEqual(route._load(chat.conv, testkit.CHAT, chat.now)["fields"]["description"], good)
+                self.assertEqual(self.say(chat, "show me the preview")[0], "proposed")
+                self.assertEqual(self.card(chat), card)
+                self.assertEqual((len(calls), self.edit.calls, chat.commits()), (2, 1, 0))
+
+    def test_bad_or_over_budget_copy_never_gets_an_approval(self):
+        good = json.loads(MILK)["fields"]["description"]
+        for fix, cap in (({"description": good, "price": "1.00"}, 3),
+                         ("not a JSON object", 3),
+                         ({"description": "Still just one sentence."}, 3),
+                         ({"description": "Certified organic milk for breakfast. Pour it over cereal or add to coffee."}, 3),
+                         ({"description": "Milk for a big breakfast. The store has fifty cartons in the fridge."}, 3),
+                         ({"description": good}, 1)):
+            with self.subTest(fix=fix, cap=cap):
+                chat, calls = self.copy_chat("A carton of milk.", fix, cap=cap)
+                result, replies = self.say(chat, TWO, base.JAR)
+                self.assertEqual(result, "question", replies)
+                self.assertIn("description", " ".join(replies))
+                self.assertNotIn("yes ", " ".join(replies))
+                self.assertFalse(chat.drafts())
+                state = route._load(chat.conv, testkit.CHAT, chat.now)
+                self.assertEqual(state["fields"]["price"], "4.00")
+                self.assertEqual(len(state["photos"]), 1)
+                self.assertEqual(len(calls), min(2, cap))
+                self.assertEqual(chat.commits(), 0)
+
+    def test_try_again_after_a_failed_rewrite_keeps_the_sale_and_photo(self):
+        chat, calls = self.copy_chat("A carton of milk.", None)
+        self.assertEqual(self.say(chat, TWO, base.JAR)[0], "question")
+        retry = json.loads(MILK)
+        for field in ("price", "cost", "qty"):
+            retry["fields"].pop(field)
+        chat.conv.simple_brain = Brain(json.dumps(retry))
+        result, replies = self.say(chat, "try again")
+        self.assertEqual(result, "proposed", replies)
+        (op,) = json.loads(self.card(chat)["ops_json"])
+        self.assertEqual(op["args"]["sellingPrice"], "4.00 each")
+        state = route._load(chat.conv, testkit.CHAT, chat.now)
+        original = json.loads(MILK)["fields"]
+        self.assertEqual((state["fields"]["qty"], state["fields"]["cost"]), (original["qty"], original["cost"]))
+        self.assertEqual(state["photos"], [op["args"]["photo"]])
+        self.assertEqual((len(calls), self.edit.calls, chat.commits()), (2, 1, 0))
+
+    def test_bad_rewrite_keeps_the_previous_preview_intact(self):
+        edit = "Can you shorten that description?"
+        chat, calls = self.copy_chat("Milk for breakfast.", None, evidence=edit)
+        brain = chat.conv.simple_brain
+        chat.conv.simple_brain = Brain(MILK)
+        self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")
+        original = self.card(chat)
+        chat.conv.simple_brain = brain
+        outcome, replies = self.say(chat, edit)
+        self.assertEqual(outcome, "not-drafted", replies)
+        self.assertIn("earlier preview is unchanged", " ".join(replies))
+        self.assertNotIn("yes ", " ".join(replies))
+        self.assertEqual(self.card(chat), original)
+        self.assertEqual(self.say(chat, "show me the preview")[0], "proposed")
+        self.assertEqual(self.card(chat), original)
+        self.assertEqual((len(calls), self.edit.calls, chat.commits()), (2, 1, 0))
+
+    def test_copy_repair_cannot_clear_an_existing_content_refusal(self):
+        from hass import live_policy
+        good = json.loads(MILK)["fields"]["description"]
+        chat, calls = self.copy_chat("Certified organic.", {"description": good})
+        self.say(chat, TWO, base.JAR)
+        self.assertEqual(len(calls), 1)
+        draft = chat.conv.editor.show(self.card(chat)["change_id"])["draft"]
+        self.assertIn("protected sentences: origin/organic", live_policy.check(draft))
+        self.assertEqual(chat.commits(), 0)
+
+    def test_valid_and_private_descriptions_do_not_get_a_rewrite(self):
+        good = json.loads(MILK)["fields"]["description"]
+        for words, expected in ((good, "proposed"), ("We bought fifty cartons.", "not-drafted")):
+            with self.subTest(words=words):
+                chat, calls = self.copy_chat(words, {"description": good})
+                outcome, _ = self.say(chat, TWO, base.JAR)
+                self.assertEqual(outcome, expected)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(chat.drafts()), int(expected == "proposed"))
+
     def test_new_item_preserves_the_front_without_changing_the_shared_edit(self):
         chat, _ = self.chat(MILK, settings=ON)
         chat.conv.polish_transport = None

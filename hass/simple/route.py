@@ -25,7 +25,7 @@ import re
 import time
 from datetime import datetime, timedelta
 
-from hass import live_policy, media, photo_polish
+from hass import house_style, live_policy, media, photo_polish
 from hass.content_model import active_specials, load_content, shop_today
 from hass.simple import brain as brain_mod, executors, playbooks as pb_mod, private
 
@@ -1191,6 +1191,32 @@ def _drop_claims(plan, draft):
     return new
 
 
+def _repair_description(conv, now, plan, draft, owner_words):
+    """Keep the checked listing and picture fixed. Only a new description may cross this boundary."""
+    listing = plan["listing"]
+    rewrite = getattr(conv.simple_brain, "rewrite_description", None)
+    if not callable(rewrite) or not _spend(conv, now):
+        return None
+    try:
+        text = pb_mod.plain(rewrite(listing["name"], listing["description"]), 300)
+    except Exception:  # noqa: BLE001 - never quote the runner's response or error in chat
+        return None
+    if house_style.check_description(text, owner_text=owner_words)["hard_failures"]:
+        return None
+    if _listing_leak({**listing, "description": text}, owner_words):
+        return None
+    changed = json.loads(json.dumps(plan))
+    changed["ops"][0]["args"]["description"] = changed["listing"]["description"] = text
+    prepared = _prepare(conv, changed["ops"])
+    if prepared.get("result") != "ok":
+        return None
+    candidate = prepared["draft"]
+    if (any(candidate.get(key) != draft.get(key) for key in ("assets", "base", "environment", "photo_attempts"))
+            or live_policy.check(candidate)):
+        return None
+    return changed, candidate
+
+
 NUMBER_WORDS = {**private.ONES, "twenty": private.TENS["twenty"]}
 PRICE_CHECK = "Just to check, so nothing private goes on the website: what price should it sell for?"
 CAPTION_CHECK = "I read conflicting amounts. Please confirm one selling price and unit, plus any purchase details."
@@ -1287,6 +1313,12 @@ def _explicit_sale(text, price, basis, parsed, rest):
     return amount == price and (not unit or ("pound" if unit.endswith(("lb", "pound")) else "item") == basis)
 
 
+def _listing_leak(listing, owner_words):
+    intake = listing["intake"]
+    public = " ".join(str(listing.get(k) or "") for k in ("name", "maker", "description", "image_alt"))
+    return private.leak(public, owner_words, intake.get("price"), intake.get("cost"), intake.get("qty"), intake.get("supplier_private"))
+
+
 def check_listing(listing, owner_words, confirmed=False, latest=""):
     """RETURN 1 (code boundary, never only the prompt) for a model-filled listing. Returns None when it may be drafted, else
     (reply, keep_asking):
@@ -1297,7 +1329,7 @@ def check_listing(listing, owner_words, confirmed=False, latest=""):
     from hass.skills import item_intake
     owner_words, latest = _listing_words(owner_words), _listing_words(latest)
     got = listing["intake"]
-    price, cost, qty, supplier = got.get("price"), got.get("cost"), got.get("qty"), got.get("supplier_private")
+    price, cost, qty = got.get("price"), got.get("cost"), got.get("qty")
     try:
         rest, parsed = item_intake.caption_answers(latest, require_consistent=True) if latest else ("", {})
     except Exception:  # noqa: BLE001 - an unreadable answer cannot confirm a sale
@@ -1320,8 +1352,7 @@ def check_listing(listing, owner_words, confirmed=False, latest=""):
         return PRICE_CHECK, True
     if not confirmed and (price == cost or (qty is not None and price == f"{qty}.00")):
         return PRICE_CHECK, True
-    public = " ".join(str(listing.get(k) or "") for k in ("name", "maker", "description", "image_alt"))
-    if private.leak(public, owner_words, price, cost, qty, supplier):  # RETURN 1: from his words too, not only the model's labels
+    if _listing_leak(listing, owner_words):  # RETURN 1: from his words too, not only the model's labels
         return PRIVATE_LEAK, False
     return None
 
@@ -1516,6 +1547,24 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
     listing = plan.get("listing")
     if old is not None and listing and _other_item(old, plan):
         old = None  # another product: its own card; the waiting card keeps its code and stays in "other waiting changes"
+    if listing and conv.settings.get("houseRender") is True and not live_policy.check(draft):
+        # A protected or private draft must never be turned into an approvable one by a rewrite.
+        words = _listing_words("\n".join([*evidence, *owner]))
+        if house_style.check_description(listing["description"], owner_text=words)["hard_failures"]:
+            repaired = _repair_description(conv, now, plan, draft, words)
+            if repaired is None:
+                if old is not None:
+                    conv._reply("I couldn't fit that description on the card. Your earlier preview is unchanged.")
+                    return "not-drafted"
+                answer = "I kept the photo and price. I couldn't fit the description on the card. Say “try again” for a fresh preview."
+                state.update(playbook=pb.name, fields={k: v for k, v in clean.items() if k != "description"},
+                             question=answer, card=None)
+                state.pop("retake", None)
+                _say(conv, state, answer, long_ok=True)
+                return "question"
+            plan, draft = repaired
+            listing = plan["listing"]
+            clean = {**clean, "description": listing["description"]}
     conv._intake_listing = listing
     try:
         if old is not None and listing:

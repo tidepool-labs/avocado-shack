@@ -1,7 +1,7 @@
 # Add a product to the website
 
 ```json
-{"name": "add_product", "version": "1.3.0", "executor": "product_add",
+{"name": "add_product", "version": "1.3.1", "executor": "product_add",
  "tests": ["milk-two-sides", "towels-two-shots", "glue-dollar-sign", "private-cost-qty", "salt-bucks", "photo-only-then-price", "edit-price", "cf-yes-once"],
  "fields": {
   "name": {"type": "text", "required": true, "max": 60, "ask": "What should the product be called?"},
@@ -60,9 +60,10 @@ cannot establish that they are the same. A plain reverse panel on a matching pac
   label, and add the size only if it helps to tell items apart. No brand at the front unless it is part of how people name
   the product. Keep the variant printed on the front (a flavour, "Reduced sodium", "Unsweetened"): it tells items apart.
 - `brand`: as printed on the package (for example "O Organics", "Scott"). Use null when you cannot read it.
-- `description`: 2-3 warm, casual sentences about what it is and how people use it. It must not contain prices, money
-  words, health, organic, origin ("local", "farm"), award or "free-from" claims, or package specs. If the label shows
-  such a claim, leave it out.
+- `description`: Write two short, friendly sentences, aiming for 100–150 characters in total. Say what it is,
+  then suggest a practical use. Omit digits, percentages, sizes, other package specs, prices and money words.
+  Leave out health, organic, origin ("local", "farm"), award and "free-from" claims, even when printed on the label.
+  If a previous description did not fit, write a fresh one and keep the other listing details.
 - `category`: pick the closest shelf from the choices, or "general" for non-food.
 - `image_alt`: use only the visible container, the product and a distinguishing flavour or colour
   ("Carton of whole milk", "Red bag of pears"). For loose produce name the food. Omit all marketing
@@ -97,6 +98,7 @@ Status: name the item, say whether it is on the website now, and say what he nee
 code).
 
 ## Change log
+- 1.3.1 2026-12-14 keeps the description short and leaves package figures off the card (AGE-4148).
 - 1.3.0 2026-12-14 selects the package front by content, describes its visible contents and keeps the
   remaining views as supporting photos (AGE-4148).
 - 1.2.0 2026-12-13: example 8, several photos of one new item and no price ask only the price; the front variant stays in

@@ -1,5 +1,7 @@
 """S8 DOM evidence is tied to the exact card image; S7 only exempts renderer chrome."""
+import shutil
 import struct
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -88,6 +90,21 @@ class TestBrowserEvidence(test_preview.BrowserCase):
         self.assertTrue(accepted['ok'], accepted)
         self.assertEqual([f['text'] for f in accepted['cardEvidence']['fragments']],
                          ['Fixture Jam', 'Organic', '$7.00', 'Plum jam.'])
+        content = load_and_validate(self.repo.wt / 'hass' / 'content', site)
+        # The sandbox links its assets. The release builder requires ordinary files.
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copytree(site, Path(tmp) / site.name)
+            candidate = sitegen.publish_files(content, Path(tmp), template_dir=self.repo.wt / 'hass/templates')
+            old = sitegen.publish_files(content, Path(tmp), template_dir=self.repo.wt / 'hass/templates', preserve_counter=True)
+            self.assertEqual((old['shop.js'], old['style.css']), (js.encode(), css.encode()))
+            self.assertEqual({f for f in old if candidate[f] != old[f]}, {'style.css', 'shop.js'})
+        with tempfile.TemporaryDirectory() as tmp:
+            shown = browser._copy_site(Path(tmp), {})
+            for asset in ('shop.js', 'style.css'):
+                self.assertEqual((shown / asset).read_bytes(), candidate[asset], asset)
+        self.assertIn(b'<span>Organic</span>', candidate['shop.js'])
+        self.assertNotIn(b'<span>New</span>', candidate['shop.js'])
+        self.assertIn(b'#catalog-grid .counter-generic { display: none; }', candidate['style.css'])
         self.assertEqual((site / 'shop.js').read_text(), js)
         self.assertEqual((site / 'style.css').read_text(), css)
         self.assertEqual(struct.unpack('>I', out.read_bytes()[16:20]), (390,))

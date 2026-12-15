@@ -13,7 +13,8 @@ The content check separates ordinary sentences about grinding beans at home from
 The live policy tests cover the edited coffee description, direct addresses and obfuscated contact details.
 
 Chat and product cards show a source only when one is known. The cards keep the Organic badge and date
-ordering, and the product photo opens the item link. The private preview also supports the counter layout.
+ordering, and the product photo opens the item link. The preview and the static site builder use the same
+compact counter assets. The release baseline and owner approval checks still apply.
 
 ## AGE-4148 — New item photos (December 14, 2026)
 

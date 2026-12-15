@@ -525,7 +525,32 @@ def _newsletter_page(content, template_dir, today):
     return _mark_no_club_service(NEWSLETTER_PAGE, info_footer(content.store, render_template(text, slots)).encode("utf-8"))
 
 
-def publish_files(content: Content, repo: Path, template_dir: Path | None = None, today=None) -> dict[str, bytes]:
+def counter_card_layout(site: Path) -> dict[str, bytes]:
+    """Build the same card assets for a compact counter preview and its static site.
+
+    The separately versioned counter hides the generic caption on gallery links only.
+    Preserve its visitor price rules, Organic badge and isNew() ordering.
+    """
+    shop, style = site / "shop.js", site / "style.css"
+    if any(p.is_symlink() or not p.is_file() for p in (shop, style)):
+        return {}
+    js, css = shop.read_bytes(), style.read_bytes()
+    if b"counter-generic" not in js or b".counter-home #catalog-grid" not in css:
+        return {}
+    changes = {}
+    gallery = b".counter-home #catalog-grid a.food-card-top .counter-generic { display: none; }"
+    both = (b".counter-home #catalog-grid .counter-generic { display: none; }\n"
+            b".counter-home #catalog-grid .item-deep-link { scroll-margin-top: var(--market-nav-height); }")
+    if css.count(gallery) == 1:
+        changes[style.name] = css.replace(gallery, both)
+    badge = b"+(isNew(p,pinNow||undefined)?'<span>New</span>':'')"
+    if js.count(badge) == 1:
+        changes[shop.name] = js.replace(badge, b"").replace(b"'Ask us about the source in store.'", b"''")
+    return changes
+
+
+def publish_files(content: Content, repo: Path, template_dir: Path | None = None, today=None, *,
+                  preserve_counter=False) -> dict[str, bytes]:
     """{site-relative path: bytes} for the publishable static site: generated pages and scripts, the allowlisted
     static files, a public community.json, and only the assets the pages and the active catalog use (the home
     photo, when store.homeImage is set, is one of them: it is rendered into index.html)."""
@@ -548,7 +573,11 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
         files[rel] = render_template((Path(template_dir or repo / "hass" / "templates") / rel).read_bytes().decode("utf-8"), {}).encode("utf-8")
     home = content.store.get("homeImage")
     images = sorted({p["image"] for p in content.active_products()} | ({home["image"]} if home else set()))
+    layout = {} if preserve_counter else counter_card_layout(site)
     for rel in PUBLISH_STATIC + PUBLISH_ASSETS + tuple(images):
+        if rel in layout:
+            files[rel] = layout[rel]
+            continue
         if _linked(site, rel) or not (site / rel).is_file():
             raise OSError(errno.ENOENT, f"publish source missing or a symlink: {rel}")
         files[rel] = (site / rel).read_bytes()

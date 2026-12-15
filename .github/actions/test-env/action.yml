@@ -24,10 +24,11 @@ runs:
       run: sudo bash "$GITHUB_ACTION_PATH/skip-unused-apt-sources.sh" /etc/apt/sources.list.d
 
     # Every hosted job downloaded the same package files from the Ubuntu mirror (Chromium's system libraries
-    # below, Tesseract in the test jobs), and on 2026-12-14 the mirror stalled: four shard jobs spent 610 to
-    # 781 s in set-up. The files one job of a main run downloaded (the save step in check.yml) are restored
-    # here and handed to apt, which then asks the mirror for its index only. apt-debs.sh says what apt still
-    # decides. Nothing to restore, or a restore that fails: apt downloads as before.
+    # below, Tesseract in the test jobs), and on 2026-12-14 the mirror was slow, down to 48 kB/s: four shard
+    # jobs spent 610 to 781 s in set-up. The files one job of a main run downloaded (the save step in
+    # check.yml) are restored here and handed to apt, which then asks the mirror for its index only.
+    # apt-debs.sh says what apt still decides. Nothing to restore, or either step failing: apt downloads as
+    # before, and the job goes on.
     - name: Restore the package files a main run downloaded (GitHub-hosted only)
       if: runner.environment == 'github-hosted'
       continue-on-error: true
@@ -40,6 +41,7 @@ runs:
 
     - name: Hand the restored package files to apt (GitHub-hosted only)
       if: runner.environment == 'github-hosted'
+      continue-on-error: true
       shell: bash
       run: sudo bash "$GITHUB_ACTION_PATH/apt-debs.sh" offer "$RUNNER_TEMP/apt-debs"
 

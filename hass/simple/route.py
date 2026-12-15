@@ -411,6 +411,39 @@ def _resend_listing(conv, state, now, *, missing_only=False):
 
 
 # -- one message -------------------------------------------------------------------------------------------------------
+def _fresh_product(state, stored, text):
+    """A fresh item starts its own question, including when its price arrives a turn later."""
+    waiting = state.get("card") and state.get("playbook") == "add_product"
+    if not stored or not (waiting or state.get("prior_photos")):
+        return False
+    if (any(row["sha256"] in state.get("photos", []) for row in stored) or _CARD_CODE.search(text) or brain_mod.only_asks(text)
+            or re.search(r"\b(?:replace|instead|use this (?:photo|front|picture))\b", text, re.I)):
+        return False
+    if re.match(r"(?:a )?new (?:item|product)\b", text, re.I):
+        return True  # keep several views of the same new item together
+    if len(stored) != 1:
+        return False
+    # A reverse view while waiting for a price still belongs with the most recent front.
+    if not text:
+        return bool(waiting or not state.get("question"))
+    return bool(_typed_listing_numbers(text, {}) or _purchase_facts(text)
+                or re.search(r"\b(?:sell|each|dollars?|bucks?)\b|\$\d", text, re.I))
+
+
+def _listed_product(action, products):
+    """Only an active catalog id or an unambiguous label can identify an existing listing."""
+    fields = action["fields"]
+    active = [p for p in products if p.get("status") == "active"]
+    if action["playbook"] in ("change_price", "change_photo"):
+        return next((p for p in active if p["id"] == fields.get("product")), None)
+    if action["playbook"] != "add_product":
+        return None
+    name, brand = (brain_mod.words(fields.get(k)) for k in ("name", "brand"))
+    matches = [p for p in active if (not brand or brand == brain_mod.words(p.get("brand")))
+               and name in (brain_mod.words(p["name"]), brain_mod.words(p.get("brand")) + brain_mod.words(p["name"]))]
+    return matches[0] if len(matches) == 1 else None
+
+
 def take(conv, msg, now, command, last_try=False):
     """The simple disposition, or None for classic (rail words, or no usable answer to words without photos)."""
     from hass import conversation as cmod
@@ -438,6 +471,11 @@ def take(conv, msg, now, command, last_try=False):
         conv._reply(cmod.HOSTILE_REPLY)
         return "unsupported"
     state = _load(conv, msg.chat, now)
+    if (not msg.attachments and state.get("card") and state.get("playbook") == "add_product"
+            and not state.get("question") and not _CARD_CODE.search(text) and re.search(r"\bof these\b", text, re.I)
+            and "cost" in (_typed_listing_numbers(text, {}) or {})):
+        conv._reply("Are those figures for the waiting card or a new product?")
+        return "question"
     retry = resend and _retake_open(state) and state["question"] not in (PHOTO_CHECK, PRICE_CHECK, CAPTION_CHECK)
     if resend:
         if _waiting_for_photo(state):
@@ -460,6 +498,13 @@ def take(conv, msg, now, command, last_try=False):
         stored = _store_photos(conv, msg, now, last_try)
         if isinstance(stored, str):
             return stored
+        if _fresh_product(state, stored, text):
+            # Park previous photo references for later edits by code. Neither the images nor the
+            # other item's words, fields or waiting code are evidence for the new purchase.
+            earlier = [*state.get("prior_photos", []), *photos]
+            state = {"prior_photos": earlier[-(MAX_PHOTOS - 1):],
+                     "listing_revisions": state.get("listing_revisions", {})}
+            photos = []
         photos = list(dict.fromkeys([*photos, *(row["sha256"] for row in stored)]))[-MAX_PHOTOS:]
     summary, content = shop(conv, now)
     # RETURN 3: the model's photo N must be the Nth image it SAW. A photo whose web copy cannot be read is left out of the
@@ -473,7 +518,7 @@ def take(conv, msg, now, command, last_try=False):
     payload = {"message": {"text": text, "new_photos": msg.attachments}, "photos": [f"photo {i}" for i in range(1, len(photos) + 1)],
                "open_request": {"playbook": state.get("playbook"), "fields": state.get("fields"), "waiting_card": state.get("card"),
                                 "last_question": state.get("question"), "recent": state.get("turns", [])[-MAX_TURNS:],
-                                "other_waiting_changes": _waiting(conv, msg.chat, now)},
+                                "other_waiting_changes": [] if state.get("prior_photos") else _waiting(conv, msg.chat, now)},
                "shop": summary}
     stage = getattr(conv, "stage", None) or (lambda *a: None)
     stage("brain-start", msg.provider_id)
@@ -526,6 +571,11 @@ def take(conv, msg, now, command, last_try=False):
     disposition = _act(conv, msg, now, action, state, content, originals=originals, earlier_batch=earlier_batch)
     said = [r[0] for r in conv.db.execute("SELECT text FROM outbox WHERE id > ? AND chat = ? ORDER BY id", (prior, msg.chat))]
     state = _load(conv, msg.chat, now) if disposition == "proposed" else state
+    if disposition == "proposed" and state.get("prior_photos") and state.get("playbook") == "add_product":
+        # The new item now has a code. Restore the shared numbering for an explicit edit of either card.
+        selected = state["photos"][state["fields"]["photo"] - 1]
+        state["photos"] = [*state.pop("prior_photos"), *state["photos"]][-MAX_PHOTOS:]
+        state["fields"]["photo"] = state["photos"].index(selected) + 1
     if said:
         state["turns"] = [*state.get("turns", []), {"hass": " ".join(said)[:300]}][-MAX_TURNS:]
     _save(conv, msg.chat, state, now)
@@ -545,6 +595,11 @@ def _evidenced(conv, now, action, payload, images, state, text, attachments):
     card_of = state.get("playbook") if state.get("card") else None  # a drafted card (its own evidence was checked)
 
     def problem_of(act):
+        if (state.get("prior_photos") and act["action"] in ("ask_owner", "reply")
+                and re.search(r"\b(?:waiting|pending|other card)\b", act["say"], re.I)
+                and _typed_listing_numbers(text, {})):
+            return ("The sale is for the new photo only. Use add_product, or change_price with the existing "
+                    "catalog id if already listed. No previous card is a choice.")
         pb = books.get(act.get("playbook")) if isinstance(act, dict) and act.get("playbook") else None
         # an edit or re-show of the waiting card of the SAME playbook needs his words, not the playbook's cue words again
         cues = pb.cues if pb is not None and pb.name != card_of else None
@@ -916,6 +971,20 @@ def _act(conv, msg, now, action, state, content, *, originals, earlier_batch=())
            # AGE-2237: his own words this turn (a till delete needs his word "permanently", never the model's)
            "said": next((t["owner"] for t in reversed(state.get("turns", [])) if "owner" in t), "")}
     clean, missing, bad = pb_mod.check(pb, action["fields"], ctx) if pb else ({}, [], [])
+    if state.get("prior_photos"):
+        sale = _typed_listing_numbers(ctx["said"], {})
+        if (sale or PHOTO_TURN.fullmatch(ctx["said"])) and (listed := _listed_product(action, content.products)):
+            conv._reply(f'{listed["name"]} is already on the site. I can help with its till price or stock.')
+            return "simple-reply"
+        if sale and action["action"] == "playbook":
+            prior = state.get("fields") or {}
+            # No private detail or price can move from the previous card. A conflicting model answer
+            # must not replace the product identified in the previous photo-only turn.
+            if (not pb or pb.name != "add_product" or bad or clean.get("till_too")
+                    or any(clean.get(k) not in (None, sale.get(k, prior.get(k))) for k in _LISTING_FACTS if k != "till_too")
+                    or any(prior.get(k) and prior[k] != clean.get(k) for k in ("name", "photo"))):
+                conv._reply("I couldn't match those details to the new photo. Please confirm its selling price.")
+                return "question"
     caption = clarify = None
     proposing = action["action"] == "playbook" and pb is not None
     if msg.attachments or (proposing and pb.name != "add_product"):

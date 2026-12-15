@@ -31,6 +31,14 @@ class SourceNegationTests(unittest.TestCase):
             for owner in ("not Straus", "never Straus", "without Straus", "isn't Straus", "isnt Straus", "dont use Straus"):
                 self.assertEqual(hits(collection, field, "Straus", owner), ask(collection, field), (field, owner))
 
+    def test_denied_brand_words_and_phrase_are_both_unbacked(self):
+        # Checking only the first negator or first brand word can wrongly
+        # count a later denied word as backing for the whole brand.
+        for owner in ("not harbor, not lane, not farm", "it is not harbor lane honey"):
+            with self.subTest(owner=owner):
+                self.assertEqual(hits("products", "brand", "Harbor Lane Farm", owner),
+                                 ask("products", "brand"))
+
     def test_affirmed_occurrence_or_other_significant_word_is_enough(self):
         for collection, field in FIELDS:
             for owner in ("Straus", "not Straus. Use Straus", "not Straus\nStraus", "not Straus; Straus",

@@ -1514,13 +1514,17 @@ def _same_card(conv, old, plan):
     return (old, draft) if draft else None
 
 
+def _listing_args(old):
+    try:
+        return next(o["args"] for o in json.loads(old["ops_json"] or "[]") if o.get("op") == "product.add")
+    except (StopIteration, ValueError, TypeError, KeyError, AttributeError):
+        return {}
+
+
 def _other_item(old, plan) -> bool:
     """AGE-2239 (suite ph-second-item-own-card): a new listing is a DIFFERENT product from the waiting card when its photo
     is not the card's photo and the two names share no word; it then gets its own card and the waiting one stays."""
-    try:
-        was = next(o["args"] for o in json.loads(old["ops_json"] or "[]") if o.get("op") == "product.add")
-    except (StopIteration, ValueError, TypeError, KeyError):
-        return False
+    was = _listing_args(old)
     new = plan["ops"][0]["args"]
     if was.get("photo") == new.get("photo"):
         return False
@@ -1557,7 +1561,7 @@ def _card_purchase(conv, state, row, *, discard=False):
         return None
 
 
-def _listing_edit(conv, now, state, words, target, pb, clean, plan):
+def _listing_edit(conv, now, state, words, target, pb, clean, plan, *, description=False):
     """Match the correction to one of this owner's waiting listings. Never edit the other or add a third."""
     from hass.skills import intake_simple, item_intake
 
@@ -1575,7 +1579,12 @@ def _listing_edit(conv, now, state, words, target, pb, clean, plan):
         return None
     args = draft["ops"][0]["args"]
     proposed = plan["ops"][0]["args"]
-    if edit:
+    if description:
+        # A rewrite can omit optional fields. Keep the verified maker and alt text in that case.
+        for field, key in (("brand", "brand"), ("image_alt", "imageAlt")):
+            if field not in clean and proposed[key] != args.get(key):
+                clean = {**clean, field: args.get(key)}
+    elif edit:
         basis = str(args.get("sellingPrice")).partition(" ")[2]
         if edit["unit"]:
             basis = "per lb" if re.search(r"lb|pound", edit["unit"], re.I) else "each"
@@ -1601,12 +1610,15 @@ def _listing_edit(conv, now, state, words, target, pb, clean, plan):
         return None
     # AGE-4148: that card's own supporting photos (kept in its private record), never this request's other photos
     card_ctx = {**state, "supporting": (rec or {}).get("supporting_photos") or []}
-    return {**state, "playbook": pb.name, "card": code}, clean, executors.product_add(clean, card_ctx), words
+    plan = executors.product_add(clean, card_ctx)
+    if description and plan["ops"][0]["args"] != {**args, "description": clean["description"]}:
+        return None
+    return {**state, "playbook": pb.name, "card": code}, clean, plan, words
 
 
 def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, caption=None):
     """The executor's ops through the ordinary editor.prepare, then the ordinary proposal: draft row, preview card, exact
-    yes code. A waiting card of the same playbook is replaced (a listing keeps its code)."""
+    yes code. A changed listing description needs fresh approval. Resends and price or name edits keep their code."""
     from hass import conversation as cmod
     from hass.ops import catalog, photos as photos_mod
     from hass.skills import item_intake
@@ -1641,6 +1653,12 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
                     conv._reply("I couldn't match that edit. Nothing changed. Say 'status' for the codes, "
                                 "then tell me the card code and its new price or name.")
                     return "question"
+                state, clean, plan, caption = change
+            elif waiting and _listing_args(waiting[0]).get("description") != clean["description"]:
+                change = _listing_edit(conv, now, state, words, None, pb, clean, plan, description=True)
+                if not change:
+                    conv._reply("I couldn't verify that edit. Your earlier preview is unchanged.")
+                    return "not-drafted"
                 state, clean, plan, caption = change
         # Keep the original owner evidence for this one open request even
         # after repeated photo retries push it out of the model's last turns.
@@ -1714,7 +1732,7 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
             clean = {**clean, "description": listing["description"]}
     conv._intake_listing = listing
     try:
-        if old is not None and listing:
+        if old is not None and listing and _listing_args(old).get("description") == listing["description"]:
             conv._audit("refused", old, "replaced")
             row = conv._propose(draft, msg.sender, now, row=old)  # same code, fresh hash, base and expiry
         else:
@@ -1722,6 +1740,9 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
             if old is not None:
                 conv._audit("refused", old, "replaced")
                 conv._move(old, "rejected", reason="revised", replaced_by=row["code"])
+                for item in state.get("photo_history", []):
+                    if item.get("code") == old["code"]:
+                        item["code"] = row["code"]
         conv._last_draft_code = row["code"]
         got = listing["intake"] if listing else {}
         rec = None

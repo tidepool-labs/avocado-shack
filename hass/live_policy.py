@@ -47,11 +47,7 @@ URL = re.compile(r"(?:https?://|www\.)\S+"
                  r"|(?<![\w@.\-])[a-z0-9][a-z0-9\-]*[a-z0-9](?:\.[a-z0-9\-]+)*\." + _TLDS + r"(?![\w\-])"   # a name of 2+ characters
                  r"|(?<![\w@.\-])[a-z0-9](?:\.[a-z0-9\-]+)*\." + _TLDS + r"(?![\w\-])", re.I)            # a 1-character name: any registered ending (x.pizza)
 _AT, _DOT = r"\s*[\[(]?\s*(?:@|\bat\b)\s*[\])]?\s*", r"\s*[\[(]?\s*(?:\.|\bdot\b)\s*[\])]?\s*"
-# "fresh at home. It tastes" crosses a sentence boundary. Limit the exception to plain words
-# and an English sentence opener with more prose. Even "john at gmail. com" stays protected.
-_PROSE_STOP = r"[a-z]+\s+at\s+[a-z]+\.\s+(?:it(?:['’]s)?|so|in|to)\s+(?!dot\b)[a-z]"
-SPELLED_ADDRESS = re.compile(r"\b(?!" + _PROSE_STOP + r")[\w.+\-]+" + _AT + r"[\w\-]+(?:"
-                             + _DOT + r"[\w\-]+)*?" + _DOT + _TLDS + r"\b", re.I)
+SPELLED_ADDRESS = re.compile(r"\b[\w.+\-]+" + _AT + r"[\w\-]+(?:" + _DOT + r"[\w\-]+)*?" + _DOT + _TLDS + r"\b", re.I)
 SPELLED_HOST = re.compile(r"\b[\w\-]+\s*[\[(]?\s*\bdot\b\s*[\])]?\s*" + _TLDS + r"\b", re.I)
 HANDLE = re.compile(r"(?<![\w@.])@[a-z0-9_](?:[a-z0-9_.]*[a-z0-9_])?", re.I)
 CONTACT = (EMAIL, PHONE, URL, SPELLED_ADDRESS, SPELLED_HOST, HANDLE)
@@ -230,6 +226,20 @@ PRIVATE = {
 }
 
 
+# A spaced country ending can be a real address even with more prose ("john at mail. it for details").
+# Recognize a serving instruction on both sides of the stop. Keep the contact patterns themselves intact.
+_SERVING_STOP = re.compile(
+    r"(?:grind(?:ing)?|brew(?:ing)?|fresh) at (?:home|work)\.\s+"
+    r"(?:it(?:['’]s\s+\w+|\s+(?:tastes|is|goes|pairs))|so\s+(?:smooth|rich|good)|in\s+(?:the|your|a)|to\s+serve)\b", re.I)
+
+
+def _serving_stop(text, start):
+    if not _SERVING_STOP.match(text, start):
+        return False
+    before = text[:start].rstrip()
+    return not before or before[-1] in ".!?" or bool(re.search(r"\b(?:grind|brew)(?:ing)?$", before, re.I))
+
+
 def _pieces(value):
     """[(shown text, skeleton)] per sentence. HASS-SEC-2 (H1): the text is first unhidden (NFKC, invisible characters and
     accents dropped), then cut at . ! ? ; and line breaks, never inside a contact token (an email, phone, web address or an
@@ -242,7 +252,8 @@ def _pieces(value):
         return [(claims.unhidden(text), claims.skeleton(text))]
     shown = claims.unhidden(value)
     look = shown.translate(claims._LOOKALIKE)  # one letter for one letter: the same positions as shown
-    spans = [m.span() for rx in CONTACT for m in rx.finditer(look)]
+    spans = [m.span() for rx in CONTACT for m in rx.finditer(look)
+             if rx is not SPELLED_ADDRESS or not _serving_stop(look, m.start())]
     cuts = [m.start() for m in re.finditer(r"[.!?;\n]", look)
             if not any(start <= m.start() < end for start, end in spans)
             and not (look[m.start() - 1:m.start()].isdigit() and look[m.start() + 1:m.start() + 2].isdigit())]

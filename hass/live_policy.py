@@ -226,6 +226,20 @@ PRIVATE = {
 }
 
 
+# A spaced country ending can be a real address even with more prose ("john at mail. it for details").
+# Recognize a serving instruction on both sides of the stop. Keep the contact patterns themselves intact.
+_SERVING_STOP = re.compile(
+    r"(?:grind(?:ing)?|brew(?:ing)?|fresh) at (?:home|work)\.\s+"
+    r"(?:it(?:['’]s\s+\w+|\s+(?:tastes|is|goes|pairs))|so\s+(?:smooth|rich|good)|in\s+(?:the|your|a)|to\s+serve)\b", re.I)
+
+
+def _serving_stop(text, start):
+    if not _SERVING_STOP.match(text, start):
+        return False
+    before = text[:start].rstrip()
+    return not before or before[-1] in ".!?" or bool(re.search(r"\b(?:grind|brew)(?:ing)?$", before, re.I))
+
+
 def _pieces(value):
     """[(shown text, skeleton)] per sentence. HASS-SEC-2 (H1): the text is first unhidden (NFKC, invisible characters and
     accents dropped), then cut at . ! ? ; and line breaks, never inside a contact token (an email, phone, web address or an
@@ -238,7 +252,8 @@ def _pieces(value):
         return [(claims.unhidden(text), claims.skeleton(text))]
     shown = claims.unhidden(value)
     look = shown.translate(claims._LOOKALIKE)  # one letter for one letter: the same positions as shown
-    spans = [m.span() for rx in CONTACT for m in rx.finditer(look)]
+    spans = [m.span() for rx in CONTACT for m in rx.finditer(look)
+             if rx is not SPELLED_ADDRESS or not _serving_stop(look, m.start())]
     cuts = [m.start() for m in re.finditer(r"[.!?;\n]", look)
             if not any(start <= m.start() < end for start, end in spans)
             and not (look[m.start() - 1:m.start()].isdigit() and look[m.start() + 1:m.start() + 2].isdigit())]

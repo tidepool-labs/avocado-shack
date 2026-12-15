@@ -93,6 +93,7 @@ def edit_draft(text, before=PLAIN):
 class H1ClaimGateTests(unittest.TestCase):
     def slots(self, text):
         return {"description": policy.check(edit_draft(text)),
+                "store intro": policy.check(edit(PLAIN, text, "intro", "store", "store.set_intro")),
                 "imageAlt": policy.check(maker_draft("Harbor Lane is based in Ventura.", alt=text)),
                 "maker story": policy.check(maker_draft(text)),
                 "hike title": policy.check(hike_draft(text))}
@@ -143,6 +144,36 @@ class H1ClaimGateTests(unittest.TestCase):
                 self.assertEqual(policy.check(edit_draft(text)), [])
                 self.assertEqual(policy.check(hike_draft(text)), [])
                 self.assertEqual(policy.check(maker_draft(text)), [])
+
+    def test_coffee_description_has_two_sentences_not_an_email_address(self):
+        original = ("Whole bean coffee with a deep, dark roast for grinding at home. "
+                    "Brew a strong pot to start the morning or enjoy a cup after dinner.")
+        for text in ("Dark roast whole bean coffee to grind fresh at home. "
+                     "It tastes nice with a splash of milk, so try it in your morning cup.",
+                     "Grind at home. It tastes nice.", "Grind at home. So smooth.", "Fresh at home. It tastes nice.",
+                     "Grind at home. In the morning, add milk.", "Brew at work.\nTo serve, add milk.",
+                     "Grind at home. It's good with milk.", "Grind at home. it tastes nice."):
+            with self.subTest(text=text):
+                self.assertEqual(policy._protected(text)[1], set())
+                self.assertEqual(len(policy.sentences(text)), 2)
+                self.assertEqual(policy.check(edit_draft(text, original)), [])
+
+    def test_contact_details_still_refused_beside_ordinary_sentences(self):
+        copy = "Grind at home. It tastes nice."
+        for address in ("john at gmail dot com", "john at gmail.com", "john@gmail.com", "harborlane.photography",
+                        "john @ gmail. com", "john [at] gmail [dot] com", "john at gmail . com", "john at gmail. com",
+                        "john at mail. it", "john at shop. Co dot uk", "john [at] home. It tastes nice",
+                        "john at shop. Co for details", "john.smith at shop. It for details",
+                        "john at mail.example.co.uk", "fresh at home.it", "fresh@home. It tastes nice",
+                        "Contact john at mail. it for details", "john at mail. So send orders",
+                        "john at mail. in today", "john at mail. To serve", "john at home. It tastes nice",
+                        "fresh at mail. It tastes nice", "Contact fresh at home. it for details",
+                        "Contact grind at home. It tastes nice", "fresh at home. it dot com"):
+            with self.subTest(address=address):
+                self.assertIn("contact", policy._protected(address)[1])
+                for text in (copy + " " + address, address + ". " + copy):
+                    for slot, reasons in self.slots(text).items():
+                        self.assertIn("protected sentences: contact", reasons, slot)
 
     def test_an_edit_that_keeps_an_existing_claim_sentence_still_passes(self):
         before = "Picked fresh from our own orchard. Sweet and creamy."

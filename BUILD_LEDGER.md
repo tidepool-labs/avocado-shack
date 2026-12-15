@@ -16,6 +16,9 @@ Chat and product cards show a source only when one is known. The cards keep the 
 ordering, and the product photo opens the item link. The preview and the static site builder use the same
 compact counter assets. The release baseline and owner approval checks still apply.
 
+New item photos and their sale details stay together when another card is waiting. A recognized product
+already on the site gets a short offer of price or stock help. The earlier draft stays untouched.
+
 ## AGE-4148 — New item photos (December 14, 2026)
 
 The listing uses the product front and keeps other views with the private intake. A cleanup failure can be retried

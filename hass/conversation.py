@@ -142,8 +142,8 @@ SHELF_CLOCK = "The last shelf check is dated in the future, so the date on this 
 MEET_NO = "Okay. Where should people meet? Tell me the spot, like a trailhead or a parking lot."  # HASS-CHAT-1
 # HASS-CHAT-1 (C): a proposal whose picture could not be drawn is never silent; the picture is tried once more a bit later
 PREVIEW_FAILED_HEAD = "I could not draw the picture right now; here is exactly what will change:"
-OWNER_CHECK_LINE = ("Picture: styled from your photo. Please check the label on the picture matches your product before "
-                    "you say yes.")  # AGE-2408 (G: A): an owner-check picture (photoOwnerCheck), on every new product card
+OWNER_CHECK_LINE = ("Picture: styled from your photo. I couldn't verify all the print. "
+                    "Please check the label against the package before you say yes.")  # AGE-2408 (G: A)
 # AGE-2149: edits of a listed product previewed as that product's own card (as product.add), never as the product grid.
 CARD_EDIT_OPS = frozenset({"product.set_photo", "product.edit", "product.set_availability", "product.clear_availability"})
 # P1F: a live approval preview that cannot go as its exact tracked card is never sent another way; the owner hears this.

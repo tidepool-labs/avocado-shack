@@ -986,9 +986,14 @@ def text_changed(scores, known=None) -> bool:
     """True when a word the edited label shows is not in Mike's photo at that spot (judgeable words only): it looks
     unlike that spot, or it only looks a little like it (under WORD_SURE) and is not among the words read on the photo
     (when the photo reads at all). A plausible but different word in the same place is the case the second rule
-    catches."""
+    catches. Require an owner check if none of the edit's words can be compared, or if even one is too small
+    and the source reader found no words. A genuinely blank label has no edited words to check."""
+    if scores and all(score is None for _word, score in scores):
+        return True
     for word, s in scores:
         if s is None:
+            if not known:
+                return True
             continue
         if s < WORD_MIN:
             return True

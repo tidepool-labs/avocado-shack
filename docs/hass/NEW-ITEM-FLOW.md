@@ -72,6 +72,8 @@ that came first: short answers, then the rules. Mike's side is in [the phone gui
   The selected front can start processing while the owner answers the price question. Hermes uses its existing
   sign-in for a high-quality `gpt-image-2` edit with a 90-second timeout. The product, colour and label checks run
   separately. With `photoOwnerCheck`, a label-only uncertainty asks the owner to check the picture before approval.
+  This includes distant shots when none of the edited words are large enough to compare, or the original
+  yields no readable words and some print cannot be compared. A plain item without lettering needs no label check.
   A product, colour or style mismatch rules out that edit.
   If a first edit changes the colour, the remaining time may allow one colour-preserving cutout. It runs
   only when at least half an image call and the full verification time remain in the original budget.

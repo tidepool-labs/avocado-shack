@@ -49,6 +49,21 @@ def settings_of(test, **settings):
 
 @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
 class Gate(unittest.TestCase):
+    def test_edit_words_too_small_to_compare_need_a_label_check(self):
+        data = tpp.photo("jar-white-sheet")
+        edited = tpp.edit_of(data)
+        # The reader worked in both directions. No lettering was readable in
+        # the original, yet the cleanup has legible words on the distant jar.
+        printed = [("SUNNY", (340, 396, 40, 1)), ("HONEY", (384, 396, 45, 1))]
+        with mock.patch.object(photo_polish, "photo_words", return_value=[]), \
+                mock.patch.object(photo_polish, "words", side_effect=[printed, []]):
+            out = photo_polish.gate(data, edited)
+            plain = photo_polish.gate(data, edited)
+        self.assertEqual(out["metrics"]["words"], [("SUNNY", None), ("HONEY", None)])
+        self.assertEqual((out["ok"], out["code"], out["jpeg"]), (False, "text", None))
+        self.assertEqual(out["check_jpeg"], plain["jpeg"])
+        self.assertTrue(plain["ok"])
+
     def test_an_unreadable_label_keeps_the_framed_edit_for_the_owner_only(self):
         data = tpp.photo("jar-white-sheet")
         with mock.patch.object(photo_polish, "words", lambda framed, scale=2: None):
@@ -90,7 +105,7 @@ class OwnerCheck(unittest.TestCase):
         chat, _ = self.chat(MILK, settings=CHECK)
         disposition, said = self.say(chat, TWO, base.JAR)
         self.assertEqual(disposition, "proposed", said)
-        self.assertIn("Please check the label on the picture matches your product before you say yes.", "\n".join(said))
+        self.assertIn("Please check the label against the package before you say yes.", "\n".join(said))
         self.assertEqual(chat.commits(), 0)  # nothing before the yes
         self.say(chat, "yes " + self.card(chat)["code"])
         self.assertEqual(self.picture(chat, self.product(chat, "Whole milk")), self.unconfirmed)
@@ -136,7 +151,8 @@ class OwnerCheck(unittest.TestCase):
         self.assertEqual(disposition, "proposed", said)
         code = self.card(chat)["code"]
         self.assertEqual("\n".join(said).splitlines(), [
-            "Picture: styled from your photo. Please check the label on the picture matches your product before you say yes.",
+            "Picture: styled from your photo. I couldn't verify all the print. "
+            "Please check the label against the package before you say yes.",
             item_card_caption(chat, code)])
         self.assertEqual(chat.out.sent[-1]["attachments"], [str(shot)])
         self.assertEqual(chat.commits(), 0)
@@ -169,7 +185,8 @@ class OwnerCheck(unittest.TestCase):
         disposition, said = self.say(chat, "again " + code)
         self.assertEqual(disposition, "proposed", said)
         self.assertEqual("\n".join(said).splitlines(), [
-            "Picture: styled from your photo. Please check the label on the picture matches your product before you say yes.",
+            "Picture: styled from your photo. I couldn't verify all the print. "
+            "Please check the label against the package before you say yes.",
             item_card_caption(chat, code)])
         (card,) = chat.cards
         self.assertEqual(chat.store.receipt_for(card["outbox_id"])["state"], "confirmed")

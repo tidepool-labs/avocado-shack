@@ -364,6 +364,10 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(result["metrics"]["text_removed"])
         self.assertLess(result["metrics"]["kept"][0][1], photo_polish.WORD_MIN)
 
+    def test_a_matching_logo_cannot_vouch_for_unreadable_print(self):
+        self.assertTrue(photo_polish.text_changed([("HONEY", 0.7), ("SUNNY", None)], set()))
+        self.assertFalse(photo_polish.text_changed([("HONEY", 0.7), ("SUNNY", 0.6)], set()))
+
     def test_a_plausible_new_word_must_be_read_on_the_photo(self):
         known = {"HONE", "ILDFLOWER", "RIDGE", "ROAS"}  # what tesseract reads on Mike's photo, slips included
         self.assertFalse(photo_polish.text_changed([("HONEY", 0.5), ("WILDFLOWER", 0.4), ("ROAST", 0.45)], known))

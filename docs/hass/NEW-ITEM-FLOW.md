@@ -78,7 +78,8 @@ that came first: short answers, then the rules. Mike's side is in [the phone gui
 * The simple brain can retry a failed cleanup from the stored original on the next listing turn or preview request.
   It can use a passing local render in the meantime. Where neither picture works, it explains the problem and can
   show an unpostable text preview. Only a rejected image after a retry can prompt a retake, once per item.
-  A service outage alone never prompts a retake. The owner can decline or drop the item.
+  A service outage alone never prompts a retake. A newly received photo gets a preview first, even when
+  two quick edits both fail. The owner can decline or drop the item.
 * Each attempt has its own private record under `<mediaRoot>/polish/`. The draft binds the selected attempt and
   image digest. An improved picture requires a new preview and delivery receipt. Replaying a preview keeps its
   original approval deadline. Approval and readback use the exact picture the owner saw.

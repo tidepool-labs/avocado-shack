@@ -150,11 +150,20 @@ class ContractTests(unittest.TestCase):
         data = photo("jar-dark-wood")
         self.assertFalse(photo_polish.nutrition_panel({"SERVING", "SUGGESTION"}))
         self.assertFalse(photo_polish.nutrition_panel({"FACTS"}))
-        outcomes = [[], [("NUTRITION", ()), ("CALORIES", ())]]
-        with mock.patch.object(photo_polish, "words", side_effect=outcomes) as read:
+        def tilted(png, **kw):
+            with Image.open(io.BytesIO(png)) as image:
+                box = (image.width // 2, image.height // 2, 12, 6)
+            return [] if read.call_count == 1 else [("NUTRITION", box), ("CALORIES", box)]
+        with mock.patch.object(photo_polish, "words", side_effect=tilted) as read:
             self.assertTrue(photo_polish.nutrition_panel(photo_polish.package_marks(data)))
         self.assertEqual(read.call_count, 2)
         self.assertLessEqual(read.call_args_list[-1].kwargs["timeout"], read.call_args_list[0].kwargs["timeout"])
+
+    def test_nutrition_labels_on_other_containers_at_the_edge_do_not_veto_the_front(self):
+        background = [("NUTRITION", (25, 4, 21, 5)), ("FACTS", (46, 4, 10, 5)), ("CALORIES", (25, 15, 18, 5))]
+        package = [("GRATED", (90, 85, 41, 9))]
+        with mock.patch.object(photo_polish, "words", return_value=background + package):
+            self.assertEqual(photo_polish.package_marks(photo("jar-dark-wood")), {"GRATED"})
 
     def test_a_faithful_edit_is_published_the_same_every_time(self):
         bare = Bare(self)

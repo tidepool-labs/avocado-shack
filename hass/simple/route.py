@@ -662,7 +662,7 @@ def _replacement_card(conv, state, clean, ctx, now):
                 and all(clean.get(k) == prior.get(k) for k in ("name", "brand", "category")))
 
 
-def _retake(conv, state, pb, clean, listing):
+def _retake(conv, state, pb, clean, listing, *, new_photos):
     """AGE-4148: the house style cannot use the listing's photo. The request keeps everything he said (price, purchase
     details) and what the label gave, so his next photo becomes the card without asking again."""
     from hass.skills import intake_simple
@@ -683,7 +683,9 @@ def _retake(conv, state, pb, clean, listing):
                            got.get("code"), "Photo cleanup isn't available right now.")
         except Exception:  # noqa: BLE001 - a store problem is never the owner's photo problem
             problem = "I couldn't read the stored picture right now."
-    if ask and not (state.get("asked_retake") or state.get("declined_retake")):
+    # Two fast edits can finish on the initial photo turn. Give the owner
+    # the safe preview first, even if both of those edits were rejected.
+    if ask and not (new_photos or state.get("asked_retake") or state.get("declined_retake")):
         state["asked_retake"] = True
         conv._problem("could-not-do", "photo-retake")
         answer = problem + " Could you send another front photo?"
@@ -988,6 +990,7 @@ def _act(conv, msg, now, action, state, content, *, originals, earlier_batch=())
         return "simple-reply"
     if pb and pb.name == "add_product":
         prior = state.get("fields") or {} if state.get("playbook") == pb.name and not state.get("card") else {}
+        extra_view = False
         # A separate, uncaptioned reverse view can arrive while the owner is
         # answering the price question. Join only the exact earlier batch
         # when the same product and its already identified front remain.
@@ -998,6 +1001,7 @@ def _act(conv, msg, now, action, state, content, *, originals, earlier_batch=())
                 and ctx["photos"] == [*earlier_batch, *ctx["batch"]]
                 and all(clean.get(k) == prior.get(k) for k in ("name", "brand", "category"))):
             ctx["batch"] = state["batch"] = ctx["photos"]
+            extra_view = True
         if not (state.get("card") or listing_photos or state.get("question") in (PICK_ITEM, PAIR_CHECK)):
             for k, v in _purchase_facts(ctx["said"]).items():
                 if k not in clean and k not in bad:
@@ -1042,6 +1046,8 @@ def _act(conv, msg, now, action, state, content, *, originals, earlier_batch=())
             private_facts = any(k in clean or k in prior for k in ("cost", "qty", "supplier"))
             if not ctx["photos"] and (private_facts or clean.get("price")):
                 action = {**action, "say": pb_mod.question(pb, ["photo"])}
+            elif extra_view and missing == ["price"] and re.search(r"\b(price|sell|charge)\b", state["question"], re.I):
+                action = {**action, "say": "I kept this view with the same item."}
             elif private_facts and not clean.get("price") and clean.get("photo_view") in _DISPLAY_VIEWS:
                 action = {**action, "say": "What price should it sell for?"}
         pending = state.get("playbook")
@@ -1503,7 +1509,7 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
     if out.get("result") != "ok":
         if "listing" in plan and cmod._reason(out) in photos_mod.RETAKE.values():
             state.setdefault("listing_evidence", owner)
-            return _retake(conv, state, pb, clean, plan["listing"])
+            return _retake(conv, state, pb, clean, plan["listing"], new_photos=bool(msg.attachments))
         conv._reply(conv._plain(cmod._reason(out)))
         return "not-drafted"
     draft = out["draft"]

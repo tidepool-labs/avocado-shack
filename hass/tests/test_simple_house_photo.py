@@ -333,6 +333,18 @@ class RetakeKeepsTheItem(unittest.TestCase):
         self.assertNotIn("another front photo", said[0])
         self.assertFalse(chat.drafts())
 
+    def test_two_rejected_edits_on_the_first_turn_give_text_before_a_decline(self):
+        chat, _ = self.chat(self.PRICED)
+        chat.conv.polish_transport = edit = SlowEdit(0)
+        with mock.patch.object(photo_polish, "gate", return_value={"ok": False, "code": "colour"}):
+            for text, pictures, count in ((self.ANSWER, [JAR_PANEL], 2), ("do your best", [], 3)):
+                result, said = self.say(chat, text, *pictures)
+                self.assertEqual((result, edit.calls), ("question", count))
+                self.assertIn("text preview", said[0])
+                self.assertIn("Price: $2.00", said[0])
+                self.assertNotIn("another front photo", said[0])
+                self.assertFalse(chat.drafts())
+
     def test_service_failure_keeps_a_private_draft_and_retries_at_the_next_preview(self):
         for request in ("Show a previw with the existing photos", "use the original pictures", "do your best",
                         "can you show me what the render looks like?", "just use it",

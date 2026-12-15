@@ -930,7 +930,13 @@ def package_marks(web):
             buf = io.BytesIO()
             im.save(buf, "PNG")
             remaining = deadline - time.monotonic()
-            return words(buf.getvalue(), scale=scale, timeout=remaining) if remaining > 0 else None
+            found = words(buf.getvalue(), scale=scale, timeout=remaining) if remaining > 0 else None
+            if found is None:
+                return None
+            # A shelf shot can contain nutrition tables on nearby packages.
+            # Text confined to the margins cannot veto the chosen subject.
+            return [(word, box) for word, box in found if word not in PANEL_WORDS or (
+                .2 <= (box[0] + box[2] / 2) / im.width <= .8 and .2 <= (box[1] + box[3] / 2) / im.height <= .8)]
 
         found = read(photo)
         marks = {word for word, _ in found or ()}

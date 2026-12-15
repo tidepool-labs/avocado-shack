@@ -1529,7 +1529,7 @@ class NewItemPhotos(unittest.TestCase):
     def test_a_reverse_view_arrives_separately_while_waiting_for_the_sale(self):
         chat, brain = self.chat(ASK_PRICE, ASK_PRICE, PRICED)
         self.assertEqual(self.say(chat, "New item", base.JAR)[0], "question")
-        self.assertEqual(self.say(chat, "", JAR_PANEL)[0], "question")
+        self.assertEqual(self.say(chat, "", JAR_PANEL), ("question", ["I kept this view with the same item."]))
         front, panel = self.photos_after_first_turn(chat)
         result, said = self.say(chat, "8.99$ each")
         self.assertEqual(result, "proposed", said)

@@ -535,7 +535,7 @@ def counter_card_layout(site: Path) -> dict[str, bytes]:
     if any(p.is_symlink() or not p.is_file() for p in (shop, style)):
         return {}
     js, css = shop.read_bytes(), style.read_bytes()
-    if b"counter-generic" not in js or b".counter-home #catalog-grid" not in css:
+    if b"counter-generic" not in js:
         return {}
     changes = {}
     gallery = b".counter-home #catalog-grid a.food-card-top .counter-generic { display: none; }"

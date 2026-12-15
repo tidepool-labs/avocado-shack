@@ -1121,9 +1121,18 @@ class LiveEditor(conversation.Editor):
                 return self.refuse('someone else changed the website repo; G must check')
             try:
                 current = self.baseline(books, change_id)
-                if (not undo and any(r.get('collection') == 'products' and r.get('after') for r in draft.get('records', []))
-                        and self._pending_counter(self.wt, current)):
-                    return self.refuse('the new card layout needs its own release first')
+                if self._pending_counter(self.wt, current):
+                    # A CSS edit (or its undo) would change the source used to identify the
+                    # old layout, silently pulling in shop.js after the writer was saved.
+                    product = not undo and any(r.get('collection') == 'products' and r.get('after')
+                                               for r in draft.get('records', []))
+                    touches_css = False
+                    if design := editor._design_call(Path(self.state_dir), draft['ops']):
+                        checked = editor._design_compute(design, self.wt, Path(self.state_dir))
+                        if checked['result'] != 'ok': return checked
+                        touches_css = sitegen.SITE_PREFIX + 'style.css' in checked['paths']
+                    if product or touches_css:
+                        return self.refuse('the new card layout needs its own release first')
             except (ValueError, subprocess.SubprocessError, OSError):
                 self.alert('baseline')
                 return self.refuse("the website and Hass's copy differ; G must check")

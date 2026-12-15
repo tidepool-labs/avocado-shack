@@ -1,4 +1,4 @@
-"""AV1622-06 tests: product.add records the Pacific day it was added (addedOn); the browser shows New for 14 days.
+"""AV1622-06 tests: product.add records the Pacific date. Recency affects order only.
 
 Ops run on a throwaway Git repo with a linked writer worktree (test_catalog_ops.CatalogRepo) at a supplied clock; the
 real storefront-mockup/shop.js runs under Node (hass/tests/fixtures/shop_new_driver.cjs) at supplied instants, with the
@@ -45,6 +45,10 @@ def badges(cases):
 
 def seen(product, instant):
     return badges([{"product": product, "now": instant.isoformat()}])[0]
+
+
+def recent(product, instant):
+    return badges([{"product": product, "now": instant.isoformat(), "recent": True}])[0]
 
 
 class AddedOnTests(CatalogTestCase):
@@ -131,7 +135,7 @@ class NewWindowTests(unittest.TestCase):
                 with self.subTest(case=name, age=age):
                     # noon Pacific on that day, as a UTC instant (UTC and Pacific dates agree at 20:00Z)
                     instant = datetime.combine(day + timedelta(days=age), datetime.min.time(), tzinfo=UTC) + timedelta(hours=20)
-                    self.assertEqual("<span>New</span>" in seen({"name": "x", "addedOn": added}, instant), expect)
+                    self.assertEqual(recent({"name": "x", "addedOn": added}, instant), expect)
 
     def test_utc_and_pacific_disagree(self):
         product = {"name": "x", "addedOn": "2026-03-01"}
@@ -140,24 +144,42 @@ class NewWindowTests(unittest.TestCase):
                                 (at(2026, 3, 15, 7, 0), False),  # 00:00 PDT on 03-15: age 14
                                 (at(2026, 2, 28, 23, 0), False)):  # 15:00 Pacific on 02-28: before the add
             with self.subTest(instant=instant.isoformat()):
-                self.assertEqual("<span>New</span>" in seen(product, instant), expect)
+                self.assertEqual(recent(product, instant), expect)
 
     def test_missing_invalid_future_fail_closed(self):
         now = at(2026, 3, 5, 20)
         for value in (None, "", "2026-02-30", "2026-3-1", 20260301, "2026-03-06"):
             with self.subTest(value=value):
                 product = {"name": "x"} if value is None else {"name": "x", "addedOn": value}
+                self.assertFalse(recent(product, now))
                 self.assertEqual(seen(product, now), "")
 
 
 class BadgeCompositionTests(CatalogTestCase):
+    def test_unknown_maker_has_no_placeholder_but_a_named_supplier_and_image_link_survive(self):
+        # A newly added product must not gain generic text on its item page.
+        product = dict(id="p 1", name="Organic coffee", brand="Producer not identified",
+                       displayBrand="From the market", addedOn="2026-03-01", sellingPrice="5.00 each",
+                       description="Brew with milk.", image="cup.png", category="pantry")
+        bare, known = badges([dict(product=p, now=at(2026, 3, 5, 20).isoformat(), card=True)
+                              for p in (product, {**product, "supplier": "Rain & Sun", "displayBrand": "Hill Farm"})])
+        for card in (bare, known):
+            for removed in ("From the market", "Producer not identified", "Ask us about", ">New<", "Link to this"):
+                self.assertNotIn(removed, card)
+            for wanted in ('href="?item=p%201#market"', 'aria-label="Organic coffee"', "$5.00 each",
+                           "<span>Organic</span>", "Brew with milk."):
+                self.assertIn(wanted, card)
+        self.assertNotIn("origin-label", bare)
+        self.assertIn("From Rain &amp; Sun", known)
+        self.assertIn("Hill Farm", known)
+
     def test_badge_composition_and_render_paths(self):
         now = at(2026, 3, 5, 20)
         plain, organic = {"name": "Quince"}, {"name": "Organic quince"}
         new = {"addedOn": "2026-03-01"}
         cases = [({**plain}, ""), ({**organic}, '<div class="food-badges"><span>Organic</span></div>'),
-                 ({**plain, **new}, '<div class="food-badges"><span>New</span></div>'),
-                 ({**organic, **new}, '<div class="food-badges"><span>Organic</span><span>New</span></div>')]
+                 ({**plain, **new}, ""),
+                 ({**organic, **new}, '<div class="food-badges"><span>Organic</span></div>')]
         got = badges([{"product": p, "now": now.isoformat()} for p, _ in cases])
         for (product, want), html in zip(cases, got):
             with self.subTest(product=product):
@@ -170,11 +192,11 @@ class BadgeCompositionTests(CatalogTestCase):
         self.assertNotIn("isNew", record)
         old = [p for p in repo.catalog() if p["id"] != "photo-product-175"]
         self.assertTrue(old and all("addedOn" not in p for p in old))
-        self.assertEqual(seen(record, at(2026, 3, 14, 20)), '<div class="food-badges"><span>Organic</span><span>New</span></div>')
+        self.assertEqual(seen(record, at(2026, 3, 14, 20)), '<div class="food-badges"><span>Organic</span></div>')
         self.assertEqual(seen(record, at(2026, 3, 15, 20)), '<div class="food-badges"><span>Organic</span></div>')
         self.assertEqual(seen(old[0], at(2026, 3, 2, 20)).count("New"), 0)
         # every render path (initial, filter, append) draws cards through card(), which draws badges() once
         source = (SITE_DIR / "shop.js").read_text("utf-8")
         self.assertEqual(source.count("food-badges"), 1)
         self.assertEqual(source.count("${badges(p)}"), 1)
-        self.assertEqual(source.count("isNew("), 2)  # its definition and the one call inside badges()
+        self.assertNotIn("<span>New</span>", source)

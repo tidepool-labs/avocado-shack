@@ -1002,6 +1002,17 @@ class LiveEditor(conversation.Editor):
             result[rel] = path.read_bytes()
         return result
 
+    def _pending_counter(self, root, published=None):
+        """Keep the old compact layout until the operator releases the new one as a baseline.
+        Only the choice of static inputs changes. The entire rebuilt site must still match the checkout."""
+        source = root / sitegen.SITE_PREFIX
+        changes = sitegen.counter_card_layout(source)
+        if not changes:
+            return False
+        if published is None:
+            published = self.tree()
+        return all(published.get(rel) == (source / rel).read_bytes() for rel in changes)
+
     def build(self, commit, today, cid, label, checks=False):
         folder = self.root / 'build' / cid / label
         if folder.exists(): shutil.rmtree(folder)
@@ -1013,7 +1024,9 @@ class LiveEditor(conversation.Editor):
             if sitegen.stale_paths(content, folder) or migration_check.run_checks(folder)[0]: raise ValueError('build-check')
             subprocess.run([sys.executable, '-B', '-m', 'unittest', 'hass.tests.test_publish', 'hass.tests.test_content',
                             'hass.tests.test_style_no_commerce'], cwd=folder, capture_output=True, timeout=300, check=True)
-        return sitegen.publish_files(content, folder, today=date.fromisoformat(today))
+        # A routine content release must never carry an unapproved redesign along with it.
+        keep = label != 'baseline' and self._pending_counter(folder)
+        return sitegen.publish_files(content, folder, today=date.fromisoformat(today), preserve_counter=keep)
 
     def baseline(self, books, cid):
         if books['last_build_today'] is None: raise ValueError('baseline-date')
@@ -1106,7 +1119,20 @@ class LiveEditor(conversation.Editor):
             except (ValueError, subprocess.SubprocessError, OSError):
                 self.alert('site-state')
                 return self.refuse('someone else changed the website repo; G must check')
-            try: self.baseline(books, change_id)
+            try:
+                current = self.baseline(books, change_id)
+                if self._pending_counter(self.wt, current):
+                    # A CSS edit (or its undo) would change the source used to identify the
+                    # old layout, silently pulling in shop.js after the writer was saved.
+                    product = not undo and any(r.get('collection') == 'products' and r.get('after')
+                                               for r in draft.get('records', []))
+                    touches_css = False
+                    if design := editor._design_call(Path(self.state_dir), draft['ops']):
+                        checked = editor._design_compute(design, self.wt, Path(self.state_dir))
+                        if checked['result'] != 'ok': return checked
+                        touches_css = sitegen.SITE_PREFIX + 'style.css' in checked['paths']
+                    if product or touches_css:
+                        return self.refuse('the new card layout needs its own release first')
             except (ValueError, subprocess.SubprocessError, OSError):
                 self.alert('baseline')
                 return self.refuse("the website and Hass's copy differ; G must check")
@@ -1138,7 +1164,8 @@ class LiveEditor(conversation.Editor):
             return
         # A built record is the durable intent for mirroring and committing locally.
         try:
-            files = self.build(j['writer_after'], j['today'], j['change_id'], 'new', checks=True)
+            label = 'baseline' if j['kind'] == 'baseline' else 'new'
+            files = self.build(j['writer_after'], j['today'], j['change_id'], label, checks=True)
             old = self.tree()
             before = self.build(j['writer_before'], j['today'], j['change_id'], 'before')
             if j['kind'] != 'baseline':
@@ -1438,7 +1465,7 @@ class LiveEditor(conversation.Editor):
                     if self.stopped(): return {'result': 'held'}
                 self.site_state(books['last_site_commit'])
                 head = self.git('rev-parse', 'HEAD', cwd=self.wt)
-                files = self.build(head, self.day(), 'baseline', 'new', checks=True)
+                files = self.build(head, self.day(), 'baseline', 'baseline', checks=True)
                 manifest = sha(json.dumps({p: sha(b) for p, b in files.items()}, sort_keys=True).encode())[:12]
                 risks = privacy(files, {}, 'hass baseline: ' + head, self.private_values())
                 if confirm != manifest or risks:

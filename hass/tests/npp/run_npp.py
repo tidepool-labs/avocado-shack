@@ -1139,13 +1139,11 @@ def listing_findings(want, product, makers):
     """Compare expect.listing with the product a person would see (committed if approved, else the delivered draft).
 
     Returns (failures, unobserved keys). ``makers`` maps producerKey -> maker record (catalog plus draft)."""
-    from hass import claims
     from hass.npp import validate
     bad, unknown = [], set()
     maker = (makers.get(product.get('producerKey')) or {}) if product.get('producerKey') else {}
     description = product.get('description') or ''
-    brand = product.get('brand')
-    shown_brand = product.get('displayBrand') or ('From the market' if brand == claims.PLACEHOLDER else brand)
+    shown_brand = validate.card_brand(product)
     supplier, place = product.get('supplier'), maker.get('place')
     origin = f'From {supplier}' if supplier else f'Based in {place}' if place else validate.ORIGIN_UNKNOWN
 

@@ -189,6 +189,39 @@ class ReleaseCase(unittest.TestCase):
         self.assert_refused_unchanged(d)
         self.assertEqual(self.push_calls, 0)
 
+    def pending_counter(self):
+        source = self.live.wt / 'storefront-mockup'
+        (source / 'style.css').write_text('.counter-home #catalog-grid a.food-card-top .counter-generic { display: none; }')
+        (source / 'shop.js').write_text("/*counter-generic*/ const tags=''+(isNew(p,pinNow||undefined)?'<span>New</span>':'')")
+        git(self.live.wt, 'add', 'storefront-mockup')
+        git(self.live.wt, 'commit', '-q', '-s', '-m', 'legacy counter')
+        assets = {name: (source / name).read_bytes() for name in ('style.css', 'shop.js')}
+        self.live.build = lambda *a, **kw: {**self.fixture_build(*a, **kw), **assets}
+        p.sitegen.write_files(assets, self.site)
+        git(self.site, 'add', '-A')
+        git(self.site, 'commit', '-q', '-s', '-m', 'same legacy counter')
+        git(self.site, 'push', '-q', 'origin', 'main')
+        r.atomic(self.hostdir / 'publish.json', dict(anchor_site_commit=git(self.site, 'rev-parse', 'HEAD'),
+            anchor_build_today=self.live.day(), anchor_seq=0, anchor_at=self.now.isoformat()))
+        return source, assets
+
+    def test_pending_counter_layout_holds_product_before_saving_but_not_unrelated_edits(self):
+        source, assets = self.pending_counter()
+        card = self.repo.prepare(_req((DESC, {'id': 'photo-product-001', 'description': 'Ripe and creamy.'})))['draft']
+        before = self.repo.head()
+        reply = self.apply(card)
+        self.assertEqual(reply['result'], 'refused')
+        self.assertIn('card layout', reply['reason'])
+        self.assertEqual((self.repo.head(), self.push_calls, self.live.books.journals()), (before, 0, []))
+        self.assertEqual(self.apply(self.draft())['result'], 'applied')
+        for rel, data in assets.items():
+            self.assertEqual((self.site / rel).read_bytes(), data)
+        approved = p.sitegen.counter_card_layout(source)
+        self.assertFalse(self.live._pending_counter(self.live.wt, approved))
+        # After adoption, a design change to CSS alone cannot restore the previous script.
+        (source / 'style.css').write_text('body { color: black; }')
+        self.assertEqual(p.sitegen.counter_card_layout(source), {'shop.js': approved['shop.js']})
+
     def test_stale_and_bad_hash_are_not_applied_duplicate_does_not_push(self):
         d = self.draft()
         result = self.live.apply(d['change_id'], 'wrong')

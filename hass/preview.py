@@ -11,6 +11,7 @@ A damaged change record gives the target ``{"kind": "unreadable"}``, refused bef
 import http.client, json, os, re, shutil, socket, stat, subprocess, sys, tempfile, time  # noqa: E401
 from pathlib import Path, PurePosixPath
 
+from hass import sitegen
 from hass.content_model import DEFAULT_CLUB_INTRO, DEFAULT_INTRO, shop_today
 from hass.content_model import active_specials
 from hass.notice import live_text, window_target
@@ -327,6 +328,8 @@ class Previewer:
         else:
             (site / "assets").symlink_to(real_assets, target_is_directory=True)
         _write_overlay(tmp, files)
+        # Use the same compact assets as a build from these exact sources, including design edits.
+        _write_overlay(tmp, {SITE + "/" + k: v for k, v in sitegen.counter_card_layout(site).items()})
         return site
 
     def _capture(self, files: dict, target: dict, out_png: Path, assets: dict | None = None, viewports=None) -> dict:

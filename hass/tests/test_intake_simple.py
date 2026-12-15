@@ -5,6 +5,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest import mock
 
+from hass import voice
 from hass.skills import intake_simple as simple
 from hass.skills import item_intake as ii
 from hass.tests import test_item_add_dispatch as base
@@ -37,6 +38,12 @@ class PrivatePriceBasis(unittest.TestCase):
 
 
 class SimpleIntake(unittest.TestCase):
+    def test_preview_omits_placeholder_brand_and_keeps_a_real_one(self):
+        # An unknown maker in storage must not turn into an extra line in chat.
+        for value in (None, "Producer not identified", "From the market"):
+            self.assertNotIn("Brand:", simple.preview({"name": "Coffee", "maker": value}))
+        self.assertIn("Brand: Hill Farm", voice.plain(simple.preview({"name": "Coffee", "maker": "Hill Farm"})))
+
     def chat(self, details=DETAILS):
         chat = base.Chat([base.JAR], None, {"itemIntake": True})
         chat.base_commits = int(base.testkit._git(chat.kit.wt, "rev-list", "--count", "HEAD"))
@@ -199,7 +206,10 @@ class SimpleIntake(unittest.TestCase):
     def test_miners_source_edit_keeps_owner_chatter_out_of_prepared_listing(self):
         chat, _ = self.chat()
         _, (initial,) = chat.say(FINANCE, base.JAR)
-        self.assertIn("Source line: Ask us about the source in store.", initial)
+        self.assertNotIn("Source line:", initial)
+        self.assertNotIn("Badge: New", initial)
+        self.assertNotIn("Ask us about the source", initial)
+        self.assertNotIn("Link to this", initial)
         original, = chat.drafts()
         original_ops = json.loads(original["ops_json"])
         original_add, = [op["args"] for op in original_ops if op["op"] == "product.add"]
@@ -215,6 +225,7 @@ class SimpleIntake(unittest.TestCase):
         self.assertEqual(revised_add["description"], original_add["description"])
         self.assertEqual(revised_add["supplier"], "Miners")
         self.assertIn("Source line: From Miners", said)
+        self.assertNotIn("Badge: New", said)
         for chatter in ("just change one thing", "you should get that info"):
             self.assertNotIn(chatter, revised["ops_json"].lower())
             self.assertNotIn(chatter, said.lower())

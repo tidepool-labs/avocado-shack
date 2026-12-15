@@ -12,7 +12,13 @@ from hass.npp.copy import TOKEN, words
 from hass.ops import catalog
 from hass.ops.photos import MAX_ALT, _alt_problem
 
-ORIGIN_UNKNOWN = 'Ask us about the source in store.'
+ORIGIN_UNKNOWN = ''
+
+
+def card_brand(product):
+    """The visible label in shop.js. Missing-maker defaults are storage values only."""
+    name = product.get('displayBrand') or product.get('brand')
+    return '' if name in (claims.PLACEHOLDER, 'From the market') else name
 
 
 def _spans(text, size):
@@ -92,8 +98,8 @@ def _organic_badge(product, makers, new_makers):
 def _fixed_ui(maker, count, organic):
     """Closed table for storefront-mockup/shop.js badges(), makerStory() and card()."""
     return {
-        ':scope > .card-link': ('Link to this',),
-        '.food-badges > span': ('New', 'Organic') if organic else ('New',),
+        ':scope > .card-link': (),
+        '.food-badges > span': ('Organic',) if organic else (),
         '.maker-story > summary': ('Meet the maker',) if maker else (),
         '.maker-story-content > a': (f'Visit {maker} ↗',) if maker else (),
         '.maker-story-content > button.text-link[data-from]': (
@@ -362,7 +368,7 @@ def listing(writer, ctx, copy, draft, *, finance, origin, makers, live_site, pho
     # The computed origin line is derived from the maker's place ("Based in <place>"), so it is bound the same way: it is
     # shown only when its source is clean (an owner-said supplier, no place, or a place with no protected claim).
     origin_ok = bool(supplier) or not maker.get('place') or (_panel_clean(maker.get('place')) and _panel_clean(origin))
-    shown_ok = {_flat(v) for v in (text.get('name'), text.get('description'), text.get('story'), product.get('displayBrand'), product.get('brand'),
+    shown_ok = {_flat(v) for v in (text.get('name'), text.get('description'), text.get('story'), card_brand(product),
                                    *([origin] if origin_ok else []), *panel) if isinstance(v, str) and v.strip()}
     claims_passed = not claims.unstated(draft, ctx.owner_words, makers)
     maker_count = None

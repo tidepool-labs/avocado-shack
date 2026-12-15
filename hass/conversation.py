@@ -1247,12 +1247,12 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
     def _listing_public_notes(self, listing, product):
         """Include fixed/generated card text and any expandable maker story, not just slots."""
         maker = self._makers().get(product.get("producerKey")) or {}
-        source = ("From " + product["supplier"] if product.get("supplier") else
-                  "Based in " + maker["place"] if maker.get("place") else "Ask us about the source in store.")
-        lines = ["Website description: " + q(product.get("description") or ""),
-                 "Source line: " + q(source),
-                 "Picture description: " + q(product.get("imageAlt") or product.get("name") or "")]
-        if product.get("addedOn"): lines.append("Badge: New (for the first two weeks).")
+        lines = ["Website description: " + q(product.get("description") or "")]
+        if product.get("supplier"):
+            lines.append("Source line: " + q("From " + product["supplier"]))
+        elif maker.get("place"):
+            lines.append("Source line: " + q("Based in " + maker["place"]))
+        lines.append("Picture description: " + q(product.get("imageAlt") or product.get("name") or ""))
         if maker.get("story"): lines.append("Meet the maker: " + q(maker["story"]))
         if maker.get("url"): lines.append("Maker website: " + q(maker["url"]))
         got = listing.get("intake") or {}

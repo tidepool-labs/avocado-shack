@@ -870,14 +870,19 @@ class CaseInputsTest(unittest.TestCase):
                 live, decided = GOLDEN_CATEGORY_DECISIONS[case["id"]]
                 self.assertEqual(category, live, case["id"])  # the live card still says this; a drift is caught
                 category = decided
+            # The archived no-maker example predates the removal of placeholder text.
+            brand, origin = g["card"]["brand"], g["card"]["origin"]
+            if brand == "From the market":
+                self.assertEqual(origin, "Ask us about the source in store.")
+                brand, origin = "", ""
             self.assertEqual((listing["brand"], listing["origin"], listing["category"], listing["maker_panel"]),
-                             (g["card"]["brand"], g["card"]["origin"], category, g["card"]["meet_the_maker"] is not None), case["id"])
+                             (brand, origin, category, g["card"]["meet_the_maker"] is not None), case["id"])
         self.assertEqual(sorted(used), sorted(load(p)["product_id"] for p in goldens))
         no_maker = [c["id"] for c in self.cases[:12]
                     if load(ASSETS / c["golden"])["card"]["brand"] == "From the market"]
         self.assertEqual(no_maker, [9, 12])
         self.assertEqual([c["id"] for c in self.cases[:12] if "listing" in c["expect"]
-                          and c["expect"]["listing"]["brand"] == "From the market"], [12])  # 9 is the retake fallback
+                          and c["expect"]["listing"]["brand"] == ""], [12])  # 9 is the retake fallback
 
     def test_research_cases_use_a_synthetic_web_and_follow_the_g_decision(self):
         """Contract: G 2026-11-18 14:00: official site by search or owner URL, search only to locate, queries without digits, no story unless confident, never an extraction for an unverified page. Bug: a case that encodes the superseded 'zero search' rule, or a query carrying the owner's price."""

@@ -57,6 +57,22 @@ class LookEngine(unittest.TestCase):
     def published(self, rel): return git(self.bare, "show", "main:" + rel)
     def css_at(self, commit): return git(self.repo.wt, "show", f"{commit}:{CSS}")
 
+    def test_pending_counter_css_edit_stops_before_reservation_or_save(self):
+        source, assets = tpl.ReleaseCase.pending_counter(self)
+        ok = self.look("spacing", css_edit)
+        made = self.design(ok)
+        self.assertEqual(made["result"], "ok")
+        with mock.patch.object(self.live, "reserve_admission", wraps=self.live.reserve_admission) as reserve:
+            reply = self.apply(made["draft"])
+        self.assertEqual(reply["result"], "refused")
+        self.assertIn("card layout", reply["reason"])
+        reserve.assert_not_called()
+        self.assertEqual((self.repo.head(), self.repo.status()), (ok["base"], ""))
+        self.assertEqual((self.live.books.journals(), self.push_calls), ([], 0))
+        for rel, original in assets.items():
+            self.assertEqual((source / rel).read_bytes(), original)
+            self.assertEqual((self.site / rel).read_bytes(), original)
+
     def test_look_lands_publishes_and_undoes_once(self):
         ok = self.look("bigger", css_edit)
         made = self.design(ok)

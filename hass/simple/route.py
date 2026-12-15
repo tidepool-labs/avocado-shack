@@ -192,8 +192,30 @@ def _polish_wait(conv, ops, *, single=False):
         worker, deadline = _POLISH.pop(sha, (None, time.monotonic() + _budget()))
         if worker is not None:
             worker.join(max(0.0, deadline - time.monotonic()))
+            if shas[sha] and not worker.is_alive():
+                _retry_colour(conv, sha, deadline)
         while sha in photo_polish._running and time.monotonic() < deadline:  # started by another path of this process
             time.sleep(0.25)
+
+
+def _retry_colour(conv, sha, deadline):
+    """Try an unrelit cutout once if the first edit changed the colour and there is still time.
+    Reserve at least half an image call plus the entire gate and store allowance. Never extend the turn."""
+    remaining = int(deadline - time.monotonic()) - photo_polish.GATE_S - 5
+    if remaining < max(1, photo_polish.TIMEOUT_S // 2):
+        return
+    root = conv.settings["mediaRoot"]
+    try:
+        first = photo_polish.decision(root, sha, attempt=0)
+        if not (first and first.get("code") == "colour" and first.get("verdict") is True
+                and photo_polish.latest(root, sha) == 0):
+            return
+    except (OSError, media.Refused):
+        return  # unable to read the stored decision, use the usual fallback
+    retry = photo_polish.start(root, sha, log=conv.log, transport=conv.polish_transport, retry=True,
+                               timeout=min(remaining, photo_polish.TIMEOUT_S))
+    if retry is not None:
+        retry.join(max(0.0, deadline - time.monotonic()))
 
 
 def _web(conv, sha):
@@ -498,9 +520,10 @@ def take(conv, msg, now, command, last_try=False):
         action = {"action": "ask_owner", "playbook": None, "fields": {}, "say": question, "evidence": None}
     prior = conv.db.execute("SELECT COALESCE(MAX(id), 0) FROM outbox").fetchone()[0]
     state = {**state, "photos": photos, "turns": [*state.get("turns", []), {"owner": text or f"[{msg.attachments} photo(s)]"}][-MAX_TURNS:]}
+    earlier_batch = state.get("batch") or []
     if originals:
         state["batch"] = [sha for sha in dict.fromkeys(originals) if sha in photos]  # AGE-4148: this message's photos
-    disposition = _act(conv, msg, now, action, state, content, originals=originals)
+    disposition = _act(conv, msg, now, action, state, content, originals=originals, earlier_batch=earlier_batch)
     said = [r[0] for r in conv.db.execute("SELECT text FROM outbox WHERE id > ? AND chat = ? ORDER BY id", (prior, msg.chat))]
     state = _load(conv, msg.chat, now) if disposition == "proposed" else state
     if said:
@@ -700,6 +723,16 @@ def _pair_choice(text, fields, choosing):
     text = " ".join(text.lower().split())
     selected = fields.get("photo")
     split_confirmed = choosing
+    if choosing:
+        # Only after a confirmed split. The chosen number must still match
+        # the photo read by the model, with a fresh sale for that product.
+        ordinal = re.match(r"^(?:the )?(first|second|third|fourth)(?: (?:one|photo|picture|image))?\b", text)
+        if ordinal:
+            rest = text[ordinal.end():]
+            if re.search(r"\b(?:first|second|third|fourth)\b", rest):
+                return "ask", None
+            index = ("first", "second", "third", "fourth").index(ordinal[1]) + 1
+            text = f"photo {index}{rest}"
     if named := re.fullmatch(r"(?:just|only) (?:the )?([\w' -]+?)(?: for now)?, (.+)", text):
         # The owner can name one item instead of numbering it. Only that item's new sale applies.
         if (selected and re.search(r"\b" + re.escape(named[1]) + r"\b", fields.get("name", ""), re.I)
@@ -819,9 +852,9 @@ def _check_panels(conv, state, clean, ctx, *, new_batch):
     marks = state.setdefault("panel_marks", {})
     for sha in photos:
         if sha not in marks and (web := _web(conv, sha)):
-            marks[sha] = sorted(photo_polish.package_marks(web) & (cuts | {"NUTRITION", "FACTS"}))
+            marks[sha] = sorted(photo_polish.package_marks(web) & (cuts | photo_polish.PANEL_WORDS))
     display = set(marks.get(chosen, ()))
-    if {"NUTRITION", "FACTS"} <= display:
+    if photo_polish.nutrition_panel(display):
         clean["photo_view"] = "back"
         return False
     if new_batch and len(photos) == 2 and photos == ctx["batch"] and not state.get("card"):
@@ -871,7 +904,7 @@ def _front_missing(conv, state, clean, ctx):
     return True
 
 
-def _act(conv, msg, now, action, state, content, *, originals):
+def _act(conv, msg, now, action, state, content, *, originals, earlier_batch=()):
     books = conv.simple_brain.playbooks
     listing_photos = _listing_photos(state)
     pb = books.get(action["playbook"]) if action["playbook"] else None
@@ -955,6 +988,16 @@ def _act(conv, msg, now, action, state, content, *, originals):
         return "simple-reply"
     if pb and pb.name == "add_product":
         prior = state.get("fields") or {} if state.get("playbook") == pb.name and not state.get("card") else {}
+        # A separate, uncaptioned reverse view can arrive while the owner is
+        # answering the price question. Join only the exact earlier batch
+        # when the same product and its already identified front remain.
+        if (originals and not bad and state.get("question") and not listing_photos and not _retake_open(state)
+                and not msg.text.replace("\ufffc", "").strip() and prior.get("name")
+                and prior.get("photo_view") in _DISPLAY_VIEWS and clean.get("photo_view") in _DISPLAY_VIEWS
+                and clean.get("photo") and clean["photo"] == prior.get("photo") and clean["photo"] <= len(earlier_batch)
+                and ctx["photos"] == [*earlier_batch, *ctx["batch"]]
+                and all(clean.get(k) == prior.get(k) for k in ("name", "brand", "category"))):
+            ctx["batch"] = state["batch"] = ctx["photos"]
         if not (state.get("card") or listing_photos or state.get("question") in (PICK_ITEM, PAIR_CHECK)):
             for k, v in _purchase_facts(ctx["said"]).items():
                 if k not in clean and k not in bad:
@@ -992,6 +1035,15 @@ def _act(conv, msg, now, action, state, content, *, originals):
             if (not proposing or missing) and not clean.get("price"):
                 _polish_start(conv, [ctx["photos"][clean["photo"] - 1]], retry=True, single=clean["photo_view"] == "shelf_front")
     if action["action"] == "ask_owner" or pb is None:
+        if (pb and pb.name == "add_product" and not state.get("card") and not listing_photos
+                and not clean.get("till_too") and not state.get("needs_front")):
+            # A generated acknowledgement can echo purchase figures. Ask
+            # only for the missing public fact, without quoting the owner.
+            private_facts = any(k in clean or k in prior for k in ("cost", "qty", "supplier"))
+            if not ctx["photos"] and (private_facts or clean.get("price")):
+                action = {**action, "say": pb_mod.question(pb, ["photo"])}
+            elif private_facts and not clean.get("price") and clean.get("photo_view") in _DISPLAY_VIEWS:
+                action = {**action, "say": "What price should it sell for?"}
         pending = state.get("playbook")
         if not (pending and pending not in brain_mod.READ_ONLY and brain_mod.only_asks(ctx["said"])):
             if pb is not None:

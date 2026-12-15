@@ -307,6 +307,32 @@ class RetakeKeepsTheItem(unittest.TestCase):
         self.assertEqual(len(brain.calls), 3)  # "No" is a rail word: never the model
         self.assertEqual(self.edit.calls, 3)  # his request to try again uses the same stored original
 
+    def test_quick_colour_rejection_can_retry_once_inside_the_original_budget(self):
+        chat, _ = self.chat(self.PRICED)
+        edit = chat.conv.polish_transport = SlowEdit(0)
+        edit.colour_edit = SlowEdit(0)
+        outcomes = [{"ok": False, "code": "colour"}, {"ok": True, "jpeg": styled_jpeg()}]
+        with mock.patch.object(photo_polish, "gate", side_effect=outcomes):
+            result, said = self.say(chat, self.ANSWER, JAR_PANEL)
+        self.assertEqual((result, edit.calls, edit.colour_edit.calls), ("proposed", 1, 1), said)
+        card, = chat.drafts()
+        self.assertEqual(self.record(chat, card["code"])["answers"]["qty"], 20)
+        self.assertNotIn("1.00", card["ops_json"])
+        self.assertEqual(chat.commits(), 0)
+
+    def test_colour_retry_never_borrows_time_from_the_gate_or_retries_twice(self):
+        chat, _ = self.chat(self.PRICED)
+        chat.conv.polish_transport = edit = SlowEdit(0)
+        with mock.patch.object(photo_polish, "gate", return_value={"ok": False, "code": "colour"}):
+            with mock.patch.object(route, "_budget", return_value=photo_polish.GATE_S + 5):
+                result, said = self.say(chat, self.ANSWER, JAR_PANEL)
+            self.assertEqual((result, edit.calls), ("question", 1))
+            self.assertIn("text preview", said[0])
+            result, said = self.say(chat, "do your best")
+        self.assertEqual((result, edit.calls), ("question", 2))
+        self.assertNotIn("another front photo", said[0])
+        self.assertFalse(chat.drafts())
+
     def test_service_failure_keeps_a_private_draft_and_retries_at_the_next_preview(self):
         for request in ("Show a previw with the existing photos", "use the original pictures", "do your best",
                         "can you show me what the render looks like?", "just use it",

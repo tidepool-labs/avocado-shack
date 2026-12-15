@@ -2063,7 +2063,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             if self.db.execute("SELECT 1 FROM outbox WHERE chat = ? AND instr(text, ?) > 0 LIMIT 1",
                                (self._chat(), voice.plain(notice))).fetchone():
                 return f"{code} is no longer waiting. Nothing changed."
-            return notice
+            return notice + " Ask again if you still want it."
         if state == "rejected" and row["replaced_by"]: return "That one was replaced by a newer one."
         if state == "rejected": return "That one was cancelled, so nothing changed."
         return {"approved": "That one is being saved.", "applied": "That one is already saved.", "verified": "That one is already saved.",

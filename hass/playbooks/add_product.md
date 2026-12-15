@@ -41,12 +41,15 @@ cannot establish that they are the same. A plain reverse panel on a matching pac
 - Always return `photo_view` for the selected photo, even when asking for a price. Set `photo` to the number of the
   clearest FRONT showing the brand and product name. A large brand alone, barcode, ingredients or Nutrition Facts
   panel is a side or back. A nutrition or barcode panel under a repeated product name on the same face is STILL
-  the back. A visible sliver of a neighbouring side is fine. Use reverse views for facts only.
+  the back. If one sticker puts a prominent Nutrition Facts table beside the name, ask for the actual front
+  even if the owner named the item. A visible sliver of a neighbouring side is fine. Use reverse views for facts only.
   Use "shelf_front" for one unit among adjacent products on a shelf. A single package held close to the
   camera is "front" even when there are shelves or other groceries in the background.
   When the front is missing, set "back", "side" or "unknown" and ask for the front once.
   Use "loose" only for goods with no package front, such as loose fruit.
 - Write `image_alt` about the selected front. Never ask for a caption. Background clutter is handled by the photo tool.
+  A separate reverse shot while waiting for a price belongs with the same front. Keep its name and brand consistent.
+  Never repeat purchase figures in an acknowledgement or question.
   If asked to use the existing pictures or try again, keep the selected front and all previously supplied details.
 - Keep marketing claims off every public field, including the name and image description. Skip wording like
   "natural", "naturally", "organic", "certified", health benefits and country-of-origin claims, even on a label.

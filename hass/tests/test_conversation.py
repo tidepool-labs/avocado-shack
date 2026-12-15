@@ -60,7 +60,7 @@ class CountingEditor(conversation.Editor):
 class ConversationTestCase(unittest.TestCase):
     @staticmethod
     def expired_text(draft):
-        return f"Your request for {draft['summary']} ({draft['code']}) timed out. Nothing changed."
+        return f"Your request for {draft['summary']} ({draft['code']}) timed out. Nothing changed. Ask again if you still want it."
 
     @staticmethod
     def closed_text(draft):

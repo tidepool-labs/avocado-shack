@@ -26,8 +26,8 @@ that came first: short answers, then the rules. Mike's side is in [the phone gui
 ## What was added
 
 * **Picture.** `product.set_photo` is a live operation (only `id`, `photo` and `imageAlt`), for a product added in the same
-  request and for an existing one. A photo the render cannot cut out (a busy shelf, too dark, too blurry, too small) is not
-  put on the site: Mike gets one plain sentence asking him to take it again on a plain surface, and nothing is drafted.
+  request and for an existing one. The original local render can reject a cluttered or very dark image.
+  The simple brain's cleanup and retry behaviour for new listings is described below.
 * **Description.** Drafted in the house voice from Mike's words only. A claim (where it comes from, organic, health, award,
   price, contact, trail facts) is never written. His own wording that carries one is replaced by the house draft and the
   reply says "Left off: ...". A claim in the name, the story or the picture caption is refused in plain words and written down
@@ -60,6 +60,9 @@ that came first: short answers, then the rules. Mike's side is in [the phone gui
 
 * The local render works best on a plain background. With image cleanup enabled, the simple brain can also
   prepare a product from a busy shelf. It selects the brand and product-name face for the website and preview.
+  A prominent nutrition panel beside the name still calls for a front view. A missing front prompts one
+  question. A later front completes the same request with the owner's price. Other views are kept privately.
+  If the photos show different products, choose one and give its own selling price.
 * The maker story from a website is at most two short sentences written by code from facts on the page, not model prose and
   never a page sentence; Mike reads it, with its address and day, before he says yes.
 * The label text in the photo only helps with the name and brand question; it does not feed the description.
@@ -70,6 +73,8 @@ that came first: short answers, then the rules. Mike's side is in [the phone gui
   sign-in for a high-quality `gpt-image-2` edit with a 90-second timeout. The product, colour and label checks run
   separately. With `photoOwnerCheck`, a label-only uncertainty asks the owner to check the picture before approval.
   A product, colour or style mismatch rules out that edit.
+  If a first edit changes the colour, the remaining time may allow one colour-preserving cutout. It runs
+  only when at least half an image call and the full verification time remain in the original budget.
 * The simple brain can retry a failed cleanup from the stored original on the next listing turn or preview request.
   It can use a passing local render in the meantime. Where neither picture works, it explains the problem and can
   show an unpostable text preview. Only a rejected image after a retry can prompt a retake, once per item.

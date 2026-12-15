@@ -623,7 +623,7 @@ def match(original, framed):
     # The size penalty only ranks positions. Neither colour nor label
     # words choose the winner, and no score or threshold is boosted.
     aspect = rgb.width / rgb.height
-    choices = [_register(score, templates, pos, (w, h), pos, aspect, value)
+    choices = [_fit_position(score, templates, pos, (w, h), pos, aspect, value)
                for value, pos in dict.fromkeys((best, large, centre)) if pos]
     best = max(choices, key=lambda c: c[0] - 1 / math.sqrt(min(c[1][2:])))
     x, y, tw, th = best[1]
@@ -639,26 +639,17 @@ def match(original, framed):
             for width in range(tw - 1, min(tw + 1, w - x) + 1):
                 for height in range(th - 1, min(th + 1, h - y) + 1):
                     matched = max(matched, tilted(x, y, *templates(width, height)))
-    coarse = (x, y, tw, th)
-    _fit, place = _register(score, templates, coarse, (w, h), coarse, aspect, best[0], spread=True)
-    fine = upright.copy()  # then once more on a larger copy, where one px is a smaller part of a label word
-    fine.thumbnail((REGISTER_WORK, REGISTER_WORK), Image.Resampling.BOX)
-    k = fine.width / w
-    fscore, ftemplates = _scorer(fine, rgb, mask, grey_only)
-    fit, place = _register(fscore, ftemplates, tuple(round(v * k) for v in place), fine.size,
-                           tuple(v * k for v in coarse), aspect)
-    fx, fy, fw_, fh_ = place
     m = tms[0][1]
     here, there = photo.crop((x, y, x + tw, y + th)), rgb.resize((tw, th), Image.Resampling.BOX)
     chroma = lambda c: (c[0] / max(1, sum(c)), c[1] / max(1, sum(c)))  # noqa: E731
     a, b = chroma(ImageStat.Stat(here, m).mean), chroma(ImageStat.Stat(there, m).mean)
     ha, hb = _hue(here, m), _hue(there, m)
     shift = round(min(abs(ha - hb), 360 - abs(ha - hb)), 1) if ha is not None and hb is not None else None
-    fw, fh = fine.size
+    fit, mapping = _register(upright, photo.size, best[1], score, templates, rgb, mask, grey_only)
     return {"match": round(matched, 3), "hue_shift": shift, "chroma": round(max(abs(a[0] - b[0]), abs(a[1] - b[1])), 4),
             "where": [round(x / w, 3), round(y / h, 3), round(tw / w, 3), round(th / h, 3)],
             "map_fit": round(fit, 3),  # the product's correlation at the refined word map (diagnostic only)
-            "_map": (full, (fx / fw, fy / fh, fw_ / fw, fh_ / fh), tuple(v * 2 for v in box))}  # framed 800 px -> photo px
+            "_map": (full, mapping, tuple(v * 2 for v in box))}  # framed 800 px -> photo px
 
 
 def _scorer(photo, rgb, mask, grey_only):
@@ -678,7 +669,21 @@ def _scorer(photo, rgb, mask, grey_only):
     return score, templates
 
 
-def _register(score, templates, start, bounds, coarse, aspect, start_score=None, *, spread=False):
+def _register(upright, size, coarse, score, templates, rgb, mask, grey_only):
+    """Refine word locations only. The product match and colour verdict are already fixed."""
+    Image, _, _ = _pil()
+    aspect = rgb.width / rgb.height
+    _, place = _fit_position(score, templates, coarse, size, coarse, aspect, spread=True)
+    fine = upright.copy()
+    fine.thumbnail((REGISTER_WORK, REGISTER_WORK), Image.Resampling.BOX)
+    k = fine.width / size[0]
+    fine_score, fine_templates = _scorer(fine, rgb, mask, grey_only)
+    fit, (x, y, width, height) = _fit_position(
+        fine_score, fine_templates, tuple(round(v * k) for v in place), fine.size, tuple(v * k for v in coarse), aspect)
+    return fit, (x / fine.width, y / fine.height, width / fine.width, height / fine.height)
+
+
+def _fit_position(score, templates, start, bounds, coarse, aspect, start_score=None, *, spread=False):
     """(score, (x, y, tw, th)): refine a candidate product position or its higher-resolution label map.
 
     ``match`` searches size in 11 % steps and width in five stretches: plenty to find the product, too coarse to say
@@ -903,18 +908,48 @@ def _spot_fit(src, box, dst, at, step, *, slide=WORD_SEARCH):
     return (round(best[0], 3), best[1], best[2])
 
 
+PANEL_WORDS = {"NUTRITIONFACTS", "NUTRITION", "FACTS", "SERVING", "SERVINGS", "CALORIES"}
+
+
+def nutrition_panel(marks):
+    """A heading or two corroborating panel words. A serving suggestion alone tells us nothing."""
+    return ("NUTRITIONFACTS" in marks or
+            bool({"NUTRITION", "FACTS"} & marks and len(PANEL_WORDS & marks) >= 2))
+
+
 def package_marks(web):
     """Optional second check of package panels. Only ambiguity can be inferred
     from these words. They cannot select a front or authorise a listing."""
     try:
         photo = newitem_render._upright(web)[0].convert("L")
         photo.thumbnail((1600, 1600))
-        buf = io.BytesIO()
-        photo.save(buf, "PNG")
-        found = words(buf.getvalue(), scale=2 if max(photo.size) <= 1280 else 1, timeout=3)
+        scale = 2 if max(photo.size) <= 1280 else 1
+        deadline = time.monotonic() + 3
+
+        def read(im):
+            buf = io.BytesIO()
+            im.save(buf, "PNG")
+            remaining = deadline - time.monotonic()
+            return words(buf.getvalue(), scale=scale, timeout=remaining) if remaining > 0 else None
+
+        found = read(photo)
+        marks = {word for word, _ in found or ()}
+        # An angled sticker may put the product name next to Nutrition
+        # Facts. Try to read sparse or partial evidence within the same
+        # time limit, without rotating the original or the display image.
+        if found is not None and not nutrition_panel(marks) and (len(found) < 6 or marks & PANEL_WORDS):
+            Image, _, _ = _pil()
+            tilt = 4 if marks & PANEL_WORDS else 18
+            for angle in (-tilt, tilt):
+                more = read(photo.rotate(angle, resample=Image.Resampling.BICUBIC, fillcolor=255, expand=True))
+                if more is None:
+                    break
+                marks.update(word for word, _ in more if word in PANEL_WORDS)
+                if nutrition_panel(marks):
+                    break
     except (OSError, media.Refused, newitem_render.Refused, hs.PillowMissing):
         return set()
-    return {word for word, _ in found or ()}
+    return marks
 
 
 def photo_words(original):

@@ -96,7 +96,7 @@ class NegativeDemoTests(unittest.TestCase):
         # none carries the delayed reply prefix (that path is covered by the outbox tests)
         self.assertEqual(texts[1], "Okay, I've cancelled that. Nothing changed.")
         self.assertFalse(any(t.startswith("Sorry for the wait.") for t in texts), texts)
-        self.assertEqual(texts[3], f"Your request for {b['summary']} ({b['code']}) timed out. Nothing changed.")
+        self.assertEqual(texts[3], f"Your request for {b['summary']} ({b['code']}) timed out. Nothing changed. Ask again if you still want it.")
         self.assertEqual(texts[4], ASK)
         self.assertNotIn(b["code"], "".join(texts[4:]))  # the question and status name no draft code
         self.assertIn(conversation.NOTHING, texts[5])  # status: nothing pending, no last change

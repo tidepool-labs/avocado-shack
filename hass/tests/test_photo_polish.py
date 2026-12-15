@@ -146,6 +146,16 @@ class ContractTests(unittest.TestCase):
         code = photo_polish.run(bare.media, sha, log=log, transport=stub)
         return code, log.rows
 
+    def test_sparse_panel_can_be_read_at_an_angle_without_trusting_a_serving_suggestion(self):
+        data = photo("jar-dark-wood")
+        self.assertFalse(photo_polish.nutrition_panel({"SERVING", "SUGGESTION"}))
+        self.assertFalse(photo_polish.nutrition_panel({"FACTS"}))
+        outcomes = [[], [("NUTRITION", ()), ("CALORIES", ())]]
+        with mock.patch.object(photo_polish, "words", side_effect=outcomes) as read:
+            self.assertTrue(photo_polish.nutrition_panel(photo_polish.package_marks(data)))
+        self.assertEqual(read.call_count, 2)
+        self.assertLessEqual(read.call_args_list[-1].kwargs["timeout"], read.call_args_list[0].kwargs["timeout"])
+
     def test_a_faithful_edit_is_published_the_same_every_time(self):
         bare = Bare(self)
         data = photo("jar-white-sheet")

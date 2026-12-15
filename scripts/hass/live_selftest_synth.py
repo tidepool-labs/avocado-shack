@@ -185,7 +185,7 @@ class LiveSelftest(HostCase):
         self.assertEqual(self.drafts()[0]["state"], "expired")
         self.assertEqual((self.editor.applies, self.commits()), (0, 0))
         self.assertEqual(len(self.texts()), 2)  # proposal, then the reply to the late yes
-        self.assertEqual(self.texts()[-1], f"Your request for {self.drafts()[0]['summary']} ({code}) timed out. Nothing changed.")
+        self.assertEqual(self.texts()[-1], f"Your request for {self.drafts()[0]['summary']} ({code}) timed out. Nothing changed. Ask again if you still want it.")
 
 
 if __name__ == "__main__":

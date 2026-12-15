@@ -1526,6 +1526,48 @@ class NewItemPhotos(unittest.TestCase):
                 self.assertEqual(result, "proposed", said)
                 self.assert_one_card(chat, brain, said, saved[number - 1], saved[2 - number])
 
+    def test_a_reverse_view_arrives_separately_while_waiting_for_the_sale(self):
+        chat, brain = self.chat(ASK_PRICE, ASK_PRICE, PRICED)
+        self.assertEqual(self.say(chat, "New item", base.JAR)[0], "question")
+        self.assertEqual(self.say(chat, "", JAR_PANEL)[0], "question")
+        front, panel = self.photos_after_first_turn(chat)
+        result, said = self.say(chat, "8.99$ each")
+        self.assertEqual(result, "proposed", said)
+        self.assert_one_card(chat, brain, said, front, panel)
+
+    def test_purchase_before_photos_cannot_be_quoted_by_the_generated_question(self):
+        echoed = act("ask_owner", "add_product", say="Got 37 at $1.25. Send a picture?", price="8.99",
+                     unit="each", qty=37, cost="1.25")
+        chat, _ = self.chat(echoed, PRICED)
+        result, said = self.say(chat, "New item. Boght 37 @ 1.25. 8.99$ eahc")
+        self.assertEqual((result, said), ("question", ["Please send a photo of the product."]))
+        result, said = self.say(chat, "", base.JAR)
+        self.assertEqual(result, "proposed", said)
+        card, = self.waiting(chat)
+        self.assertNotIn("1.25", card["ops_json"])
+        rec = json.loads(chat.conv.db.execute("SELECT record_json FROM intake_pending").fetchone()[0])
+        self.assertEqual((rec["answers"]["cost"], rec["answers"]["qty"]), ("1.25", 37))
+
+    def test_ordinal_after_a_split_still_requires_the_correct_product_and_price(self):
+        mixed = act("ask_owner", "add_product", say="Which one?", photo_view="different")
+        for answer, disposition in (("First one, sell for 8.99", "proposed"), ("Second one, sell for 8.99", "question"),
+                                    ("the first one", "question"), ("first or second, $8.99 each", "question")):
+            with self.subTest(answer):
+                chat, _ = self.chat(mixed, PRICED)
+                self.assertEqual(self.say(chat, "New item", base.JAR, base.BAG), ("question", [route.PICK_ITEM]))
+                result, said = self.say(chat, answer)
+                self.assertEqual(result, disposition, said)
+                self.assertEqual(len(chat.drafts()), int(disposition == "proposed"))
+
+    def test_prominent_nutrition_table_on_a_name_sticker_is_not_a_front(self):
+        chat, _ = self.chat(PRICED)
+        with mock.patch.object(route.photo_polish, "enabled", return_value=True), \
+                mock.patch.object(route.photo_polish, "package_marks", return_value={"FACTS", "SERVING", "CALORIES"}), \
+                mock.patch.object(route.photo_polish, "start") as start:
+            self.assertEqual(self.say(chat, "Add at $8.99 each", base.JAR), ("question", [route.FRONT_NEEDED]))
+        start.assert_not_called()
+        self.assertFalse(chat.drafts())
+
     def test_no_front_one_ask_then_keep_price_and_private_facts_for_new_photo(self):
         for view in ("back", "side", "unknown", None):
             with self.subTest(view=view):

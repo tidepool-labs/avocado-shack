@@ -92,8 +92,10 @@ jobs:
           python3 -m pip install --quiet --disable-pip-version-check --no-input --only-binary=:all: --target "$dir" "Pillow==$PILLOW_VERSION"
           echo "PYTHONPATH=$dir" >> "$GITHUB_ENV"
 
-      - name: Pillow is installed at the pinned version (fails, never skips, without it)
-        run: python3 -m unittest discover -s tests -p test_pillow_ci.py -v
+      # The whole directory: test_live_selftest_parse_depth.py and test_mac_setup_listener.py sat beside the Pillow
+      # file and ran in no job while this step named one file.
+      - name: Tests in tests/ (Pillow is installed at the pinned version; fails, never skips, without it)
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
 
       # Cross-cutting writer contracts must not depend on changed-path selection.
       - name: Attended-write invariants (offline fixtures only)
@@ -113,6 +115,16 @@ jobs:
         run: |
           tests=$(ls commerce/gateway/*.test.mjs | grep -v '/owner-photo\.test\.mjs$')
           node --test $tests
+
+      # The shards discover hass/tests only, so these ran in no job: the photo-review renderer's tests and the two
+      # site-helper tests (contrast figures, fixture-server path containment). Whole directories, no dependencies,
+      # no browser. A directory left with no test file fails the step: discovery exits 5, and ls fails before
+      # node --test, which exits 0 on a pattern that matches nothing.
+      - name: Unit tests in inventory-intake/ and storefront-mockup/
+        run: |
+          python3 -m unittest discover -s inventory-intake -p 'test_*.py' -v
+          site_tests=$(ls storefront-mockup/*.test.cjs)
+          node --test $site_tests
 
       - uses: ./.github/actions/test-env
         if: steps.plan.outputs.tier == 'affected'

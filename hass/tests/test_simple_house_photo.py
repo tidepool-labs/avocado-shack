@@ -178,6 +178,90 @@ class HousePhoto(unittest.TestCase):
         self.assertEqual(state["photos"], [op["args"]["photo"]])
         self.assertEqual((len(calls), self.edit.calls, chat.commits()), (2, 1, 0))
 
+    def test_coffee_description_replaces_the_approval_and_preserves_the_verified_purchase(self):
+        coffee = dict(name="Dark roast whole bean coffee", brand="Sample Coffee", category="pantry",
+                      photo=1, price="5.00", unit="each", image_alt="Dark roast coffee bag")
+        original = ("Whole bean coffee with a deep, dark roast for grinding at home. "
+                    "Brew a strong pot to start the morning or enjoy a cup after dinner.")
+        revised = ("Dark roast whole bean coffee to grind fresh at home. "
+                   "It tastes nice with a splash of milk, so try it in your morning cup.")
+        for omit, availability in ((False, None), (True, None), (False, "yes"), (True, "limited")):
+            with self.subTest(model_omitted_optional_fields=omit, availability=availability):
+                purchase = dict(cost="1.00", qty=24, supplier="Sample Wholesale")
+                full = {**coffee, **purchase, "availability": availability}
+                start = act(playbook="add_product", **full, description=original)
+                fields = {k: v for k, v in coffee.items() if k not in ("brand", "image_alt")} if omit else full
+                edit = act(playbook="add_product", **fields, description=revised)
+                chat, brain = self.chat(start, edit, settings=ON)
+                self.edit.delay = 0
+
+                def record(card):
+                    row = chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?", (card["code"],)).fetchone()
+                    return json.loads(row[0])
+
+                words = "New item. Got 24 of these from Sample Wholesale at $1 each, selling for $5 each"
+                self.assertEqual(self.say(chat, words, base.JAR, JAR_PANEL)[0], "proposed")
+                old = self.card(chat)
+                previous = record(old)
+                self.assertTrue(previous["supporting_photos"])
+                update = "can you change the description on it to mention it tastes nice with milk as well"
+                outcome, (line,) = self.say(chat, update)
+                self.assertEqual(outcome, "proposed", line)
+                new = self.card(chat)
+                self.assertNotEqual(new["code"], old["code"])
+                self.assertNotEqual(new["draft_hash"], old["draft_hash"])
+                state = route._load(chat.conv, testkit.CHAT, chat.now)
+                self.assertEqual(state["fields"].get("availability"), availability)
+                self.assertEqual([op["op"] for op in json.loads(new["ops_json"])], ["product.add"])
+                if availability:
+                    self.assertIsNone(route._card_purchase(chat.conv, state, new))
+                self.assertEqual(json.loads(new["ops_json"])[0]["args"],
+                                 {**json.loads(old["ops_json"])[0]["args"], "description": revised})
+                self.assertIn("yes " + new["code"], line.lower())
+                self.assertFalse(any(word in line.lower() for word in ("contact details", "can't be posted", "sample wholesale")))
+                retired = chat.drafts()[0]
+                self.assertEqual((retired["state"], retired["reason"], retired["replaced_by"]), ("rejected", "revised", new["code"]))
+                current = record(new)
+                for key in ("photo", "answers", "supplier", "supporting_photos"):
+                    self.assertEqual(current[key], previous[key])
+                self.assertEqual(self.say(chat, "yes " + old["code"])[0], "no-target")
+                self.assertEqual(self.say(chat, "Show it again")[0], "proposed")
+                self.assertEqual(self.card(chat), new)
+                self.assertEqual((len(brain.calls), chat.commits()), (2, 0))
+
+    def test_copy_edit_cannot_change_the_sale_or_recreate_an_unverified_purchase(self):
+        for changed in ("price", "qty", "brand", "image_alt", "availability", "new availability", "discard-only", "record"):
+            with self.subTest(changed=changed):
+                fields = json.loads(MILK)["fields"]
+                fields["description"] = "Try this fresh whole milk over cereal. It also tastes nice in your morning coffee."
+                if changed == "price":
+                    fields["price"] = "2.00"
+                if changed == "qty":
+                    fields["qty"] = 37
+                if changed in ("brand", "image_alt"):
+                    fields[changed] = "A different farm"
+                first = MILK
+                if changed == "availability":
+                    first = act(playbook="add_product", **{**json.loads(MILK)["fields"], "availability": "limited"})
+                if changed in ("availability", "new availability"):
+                    fields["availability"] = "yes"
+                chat, _ = self.chat(first, act(playbook="add_product", **fields), settings=ON)
+                self.edit.delay = 0
+                self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")
+                old = self.card(chat)
+                if changed == "record":
+                    chat.conv.db.execute("UPDATE intake_pending SET record_json = '{}' WHERE code = ?", (old["code"],))
+                if changed == "discard-only":
+                    state = route._load(chat.conv, testkit.CHAT, chat.now)
+                    state["listing_revisions"][old["code"]].append("discard-only")
+                    route._save(chat.conv, testkit.CHAT, state, chat.now)
+                before = chat.conv.db.execute("SELECT code, record_json FROM intake_pending").fetchall()
+                result, (line,) = self.say(chat, "Mention cereal in the description.")
+                self.assertEqual(result, "not-drafted", line)
+                self.assertIn("unchanged", line)
+                self.assertEqual((chat.drafts(), chat.commits()), ([old], 0))
+                self.assertEqual(chat.conv.db.execute("SELECT code, record_json FROM intake_pending").fetchall(), before)
+
     def test_bad_rewrite_keeps_the_previous_preview_intact(self):
         edit = "Can you shorten that description?"
         chat, calls = self.copy_chat("Milk for breakfast.", None, evidence=edit)

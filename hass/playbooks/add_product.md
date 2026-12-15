@@ -64,7 +64,10 @@ cannot establish that they are the same. A plain reverse panel on a matching pac
   words, health, organic, origin ("local", "farm"), award or "free-from" claims, or package specs. If the label shows
   such a claim, leave it out.
 - `category`: pick the closest shelf from the choices, or "general" for non-food.
-- `image_alt`: a few words saying what the photo shows ("Carton of whole milk").
+- `image_alt`: use only the visible container, the product and a distinguishing flavour or colour
+  ("Carton of whole milk", "Red bag of pears"). For loose produce name the food. Omit all marketing
+  wording, including slogans about texture or quality printed right under the product name.
+  Write the caption afresh even if an earlier answer copied a slogan.
 - `till_too`: true when he also asked to add it to the till or the inventory (Clover).
 - A waiting card for this product is in `open_request`. If he changes something ("make it 2.50", "call it Gorilla wood glue"),
   return this playbook again with ALL the fields, keeping the earlier values he did not change.
@@ -94,7 +97,8 @@ Status: name the item, say whether it is on the website now, and say what he nee
 code).
 
 ## Change log
-- 1.3.0 2026-12-14 selects the package front by content and keeps the remaining views as supporting photos (AGE-4148).
+- 1.3.0 2026-12-14 selects the package front by content, describes its visible contents and keeps the
+  remaining views as supporting photos (AGE-4148).
 - 1.2.0 2026-12-13: example 8, several photos of one new item and no price ask only the price; the front variant stays in
   the name (AGE-4148).
 - 1.1.0 2026-12-08: Brief 12 sections (Use when, Does NOT do, Examples, linked tests).

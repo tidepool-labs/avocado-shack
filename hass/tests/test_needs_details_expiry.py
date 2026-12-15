@@ -117,7 +117,7 @@ class NeedsDetailsExpiryTests(ConversationTestCase):
         self.assertEqual(self.interp.pendings[-1], [])
         # A second late answer still cannot reopen the expired question: it never becomes proposed.
         self.assertEqual(self.say(f"yes {q['code']}"), "no-target")
-        self.assertEqual(self.replies(), ["That change timed out today at 9:10 am, so nothing changed. Tell me again if you still want it."])
+        self.assertEqual(self.replies(), [self.expired_text(q)])
         self.assertEqual((self.state(old)["state"], self.commits()), ("expired", 0))
 
     def make_legacy(self, row):
@@ -135,18 +135,18 @@ class NeedsDetailsExpiryTests(ConversationTestCase):
         self.now = T0 + TTL + timedelta(seconds=1)
         self.assertNotIn("I'm waiting for details:", self.status())
         self.assertEqual(self.say(f"yes {q['code']}"), "no-target")
-        self.assertEqual(self.replies(), ["That change timed out today at 9:10 am, so nothing changed. Tell me again if you still want it."])
+        self.assertEqual(self.replies(), [self.expired_text(q)])
         self.assertEqual(self.state(q)["state"], "expired")
 
     def test_yes_to_an_expired_question_changes_nothing(self):
         q = self.ask()
         self.now = T0 + TTL + timedelta(seconds=1)
         self.assertEqual(self.say("yes"), "no-target")  # the lapse is named by the message that expires it
-        self.assertEqual(self.replies(), ["That change timed out today at 9:10 am, so nothing changed. Tell me again if you still want it."])
+        self.assertEqual(self.replies(), [self.expired_text(q)])
         self.assertEqual(self.say(f"yes {q['code']}"), "no-target")
-        self.assertEqual(self.replies(), ["That change timed out today at 9:10 am, so nothing changed. Tell me again if you still want it."])
+        self.assertEqual(self.replies(), [self.closed_text(q)])
         self.assertEqual(self.say(f"no {q['code']}"), "no-target")
-        self.assertEqual(self.replies(), ["That change timed out today at 9:10 am, so nothing changed. Tell me again if you still want it."])
+        self.assertEqual(self.replies(), [self.closed_text(q)])
         self.assertEqual((self.state(q)["state"], self.commits(), self.editor.applies), ("expired", 0, 0))
 
 

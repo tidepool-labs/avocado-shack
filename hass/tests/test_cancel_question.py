@@ -86,13 +86,13 @@ class CancelQuestionTests(h16.NeedsDetailsExpiryTests):
     def test_expired_question_is_not_cancelled(self):
         q = self.ask()
         self.now = T0 + h16.TTL + timedelta(seconds=1)
-        expired = "That change timed out today at 9:10 am, so nothing changed. Tell me again if you still want it."
+        expired = self.expired_text(q)
         self.assertEqual(self.say("no"), "no-target")
         self.assertEqual(self.replies(), [expired])
         self.assertEqual(self.say("cancel"), "no-target")
         self.assertEqual(self.replies(), [conversation.NOTHING])
         self.assertEqual(self.say(f"no {q['code']}"), "no-target")
-        self.assertEqual(self.replies(), [expired])
+        self.assertEqual(self.replies(), [self.closed_text(q)])
         self.assertEqual(self.state(q)["state"], "expired")
 
     def test_no_closes_a_question_while_paused(self):

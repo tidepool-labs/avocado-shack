@@ -49,6 +49,21 @@ def settings_of(test, **settings):
 
 @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
 class Gate(unittest.TestCase):
+    def test_edit_words_too_small_to_compare_need_a_label_check(self):
+        data = tpp.photo("jar-white-sheet")
+        edited = tpp.edit_of(data)
+        # The reader worked in both directions. No lettering was readable in
+        # the original, yet the cleanup has legible words on the distant jar.
+        printed = [("SUNNY", (340, 396, 40, 1)), ("HONEY", (384, 396, 45, 1))]
+        with mock.patch.object(photo_polish, "photo_words", return_value=[]), \
+                mock.patch.object(photo_polish, "words", side_effect=[printed, []]):
+            out = photo_polish.gate(data, edited)
+            plain = photo_polish.gate(data, edited)
+        self.assertEqual(out["metrics"]["words"], [("SUNNY", None), ("HONEY", None)])
+        self.assertEqual((out["ok"], out["code"], out["jpeg"]), (False, "text", None))
+        self.assertEqual(out["check_jpeg"], plain["jpeg"])
+        self.assertTrue(plain["ok"])
+
     def test_an_unreadable_label_keeps_the_framed_edit_for_the_owner_only(self):
         data = tpp.photo("jar-white-sheet")
         with mock.patch.object(photo_polish, "words", lambda framed, scale=2: None):
@@ -90,7 +105,7 @@ class OwnerCheck(unittest.TestCase):
         chat, _ = self.chat(MILK, settings=CHECK)
         disposition, said = self.say(chat, TWO, base.JAR)
         self.assertEqual(disposition, "proposed", said)
-        self.assertIn("Please check the label on the picture matches your product before you say yes.", "\n".join(said))
+        self.assertIn("Please check the label against the package before you say yes.", "\n".join(said))
         self.assertEqual(chat.commits(), 0)  # nothing before the yes
         self.say(chat, "yes " + self.card(chat)["code"])
         self.assertEqual(self.picture(chat, self.product(chat, "Whole milk")), self.unconfirmed)
@@ -136,7 +151,8 @@ class OwnerCheck(unittest.TestCase):
         self.assertEqual(disposition, "proposed", said)
         code = self.card(chat)["code"]
         self.assertEqual("\n".join(said).splitlines(), [
-            "Picture: styled from your photo. Please check the label on the picture matches your product before you say yes.",
+            "Picture: styled from your photo. I couldn't verify all the print. "
+            "Please check the label against the package before you say yes.",
             item_card_caption(chat, code)])
         self.assertEqual(chat.out.sent[-1]["attachments"], [str(shot)])
         self.assertEqual(chat.commits(), 0)
@@ -169,7 +185,8 @@ class OwnerCheck(unittest.TestCase):
         disposition, said = self.say(chat, "again " + code)
         self.assertEqual(disposition, "proposed", said)
         self.assertEqual("\n".join(said).splitlines(), [
-            "Picture: styled from your photo. Please check the label on the picture matches your product before you say yes.",
+            "Picture: styled from your photo. I couldn't verify all the print. "
+            "Please check the label against the package before you say yes.",
             item_card_caption(chat, code)])
         (card,) = chat.cards
         self.assertEqual(chat.store.receipt_for(card["outbox_id"])["state"], "confirmed")
@@ -188,9 +205,8 @@ class OwnerCheck(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
 class Retake(unittest.TestCase):
-    """G 12-09 answer 1 ("Ask for a retake"), with photoOwnerCheck: a new item whose photo cannot be styled (the edit is
-    not the same product and the house render refuses the busy background) gets the plain retake sentence, no card and
-    no raw photo. Without the setting the new item goes up as it came, as before (itemIntake owner fallback)."""
+    """With owner checks, a mismatched edit and busy original get a safe text preview.
+    Only a second failed edit can prompt a retake. Without the setting the fallback is unchanged."""
     chat, say = OwnerCheck.chat, OwnerCheck.say
 
     def setUp(self):
@@ -201,13 +217,22 @@ class Retake(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def test_with_the_setting_a_photo_that_cannot_be_styled_asks_for_a_retake(self):
-        chat, _ = self.chat(MILK, settings=CHECK)
+    def test_a_retake_needs_two_bad_edits_and_never_repeats_or_exposes_the_original(self):
+        chat, _ = self.chat(MILK, MILK, settings=CHECK)
         disposition, said = self.say(chat, TWO, base.JAR)
-        self.assertNotEqual(disposition, "proposed", said)
-        self.assertIn(photos.RETAKE["busy"], "\n".join(said))
-        self.assertNotIn("Picture: your photo", "\n".join(said))
-        self.assertEqual([d for d in chat.drafts() if d["state"] == "proposed"], [])
+        self.assertEqual(disposition, "question", said)
+        self.assertIn("text preview", said[0])
+        self.assertNotIn("another front photo", said[0])
+        _, again = self.say(chat, "It is whole milk")
+        self.assertIn("another front photo?", again[0])
+        _, best = self.say(chat, "just use it")
+        self.assertIn("text preview", best[0])
+        self.assertNotIn("another front photo", best[0])
+        for reply in said + again + best:
+            self.assertNotIn(photos.RETAKE["busy"], reply)
+            self.assertNotIn("Picture: your photo", reply)
+            self.assertNotIn("$2.00", reply)
+        self.assertEqual(chat.drafts(), [])
         self.assertEqual(chat.commits(), 0)
 
     def test_without_the_setting_the_photo_goes_up_as_it_came(self):

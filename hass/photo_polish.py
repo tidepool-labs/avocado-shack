@@ -1,14 +1,10 @@
 """HASS-IMAGE-1: a new-item photo cleaned up by OpenAI gpt-image-2 through Hermes, behind the ``photo_polish`` switch.
 
-What it does: when Mike sends a new photo, ``start`` runs in the background (a daemon thread, started after the reply is
-queued, so the interview never waits). It asks Hermes to edit the photo into a catalog picture (plain warm ivory
-background, even light, centred, true colours), checks that the product is still the same product (``gate``) and settles
-ONE decision for the photo in the private media store. ``photos.install`` then publishes the settled picture: the
-cleaned one when it passed the gate (placed and scaled to the catalog's square by ``frame``, 800x800 JPEG, no
-metadata; nothing is cut out), otherwise exactly what it
-published before this card (the house-style render of Mike's own photo, or the retake ask when that cannot be made).
-Every failure (no Hermes, timeout after ``TIMEOUT_S``, refusal, wrong size or type, huge file, gate rejection) ends in
-that fallback, silently for Mike; a short ``polish-<code>`` row goes to the correspondence log.
+``start`` asks Hermes for a catalog edit in a background thread. The simple brain can start the front while waiting
+for a price, then waits for the edit and fidelity checks before preparing the card. Each attempt has one immutable
+decision. The editor pins its choice of an 800x800 catalog picture, an eligible owner label check, or a local render.
+Failures log a short ``polish-<code>`` row. When no usable image is available the chat can explain why and retain
+the owner's figures for a retry.
 
 The switch: settings ``photo_polish`` (JSON true/false, absent = false). It only has an effect together with
 ``houseRender`` true (the polished picture replaces the house render); conversation.load_settings refuses it alone.
@@ -22,12 +18,14 @@ is written once (never overwritten, ``media._write_new``); if install comes firs
 late answer is dropped (``polish-late``). Storage, all private, outside the repository and the site:
   <mediaRoot>/polish/<sha[:2]>/<sha>.json   {"use": "polished" | "house", "code", "model", "seconds", "jpeg_sha256"}
   <mediaRoot>/polish/<sha[:2]>/<sha>.jpg    the picture to publish, only for "polished"
+Retries append <sha>.try-N.json and their own .jpg or .check.jpg. Earlier records, including legacy drafts' attempt
+zero, stay readable. Only the new-item path requests a retry. Rendering, approving and verifying never start one.
 The original photo stays where media.py keeps it; only the settled JPEG is ever copied into the site.
 
 The fidelity gate (``gate``) needs no model: the edited product, cut from its clean background, must be found again in
 Mike's photo (grey-level correlation over position and scale), with the same colour there, and the label words that
 tesseract reads must not change either way: no word on the edit that is not in the photo at that spot, no word of the
-photo's product missing from the edit. Without a working tesseract read the edit is unverified and never published.
+photo's product missing from the edit. A failed tesseract read requires the separate owner label check or a fallback.
 Thresholds were calibrated on real gpt-image-2 edits and deliberate bad outputs (HASS-IMAGE-1 T2/T3).
 """
 from __future__ import annotations
@@ -59,14 +57,34 @@ FOLDER = "polish"
 MAX_OUTPUT_BYTES = 25 * 1024 * 1024  # the plugin's own input cap; a bigger answer is refused unread
 SIDE = (512, 4096)  # the edited picture's smallest and largest side in px
 SQUARE = 0.9  # shorter side / longer side at least this: the cards are square
-PROMPT = (
+_KEEP_PRODUCT = (
     "Clean up this product photo for a small shop's online catalog. Keep the product exactly as it is: the same single "
     "item or group, the same shape, size proportions, colours, materials, lid or cap, and every letter of the label "
     "exactly as printed. Do not add, remove or change any item, label, text, logo, sticker or packaging, and add no "
-    "props, hands, text, watermark, border or price. Only change the setting: place the product, upright and complete, "
+    "props, hands, text, watermark, border or price. ")
+_SETTING = (
     "large and centred, on a smooth seamless warm ivory background (about RGB 245 240 230) with soft even diffuse light "
     "from the upper left and a soft natural contact shadow under it. Remove the room, wall, counter and any clutter. "
     "True, natural colours; no stylising. Square picture.")
+# The shared edit is also the pinned NPP asset. A new-item chat has
+# specifically selected the display face and needs to preserve that angle.
+PROMPT = _KEEP_PRODUCT + "Only change the setting: place the product, upright and complete, " + _SETTING
+LISTING_PROMPT = (
+    _KEEP_PRODUCT + "Preserve the original product pixels, camera angle, visible face, "
+    "perspective and label positions. Do not turn the package or redraw the label. Change only the background. "
+    "Place the complete product " + _SETTING)
+RETRY_PROMPT = (
+    "Extract the main front-facing product from this shop photograph, as a careful cutout. Other stock on the shelf, "
+    "including separate packages of the same product beside it, is background. Keep a packaged set together. "
+    "Copy the complete product at the original angle and perspective, preserving the visible face, true colours, "
+    "proportions and every letter and logo. Do not turn, redraw, retouch or recolour it. Replace only the background "
+    "with plain warm ivory (RGB 245 240 230) and a soft contact shadow. Centre the item large in a square picture.")
+COLOUR_PROMPT = (
+    "Only mask away the background around the main packaged product. Keep every pixel inside its outline, "
+    "including the original shadows, reflections, angled edges, label, lid, print and texture. Especially preserve "
+    "the exact muted colours, brightness and saturation of the photograph. No colour correction, relighting, "
+    "vibrance boost, redrawing or perspective correction. Place that intact cutout at the same angle in the "
+    "centre of a plain warm ivory square (RGB 245 240 230). Add a faint contact shadow outside the cutout only.")
 
 MATCH_MIN = 0.55  # grey-level correlation of the edited product with the best place in Mike's photo
 HUE_SHIFT_MAX = 30  # degrees the product's mean hue may move (relighting moves it a little; a recolour a lot)
@@ -128,6 +146,15 @@ class HermesTransport:
 
     def __call__(self, src, out, timeout=TIMEOUT_S):
         return self._invoke(src, out, PROMPT, timeout)
+
+    def listing_edit(self, src, out, timeout=TIMEOUT_S):
+        return self._invoke(src, out, LISTING_PROMPT, timeout)
+
+    def retry_edit(self, src, out, timeout=TIMEOUT_S):
+        return self._invoke(src, out, RETRY_PROMPT, timeout)
+
+    def colour_edit(self, src, out, timeout=TIMEOUT_S):
+        return self._invoke(src, out, COLOUR_PROMPT, timeout)
 
     def generate(self, prompt, out, timeout=TIMEOUT_S):
         return self._invoke("-", out, prompt, timeout)
@@ -241,79 +268,135 @@ def _decision_members(pairs):
     return record
 
 
-def decision(root, sha):
-    """The settled decision dict for a stored photo, or None when nothing is settled yet."""
-    raw = media._existing(_folder(root, sha) / f"{sha}.json")
+def _stem(sha, attempt):
+    if not isinstance(sha, str) or not media.SHA_RE.fullmatch(sha) or type(attempt) is not int or attempt < 0:
+        raise media.Refused("corrupt-store")
+    return f"{sha}.try-{attempt}" if attempt else sha
+
+
+def latest(root, sha):
+    """Last completed attempt. The JSON is always linked last, after its own image."""
+    _stem(sha, 0)
+    folder = _folder(root, sha)
+    return max((int(m[1]) for name in os.listdir(folder)
+                if (m := re.fullmatch(rf"{sha}\.try-([1-9][0-9]*)\.json", name))), default=0)
+
+
+def decision(root, sha, *, attempt=None):
+    """Read one immutable decision, defaulting to the latest for a new request."""
+    stem = _stem(sha, latest(root, sha) if attempt is None else attempt)
+    raw = media._existing(_folder(root, sha) / f"{stem}.json")
     if raw is None:
         return None
     try:
         got = json.loads(raw, object_pairs_hook=_decision_members) if len(raw) <= media.SIDECAR_MAX else None
-    except ValueError:
+    except (ValueError, RecursionError):
         got = None
     return got if isinstance(got, dict) and got.get("use") in ("polished", "house") else {"use": "house", "code": "bad-record"}
 
 
-def _settle(root, sha, use, code, *, jpeg=None, seconds=None) -> bool:
-    """Write the decision once. False when one was already there (a later answer never replaces it)."""
+def _settle(root, sha, use, code, *, jpeg=None, seconds=None, attempt=0, check=None, verdict=False) -> bool:
+    """Link one answer under the store's writer lock. A late answer never replaces earlier bytes."""
+    stem = _stem(sha, attempt)
     folder = _folder(root, sha)
     record = {"use": use, "code": code, "model": MODEL, "seconds": seconds,
-              "jpeg_sha256": hashlib.sha256(jpeg).hexdigest() if jpeg else None}
-    if media._existing(folder / f"{sha}.json") is not None:
-        return False
-    if jpeg is not None and media._existing(folder / f"{sha}.jpg") is None:
-        media._write_new(folder / f"{sha}.jpg", jpeg)
+              "jpeg_sha256": hashlib.sha256(jpeg).hexdigest() if jpeg else None, "verdict": verdict}
+    if check:
+        record["check_sha256"] = hashlib.sha256(check).hexdigest()
+    fd = media._lock_root(folder)
     try:
-        media._write_new(folder / f"{sha}.json", json.dumps(record, sort_keys=True).encode("utf-8") + b"\n")
-    except media.Refused:  # the other side settled between the check and the link
-        return False
+        path = folder / f"{stem}.json"
+        if media._existing(path) is not None:
+            return False
+        if jpeg is not None:
+            media._write_new(folder / f"{stem}.jpg", jpeg)
+        if check is not None:
+            media._write_new(folder / f"{stem}.check.jpg", check)
+        media._write_new(path, json.dumps(record, sort_keys=True).encode("utf-8") + b"\n")
+    finally:
+        os.close(fd)
     return True
 
 
-def polished(root, sha):
+def polished(root, sha, *, attempt=None):
     """The cleaned picture ``photos.install`` publishes for this photo, or None for the fallback. Settles the fallback
     when nothing is settled yet, so prepare, apply and verify always agree."""
-    got = decision(root, sha)
-    if got is None:
+    attempt = latest(root, sha) if attempt is None else attempt
+    got = decision(root, sha, attempt=attempt)
+    if got is None and attempt == 0:
         _settle(root, sha, "house", "late" if sha in _running else "not-run")
-        got = decision(root, sha)
+        got = decision(root, sha, attempt=0)
     if got and got.get("use") == "polished":
-        jpeg = media._existing(_folder(root, sha) / f"{sha}.jpg")
+        jpeg = media._existing(_folder(root, sha) / f"{_stem(sha, attempt)}.jpg")
         if jpeg is not None and hashlib.sha256(jpeg).hexdigest() == got.get("jpeg_sha256"):
             return jpeg
     return None
 
 
 # ---------------------------------------------------------------- the run
-def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S):
+def retryable(got):
+    """Temporary service failures and unusable edits can be retried. Never replace a usable picture."""
+    return bool(got and got.get("use") == "house" and isinstance(got.get("code"), str)
+                and (got.get("verdict") is False or got["code"] not in (*OWNER_CHECK, "bad-record", "ok")))
+
+
+def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, new_item=False, single=False):
     """Polish one stored photo in a daemon thread; the thread, or None when it is settled or running already.
+    Only a simple new-item listing uses the selected-front edit and may retry an unusable result.
     Never raises and never waits."""
+    claimed = False
     try:
-        if not isinstance(sha, str) or not media.SHA_RE.fullmatch(sha) or decision(root, sha) is not None:
+        if not isinstance(sha, str) or not media.SHA_RE.fullmatch(sha):
             return None
+        attempt = latest(root, sha)
+        got = decision(root, sha, attempt=attempt)
+        method = "retry_edit" if single else "listing_edit" if new_item else None
+        if got is not None:
+            if not new_item or not retryable(got):
+                return None
+            attempt += 1
+            # Alternate a rejected edit with a targeted cutout. An outage
+            # tells us nothing about the picture. Keep the ordinary prompt.
+            if got.get("verdict") is True and attempt % 2:
+                if got["code"] == "colour":
+                    method = "colour_edit"
+                elif got["code"] in ("style", "match"):
+                    method = "retry_edit"
+        if method:
+            editor = transport or HermesTransport()
+            transport = getattr(editor, method, editor)
+        # A crash between linking the image and linking its record can
+        # leave an incomplete attempt. Never overwrite or adopt its bytes.
+        folder = _folder(root, sha)
+        while any(os.path.lexists(folder / (_stem(sha, attempt) + suffix)) for suffix in (".jpg", ".check.jpg")):
+            attempt += 1
         media.web_copy(root, sha)  # made here, in the caller's thread: install never races the worker writing it
         with _lock:
             if sha in _running:
                 return None
             _running.add(sha)
-        worker = threading.Thread(target=run, args=(root, sha), kwargs={"log": log, "transport": transport, "timeout": timeout},
+            claimed = True
+        worker = threading.Thread(target=run, args=(root, sha), kwargs={"log": log, "transport": transport,
+                                                                       "timeout": timeout, "attempt": attempt},
                                   daemon=True, name=f"polish-{sha[:8]}")
         worker.start()
         return worker
     except Exception:  # noqa: BLE001 - a store problem means no polish, never a failed reply
-        with _lock:
-            _running.discard(sha)
+        if claimed:
+            with _lock:
+                _running.discard(sha)
         return None
 
 
-def run(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S) -> str:
+def run(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, attempt=0) -> str:
     """The whole step for one photo, in the caller's thread; returns the code settled (or "late")."""
     began = time.monotonic()
     with _lock:
         _running.add(sha)
     try:
-        code, jpeg = _attempt(root, sha, transport or HermesTransport(), timeout)
+        code, jpeg, check, verdict = _attempt(root, sha, transport or HermesTransport(), timeout)
         if not _settle(root, sha, "polished" if jpeg else "house", code, jpeg=jpeg,
-                       seconds=round(time.monotonic() - began, 1)):
+                       seconds=round(time.monotonic() - began, 1), attempt=attempt, check=check, verdict=verdict):
             code = "late"
     except Exception:  # noqa: BLE001 - never crash the worker; install falls back on its own
         code = "error"
@@ -326,7 +409,7 @@ def run(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S) -> str:
 
 
 def _attempt(root, sha, transport, timeout):
-    """(code, picture to publish or None)."""
+    """Return code, approved bytes, owner-check bytes and whether the fidelity gate saw an edit."""
     web = media.web_copy(root, sha)
     original = Path(web["path"]).read_bytes()
     with tempfile.TemporaryDirectory(prefix="work-", dir=_folder(root, sha).parent) as work:
@@ -334,36 +417,37 @@ def _attempt(root, sha, transport, timeout):
         try:
             said = transport(Path(web["path"]), out, timeout)
         except Exception:  # noqa: BLE001
-            return "transport", None
+            return "transport", None, None, False
         if not isinstance(said, dict) or said.get("ok") is not True:
             code = said.get("code") if isinstance(said, dict) else None
-            return (code if isinstance(code, str) and re.fullmatch(r"[a-z-]{1,20}", code) else "failed"), None
+            return (code if isinstance(code, str) and re.fullmatch(r"[a-z-]{1,20}", code) else "failed"), None, None, False
         try:
             st = os.lstat(out)
             if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
-                return "empty", None
+                return "empty", None, None, False
             if st.st_size > MAX_OUTPUT_BYTES:
-                return "huge", None
+                return "huge", None, None, False
             edited = out.read_bytes()
         except OSError:
-            return "empty", None
+            return "empty", None, None, False
     result = gate(original, edited)
-    if not result["ok"] and result.get("check_jpeg"):
-        try:  # AGE-2408: the framed edit whose label the gate could not confirm, for an owner check by eye only
-            media._write_new(_folder(root, sha) / f"{sha}.check.jpg", result["check_jpeg"])
-        except (OSError, media.Refused):
-            pass
-    return ("ok", result["jpeg"]) if result["ok"] else (result["code"], None)
+    if result["ok"]:
+        return "ok", result["jpeg"], None, True
+    return result["code"], None, result.get("check_jpeg") if result["code"] in OWNER_CHECK else None, True
 
 
-def to_check(root, sha):
+def to_check(root, sha, *, attempt=None):
     """AGE-2408 (G decision A, setting ``photoOwnerCheck``): the styled picture the gate rejected ONLY because the label
     words could not be confirmed (``OWNER_CHECK`` codes; product match and colour passed), or None. The card then shows
     it and asks the owner to check the label; his exact yes publishes it. Nothing else ever uses this file."""
-    got = decision(root, sha)
+    attempt = latest(root, sha) if attempt is None else attempt
+    got = decision(root, sha, attempt=attempt)
     if not got or got.get("use") != "house" or got.get("code") not in OWNER_CHECK:
         return None
-    return media._existing(_folder(root, sha) / f"{sha}.check.jpg")
+    jpeg = media._existing(_folder(root, sha) / f"{_stem(sha, attempt)}.check.jpg")
+    if jpeg and ("check_sha256" not in got and not attempt or hashlib.sha256(jpeg).hexdigest() == got.get("check_sha256")):
+        return jpeg
+    return None
 
 
 # ---------------------------------------------------------------- the fidelity gate
@@ -516,7 +600,7 @@ def match(original, framed):
     tchans = _channels(rgb)
     grey_only = ImageStat.Stat(tchans[1], mask).stddev[0] < 8  # a colourless product: grey only
     score, templates = _scorer(photo, rgb, mask, grey_only)
-    best = (-2.0, None)
+    best = large = centre = (-2.0, None)
     # On a portrait/landscape phone frame the product can occupy most of the
     # long axis. Keep the same small candidates but search up to the full frame.
     steps = max(16, math.ceil(math.log(max(w, h) / (min(w, h) * 0.22), 1.11)))
@@ -529,41 +613,53 @@ def match(original, framed):
                 continue
             tms, tss = templates(tw, th)
             step = max(2, min(tw, th) // 8)
-            for y in range(0, h - th + 1, step):
-                for x in range(0, w - tw + 1, step):
+            # Always sample both edges. A shelf package can end exactly
+            # at the edge of a portrait frame, between two grid points.
+            xs = [*range(0, w - tw, step), w - tw]
+            for y in [*range(0, h - th, step), h - th]:
+                for x in xs:
                     s = score(x, y, tms, tss)
                     if s > best[0]:
-                        best = (s, (x, y, tw, th, step))
+                        best = (s, (x, y, tw, th))
+                    if min(tw, th) >= min(w, h) / 2:
+                        if s > large[0] and max(tw, th) >= max(w, h) * 0.75:
+                            large = (s, (x, y, tw, th))
+                        if s > centre[0] and x <= w / 2 <= x + tw and y <= h / 2 <= y + th:
+                            centre = (s, (x, y, tw, th))
     if best[1] is None:
         return None
-    x0, y0, tw, th, step = best[1]
+    # Small patches (a logo on a neighbouring box, for instance) produce
+    # noisy correlations. Refine full-product alternatives before choosing.
+    # The size penalty only ranks positions. Neither colour nor label
+    # words choose the winner, and no score or threshold is boosted.
+    aspect = rgb.width / rgb.height
+    choices = [_fit_position(score, templates, pos, (w, h), pos, aspect, value)
+               for value, pos in dict.fromkeys((best, large, centre)) if pos]
+    best = max(choices, key=lambda c: c[0] - 1 / math.sqrt(min(c[1][2:])))
+    x, y, tw, th = best[1]
     tms, tss = templates(tw, th)
-    for y in range(max(0, y0 - step), min(h - th, y0 + step) + 1):  # refine around the coarse best, one px at a time
-        for x in range(max(0, x0 - step), min(w - tw, x0 + step) + 1):
-            s = score(x, y, tms, tss)
-            if s > best[0]:
-                best = (s, (x, y, tw, th, step))
-    x, y, tw, th, _ = best[1]
-    aspect, coarse = rgb.width / rgb.height, (x, y, tw, th)
-    _fit, place = _register(score, templates, coarse, (w, h), coarse, aspect, best[0], spread=True)
-    fine = upright.copy()  # then once more on a larger copy, where one px is a smaller part of a label word
-    fine.thumbnail((REGISTER_WORK, REGISTER_WORK), Image.Resampling.BOX)
-    k = fine.width / w
-    fscore, ftemplates = _scorer(fine, rgb, mask, grey_only)
-    fit, place = _register(fscore, ftemplates, tuple(round(v * k) for v in place), fine.size,
-                           tuple(v * k for v in coarse), aspect)
-    fx, fy, fw_, fh_ = place
+    # A phone may be a few degrees off level. Check the same complete
+    # product at a slight tilt (allow one pixel of rounding in its size).
+    # Colour and label checks still use the original, unrotated pixels.
+    matched = best[0]
+    if MATCH_MIN - .05 <= matched < MATCH_MIN and min(tw, th) >= min(w, h) / 2:
+        for angle in (-3, -2, -1, 1, 2, 3):
+            rotated = photo.rotate(angle, resample=Image.Resampling.BICUBIC)
+            tilted, _ = _scorer(rotated, rgb, mask, grey_only)
+            for width in range(tw - 1, min(tw + 1, w - x) + 1):
+                for height in range(th - 1, min(th + 1, h - y) + 1):
+                    matched = max(matched, tilted(x, y, *templates(width, height)))
     m = tms[0][1]
     here, there = photo.crop((x, y, x + tw, y + th)), rgb.resize((tw, th), Image.Resampling.BOX)
     chroma = lambda c: (c[0] / max(1, sum(c)), c[1] / max(1, sum(c)))  # noqa: E731
     a, b = chroma(ImageStat.Stat(here, m).mean), chroma(ImageStat.Stat(there, m).mean)
     ha, hb = _hue(here, m), _hue(there, m)
     shift = round(min(abs(ha - hb), 360 - abs(ha - hb)), 1) if ha is not None and hb is not None else None
-    fw, fh = fine.size
-    return {"match": round(best[0], 3), "hue_shift": shift, "chroma": round(max(abs(a[0] - b[0]), abs(a[1] - b[1])), 4),
+    fit, mapping = _register(upright, photo.size, best[1], score, templates, rgb, mask, grey_only)
+    return {"match": round(matched, 3), "hue_shift": shift, "chroma": round(max(abs(a[0] - b[0]), abs(a[1] - b[1])), 4),
             "where": [round(x / w, 3), round(y / h, 3), round(tw / w, 3), round(th / h, 3)],
             "map_fit": round(fit, 3),  # the product's correlation at the refined word map (diagnostic only)
-            "_map": (full, (fx / fw, fy / fh, fw_ / fw, fh_ / fh), tuple(v * 2 for v in box))}  # framed 800 px -> photo px
+            "_map": (full, mapping, tuple(v * 2 for v in box))}  # framed 800 px -> photo px
 
 
 def _scorer(photo, rgb, mask, grey_only):
@@ -583,8 +679,22 @@ def _scorer(photo, rgb, mask, grey_only):
     return score, templates
 
 
-def _register(score, templates, start, bounds, coarse, aspect, start_score=None, *, spread=False):
-    """(score, (x, y, tw, th)): the product's place in Mike's photo, refined for mapping label words only.
+def _register(upright, size, coarse, score, templates, rgb, mask, grey_only):
+    """Refine word locations only. The product match and colour verdict are already fixed."""
+    Image, _, _ = _pil()
+    aspect = rgb.width / rgb.height
+    _, place = _fit_position(score, templates, coarse, size, coarse, aspect, spread=True)
+    fine = upright.copy()
+    fine.thumbnail((REGISTER_WORK, REGISTER_WORK), Image.Resampling.BOX)
+    k = fine.width / size[0]
+    fine_score, fine_templates = _scorer(fine, rgb, mask, grey_only)
+    fit, (x, y, width, height) = _fit_position(
+        fine_score, fine_templates, tuple(round(v * k) for v in place), fine.size, tuple(v * k for v in coarse), aspect)
+    return fit, (x / fine.width, y / fine.height, width / fine.width, height / fine.height)
+
+
+def _fit_position(score, templates, start, bounds, coarse, aspect, start_score=None, *, spread=False):
+    """(score, (x, y, tw, th)): refine a candidate product position or its higher-resolution label map.
 
     ``match`` searches size in 11 % steps and width in five stretches: plenty to find the product, too coarse to say
     where each label word sits (a jar a size step too tall and a stretch too narrow puts a word at the label's left
@@ -592,9 +702,8 @@ def _register(score, templates, start, bounds, coarse, aspect, start_score=None,
     position at a time from ``start`` while the product's own correlation improves, and keeps the best fit. With
     ``spread`` it also climbs from each STRETCH of the ``coarse`` height at the same centre (a ridge between width and
     position can stop a single climb short of the true width). Height stays within REGISTER_SPAN of the coarse one,
-    width within the STRETCH range widened by it. It only moves the word map: the ``match`` score, colour and place
-    reported stay the coarse ones, and no word is looked at, so a changed or erased word cannot pull the map onto
-    itself."""
+    width within the STRETCH range widened by it. No word is looked at, so a changed or erased word cannot pull
+    the map onto itself. The final, higher resolution pass affects only label locations."""
     (w, h), (cx0, _cy0, ctw, cth) = bounds, coarse
     base = cth * aspect  # the product's width at the coarse height, unstretched
     lo_w, hi_w = base * STRETCH[0] / REGISTER_SPAN, base * STRETCH[-1] * REGISTER_SPAN
@@ -654,7 +763,7 @@ def _hue(rgb, mask):
 TSV_HEADER = "level page_num block_num par_num line_num word_num left top width height conf text".split()
 
 
-def words(framed, scale=2):
+def words(framed, scale=2, *, timeout=30):
     """[(word, (left, top, width, height))] for the label words tesseract reads on the house-framed 800 px edited picture
     (read at ``scale`` times the size, where small label print is still legible; boxes in the picture's own coordinates;
     capital letters and digits, 3+ long, at least TEXT_CONF sure), or None without tesseract."""
@@ -668,7 +777,7 @@ def words(framed, scale=2):
         big.save(fh, "PNG")
         fh.flush()
         try:
-            done = subprocess.run([exe, fh.name, "-", "--psm", "11", "tsv"], capture_output=True, text=True, timeout=30,
+            done = subprocess.run([exe, fh.name, "-", "--psm", "11", "tsv"], capture_output=True, text=True, timeout=timeout,
                                   check=False)
         except (OSError, subprocess.TimeoutExpired):
             return None
@@ -809,6 +918,56 @@ def _spot_fit(src, box, dst, at, step, *, slide=WORD_SEARCH):
     return (round(best[0], 3), best[1], best[2])
 
 
+PANEL_WORDS = {"NUTRITIONFACTS", "NUTRITION", "FACTS", "SERVING", "SERVINGS", "CALORIES"}
+
+
+def nutrition_panel(marks):
+    """A heading or two corroborating panel words. A serving suggestion alone tells us nothing."""
+    return ("NUTRITIONFACTS" in marks or
+            bool({"NUTRITION", "FACTS"} & marks and len(PANEL_WORDS & marks) >= 2))
+
+
+def package_marks(web):
+    """Optional second check of package panels. Only ambiguity can be inferred
+    from these words. They cannot select a front or authorise a listing."""
+    try:
+        photo = newitem_render._upright(web)[0].convert("L")
+        photo.thumbnail((1600, 1600))
+        scale = 2 if max(photo.size) <= 1280 else 1
+        deadline = time.monotonic() + 3
+
+        def read(im):
+            buf = io.BytesIO()
+            im.save(buf, "PNG")
+            remaining = deadline - time.monotonic()
+            found = words(buf.getvalue(), scale=scale, timeout=remaining) if remaining > 0 else None
+            if found is None:
+                return None
+            # A shelf shot can contain nutrition tables on nearby packages.
+            # Text confined to the margins cannot veto the chosen subject.
+            return [(word, box) for word, box in found if word not in PANEL_WORDS or (
+                .2 <= (box[0] + box[2] / 2) / im.width <= .8 and .2 <= (box[1] + box[3] / 2) / im.height <= .8)]
+
+        found = read(photo)
+        marks = {word for word, _ in found or ()}
+        # An angled sticker may put the product name next to Nutrition
+        # Facts. Try to read sparse or partial evidence within the same
+        # time limit, without rotating the original or the display image.
+        if found is not None and not nutrition_panel(marks) and (len(found) < 6 or marks & PANEL_WORDS):
+            Image, _, _ = _pil()
+            tilt = 4 if marks & PANEL_WORDS else 18
+            for angle in (-tilt, tilt):
+                more = read(photo.rotate(angle, resample=Image.Resampling.BICUBIC, fillcolor=255, expand=True))
+                if more is None:
+                    break
+                marks.update(word for word, _ in more if word in PANEL_WORDS)
+                if nutrition_panel(marks):
+                    break
+    except (OSError, media.Refused, newitem_render.Refused, hs.PillowMissing):
+        return set()
+    return marks
+
+
 def photo_words(original):
     """[(word, (left, top, width, height))] for the label words tesseract reads on Mike's photo itself (same rules as
     ``words``, read at up to 1600 px; boxes in the upright photo's own px), or None when it cannot be read."""
@@ -837,9 +996,14 @@ def text_changed(scores, known=None) -> bool:
     """True when a word the edited label shows is not in Mike's photo at that spot (judgeable words only): it looks
     unlike that spot, or it only looks a little like it (under WORD_SURE) and is not among the words read on the photo
     (when the photo reads at all). A plausible but different word in the same place is the case the second rule
-    catches."""
+    catches. Require an owner check if none of the edit's words can be compared, or if even one is too small
+    and the source reader found no words. A genuinely blank label has no edited words to check."""
+    if scores and all(score is None for _word, score in scores):
+        return True
     for word, s in scores:
         if s is None:
+            if not known:
+                return True
             continue
         if s < WORD_MIN:
             return True

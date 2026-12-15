@@ -13,6 +13,7 @@ Run: python3 -B -m unittest hass.tests.test_simple_house_photo -v
 import hashlib
 import io
 import json
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -97,12 +98,87 @@ class HousePhoto(unittest.TestCase):
         self.assertEqual(chat.commits(), 1)
         self.assertEqual(self.picture(chat, self.product(chat, "Whole milk")), self.styled)
 
+    def test_new_item_preserves_the_front_without_changing_the_shared_edit(self):
+        chat, _ = self.chat(MILK, settings=ON)
+        chat.conv.polish_transport = None
+        seen = []
+
+        def edit(src, out, prompt, timeout):
+            seen.append(prompt)
+            return SlowEdit(0)(src, out, timeout)
+
+        with mock.patch.object(photo_polish.HermesTransport, "_invoke", side_effect=edit):
+            disposition, said = self.say(chat, TWO, base.JAR)
+        self.assertEqual(disposition, "proposed", said)
+        self.assertEqual(len(seen), 1)
+        self.assertIn("camera angle, visible face", seen[0])
+        self.assertNotEqual(seen[0], photo_polish.PROMPT)
+
     def test_switch_off_publishes_the_phone_photo_and_never_calls_the_image_model(self):
         chat, _ = self.chat(MILK)
         self.say(chat, TWO, base.JAR)
         self.say(chat, "yes " + self.card(chat)["code"])
         self.assertEqual(self.edit.calls, 0)
         self.assertNotEqual(self.picture(chat, self.product(chat, "Whole milk")), self.styled)
+
+    def test_explicit_preview_can_improve_a_local_render_without_extending_approval(self):
+        chat, brain = self.chat(MILK, settings={**ON, "photoOwnerCheck": True})
+        chat.conv.polish_transport = NoSignIn()
+        self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")
+        before = self.card(chat)
+        pending = "SELECT record_json FROM intake_pending"
+        private = chat.conv.db.execute(pending).fetchone()[0]
+        edit = chat.conv.polish_transport = SlowEdit(0)
+        self.assertEqual(self.say(chat, "use the existing photos")[0], "proposed")
+        after = self.card(chat)
+        self.assertNotEqual(before["draft_hash"], after["draft_hash"])
+        for field in ("code", "row_id", "ops_json", "expires_at"):
+            self.assertEqual(before[field], after[field])
+        self.assertEqual(chat.conv.db.execute(pending).fetchone()[0], private)
+        self.assertEqual(self.say(chat, "show me the preview")[0], "proposed")
+        self.assertEqual(self.card(chat), after)
+        self.assertEqual((len(brain.calls), edit.calls, chat.commits()), (1, 1, 0))
+        self.assertEqual(self.say(chat, "yes " + after["code"])[0], "approved")
+        self.assertEqual(self.picture(chat, self.product(chat, "Whole milk")), self.styled)
+
+    def test_retry_between_prepare_and_propose_cannot_change_the_earlier_approval(self):
+        """One original, two genuine editor drafts, a successful retry while the first is still in memory."""
+        chat, _ = self.chat(MILK, settings={**ON, "photoOwnerCheck": True})
+        chat.conv.polish_transport = NoSignIn()
+        ed, root = chat.conv.editor, chat.conv.settings["mediaRoot"]
+        prepare, seen = ed.prepare, {}
+
+        def picture(draft):
+            out = ed.render_draft(draft["change_id"])
+            self.assertEqual(out["result"], "ok")
+            (image,) = out["assets"].values()
+            (digest,) = draft["assets"].values()
+            self.assertEqual("sha256:" + hashlib.sha256(image).hexdigest(), digest)
+            return image
+
+        def interleave(ops):
+            first = prepare(ops)
+            a = first["draft"]
+            sha = ops[0]["args"]["photo"]
+            seen["a"] = picture(a)
+            self.assertNotIn("photo_attempts", a)
+            self.assertFalse(chat.drafts())
+            worker = photo_polish.start(root, sha, new_item=True, transport=SlowEdit(0))
+            worker.join(5)
+            b = prepare(ops)["draft"]
+            self.assertEqual(b["photo_attempts"], {sha: 1})
+            self.assertNotEqual(a["draft_hash"], b["draft_hash"])
+            self.assertNotEqual(seen["a"], self.styled)
+            self.assertEqual(picture(b), self.styled)
+            self.assertEqual(picture(a), seen["a"])
+            return first
+
+        with mock.patch.object(ed, "prepare", side_effect=interleave):
+            result, said = self.say(chat, TWO, base.JAR)
+        self.assertEqual(result, "proposed", said)
+        self.assertEqual(self.say(chat, "yes " + self.card(chat)["code"])[0], "approved")
+        self.assertEqual(chat.commits(), 1)
+        self.assertEqual(self.picture(chat, self.product(chat, "Whole milk")), seen["a"])
 
     def test_change_photo_of_a_raw_live_photo_publishes_the_styled_picture_under_its_own_name(self):
         chat, _ = self.chat(MILK)  # the 12-09 milk: published as it came, before the switch was on
@@ -209,10 +285,19 @@ class RetakeKeepsTheItem(unittest.TestCase):
 
     def until_retake(self, *more):
         chat, brain = self.chat(ASK_PRICE, self.PRICED, *more)
+        self.edit = chat.conv.polish_transport = SlowEdit(0)
+        patcher = mock.patch.object(photo_polish, "gate", return_value={"ok": False, "code": "match"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         disposition, said = self.say(chat, "", JAR_PANEL, base.BAG)
         self.assertEqual((disposition, said), ("question", ["What price should it sell for?"]))
+        for thread, _ in list(route._POLISH.values()):
+            thread.join(5)
+        self.assertEqual(self.edit.calls, 1)  # only the selected display photo
         disposition, said = self.say(chat, self.ANSWER)
-        self.assertEqual((disposition, said), ("question", [photos.RETAKE["busy"]]))  # asked once, with its reason
+        self.assertEqual(disposition, "question", said)
+        self.assertIn("another front photo?", said[0])
+        self.assertEqual(self.edit.calls, 2)  # only after an actual rejected edit and retry
         self.assertEqual(chat.drafts(), [])
         return chat, brain
 
@@ -226,7 +311,9 @@ class RetakeKeepsTheItem(unittest.TestCase):
         self.assertEqual(self.kept(chat), want)  # nothing he said is lost while the photo waits
         disposition, said = self.say(chat, self.BEST)
         self.assertEqual(disposition, "question", said)
-        self.assertEqual(said, [route.RETAKE_AGAIN])  # not the same sentence again: what is kept and the one way on
+        self.assertIn("Price: $2.00", said[0])
+        self.assertNotIn("another front photo", said[0])
+        self.assertNotIn("1.00", said[0])
         self.assertNotIn(photos.RETAKE["busy"], said[0])
         self.assertEqual(self.kept(chat), want)
         self.assertEqual((chat.drafts(), chat.commits()), ([], 0))
@@ -234,7 +321,106 @@ class RetakeKeepsTheItem(unittest.TestCase):
         self.assertEqual((disposition, said), ("cancelled", [route.ITEM_DROPPED]))  # never an old draft's timeout
         self.assertEqual(route._load(chat.conv, testkit.CHAT, chat.now).get("fields"), None)
         self.assertEqual(len(brain.calls), 3)  # "No" is a rail word: never the model
-        self.assertEqual(self.edit.calls, 2)  # once per photo when it came; the clean-up is not sent the same photo again
+        self.assertEqual(self.edit.calls, 3)  # his request to try again uses the same stored original
+
+    def test_quick_colour_rejection_can_retry_once_inside_the_original_budget(self):
+        chat, _ = self.chat(self.PRICED)
+        edit = chat.conv.polish_transport = SlowEdit(0)
+        edit.colour_edit = SlowEdit(0)
+        outcomes = [{"ok": False, "code": "colour"}, {"ok": True, "jpeg": styled_jpeg()}]
+        with mock.patch.object(photo_polish, "gate", side_effect=outcomes):
+            result, said = self.say(chat, self.ANSWER, JAR_PANEL)
+        self.assertEqual((result, edit.calls, edit.colour_edit.calls), ("proposed", 1, 1), said)
+        card, = chat.drafts()
+        self.assertEqual(self.record(chat, card["code"])["answers"]["qty"], 20)
+        self.assertNotIn("1.00", card["ops_json"])
+        self.assertEqual(chat.commits(), 0)
+
+    def test_colour_retry_never_borrows_time_from_the_gate_or_retries_twice(self):
+        chat, _ = self.chat(self.PRICED)
+        chat.conv.polish_transport = edit = SlowEdit(0)
+        with mock.patch.object(photo_polish, "gate", return_value={"ok": False, "code": "colour"}):
+            with mock.patch.object(route, "_budget", return_value=photo_polish.GATE_S + 5):
+                result, said = self.say(chat, self.ANSWER, JAR_PANEL)
+            self.assertEqual((result, edit.calls), ("question", 1))
+            self.assertIn("text preview", said[0])
+            result, said = self.say(chat, "do your best")
+        self.assertEqual((result, edit.calls), ("question", 2))
+        self.assertNotIn("another front photo", said[0])
+        self.assertFalse(chat.drafts())
+
+    def test_two_rejected_edits_on_the_first_turn_give_text_before_a_decline(self):
+        chat, _ = self.chat(self.PRICED)
+        chat.conv.polish_transport = edit = SlowEdit(0)
+        with mock.patch.object(photo_polish, "gate", return_value={"ok": False, "code": "colour"}):
+            for text, pictures, count in ((self.ANSWER, [JAR_PANEL], 2), ("do your best", [], 3)):
+                result, said = self.say(chat, text, *pictures)
+                self.assertEqual((result, edit.calls), ("question", count))
+                self.assertIn("text preview", said[0])
+                self.assertIn("Price: $2.00", said[0])
+                self.assertNotIn("another front photo", said[0])
+                self.assertFalse(chat.drafts())
+
+    def test_service_failure_keeps_a_private_draft_and_retries_at_the_next_preview(self):
+        for request in ("Show a previw with the existing photos", "use the original pictures", "do your best",
+                        "can you show me what the render looks like?", "just use it",
+                        "can u show me a previw with the existing photos 🙏", "Use the pics I've already sent"):
+            with self.subTest(request):
+                chat, brain = self.chat(self.PRICED)
+                disposition, said = self.say(chat, self.ANSWER, JAR_PANEL)
+                self.assertEqual((disposition, self.edit.calls), ("question", 1))
+                self.assertIn("Price: $2.00", said[0])
+                self.assertIn("cleanup isn't available", said[0])
+                self.assertNotIn("1.00", said[0])
+                self.assertNotIn("plain surface", said[0])
+                self.assertFalse(chat.drafts())
+                edit = chat.conv.polish_transport = SlowEdit(0)
+                with mock.patch.object(photo_polish, "gate", return_value={"ok": True, "jpeg": styled_jpeg()}):
+                    result, said = self.say(chat, request)
+                self.assertEqual((result, edit.calls), ("proposed", 1), said)
+                (card,) = chat.drafts()
+                self.assertEqual(len(brain.calls), 1)
+                self.assertEqual(json.loads(card["ops_json"])[0]["args"]["sellingPrice"], "2.00 each")
+                self.assertEqual(self.record(chat, card["code"])["answers"]["qty"], 20)
+                self.assertEqual(chat.commits(), 0)
+
+    def test_only_redisplay_words_are_replayed_without_consulting_the_model(self):
+        for words in ("yes abcd", "show abcd", "use photo 2", "show me the preview and change it",
+                      "use these photos for a new item", "show my card at $5", "do your best and post it"):
+            self.assertFalse(route._try_picture(words), words)
+        for words in ("Can you use the exsting phtos?", "use the ones we already sent", "show me my preveiw 🙏🏼"):
+            self.assertTrue(route._try_picture(words), words)
+
+    def test_fast_price_reply_still_retries_the_running_cleanup_if_it_fails(self):
+        chat, _ = self.chat(ASK_PRICE, self.PRICED)
+        started, finish = threading.Event(), threading.Event()
+
+        def first(src, out, timeout):
+            started.set()
+            finish.wait(5)
+            return {"ok": False, "code": "timeout"}
+
+        chat.conv.polish_transport = first
+        self.assertEqual(self.say(chat, "New item", JAR_PANEL)[0], "question")
+        self.assertTrue(started.wait(2))
+        chat.conv.polish_transport = retry = SlowEdit(0)
+        timer = threading.Timer(.2, finish.set)
+        timer.start()
+        with mock.patch.object(photo_polish, "gate", return_value={"ok": True, "jpeg": styled_jpeg()}):
+            result, said = self.say(chat, self.ANSWER)
+        timer.join()
+        self.assertEqual((result, retry.calls), ("proposed", 1), said)
+
+    def test_preview_retries_outlast_the_model_history_without_losing_the_price(self):
+        chat, brain = self.chat(self.PRICED)
+        self.assertEqual(self.say(chat, self.ANSWER, JAR_PANEL)[0], "question")
+        for _ in range(route.MAX_TURNS):
+            disposition, (answer,) = self.say(chat, "show a previw with the exisiting phtos")
+            self.assertEqual(disposition, "question")
+            self.assertIn("Price: $2.00", answer)
+            self.assertNotIn("another front photo", answer)
+        self.assertEqual((len(brain.calls), self.edit.calls), (1, route.MAX_TURNS + 1))
+        self.assertFalse(chat.drafts())
 
     def test_a_bare_no_with_a_waiting_card_still_cancels_that_card(self):
         """Nearest allowed case: while a card waits for his yes, a bare no cancels the card (classic path, unchanged),
@@ -277,7 +463,10 @@ class RetakeKeepsTheItem(unittest.TestCase):
             with self.subTest(best=best):
                 chat, brain = self.until_retake(*[sale_only] * (2 if best else 1))
                 if best:
-                    self.assertEqual(self.say(chat, self.BEST), ("question", [route.RETAKE_AGAIN]))
+                    disposition, said = self.say(chat, self.BEST)
+                    self.assertEqual(disposition, "question", said)
+                    self.assertNotIn("another front photo", said[0])
+                    self.assertIn("Price: $2.00", said[0])
                 disposition, said = self.say(chat, "", base.JAR)
                 self.assertEqual(disposition, "proposed", said)
                 (card,) = [d for d in chat.drafts() if d["state"] == "proposed"]

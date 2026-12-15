@@ -38,8 +38,10 @@ SOURCE_RE = re.compile(r"[a-z0-9-]{1,32}")
 REPLIES = {
     "empty": "That photo came through empty. Could you send it again?",
     "too-large": "That photo is too big for me. Could you send a smaller copy, or a screenshot of it?",
-    "unsupported-type": "I can't use that kind of photo, so nothing was saved. Could you send a screenshot of it instead? "
-                        "On an iPhone you can also set Camera, then Formats, to Most Compatible.",
+    # The Mac also uses this refusal for voice notes, without forwarding
+    # their bytes. Offer both paths without pretending to know the type.
+    "unsupported-type": "I can't use that attachment, so nothing was saved. For a voice note, please type the message instead. "
+                        "For a photo, send a screenshot or set iPhone Camera Formats to Most Compatible.",
     "truncated": "That photo only came through partly. Could you send it again?",
     "corrupt-store": "I couldn't save that photo safely, so nothing changed. Please send it again in a few minutes.",
     "not-found": "I can't find that photo any more, so nothing changed. Could you send it again?",
@@ -458,6 +460,8 @@ def verify_store(root) -> dict:
         except OSError: return problems.add(f"unreadable: {short(rel)}")
         for e in entries:
             sub, m = e.name if depth == 0 else f"{rel}/{e.name}", depth == 2 and re.fullmatch(r"([0-9a-f]{64})\.(jpg|png|json)", e.name)
+            if depth == 2 and rel.startswith("polish/") and not m:
+                m = re.fullmatch(r"([0-9a-f]{64})\.((?:try-[1-9][0-9]*\.)?(?:check\.jpg|jpg|json))", e.name)
             try:
                 if e.is_symlink(): problems.add(f"symlink: {short(sub)}")
                 elif depth < 2 and e.is_dir(follow_symlinks=False) and re.fullmatch(("originals|web|polish", "[0-9a-f]{2}")[depth], e.name):

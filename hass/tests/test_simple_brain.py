@@ -33,6 +33,8 @@ TWO = "Got 50 of these at 2 each, selling them for 4 each"
 
 
 def act(what="playbook", playbook=None, say="", **fields):
+    if playbook == "add_product" and fields.get("photo"):
+        fields.setdefault("photo_view", "front")  # scripted display photos, overridden for side or missing-view tests
     return json.dumps({"action": what, "playbook": playbook, "fields": fields, "say": say})
 
 
@@ -257,6 +259,7 @@ class Simple(unittest.TestCase):
             self.assertNotIn(private, card["ops_json"])
         rec = json.loads(chat.conv.db.execute("SELECT record_json FROM intake_pending WHERE code = ?", (card["code"],)).fetchone()[0])
         self.assertEqual((rec["answers"]["cost"], rec["answers"]["qty"]), ("2.00", 50))
+        self.assertNotRegex("\n".join(said), r"\b(?:50|2\.00|cost|quantity)\b")
         self.assertIn("yes " + card["code"], "\n".join(said))
         self.assertEqual(chat.commits(), 0)
 
@@ -1213,9 +1216,7 @@ class Simple(unittest.TestCase):
                 self.assertIn("yes " + fresh["code"], preview)
                 self.assertEqual(chat.drafts()[0], old)
                 if photos:
-                    public = preview.splitlines()
-                    public.remove("Private (not shown on the website): cost $2.00, quantity 50")
-                    self.assertNotRegex("\n".join(public), r"\b(?:50|2\.00)\b")
+                    self.assertNotRegex(preview, r"\b(?:50|2\.00|cost|quantity)\b")
                     self.assertIsNotNone(pending)
                     self.assertEqual(chat.conv.db.execute(pending_record, (old["code"],)).fetchone(), pending)
                 self.assertEqual(self.say(chat, "yes " + old["code"])[0], "no-target")
@@ -1511,6 +1512,189 @@ class NewItemPhotos(unittest.TestCase):
     """AGE-4148: 'New item' and several photos of one product is ONE new product: the label gives the name, Hass writes
     the photo description itself, and the one question is the price. Never a code or a per-photo question."""
     chat, say, waiting = Simple.chat, Simple.say, Simple.waiting
+
+    def test_back_first_and_front_first_choose_the_same_front(self):
+        for number, photos in ((1, (base.JAR, JAR_PANEL)), (2, (JAR_PANEL, base.JAR))):
+            with self.subTest(number=number):
+                fields = {**BOUILLON, "photo": number, "photo_view": "front"}
+                chat, brain = self.chat(act("ask_owner", "add_product", say="What price should it sell for?", **fields),
+                                        act(playbook="add_product", price="8.99", unit="each", **fields))
+                _, said = self.say(chat, "New item", *photos)
+                self.assert_one_plain_question(said)
+                saved = self.photos_after_first_turn(chat)
+                result, said = self.say(chat, "8.99$ each")
+                self.assertEqual(result, "proposed", said)
+                self.assert_one_card(chat, brain, said, saved[number - 1], saved[2 - number])
+
+    def test_a_reverse_view_arrives_separately_while_waiting_for_the_sale(self):
+        chat, brain = self.chat(ASK_PRICE, ASK_PRICE, PRICED)
+        self.assertEqual(self.say(chat, "New item", base.JAR)[0], "question")
+        self.assertEqual(self.say(chat, "", JAR_PANEL), ("question", ["I kept this view with the same item."]))
+        front, panel = self.photos_after_first_turn(chat)
+        result, said = self.say(chat, "8.99$ each")
+        self.assertEqual(result, "proposed", said)
+        self.assert_one_card(chat, brain, said, front, panel)
+
+    def test_purchase_before_photos_cannot_be_quoted_by_the_generated_question(self):
+        echoed = act("ask_owner", "add_product", say="Got 37 at $1.25. Send a picture?", price="8.99",
+                     unit="each", qty=37, cost="1.25")
+        chat, _ = self.chat(echoed, PRICED)
+        result, said = self.say(chat, "New item. Boght 37 @ 1.25. 8.99$ eahc")
+        self.assertEqual((result, said), ("question", ["Please send a photo of the product."]))
+        result, said = self.say(chat, "", base.JAR)
+        self.assertEqual(result, "proposed", said)
+        card, = self.waiting(chat)
+        self.assertNotIn("1.25", card["ops_json"])
+        rec = json.loads(chat.conv.db.execute("SELECT record_json FROM intake_pending").fetchone()[0])
+        self.assertEqual((rec["answers"]["cost"], rec["answers"]["qty"]), ("1.25", 37))
+
+    def test_ordinal_after_a_split_still_requires_the_correct_product_and_price(self):
+        mixed = act("ask_owner", "add_product", say="Which one?", photo_view="different")
+        for answer, disposition in (("First one, sell for 8.99", "proposed"), ("Second one, sell for 8.99", "question"),
+                                    ("the first one", "question"), ("first or second, $8.99 each", "question")):
+            with self.subTest(answer):
+                chat, _ = self.chat(mixed, PRICED)
+                self.assertEqual(self.say(chat, "New item", base.JAR, base.BAG), ("question", [route.PICK_ITEM]))
+                result, said = self.say(chat, answer)
+                self.assertEqual(result, disposition, said)
+                self.assertEqual(len(chat.drafts()), int(disposition == "proposed"))
+
+    def test_prominent_nutrition_table_on_a_name_sticker_is_not_a_front(self):
+        chat, _ = self.chat(PRICED)
+        with mock.patch.object(route.photo_polish, "enabled", return_value=True), \
+                mock.patch.object(route.photo_polish, "package_marks", return_value={"FACTS", "SERVING", "CALORIES"}), \
+                mock.patch.object(route.photo_polish, "start") as start:
+            self.assertEqual(self.say(chat, "Add at $8.99 each", base.JAR), ("question", [route.FRONT_NEEDED]))
+        start.assert_not_called()
+        self.assertFalse(chat.drafts())
+
+    def test_no_front_one_ask_then_keep_price_and_private_facts_for_new_photo(self):
+        for view in ("back", "side", "unknown", None):
+            with self.subTest(view=view):
+                wrong = act(playbook="add_product", price="8.99", photo_view=view, **BOUILLON)
+                chat, brain = self.chat(wrong, wrong, act(playbook="add_product", **{**BOUILLON, "photo": 3}))
+                self.assertEqual(self.say(chat, "Bought 37 at $1.25, sell for $8.99", JAR_PANEL, base.BAG),
+                                 ("question", [route.FRONT_NEEDED]))
+                self.assertEqual(self.say(chat, "Use those"), ("question", [route.FRONT_WAIT]))
+                self.assertEqual(chat.drafts(), [])
+                result, said = self.say(chat, "", base.JAR)
+                self.assertEqual(result, "proposed", said)
+                (row,) = self.waiting(chat)
+                args = json.loads(row["ops_json"])[0]["args"]
+                self.assertEqual(args["photo"], hashlib.sha256((REPO_ROOT / base.JAR).read_bytes()).hexdigest())
+                self.assertEqual(args["sellingPrice"], "8.99 each")
+                rec = json.loads(chat.conv.db.execute("SELECT record_json FROM intake_pending").fetchone()[0])
+                self.assertEqual((rec["answers"]["cost"], rec["answers"]["qty"]), ("1.25", 37))
+                self.assertEqual(len(rec["supporting_photos"]), 2)
+                self.assertNotIn("1.25", row["ops_json"])
+
+    def test_different_products_do_not_make_one_card_and_loose_produce_needs_no_front(self):
+        raw = act(playbook="add_product", price="8.99", photo_view="different", **BOUILLON)
+        chat, _ = self.chat(raw)
+        self.assertEqual(self.say(chat, "Add at $8.99 each", base.JAR, base.BAG), ("question", [route.PICK_ITEM]))
+        self.assertEqual(chat.drafts(), [])
+        loose = act(playbook="add_product", name="Pears", category="fruit", description="Ripe, juicy pears.",
+                    photo=1, photo_view="loose", image_alt="A bowl of pears", price="3.00")
+        chat, _ = self.chat(loose)
+        result, said = self.say(chat, "sell for 3", base.BAG)
+        self.assertEqual(result, "proposed", said)
+
+    def test_a_missing_front_cannot_be_relabelled_by_a_words_only_followup(self):
+        reverse = act(playbook="add_product", price="8.99", photo_view="back", **BOUILLON)
+        chat, _ = self.chat(reverse, PRICED)
+        self.assertEqual(self.say(chat, "sell for 8.99", JAR_PANEL), ("question", [route.FRONT_NEEDED]))
+        self.assertEqual(self.say(chat, "just use it"), ("question", [route.FRONT_WAIT]))
+        self.assertFalse(chat.drafts())
+
+    def test_a_third_product_can_be_selected_without_keeping_unrelated_photos_or_amounts(self):
+        mixed = act(playbook="add_product", price="8.99", photo_view="different", **BOUILLON)
+        selected = act(playbook="add_product", price="3.50", **{**BOUILLON, "photo": 3})
+        chat, _ = self.chat(mixed, selected)
+        self.assertEqual(self.say(chat, "New item, 8.99 each", base.BAG, JAR_PANEL, base.JAR),
+                         ("question", [route.PICK_ITEM]))
+        result, said = self.say(chat, "Photo 3, $3.50 each")
+        self.assertEqual(result, "proposed", said)
+        (card,) = self.waiting(chat)
+        args = json.loads(card["ops_json"])[0]["args"]
+        self.assertEqual(args["photo"], hashlib.sha256((REPO_ROOT / base.JAR).read_bytes()).hexdigest())
+        self.assertEqual(args["sellingPrice"], "3.50 each")
+        self.assertEqual(route._load(chat.conv, testkit.CHAT, chat.now)["photos"], [args["photo"]])
+        if chat.conv.db.execute("SELECT 1 FROM sqlite_master WHERE name='intake_pending'").fetchone():
+            self.assertIsNone(chat.conv.db.execute("SELECT 1 FROM intake_pending").fetchone())
+
+    def test_followup_cannot_turn_the_nutrition_panel_into_the_display_photo(self):
+        wrong = act(playbook="add_product", price="8.99", **{**BOUILLON, "photo": 2})
+        chat, _ = self.chat(ASK_PRICE, wrong)
+        with mock.patch.object(route.photo_polish, "enabled", return_value=True), \
+                mock.patch.object(route.photo_polish, "package_marks", side_effect=[set(), {"NUTRITION", "FACTS"}]) as read, \
+                mock.patch.object(route.photo_polish, "start"):
+            self.assertEqual(self.say(chat, "New item", base.JAR, JAR_PANEL)[0], "question")
+            result, said = self.say(chat, "$8.99 each")
+            self.assertEqual(result, "proposed", said)
+            self.assertEqual(read.call_count, 2)
+            (card,) = self.waiting(chat)
+            (op,) = json.loads(card["ops_json"])
+            self.assertEqual(op["args"]["photo"], hashlib.sha256((REPO_ROOT / base.JAR).read_bytes()).hexdigest())
+
+    def test_reverse_panel_or_different_cut_overrules_a_confident_front_prediction(self):
+        for marks, ask in (([{"NUTRITION", "FACTS"}, set()], route.FRONT_NEEDED),
+                           ([{"DICED"}, {"SLICED"}], route.PAIR_CHECK), ([set(), {"SHAVED"}], route.PAIR_CHECK)):
+            with self.subTest(marks):
+                chat, _ = self.chat(PRICED)
+                with mock.patch.object(route.photo_polish, "enabled", return_value=True), \
+                        mock.patch.object(route.photo_polish, "package_marks", side_effect=marks), \
+                        mock.patch.object(route.photo_polish, "start") as polish:
+                    self.assertEqual(self.say(chat, "sell for 8.99", base.JAR, JAR_PANEL), ("question", [ask]))
+                    polish.assert_not_called()
+                    self.assertFalse(chat.drafts())
+
+    def test_expired_card_names_the_product_once_even_across_days(self):
+        chat, _ = self.chat(PRICED)
+        self.assertEqual(self.say(chat, "sell for 8.99", base.JAR)[0], "proposed")
+        card, = self.waiting(chat)
+        chat.now += timedelta(days=1)
+        self.assertEqual(self.say(chat, "no"), ("no-target", [conversation.NOTHING]))
+        for repeat in (False, True):
+            result, (said,) = self.say(chat, "yes " + card["code"])
+            self.assertEqual(result, "no-target")
+            self.assertEqual("timed out" in said, not repeat)
+            if not repeat:
+                self.assertIn(NAME, said)
+            chat.now += timedelta(days=1)
+        self.assertEqual(chat.commits(), 0)
+
+    def test_phone_prices_after_price_check_and_private_purchase_typo(self):
+        for answer in ("$2 each", "2$", "2$ each", "2$ eahc", "2 bucks", "SELL FOR 2"):
+            with self.subTest(answer=answer):
+                sale = act(playbook="add_product", price="2.00", unit="each", **BOUILLON)
+                chat, _ = self.chat(sale, sale)
+                self.assertEqual(self.say(chat, "New item, boght 37 @ 1", base.JAR), ("question", [route.PRICE_CHECK]))
+                result, said = self.say(chat, answer)
+                self.assertEqual(result, "proposed", said)
+                (row,) = self.waiting(chat)
+                self.assertEqual(json.loads(row["ops_json"])[0]["args"]["sellingPrice"], "2.00 each")
+                self.assertNotIn("1.00", row["ops_json"])
+                rec = json.loads(chat.conv.db.execute("SELECT record_json FROM intake_pending").fetchone()[0])
+                self.assertEqual((rec["answers"]["cost"], rec["answers"]["qty"]), ("1.00", 37))
+
+    def test_price_first_and_replacement_photo_keep_the_sale_even_when_the_action_omits_it(self):
+        ask = act("ask_owner", "add_product", say="Can you send a photo?")
+        first = act(playbook="add_product", **BOUILLON)
+        second = act(playbook="add_product", **{**BOUILLON, "photo": 2})
+        chat, _ = self.chat(ask, first, second)
+        self.assertEqual(self.say(chat, "New item. Bought 37 at $1.25, sell for $8.99")[0], "question")
+        self.assertEqual(self.say(chat, "", base.JAR)[0], "proposed")
+        before, = self.waiting(chat)
+        result, said = self.say(chat, "Use this front instead", base.BAG)
+        self.assertEqual(result, "proposed", said)
+        after, = self.waiting(chat)
+        self.assertEqual(after["code"], before["code"])
+        args = json.loads(after["ops_json"])[0]["args"]
+        self.assertEqual(args["sellingPrice"], "8.99 each")
+        self.assertEqual(args["photo"], hashlib.sha256((REPO_ROOT / base.BAG).read_bytes()).hexdigest())
+        rec = json.loads(chat.conv.db.execute("SELECT record_json FROM intake_pending").fetchone()[0])
+        self.assertEqual((rec["photo"], rec["answers"]["cost"], rec["answers"]["qty"]), (args["photo"], "1.25", 37))
+        self.assertNotIn("1.25", after["ops_json"])
 
     def assert_one_plain_question(self, said):
         self.assertEqual(len(said), 1, said)

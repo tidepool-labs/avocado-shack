@@ -55,7 +55,7 @@ def edit_of(data, size=1024, change=None):
     return png(change(im) if change else im)
 
 
-NO_LABEL = lambda framed, scale=2: []  # noqa: E731 - tesseract read the picture and found no label words
+NO_LABEL = lambda framed, scale=2, *, timeout=30: []  # noqa: E731 - label reader worked and found no words
 REAL_WORDS = photo_polish.words  # the real reader, kept before the class-wide stubs replace it
 TSV_HEAD = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
 
@@ -145,6 +145,25 @@ class ContractTests(unittest.TestCase):
         log = Log()
         code = photo_polish.run(bare.media, sha, log=log, transport=stub)
         return code, log.rows
+
+    def test_sparse_panel_can_be_read_at_an_angle_without_trusting_a_serving_suggestion(self):
+        data = photo("jar-dark-wood")
+        self.assertFalse(photo_polish.nutrition_panel({"SERVING", "SUGGESTION"}))
+        self.assertFalse(photo_polish.nutrition_panel({"FACTS"}))
+        def tilted(png, **kw):
+            with Image.open(io.BytesIO(png)) as image:
+                box = (image.width // 2, image.height // 2, 12, 6)
+            return [] if read.call_count == 1 else [("NUTRITION", box), ("CALORIES", box)]
+        with mock.patch.object(photo_polish, "words", side_effect=tilted) as read:
+            self.assertTrue(photo_polish.nutrition_panel(photo_polish.package_marks(data)))
+        self.assertEqual(read.call_count, 2)
+        self.assertLessEqual(read.call_args_list[-1].kwargs["timeout"], read.call_args_list[0].kwargs["timeout"])
+
+    def test_nutrition_labels_on_other_containers_at_the_edge_do_not_veto_the_front(self):
+        background = [("NUTRITION", (25, 4, 21, 5)), ("FACTS", (46, 4, 10, 5)), ("CALORIES", (25, 15, 18, 5))]
+        package = [("GRATED", (90, 85, 41, 9))]
+        with mock.patch.object(photo_polish, "words", return_value=background + package):
+            self.assertEqual(photo_polish.package_marks(photo("jar-dark-wood")), {"GRATED"})
 
     def test_a_faithful_edit_is_published_the_same_every_time(self):
         bare = Bare(self)
@@ -345,6 +364,10 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(result["metrics"]["text_removed"])
         self.assertLess(result["metrics"]["kept"][0][1], photo_polish.WORD_MIN)
 
+    def test_a_matching_logo_cannot_vouch_for_unreadable_print(self):
+        self.assertTrue(photo_polish.text_changed([("HONEY", 0.7), ("SUNNY", None)], set()))
+        self.assertFalse(photo_polish.text_changed([("HONEY", 0.7), ("SUNNY", 0.6)], set()))
+
     def test_a_plausible_new_word_must_be_read_on_the_photo(self):
         known = {"HONE", "ILDFLOWER", "RIDGE", "ROAS"}  # what tesseract reads on Mike's photo, slips included
         self.assertFalse(photo_polish.text_changed([("HONEY", 0.5), ("WILDFLOWER", 0.4), ("ROAST", 0.45)], known))
@@ -488,6 +511,65 @@ class OCRFailureTests(unittest.TestCase):
 @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
 @mock.patch.object(photo_polish, "words", NO_LABEL)
 class BackgroundTests(unittest.TestCase):
+    def test_retries_target_the_rejected_edit_and_never_skip_the_gate(self):
+        for code in ("colour", "match"):
+            with self.subTest(code=code):
+                bare = Bare(self)
+                sha = bare.store(photo("jar-white-sheet"))
+                normal = Stub(b"ordinary")
+                normal.retry_edit, normal.colour_edit = Stub(b"isolated"), Stub(b"colour-preserved")
+                with mock.patch.object(photo_polish, "gate", return_value={"ok": False, "code": code}) as gate:
+                    for attempt in range(3):
+                        worker = photo_polish.start(bare.media, sha, transport=normal, new_item=True)
+                        worker.join(5)
+                        self.assertEqual(photo_polish.latest(bare.media, sha), attempt)
+                        self.assertIsNone(photo_polish.polished(bare.media, sha))
+                        self.assertIsNone(photo_polish.to_check(bare.media, sha))
+                target = b"colour-preserved" if code == "colour" else b"isolated"
+                self.assertEqual([call.args[1] for call in gate.call_args_list], [b"ordinary", target, b"ordinary"])
+
+    def test_failed_cleanups_are_immutable_and_a_retry_never_replaces_a_success(self):
+        bare = Bare(self, photoOwnerCheck=True)
+        sha = bare.store(photo("jar-white-sheet"))
+        folder = photo_polish._folder(bare.media, sha)
+        failures = ("auth", "timeout", "no-hermes", "refused", "transport", "api")
+        for attempt, code in enumerate(failures):
+            stub = Stub(said={"ok": False, "code": code})
+            thread = photo_polish.start(bare.media, sha, transport=stub, new_item=True)
+            thread.join(5)
+            self.assertEqual(stub.calls, 1)
+            self.assertEqual(photo_polish.latest(bare.media, sha), attempt)
+            self.assertEqual(photo_polish.decision(bare.media, sha)["code"], code)
+            self.assertFalse(photo_polish.decision(bare.media, sha)["verdict"])
+        before = {p: (p.stat().st_ino, p.read_bytes()) for p in folder.iterdir()}
+        edited = edit_of(photo("jar-white-sheet"))
+        with mock.patch.object(photo_polish, "gate", return_value={"ok": False, "code": "text", "check_jpeg": edited}):
+            thread = photo_polish.start(bare.media, sha, transport=Stub(edited), new_item=True)
+            thread.join(5)
+        self.assertEqual(photo_polish.to_check(bare.media, sha), edited)
+        self.assertIsNone(photo_polish.to_check(bare.media, sha, attempt=0))
+        self.assertIsNone(photo_polish.start(bare.media, sha, transport=Stub(), new_item=True))
+        self.assertEqual(media.verify_store(bare.media)["result"], "ok")
+        for p, ident in before.items():
+            self.assertEqual((p.stat().st_ino, p.read_bytes()), ident)
+
+    def test_interrupted_retry_and_unverified_check_bytes_are_never_adopted(self):
+        bare = Bare(self, photoOwnerCheck=True)
+        sha = bare.store(photo("jar-white-sheet"))
+        folder = photo_polish._folder(bare.media, sha)
+        photo_polish.run(bare.media, sha, transport=Stub(said={"ok": False, "code": "timeout"}))
+        orphan = folder / f"{sha}.try-1.jpg"
+        media._write_new(orphan, b"partial")
+        with mock.patch.object(photo_polish, "gate", return_value={"ok": False, "code": "text", "check_jpeg": b"check"}):
+            worker = photo_polish.start(bare.media, sha, transport=Stub(b"edited"), new_item=True)
+            worker.join(5)
+        self.assertEqual(photo_polish.latest(bare.media, sha), 2)
+        self.assertEqual(orphan.read_bytes(), b"partial")
+        self.assertIsNone(photo_polish.decision(bare.media, sha, attempt=1))
+        self.assertEqual(photo_polish.to_check(bare.media, sha), b"check")
+        with mock.patch.object(media, "_existing", side_effect=lambda p: b"wrong" if p.name.endswith(".jpg") else p.read_bytes()):
+            self.assertIsNone(photo_polish.to_check(bare.media, sha))
+
     def test_start_never_waits_and_a_late_answer_is_dropped(self):
         bare = Bare(self)
         data = photo("jar-white-sheet")

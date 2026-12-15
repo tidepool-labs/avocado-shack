@@ -94,14 +94,14 @@ class ShowTests(ShowTestMixin, ConversationTestCase):
         draft, _ = self.propose("hours")
         self.now = T0 + timedelta(seconds=601)
         before = self.state()
-        expired = "That change timed out today at 9:10 am, so nothing changed. Tell me again if you still want it."
+        expired = self.expired_text(draft)
         self.assertEqual(self.show(f"show {draft['code']}"), (expired, []))
         self.assertEqual(self.state(), before)
         self.assertEqual(self.drafts()[0]["state"], "proposed")  # still proposed after show
         self.assertEqual(self.say("no"), "no-target")  # the next ordinary message sweeps it
         self.sent()
         self.assertEqual(self.drafts()[0]["state"], "expired")
-        self.assertEqual(self.show(f"show {draft['code']}"), (expired, []))
+        self.assertEqual(self.show(f"show {draft['code']}"), (self.closed_text(draft), []))
 
     def test_cancelled_and_needs_details_states(self):
         draft, _ = self.propose("hours")

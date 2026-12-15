@@ -247,7 +247,7 @@ def select_variant(sha, web, *, house, polish, cleaned, owner_fallback, retake=F
     return PictureVariant(variant, f"assets/products/photo-{sha[:16]}.{ext}", data)
 
 
-def _installation_picture(settings, sha, *, style, owner_fallback):
+def _installation_picture(settings, sha, *, style, owner_fallback, attempts=None):
     """Load selection inputs, settling polish exactly as install does. No site access.
 
     Return (selected picture or refusal, original web bytes, house enabled).
@@ -264,9 +264,15 @@ def _installation_picture(settings, sha, *, style, owner_fallback):
     owner_check = polish and settings.get(photo_polish.OWNER_CHECK_SETTING) is True
     if polish:
         try:
-            cleaned = photo_polish.polished(root, sha)
+            # Resolve once, even if another request finishes a retry during prepare.
+            if attempts is None:
+                attempts = {}
+            if sha not in attempts:
+                attempts[sha] = photo_polish.latest(root, sha)
+            attempt = attempts[sha]
+            cleaned = photo_polish.polished(root, sha, attempt=attempt)
             if cleaned is None and owner_check:
-                cleaned = photo_polish.to_check(root, sha)  # AGE-2408 (G: A): the owner checks the label on the card
+                cleaned = photo_polish.to_check(root, sha, attempt=attempt)
         except (OSError, media.Refused, editor.UnsafeState):  # the polish store is unusable: today's behaviour
             cleaned = None
     chosen = select_variant(sha, found, house=house, polish=polish, cleaned=cleaned, owner_fallback=owner_fallback,
@@ -286,7 +292,8 @@ def install(ctx, sha, alt, *, style=True, owner_fallback=False):
     problem = _alt_problem(alt, sha)
     if problem:
         return Refused(problem)
-    chosen, web, house = _installation_picture(ctx.settings, sha, style=style, owner_fallback=owner_fallback)
+    chosen, web, house = _installation_picture(ctx.settings, sha, style=style, owner_fallback=owner_fallback,
+                                               attempts=getattr(ctx, "photo_attempts", None))
     if isinstance(chosen, Refused):
         return chosen
     target, data = chosen.path, chosen.data

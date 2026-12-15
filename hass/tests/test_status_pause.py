@@ -103,7 +103,7 @@ class PauseTests(StoreMixin, ConversationTestCase):
         self.assertEqual(self.say("yes"), "no-target")  # the sweep at resume already closed it
         self.assertEqual(self.replies(), [conversation.NOTHING])
         self.assertEqual(self.say(f"yes {late['code']}"), "no-target")
-        self.assertEqual(self.replies(), ["That change timed out today at 9:15 am, so nothing changed. Tell me again if you still want it."])
+        self.assertEqual(self.replies(), [self.expired_text(late)])
         self.assertEqual((self.drafts()[1]["state"], self.commits(), self.editor.applies), ("expired", 0, 0))
         self.assertEqual(self.say("resume"), "resume")
         self.assertEqual(self.replies(), ["Changes are already on."])
@@ -145,7 +145,7 @@ class ReadOnlyTests(StoreMixin, ConversationTestCase):
         self.assertEqual(self.say("resume changes"), "resume")  # any later message still expires it
         self.assertEqual(self.replies(), ["Changes are back on."])
         self.assertEqual(self.say(f"yes {draft['code']}"), "no-target")
-        self.assertEqual(self.replies(), ["That change timed out today at 9:10 am, so nothing changed. Tell me again if you still want it."])
+        self.assertEqual(self.replies(), [self.expired_text(draft)])
         self.assertEqual((self.drafts()[0]["state"], self.approvals(), self.commits()), ("expired", 0, 0))
 
     def test_ignored_and_duplicate_messages_do_not_pause(self):

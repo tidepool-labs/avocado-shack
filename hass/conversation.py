@@ -142,8 +142,8 @@ SHELF_CLOCK = "The last shelf check is dated in the future, so the date on this 
 MEET_NO = "Okay. Where should people meet? Tell me the spot, like a trailhead or a parking lot."  # HASS-CHAT-1
 # HASS-CHAT-1 (C): a proposal whose picture could not be drawn is never silent; the picture is tried once more a bit later
 PREVIEW_FAILED_HEAD = "I could not draw the picture right now; here is exactly what will change:"
-OWNER_CHECK_LINE = ("Picture: styled from your photo. Please check the label on the picture matches your product before "
-                    "you say yes.")  # AGE-2408 (G: A): an owner-check picture (photoOwnerCheck), on every new product card
+OWNER_CHECK_LINE = ("Picture: styled from your photo. I couldn't verify all the print. "
+                    "Please check the label against the package before you say yes.")  # AGE-2408 (G: A)
 # AGE-2149: edits of a listed product previewed as that product's own card (as product.add), never as the product grid.
 CARD_EDIT_OPS = frozenset({"product.set_photo", "product.edit", "product.set_availability", "product.clear_availability"})
 # P1F: a live approval preview that cannot go as its exact tracked card is never sent another way; the owner hears this.
@@ -1028,7 +1028,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             from hass.skills import intake_simple
             product = next((r["after"] for r in reversed(draft["records"]) if r.get("collection") == "products" and r.get("after")), {})
             # Public copy comes from the frozen draft, not the unsanitized input slots.
-            listing = {**listing, "name": product.get("name", listing.get("name")),
+            listing = {**listing, "photo_attempt": draft.get("photo_attempts", {}).get(listing.get("photo"), 0),
+                       "name": product.get("name", listing.get("name")),
                        "maker": product.get("brand", listing.get("maker")),
                        "description": product.get("description", listing.get("description"))}
             item_page = bool(shot and shot.get("ok") and shot.get("png") and shot.get("checks", {}).get("itemPage"))
@@ -1066,7 +1067,16 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                     notice = f"I couldn't show the preview for {name}. Reply 'again {row['code']}' to retry."
                     preview_retry = (row["row_id"], notice)
             else:
-                text = (head + "\n" if head else "") + intake_simple.preview(listing)
+                # Only public listing fields belong in a simple-brain text
+                # preview, even when the policy gate declined the picture.
+                copy_for_preview = listing
+                if simple_route.enabled(self):
+                    public = {k: listing.get("intake", {}).get(k) for k in ("price", "sold_by")}
+                    copy_for_preview = {**listing, "intake": public}
+                    if live_bound and reasons:
+                        shots = []  # no untracked card for a refused listing
+                        head = "This text preview can't be posted."
+                text = (head + "\n" if head else "") + intake_simple.preview(copy_for_preview)
                 text += self._listing_public_notes(listing, product)
                 if shot and shot.get("ok") and shot.get("cardText"):
                     text += "\nAll website card text:\n" + q(shot["cardText"])
@@ -1253,9 +1263,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         sha, root = listing.get("photo"), self.settings.get("mediaRoot")
         if sha and root and not got.get('generated_picture'):
             try:
-                decision = photo_polish.decision(root, sha) if photo_polish.enabled(self.settings) else None
+                attempt = listing.get("photo_attempt", 0)
+                decision = photo_polish.decision(root, sha, attempt=attempt) if photo_polish.enabled(self.settings) else None
                 if photo_polish.enabled(self.settings):
-                    if decision and decision.get("use") == "polished" and photo_polish.polished(root, sha) is not None:
+                    if decision and decision.get("use") == "polished" and photo_polish.polished(root, sha, attempt=attempt) is not None:
                         lines.append("Picture: styled from your photo.")
                     elif self._owner_check_picture(listing):  # AGE-2408 (G: A)
                         lines.append(OWNER_CHECK_LINE)
@@ -1274,10 +1285,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         if not (sha and root and photo_polish.enabled(self.settings)
                 and self.settings.get(photo_polish.OWNER_CHECK_SETTING) is True):
             return False
-        decision = photo_polish.decision(root, sha)
-        if decision and decision.get("use") == "polished" and photo_polish.polished(root, sha) is not None:
-            return False
-        return photo_polish.to_check(root, sha) is not None
+        return photo_polish.to_check(root, sha, attempt=listing.get("photo_attempt", 0)) is not None
 
     PREVIEW_RETRY = ("CREATE TABLE IF NOT EXISTS preview_retry (row_id INTEGER PRIMARY KEY, change_id TEXT NOT NULL, chat TEXT NOT NULL,"
                      " due_at TEXT NOT NULL)")
@@ -1324,10 +1332,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                         (msg.provider_id, disposition, msg.received_at if owner else None))
         if owner: self.db.execute("INSERT OR IGNORE INTO message_chats(provider_id, chat) VALUES (?, ?)", (msg.provider_id, msg.chat))
 
-    def _propose(self, draft, sender, now, row=None, like=None, undo_of=None):
+    def _propose(self, draft, sender, now, row=None, like=None, undo_of=None, *, keep_expiry=False):
         """Insert a proposed draft (or fill a needs-details row) bound to the A2 hash, base and expiry. AVB-10: `like` is the
         draft this one re-writes (same request, same audit action); `undo_of` the audit action an undo takes back."""
-        expires = _iso(now + timedelta(seconds=self.settings["approvalTtlSeconds"]))
+        expires = row["expires_at"] if keep_expiry else _iso(now + timedelta(seconds=self.settings["approvalTtlSeconds"]))
         fields = dict(change_id=draft["change_id"], draft_hash=draft["draft_hash"], base=draft["base"],
                       ops_json=json.dumps(draft["ops"], sort_keys=True), summary=_summary(draft), expires_at=expires,
                       proposed_at=_iso(now), missing_json=None)  # AVB-03: the proposal instant itself; a filled question has nothing missing
@@ -2038,12 +2046,24 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         if code and self._by_code(code) is None:  # AV2152-01 (H05/H17): a code that matches no draft; never guessed
             waiting = [r for r in self._drafts("state = 'proposed'") if self._mine(r)]
             return "I don't have a change with that code." + ("\nThese are waiting for you:\n" + self._choices(waiting) if waiting else "")
-        named = [self._by_code(code)] if code else [self._row(r["row_id"]) for r in expired if self._visible(r)]
-        return "\n".join(dict.fromkeys(self._state_text(r) for r in named if r is not None)) or NOTHING  # AGE-4148: each line once
+        if code:
+            return self._state_text(self._by_code(code))
+        # A bare answer doesn't identify an old request, or choose among several.
+        recent = [r for r in expired if self._mine(r) and self._now() - self._expiry(r) <= timedelta(minutes=RECENT_MINUTES)]
+        return self._state_text(self._row(recent[0]["row_id"])) if len(recent) == 1 else NOTHING
 
     def _state_text(self, row) -> str:
         state = row["state"]
-        if state == "expired": return f"That change timed out {self._when(row['expires_at'])}, so nothing changed. Tell me again if you still want it."
+        if state == "expired":
+            # Stable across midnight and restarts. The outbox already records
+            # the exact notice in this transaction, including queued replies.
+            # A read-only "show" need not change the draft or its deadline.
+            code = q(row["code"])
+            notice = f"Your request for {q(_value(row['summary']))} ({code}) timed out. Nothing changed."
+            if self.db.execute("SELECT 1 FROM outbox WHERE chat = ? AND instr(text, ?) > 0 LIMIT 1",
+                               (self._chat(), voice.plain(notice))).fetchone():
+                return f"{code} is no longer waiting. Nothing changed."
+            return notice + " Ask again if you still want it."
         if state == "rejected" and row["replaced_by"]: return "That one was replaced by a newer one."
         if state == "rejected": return "That one was cancelled, so nothing changed."
         return {"approved": "That one is being saved.", "applied": "That one is already saved.", "verified": "That one is already saved.",

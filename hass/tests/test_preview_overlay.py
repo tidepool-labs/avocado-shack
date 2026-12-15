@@ -25,7 +25,10 @@ class OverlayTests(unittest.TestCase):
         (self.wt / "storefront-mockup" / "assets").mkdir(parents=True)
         (self.wt / "storefront-mockup" / "index.html").write_bytes(b"<p>tracked</p>")
         (self.wt / "storefront-mockup" / "assets" / "logo.png").write_bytes(LOGO)
-        for args in (["init", "-q"], ["add", "-A"],
+        # No automatic maintenance: newer Git starts it detached after the commit, and its .git/objects/maintenance.lock
+        # was in the `before` snapshot and gone at the next look (hass shard 3 of run 49422954431, every subtest of
+        # test_outside_site_rule_unchanged). Same two settings as the fixtures of test_editor and test_live_add.
+        for args in (["init", "-q"], ["config", "maintenance.auto", "false"], ["config", "gc.auto", "0"], ["add", "-A"],
                      ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "fixture"]):
             subprocess.run(["git", "-C", str(self.wt), *args], check=True, capture_output=True)
         self.before = tree(self.wt)

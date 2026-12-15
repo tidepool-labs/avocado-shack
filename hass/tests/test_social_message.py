@@ -8,7 +8,8 @@ from datetime import timedelta
 
 from hass import conversation
 from hass.social_message import classify_social
-from hass.tests.test_near_approval import NearApprovalTests, TextInterpreter
+from hass.tests import test_near_approval as home  # module import only: a NearApprovalTests bound here would run its tests again
+from hass.tests.test_near_approval import TextInterpreter
 from hass.tests.test_undo import H06TestCase
 
 HEART, AVOCADO, FAMILY = "\u2764\ufe0f", "\U0001F951", "\U0001F468\u200d\U0001F469\u200d\U0001F467\u200d\U0001F466"
@@ -165,7 +166,7 @@ class SocialConversationTests(H06TestCase):
         self.interp = TextInterpreter(self.interp.mapping)
         self.conv = self.open()
 
-    proposal, approvals, usage, near, one = (getattr(NearApprovalTests, n) for n in
+    proposal, approvals, usage, near, one = (getattr(home.NearApprovalTests, n) for n in
                                              ("proposal", "approvals", "usage", "near", "one"))
 
     def advance_past_expiry(self):

@@ -12,7 +12,8 @@ from types import SimpleNamespace
 
 from hass import social_draft
 from hass.tests.test_conversation import ConversationTestCase
-from hass.tests.test_post_command import PostTests, WARNING
+from hass.tests import test_post_command as home  # module import only: a PostTests bound here would run its tests again
+from hass.tests.test_post_command import WARNING
 from hass.tests.test_status_pause import StoreMixin
 
 STOCK = "The website shows {name} as {word} (checked {day}). A post now may send people in for something that is not on the shelf."
@@ -78,12 +79,12 @@ class BuildAvailabilityTests(unittest.TestCase):
 class PostAvailabilityTests(StoreMixin, ConversationTestCase):
     """Integrated: borrows PostTests' fixture and `post` without subclassing, so its tests are not rerun here."""
 
-    post = PostTests.post
+    post = home.PostTests.post
 
     def setUp(self):
         super().setUp()
         self.site = self.repo.wt / "storefront-mockup"
-        PostTests.fixture(self)
+        home.PostTests.fixture(self)
 
     def mark(self, index, word, on, checked="2026-11-02"):
         base = self.repo.wt / "hass" / "content"

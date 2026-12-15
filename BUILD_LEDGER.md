@@ -13,6 +13,10 @@ The listing uses the product front and keeps other views with the private intake
 using the stored original. Each draft binds the image attempt and the asset digest, including when another request
 finishes a retry before approval. The existing private preview and approval gates still apply.
 
+The new item flow checks the length, sentence count and wording of a generated description before showing
+a card. A single text correction can change only the description. It uses the same model and daily limit.
+The photo, owner's figures, content restrictions and approval checks remain in place.
+
 ## HASS-LIVE-FIX-2 — one finished listing and a separate source line (November 17, 2026)
 
 Photo intake waits for its label before replying, and uses the faithful catalog edit when product-photo styling is enabled. The exact supplier correction updates the source line without changing public description, price, or picture. Ambiguous changes get one question. Private real-browser replay exercised the glue photo, its supplier correction, and text-only persimmons. See [the install note](docs/hass/INSTALL-LIVE-FIX-2.md) for the operator-only switches and timing evidence. No live configuration or publication.

@@ -20,6 +20,11 @@ a standard set of procedures so that routine work always runs the same way.
    For a new listing the model identifies the product front by its contents, even if a side arrived first.
    Other views stay with that item as private source material. A missing or uncertain front needs one question.
    Loose produce has no package front. Different products need an owner choice before a card can be made.
+   With `houseRender` enabled, a new product description must fit the shop's measured style. If an otherwise
+   eligible description fails a hard check, the same model can try once more using only the checked name and
+   description. This text-only call counts against the daily limit. Code checks the new description, the
+   private fields and the prepared listing again. A failed correction leaves any earlier preview unchanged.
+   For a new request Hass keeps the photo and selling price so the owner can try again.
 5. Those ops go through the **same rails as every change**:
    - `editor.prepare`
    - the live content gate (claims, protected fields, operations allowed live)

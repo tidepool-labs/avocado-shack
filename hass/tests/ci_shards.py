@@ -30,11 +30,11 @@ Commands:
   plan   --event E [--base REV] [--shards N]  prints the plan, its partition and the union proof, and writes
                                               plan/tier/shards to $GITHUB_OUTPUT
   run    --shard K|quick --record-dir D       runs one shard of $HASS_PLAN and writes D/<K>.json and D/<K>.log
-         --workers 2 (full only)             packs the shard's modules by measured weight into two local processes,
-                                             each in its own detached `git worktree` checkout of HEAD (clean tracked
-                                             tree required) with its own TMPDIR, so tests that look at the whole
-                                             checkout never see a sibling's scratch. Tests must still use temporary
-                                             paths and ephemeral ports; do not mutate the checkout.
+         --workers 2|3 (full only)           packs the shard's modules by measured weight into that many local
+                                             processes, each in its own detached `git worktree` checkout of HEAD
+                                             (clean tracked tree required) with its own TMPDIR, so tests that look
+                                             at the whole checkout never see a sibling's scratch. Tests must still
+                                             use temporary paths and ephemeral ports; do not mutate the checkout.
   verify --record-dir D                       the aggregate: recomputes the plan, checks it against $HASS_PLAN,
                                               then checks the records (every planned module ran exactly once, test
                                               count, verdicts) and reprints failing shard logs
@@ -690,7 +690,8 @@ def main(argv=None):
     r = sub.add_parser("run")
     r.add_argument("--shard", required=True)
     r.add_argument("--record-dir", required=True)
-    r.add_argument("--workers", type=int, choices=(1, 2), default=1)
+    # 3 is the measured choice for the 4-core hosted runner; 4 ran each module about 1.4x slower and was not shorter.
+    r.add_argument("--workers", type=int, choices=(1, 2, 3), default=1)
     v = sub.add_parser("verify")
     v.add_argument("--record-dir", required=True)
     v.add_argument("--base", default="HEAD^1")

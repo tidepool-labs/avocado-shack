@@ -177,6 +177,26 @@ jobs:
       - name: Install Tesseract for Hass replay
         run: sudo apt-get update && sudo apt-get install -y tesseract-ocr
 
+      # One job of a run on main keeps the package files apt just downloaded, for the jobs of later runs: the
+      # test-env action restores them and hands them to apt (apt-debs.sh explains). Only a run on main may
+      # write that cache, because later jobs install what is in it. Nothing is saved when apt was handed
+      # exactly these files, and neither step can fail the shard.
+      - name: List the package files apt downloaded (main, shard 0)
+        id: apt-debs
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && matrix.shard == '0' && runner.environment == 'github-hosted'
+        continue-on-error: true
+        run: |
+          sudo apt-get autoclean -y
+          bash .github/actions/test-env/apt-debs.sh keep "$RUNNER_TEMP/apt-debs" >> "$GITHUB_OUTPUT"
+
+      - name: Save them for later runs (main, shard 0)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.apt-debs.outputs.changed == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/apt-debs
+          key: apt-debs-v1-${{ steps.apt-debs.outputs.key }}
+
       - name: Install pinned Pillow (per job, no shared files)
         run: |
           dir="$RUNNER_TEMP/pillow"

@@ -19,6 +19,9 @@ compact counter assets. The release baseline and owner approval checks still app
 New item photos and their sale details stay together when another card is waiting. A recognized product
 already on the site gets a short offer of price or stock help. The earlier draft stays untouched.
 
+A request to drop the last two pictures gets one short reply. It checks the affected cards first,
+then sets those photos aside without repeating the earlier preview or removing the original files.
+
 ## AGE-4148 — New item photos (December 14, 2026)
 
 The listing uses the product front and keeps other views with the private intake. A cleanup failure can be retried

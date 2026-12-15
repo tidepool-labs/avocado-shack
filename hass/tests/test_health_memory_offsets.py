@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from hass import health, memory
 from hass.tests import test_health_memory as thm
 
-SOURCE, VALUE, Base = thm.SOURCE, thm.VALUE, thm.HealthMemoryTest
+SOURCE, VALUE = thm.SOURCE, thm.VALUE  # not thm.HealthMemoryTest: a class bound here would run its tests again
 
 UTC = timezone.utc
 FORGET = datetime(2026, 5, 1, 10, 0, tzinfo=UTC)
@@ -20,8 +20,8 @@ class Seq:
 
 
 class OffsetsTest(unittest.TestCase):
-    setUp, mem, sql, run_raw, run_health, broken = (Base.setUp, Base.mem, Base.sql, Base.run_raw, Base.run_health,
-                                                    Base.broken)  # fixtures only, not the inherited tests
+    setUp, mem, sql, run_raw, run_health, broken = (  # fixtures only, not the inherited tests
+        getattr(thm.HealthMemoryTest, n) for n in ("setUp", "mem", "sql", "run_raw", "run_health", "broken"))
 
     def forgotten(self, *times):
         mem = memory.Memory(str(self.state), Seq(*times))

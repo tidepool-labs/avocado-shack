@@ -442,6 +442,53 @@ def _listed_product(action, products):
     return matches[0] if len(matches) == 1 else None
 
 
+_DROP_TWO = re.compile(r"(?:please )?(?:disregard|drop|ignore|forget) (?:(?:those|the|my) )?last "
+                       r"(?:two|2) (?:pictures|photos)(?: please)?[.!]?", re.I)
+
+
+def _drop_two(conv, chat, state, now):
+    """Drop only the most recent photo requests, never infer approval or delete original media."""
+    history = state.get("photo_history", [])
+    if not history:
+        if (not state.get("card") and state.get("playbook") in (None, "add_product")
+                and len(state.get("photos", [])) == 2 and state.get("batch") == state["photos"]):
+            _save(conv, chat, {}, now)
+            conv._reply("OK, I dropped those two photos.")
+            return "cancelled"
+        conv._reply("I have no new photos to drop. I left your cards unchanged.")
+        return "simple-reply"
+    earlier = history[0]["before"]
+    targets = []
+    # Validate the original and every proposed replacement before changing any row.
+    if state.get("card") and not any(item.get("code") == state["card"] for item in history):
+        conv._reply("I couldn't verify those photos. I left the cards unchanged.")
+        return "simple-reply"
+    for item in [{"code": earlier.get("card")}, *history]:
+        if not item.get("code"):
+            continue
+        row = conv._by_code(item["code"], ("proposed",))
+        reference = state if "photos" in item else earlier
+        if not row or conv._expiry(row) <= now or _card_purchase(conv, reference, row, discard=True) is None:
+            conv._reply("I couldn't verify those photos. I left the cards unchanged.")
+            return "simple-reply"
+        if "photos" in item:
+            draft = conv._again_original(row)
+            if (not draft or len(draft["ops"]) != 1 or draft["ops"][0]["op"] != "product.add"
+                    or draft["ops"][0]["args"].get("photo") not in item["photos"]
+                    or row["code"] == earlier.get("card") or row in targets):
+                conv._reply("I couldn't verify those photos. I left the cards unchanged.")
+                return "simple-reply"
+            targets.append(row)
+    for row in targets:
+        conv._move(row, "rejected", reason="owner")
+        conv._audit("refused", row, "said-no")
+    _save(conv, chat, earlier, now)
+    count = sum(len(item["photos"]) for item in history)
+    line = "OK, I dropped those two photos." if count == 2 else "OK, I dropped the new photo."
+    conv._reply(line + (" Your earlier card is still waiting." if earlier.get("card") else ""))
+    return "cancelled"
+
+
 def take(conv, msg, now, command, last_try=False):
     """The simple disposition, or None for classic (rail words, or no usable answer to words without photos)."""
     from hass import conversation as cmod
@@ -469,6 +516,8 @@ def take(conv, msg, now, command, last_try=False):
         conv._reply(cmod.HOSTILE_REPLY)
         return "unsupported"
     state = _load(conv, msg.chat, now)
+    if not msg.attachments and _DROP_TWO.fullmatch(" ".join(text.split())):
+        return _drop_two(conv, msg.chat, state, now)
     if (not msg.attachments and state.get("card") and state.get("playbook") == "add_product"
             and not state.get("question") and not _CARD_CODE.search(text) and re.search(r"\bof these\b", text, re.I)
             and "cost" in (_typed_listing_numbers(text, {}) or {})):
@@ -500,7 +549,10 @@ def take(conv, msg, now, command, last_try=False):
             # Park previous photo references for later edits by code. Neither the images nor the
             # other item's words, fields or waiting code are evidence for the new purchase.
             earlier = [*state.get("prior_photos", []), *photos]
+            # Bounded, local-only history. Never send earlier purchases to the model.
+            previous = {k: v for k, v in state.items() if k != "photo_history"}
             state = {"prior_photos": earlier[-(MAX_PHOTOS - 1):],
+                     "photo_history": [*state.get("photo_history", [])[-1:], {"before": previous}],
                      "listing_revisions": state.get("listing_revisions", {})}
             photos = []
         photos = list(dict.fromkeys([*photos, *(row["sha256"] for row in stored)]))[-MAX_PHOTOS:]
@@ -513,6 +565,13 @@ def take(conv, msg, now, command, last_try=False):
         # A readable photo from an earlier turn cannot stand in for this message's attachments.
         conv._reply("I couldn't read a photo from this message. Nothing changed. Please send a screenshot with the same details.")
         return "attachment-failed"
+    if stored and (history := state.pop("photo_history", None)) and state.get("prior_photos"):
+        # Include the back of the current item even if it arrived separately. Keep only
+        # whole requests in the last two photos. A different, unrelated attachment resets this.
+        history[-1]["photos"] = photos
+        while sum(len(item["photos"]) for item in history) > 2:
+            history.pop(0)
+        state["photo_history"] = history
     payload = {"message": {"text": text, "new_photos": msg.attachments}, "photos": [f"photo {i}" for i in range(1, len(photos) + 1)],
                "open_request": {"playbook": state.get("playbook"), "fields": state.get("fields"), "waiting_card": state.get("card"),
                                 "last_question": state.get("question"), "recent": state.get("turns", [])[-MAX_TURNS:],
@@ -566,14 +625,22 @@ def take(conv, msg, now, command, last_try=False):
     earlier_batch = state.get("batch") or []
     if originals:
         state["batch"] = [sha for sha in dict.fromkeys(originals) if sha in photos]  # AGE-4148: this message's photos
+    had_card = bool(state.get("card"))
     disposition = _act(conv, msg, now, action, state, content, originals=originals, earlier_batch=earlier_batch)
     said = [r[0] for r in conv.db.execute("SELECT text FROM outbox WHERE id > ? AND chat = ? ORDER BY id", (prior, msg.chat))]
     state = _load(conv, msg.chat, now) if disposition == "proposed" else state
     if disposition == "proposed" and state.get("prior_photos") and state.get("playbook") == "add_product":
         # The new item now has a code. Restore the shared numbering for an explicit edit of either card.
         selected = state["photos"][state["fields"]["photo"] - 1]
+        if state.get("photo_history") and selected in state["photo_history"][-1]["photos"]:
+            state["photo_history"][-1]["code"] = state["card"]
         state["photos"] = [*state.pop("prior_photos"), *state["photos"]][-MAX_PHOTOS:]
         state["fields"]["photo"] = state["photos"].index(selected) + 1
+    elif (disposition == "proposed" and not had_card and state.get("playbook") == "add_product"
+          and len(photos) == 2 and state.get("batch") == photos == state.get("photos")):
+        # The first item can already have two views. Bind its code once, never on a resend
+        # or when restoring an older pair after a discard.
+        state["photo_history"] = [{"before": {}, "photos": photos, "code": state["card"]}]
     if said:
         state["turns"] = [*state.get("turns", []), {"hass": " ".join(said)[:300]}][-MAX_TURNS:]
     _save(conv, msg.chat, state, now)
@@ -1470,7 +1537,7 @@ def _listing_revision(row, record):
     return [row["draft_hash"], private_hash]
 
 
-def _card_purchase(conv, state, row):
+def _card_purchase(conv, state, row, *, discard=False):
     """The public revision and its private record must both match this owner's waiting card."""
     code = row["code"]
     pending = None
@@ -1480,7 +1547,9 @@ def _card_purchase(conv, state, row):
         rec = json.loads(pending[0]) if pending else None
         if pending and not isinstance(rec, dict):
             return None
-        if state.get("listing_revisions", {}).get(code) != _listing_revision(row, rec):
+        saved = state.get("listing_revisions", {}).get(code)
+        expected = _listing_revision(row, rec)
+        if saved != expected and not (discard and saved == [*expected, "discard-only"]):
             return None
         facts = rec["answers"] if rec else {}
         return rec, {"cost": facts.get("cost"), "qty": facts.get("qty"), "supplier": (rec or {}).get("supplier")}
@@ -1677,8 +1746,11 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
         # Same four-card limit as the conversation. These references are never sent to the model.
         peers = [item["code"] for item in _waiting(conv, msg.chat, now) if item["code"] != row["code"]][-3:]
         refs = {k: v for k, v in state.get("listing_revisions", {}).items() if k in peers}
-        if not clean.get("till_too") and not clean.get("availability"):
+        if not clean.get("till_too"):
             refs[row["code"]] = _listing_revision(row, rec)
+            if clean.get("availability"):
+                # Its two hashes permit rejection only. Never reuse this purchase for an edit.
+                refs[row["code"]].append("discard-only")
         state["listing_revisions"] = refs
     _save(conv, msg.chat, state, now)
     return "proposed"

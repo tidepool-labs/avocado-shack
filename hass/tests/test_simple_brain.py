@@ -1381,6 +1381,30 @@ class Simple(unittest.TestCase):
                 self.assertEqual(self.say(chat, "Show it again")[0], "proposed")
                 self.assertEqual(self.waiting(chat), [original])
 
+    def test_availability_can_be_discarded_but_does_not_authorize_an_edit(self):
+        for earlier in (False, True):
+            with self.subTest(availability_on_earlier_card=earlier):
+                first = json.loads(MILK)["fields"]
+                snack = dict(name="Lime crackers", category="pantry", price="3.00", photo=1,
+                             description="Crisp crackers to serve with dip.")
+                flagged = first if earlier else snack
+                flagged["availability"] = "yes"
+                sauce = act(playbook="change_price", product="photo-product-011", price="3.00")
+                chat, brain = self.chat(act(playbook="add_product", **first), act(playbook="add_product", **snack), sauce)
+                self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")
+                words = "Bought 37 of these at a dollar each, sell for $3 each."
+                self.assertEqual(self.say(chat, words, base.BAG)[0], "proposed")
+                old, new = self.waiting(chat)
+                state = route._load(chat.conv, testkit.CHAT, chat.now)
+                self.assertIsNone(route._card_purchase(chat.conv, state, old if earlier else new))
+                self.assertEqual(self.say(chat, words, base.TILTED)[0], "simple-reply")
+                result, (line,) = self.say(chat, "Disregard those last two pictures")
+                self.assertEqual(result, "cancelled", line)
+                self.assertIn("two photos", line)
+                self.assertFalse(chat.out.sent[-1]["attachments"])
+                self.assertEqual((self.waiting(chat), len(brain.calls), chat.commits()), ([old], 3, 0))
+                self.assertEqual(self.say(chat, "yes " + new["code"])[0], "no-target")
+
     def test_discard_an_open_pair_only_once_without_calling_the_model(self):
         chat, brain = self.chat(ASK_PRICE)
         self.assertEqual(self.say(chat, "New item", base.JAR, JAR_PANEL)[0], "question")

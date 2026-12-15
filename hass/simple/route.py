@@ -468,7 +468,7 @@ def _drop_two(conv, chat, state, now):
             continue
         row = conv._by_code(item["code"], ("proposed",))
         reference = state if "photos" in item else earlier
-        if not row or conv._expiry(row) <= now or _card_purchase(conv, reference, row) is None:
+        if not row or conv._expiry(row) <= now or _card_purchase(conv, reference, row, discard=True) is None:
             conv._reply("I couldn't verify those photos. I left the cards unchanged.")
             return "simple-reply"
         if "photos" in item:
@@ -1537,7 +1537,7 @@ def _listing_revision(row, record):
     return [row["draft_hash"], private_hash]
 
 
-def _card_purchase(conv, state, row):
+def _card_purchase(conv, state, row, *, discard=False):
     """The public revision and its private record must both match this owner's waiting card."""
     code = row["code"]
     pending = None
@@ -1547,7 +1547,9 @@ def _card_purchase(conv, state, row):
         rec = json.loads(pending[0]) if pending else None
         if pending and not isinstance(rec, dict):
             return None
-        if state.get("listing_revisions", {}).get(code) != _listing_revision(row, rec):
+        saved = state.get("listing_revisions", {}).get(code)
+        expected = _listing_revision(row, rec)
+        if saved != expected and not (discard and saved == [*expected, "discard-only"]):
             return None
         facts = rec["answers"] if rec else {}
         return rec, {"cost": facts.get("cost"), "qty": facts.get("qty"), "supplier": (rec or {}).get("supplier")}
@@ -1744,8 +1746,11 @@ def _draft(conv, msg, now, pb, plan, clean, state, say, asked, products, *, capt
         # Same four-card limit as the conversation. These references are never sent to the model.
         peers = [item["code"] for item in _waiting(conv, msg.chat, now) if item["code"] != row["code"]][-3:]
         refs = {k: v for k, v in state.get("listing_revisions", {}).items() if k in peers}
-        if not clean.get("till_too") and not clean.get("availability"):
+        if not clean.get("till_too"):
             refs[row["code"]] = _listing_revision(row, rec)
+            if clean.get("availability"):
+                # Its two hashes permit rejection only. Never reuse this purchase for an edit.
+                refs[row["code"]].append("discard-only")
         state["listing_revisions"] = refs
     _save(conv, msg.chat, state, now)
     return "proposed"

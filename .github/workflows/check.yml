@@ -299,6 +299,19 @@ jobs:
   # name), so the shard and site checks also count on their own; `check` keeps the one name a person or a
   # branch rule can require, and fails closed when any job failed, was skipped where it should have run, or
   # the executed modules differ from the full list.
+  trial-git-lock:
+    name: trial git lock probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: python3 -u .github/trial_git_lock_probe.py 200 40
+
   check:
     name: check
     needs: [quick, hass, site]

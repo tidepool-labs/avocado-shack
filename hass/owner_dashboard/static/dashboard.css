@@ -43,6 +43,8 @@ td { white-space: nowrap; }
 thead th { background: var(--panel); }
 td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .pager { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0.75rem 0; }
+meter { width: 100%; min-width: 6rem; height: 1rem; }
+td.wrap { white-space: normal; min-width: 14rem; }
 @media (min-width: 48rem) {
   main { padding: 1rem 1.5rem; }
   .tally { grid-template-columns: repeat(4, minmax(0, 1fr)); }

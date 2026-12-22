@@ -14,6 +14,7 @@ from hass.clover import cache, reports
 from hass.clover.mapper import norm_name
 
 DRAFT = "link-draft.json"
+NOTES = "link-notes.json"   # {product id: {"why", "cloverId"?, "note"?}}: why an active product has no link of its own
 
 
 def _ident(item, group):
@@ -116,6 +117,74 @@ def write(path, value):
 
 def table(state):
     return Path(state) / "clover" / "links.json"
+
+
+def _fields(row, need, may=()):
+    if not isinstance(row, dict) or not need <= row.keys() <= need | set(may) or not all(isinstance(v, str) and v.strip() for v in row.values()):
+        raise ValueError("link review: shape")
+    return row
+
+
+def reviewed(doc, snapshot, content, links):
+    """(pairs, notes) from a list a person checked: {"pairs": [{site, siteName, till, tillName}], "unlinked": [{site, siteName, why, till?,
+    tillName?, note?}]}. Both names must still be the ones the reviewer saw, so a renamed or replaced item stops the whole list. A till
+    item is held once; a product appears once. Any fault raises ValueError with a fixed reason and the caller writes nothing."""
+    products = {p["id"]: p for p in _checked(content, links) if p.get("status") == "active"}
+    till = {i.id: i for i in snapshot.items}
+    if not isinstance(doc, dict) or doc.keys() != {"pairs", "unlinked"} or not all(isinstance(v, list) for v in doc.values()):
+        raise ValueError("link review: shape")
+    pairs, notes, held = {}, {}, {cid: pid for pid, cid in holders(snapshot.items, links).items()}
+    for row, linked in [(r, True) for r in doc["pairs"]] + [(r, False) for r in doc["unlinked"]]:
+        row = _fields(row, {"site", "siteName", "till", "tillName"}) if linked else _fields(
+            row, {"site", "siteName", "why"} | ({"till", "tillName"} if isinstance(row, dict) and row.get("why") == "shared" else set()),
+            ("till", "tillName", "note"))
+        pid, cid = row["site"], row.get("till")
+        if pid in pairs or pid in notes:
+            raise ValueError("link review: product twice")
+        if pid not in products or norm_name(products[pid]["name"]) != norm_name(row["siteName"]):
+            raise ValueError("link review: site item changed")
+        if cid is not None and (cid not in till or norm_name(till[cid].name) != norm_name(row.get("tillName", "")) or till[cid].hidden):
+            raise ValueError("link review: till item changed")
+        if not linked:
+            if row["why"] not in reports.WHY:
+                raise ValueError("link review: reason")
+            if pid in links:
+                raise ValueError("link review: already linked")
+            notes[pid] = {"why": row["why"], **({"cloverId": cid} if cid else {}), **({"note": row["note"]} if "note" in row else {})}
+            continue
+        if held.setdefault(cid, pid) != pid:
+            raise ValueError("link review: till item held twice")
+        pairs[pid] = {"cloverId": cid, **({"sku": till[cid].sku} if till[cid].sku else {})}
+        if pid in links and links[pid] != pairs[pid]:
+            raise ValueError("link review: already linked")
+    return pairs, notes
+
+
+def review(state, doc, snapshot, content, links, confirm=None, undo=False):
+    """Counts and a confirm code; with that code, write (or with ``undo`` take back) exactly this list. The code covers the list, the
+    direction and the present links and notes, so a change in between asks for a new look. Undo keeps a link that was changed since."""
+    if undo:
+        rows = doc.get("pairs") if isinstance(doc, dict) else None
+        if not isinstance(rows, list) or not isinstance(doc.get("unlinked"), list):
+            raise ValueError("link review: shape")
+        pairs = {r["site"]: links[r["site"]] for r in rows if isinstance(links.get(r["site"]), dict) and links[r["site"]].get("cloverId") == r["till"]}
+        gone = {r["site"] for r in doc["unlinked"]}
+    else:
+        pairs, notes = reviewed(doc, snapshot, content, links)
+    old = reports.read_notes(state)
+    code = hashlib.sha256(json.dumps([doc, undo, links, old], sort_keys=True).encode()).hexdigest()[:12]
+    count = {"pairs": len(pairs), "explained": len(gone & old.keys()) if undo else len(notes), "confirm": code}
+    if confirm is None:
+        return {"result": "ready", **count}
+    if confirm != code:
+        return {"result": "stale", **count}
+    if undo:
+        new, kept = {p: v for p, v in links.items() if p not in pairs}, {p: v for p, v in old.items() if p not in gone}
+    else:
+        new, kept = {**links, **pairs}, {p: v for p, v in {**old, **notes}.items() if p not in pairs}
+    write(table(state), new)
+    write(Path(state) / "clover" / NOTES, kept)
+    return {"result": "undone" if undo else "linked", **count}
 
 
 def draft(state, snapshot, content, links):

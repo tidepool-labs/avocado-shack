@@ -221,7 +221,7 @@ def report(args, clock=_now):
             prepared.append(reports.low_stock(snapshot, clover.low_stock_threshold))
         else:
             content, links = reports.read_inputs(state, worktree)
-            prepared.append(reports.till_vs_site(snapshot, content, links))
+            prepared.append(reports.till_vs_site(snapshot, content, links, reports.read_notes(state)))
     pos_built = None
     from hass.clover import pos
     if args.all or args.kind == "pos":   # HASS-POS-1: the private till summary plus pos-totals.json (totals only); cache only, no token
@@ -232,6 +232,27 @@ def report(args, clock=_now):
     if pos_built:
         pos.write_files(state, pos_built, now, args.out)
     return {"result": "ok", "reports": len(prepared) + bool(pos_built), "asOf": cache._iso(snapshot.fetched_at)}, 0
+
+
+def link_review(args):
+    """HASS-LINK: a list a person checked (links.reviewed). Without --confirm it only counts; with the printed code it writes the private
+    links and reasons, or with --undo takes that list back. Cache and local products only: no token, no network, no Clover write, and
+    no website word. Prints counts and the code, never a name."""
+    from hass import editor
+    from hass.clover import links, reports
+    clover, state = _setup(args.host)
+    snapshot, _ = cache.read(state, cache.identity_of(clover))
+    if snapshot is None:
+        raise Stop({"result": "no-cache"})
+    if not args.file:
+        raise Stop({"result": "refused", "problem": "file"})
+    doc = json.loads(reports._read_regular(Path(args.file)))
+    try:
+        out = links.review(state, doc, snapshot, *reports.read_inputs(state, editor._load(str(state))[2]), confirm=args.confirm, undo=args.undo)
+    except ValueError as exc:
+        problem = str(exc)
+        raise Stop({"result": "refused", "problem": problem if problem.startswith("link ") else "file"}) from None
+    return {**out, "asOf": cache._iso(snapshot.fetched_at)}, 1 if out["result"] == "stale" else 0
 
 
 ITEM_ID = re.compile(r"[A-Za-z0-9]{1,32}")
@@ -439,7 +460,10 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
     p.add_argument("--host", required=True)
     p.add_argument("--out")
     p = sub.add_parser("link")
-    p.add_argument("action", choices=("suggest",))
+    p.add_argument("action", choices=("suggest", "review"))
+    p.add_argument("--file")
+    p.add_argument("--confirm")
+    p.add_argument("--undo", action="store_true")
     p.add_argument("--host", required=True)
     p = sub.add_parser("item")
     p.add_argument("--code")
@@ -463,7 +487,7 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
         elif args.cmd == "report":
             out, code = report(args, clock)
         elif args.cmd == "link":
-            out, code = link_suggest(args)
+            out, code = link_review(args) if args.action == "review" else link_suggest(args)
         elif args.cmd == "item":
             out, code = item(args, transport, sleep, monotonic, clock)
         elif args.cmd == "session":

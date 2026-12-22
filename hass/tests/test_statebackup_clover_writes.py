@@ -100,7 +100,7 @@ class TillWriteStateBackupTests(NoNetwork, BackupTestCase):
     def test_c1_settled_gate_links_and_reports_round_trip(self):
         self.make_till()
         state = self.repo.state
-        extra = {"clover/gate/STOP", "clover/gate/FENCE", "clover/link-draft.json",
+        extra = {"clover/gate/STOP", "clover/gate/FENCE", "clover/link-draft.json", "clover/link-notes.json",
                  "clover/reports/link-suggest.md", "clover/reports/pos-totals.json", "clover/reports/2026-11-02-pos.md",
                  "clover/reports/2026-11-02-stock.md", "clover/reports/2026-11-02-mismatch.md"}
         for folder in ("clover/gate", "clover/reports"):

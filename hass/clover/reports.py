@@ -16,6 +16,8 @@ from hass.clover import cache, reads
 from hass.clover.mapper import format_quantity, norm_name
 
 KINDS = ("stock", "mismatch")
+UNLINKED, EXPLAINED = "Site items without a till link", "Site items without a till link, reason known"
+WHY = {"shared": "the till sells it under one shared item", "not-on-till": "not on the till", "ask": "waiting for the owner to choose"}
 DATED = re.compile(r"(\d{4}-\d{2}-\d{2})-(stock|mismatch)\.md")
 
 
@@ -28,11 +30,13 @@ def low_stock(snapshot, threshold=5):
     }}
 
 
-def till_vs_site(snapshot, content, links):
+def till_vs_site(snapshot, content, links, notes=None):
     """Compare active site products to explicit {productId: {cloverId, sku}} links.
 
     Hidden/held site products are not on the site. Till items (even hidden ones)
     stay in the comparison. No link is not proof an item is absent: label it so.
+    ``notes`` (links.NOTES) moves an unlinked product to its own section, but only while its reason still holds: the shared till
+    item is there and not hidden, or no till item has that exact name.
     """
     products = content["products"]
     if not isinstance(products, list) or not isinstance(links, dict):
@@ -62,7 +66,19 @@ def till_vs_site(snapshot, content, links):
         if i.stock is not None and (word in ("yes", "limited") and i.stock <= 0 or word == "no" and i.stock > 0):
             sections["Stock word disagreements"].append(f"{p['name']} ({pid}): site {word}; till {format_quantity(i.stock)}")
     sections["Till items without a site link"] = [f"{i.name} ({i.id})" for i in snapshot.items if i.id not in joined_till]
-    sections["Site items without a till link"] = [f"{p['name']} ({pid})" for pid, p in sorted(site.items()) if pid not in joined_site]
+    names = {norm_name(i.name) for i in snapshot.items}
+    sections[UNLINKED] = []
+    if notes:
+        sections[EXPLAINED] = []
+    for pid, p in sorted(site.items()):
+        if pid in joined_site:
+            continue
+        note = (notes or {}).get(pid)
+        note = note if isinstance(note, dict) else {}
+        why, cid = note.get("why"), note.get("cloverId")
+        holds = why in WHY and (why != "shared" or cid in till and not till[cid].hidden) and (why != "not-on-till" or norm_name(p["name"]) not in names)
+        sections[EXPLAINED if holds else UNLINKED].append(f"{p['name']} ({pid})" + (
+            f": {WHY[why]}" + (f" ({till[cid].name})" if cid in till else "") + (f"; {note['note']}" if note.get("note") else "") if holds else ""))
     return {"kind": "mismatch", "as_of": snapshot.fetched_at, "sections": sections}
 
 
@@ -123,6 +139,21 @@ def read_inputs(state, worktree):
     if not isinstance(links, dict):
         raise ValueError("links")
     return content, links
+
+
+def read_notes(state):
+    """{product id: why it has no link of its own}; no file means no notes. A private regular file or a refusal, as for links."""
+    path = Path(state) / "clover" / "link-notes.json"
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return {}
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise cache.CacheUnsafe("links")
+    notes = json.loads(_read_regular(path))
+    if not isinstance(notes, dict):
+        raise ValueError("link notes")
+    return notes
 
 
 def headline(snapshot, content, links, now, threshold=5, reachable=True):

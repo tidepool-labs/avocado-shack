@@ -69,7 +69,7 @@ FILE_RE = re.compile(r"config\.json|conversation\.sqlite3|inbox\.sqlite3|transcr
                      r"|clover/(?:journal|bundles)\.sqlite3|clover/links\.json"
                      rf"|{RECEIPT}|{GATE_DIR}/(?:STOP|FENCE)"
                      rf"|{re.escape(REHEARSAL)}|{re.escape(SITE)}|{SITE_REPORT.pattern}"
-                     r"|clover/link-draft\.json"
+                     r"|clover/link-(?:draft|notes)\.json"
                      rf"|{REPORT_DIR}/(?:link-suggest\.md|pos-totals\.json|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}-(?:stock|mismatch|pos)\.md)"
                      r"|(drafts|changes)/chg-[0-9A-Za-z_-]+\.json"
                      r"|screenshots/[0-9A-Za-z_-][0-9A-Za-z._-]*\.png"

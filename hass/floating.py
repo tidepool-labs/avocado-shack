@@ -29,7 +29,8 @@ FOOT = 0.945         # lowest edge of the product, so neighbours in the grid sta
 MAX_ENLARGE = 1.25
 QUALITY = 78
 GRID = 64            # the background field is fitted on a GRID x GRID copy
-NOISE = 3.0          # levels: a background pixel this close to the page is page
+NOISE = 4.0          # levels: a background pixel this close to the page is page
+HAZE = 8.0           # levels over which a shadow comes in, so the wide faint part of a cast shadow is no grey patch
 TINT = 0.14          # difference between the colour channels (share of the page) above which a pixel is not shadow
 SOFT = 2.0           # px: a shadow has no grain
 GRAIN = 4.0          # opacity levels a shadow pixel may differ from its neighbours and still count as grain
@@ -164,7 +165,10 @@ def split(im, page, mask=None):
     dark = _math(lambda a: a["max"](a["max"](a["pr"] - a["r"], a["pg"] - a["g"]), a["pb"] - a["b"]), r=flat[0], g=flat[1], b=flat[2],
                  pr=Image.new("F", im.size, page[0]), pg=Image.new("F", im.size, page[1]), pb=Image.new("F", im.size, page[2]))
     # outside the product only what is darker than the page counts (shadow, or product the outline missed); paper noise is page
-    keep = _math(lambda a: a["min"](a["max"]((a["d"] - NOISE) / NOISE, 0.0), 1.0), d=dark)
+    keep = _math(lambda a: a["min"](a["max"]((a["d"] - NOISE) / HAZE, 0.0), 1.0), d=dark)
+    # right beside the product even a faint mark can be clear plastic or a glass rim: keep it whole there
+    near = mask.filter(ImageFilter.MaxFilter(15)).filter(ImageFilter.GaussianBlur(5)).convert("F")
+    keep = _math(lambda a: a["max"](a["k"], a["n"] / 255.0), k=keep, n=near)
     window = _border(im.size).convert("F")
     outside = _math(lambda a: a["n"] * a["k"] * a["w"] / 255.0, n=need, k=keep, w=window)
     soft = _math(lambda a: a["convert"](a["o"] * 255.0 + 0.5, "L"), o=outside).filter(ImageFilter.GaussianBlur(SOFT)).convert("F")
@@ -221,10 +225,13 @@ def render(data, *, mask=None, page=None):
     solid = Image.new("L", (SIZE, SIZE), 0)
     solid.paste(mask.resize(big.size, Image.Resampling.LANCZOS), (left, top))
     alpha = ImageChops.lighter(ImageChops.multiply(alpha, window), ImageChops.darker(alpha, solid))
-    colour = Image.merge("RGB", (red, green, blue)).filter(ImageFilter.UnsharpMask(radius=1.2, percent=45, threshold=2))
+    colour = Image.merge("RGB", (red, green, blue))
+    # sharpen the product only; a shadow's colour is hidden behind a thin opacity, so its grain is smoothed instead
+    sharp = colour.filter(ImageFilter.UnsharpMask(radius=1.2, percent=45, threshold=2))
+    colour = Image.composite(sharp, colour.filter(ImageFilter.GaussianBlur(4)), solid)
     canvas = Image.merge("RGBA", (*colour.split(), alpha))
     buf = io.BytesIO()
-    canvas.save(buf, "WEBP", quality=QUALITY, alpha_quality=90, method=6)
+    canvas.save(buf, "WEBP", quality=QUALITY, alpha_quality=100, method=6)
     webp = buf.getvalue()
     report.update(scale=round(scale, 4), left=left, top=top, bytes=len(webp), page=list(page), contrast=page_contrast(webp, page))
     return {"webp": webp, "report": report}

@@ -32,6 +32,7 @@ GRID = 64            # the background field is fitted on a GRID x GRID copy
 NOISE = 3.0          # levels: a background pixel this close to the page is page
 TINT = 0.14          # difference between the colour channels (share of the page) above which a pixel is not shadow
 SOFT = 2.0           # px: a shadow has no grain
+GRAIN = 4.0          # opacity levels a shadow pixel may differ from its neighbours and still count as grain
 BORDER = 0.14        # share of the source over which a shadow fades out before the photo's own edge
 GAIN = (0.80, 1.25)  # flat-field limits; outside them the picture was not on a pale seamless background
 FRAME = 0.03         # outer share of the finished picture that must be bare page
@@ -73,8 +74,8 @@ def _field(im, product):
     from PIL import Image, ImageFilter
     small = im.resize((GRID, GRID), Image.Resampling.BOX)
     near = product.resize((GRID, GRID), Image.Resampling.BOX).point(_ANY)
-    free = [v == 0 for v in near.filter(ImageFilter.MaxFilter(5)).getdata()]
-    px = list(small.getdata())
+    free = [v == 0 for v in near.filter(ImageFilter.MaxFilter(5)).get_flattened_data()]
+    px = list(small.get_flattened_data())
     cells = [i for i, ok in enumerate(free) if ok]
     if len(cells) < GRID * GRID // 12:
         raise Refused("crowded")
@@ -145,7 +146,7 @@ def split(im, page, mask=None):
     rim = [rim.getpixel((x, y)) for x in range(GRID) for y in range(GRID) if min(x, y) < 2 or max(x, y) >= GRID - 2]
     paper = tuple(sorted(c[i] for c in rim)[len(rim) // 2] for i in range(3))
     field = _field(im, ImageChops.lighter(mask, _own([b.convert("F") for b in im.split()], paper)))
-    gains = [page[c] / (sum(f.resize((8, 8), Image.Resampling.BOX).getdata()) / 64) for c, f in enumerate(field)]
+    gains = [page[c] / (sum(f.resize((8, 8), Image.Resampling.BOX).get_flattened_data()) / 64) for c, f in enumerate(field)]
     if not all(GAIN[0] <= g <= GAIN[1] for g in gains):
         raise Refused("background")
     flat = []
@@ -166,10 +167,13 @@ def split(im, page, mask=None):
     keep = _math(lambda a: a["min"](a["max"]((a["d"] - NOISE) / NOISE, 0.0), 1.0), d=dark)
     window = _border(im.size).convert("F")
     outside = _math(lambda a: a["n"] * a["k"] * a["w"] / 255.0, n=need, k=keep, w=window)
-    soft = _math(lambda a: a["convert"](a["o"] * 255.0 + 0.5, "L"), o=outside).filter(ImageFilter.GaussianBlur(SOFT))
+    soft = _math(lambda a: a["convert"](a["o"] * 255.0 + 0.5, "L"), o=outside).filter(ImageFilter.GaussianBlur(SOFT)).convert("F")
+    # smooth away the shadow's grain only; anything with structure (print the outline missed) keeps its exact opacity
+    soft = _math(lambda a: a["s"] + (a["o"] * 255.0 - a["s"]) * a["min"](a["max"](abs(a["o"] * 255.0 - a["s"]) - GRAIN, 0.0) / GRAIN, 1.0),
+                 s=soft, o=outside)
     solid = mask.convert("F")  # inside the outline a pixel is never thinner than its colour needs
     alpha = _math(lambda a: a["min"](a["max"](a["max"](a["s"] / 255.0, a["o"] / 255.0), a["n"] * a["min"](a["s"] / 8.0, 1.0)), 1.0),
-                  s=solid, o=soft.convert("F"), n=need)
+                  s=solid, o=soft, n=need)
     a8 = _math(lambda a: a["convert"](a["a"] * 255.0 + 0.5, "L"), a=alpha)
     bands = []
     for c, f in enumerate(flat):
@@ -222,7 +226,7 @@ def render(data, *, mask=None, page=None):
     buf = io.BytesIO()
     canvas.save(buf, "WEBP", quality=QUALITY, alpha_quality=90, method=6)
     webp = buf.getvalue()
-    report.update(scale=round(scale, 3), bytes=len(webp), page=list(page), contrast=page_contrast(webp, page))
+    report.update(scale=round(scale, 4), left=left, top=top, bytes=len(webp), page=list(page), contrast=page_contrast(webp, page))
     return {"webp": webp, "report": report}
 
 

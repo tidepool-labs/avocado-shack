@@ -1,0 +1,14 @@
+{
+ "version": "floating-1",
+ "page": "#f7f2e7",
+ "size": 1080,
+ "min_photo_px": 700,
+ "bare_frame": 0.03,
+ "phone_widths": [390, 430, 180],
+ "frame": {"fill": 0.90, "ground": 0.94, "pull_to_ground": 0.6, "max_enlarge": 1.25},
+ "light": {"paper_gain": [0.8, 1.5]},
+ "shadow": {"rgb": [62, 46, 30], "line": 0.62, "line_blur": [7, 3.2], "pool": 0.30, "pool_blur": [30, 10], "reach": 120, "falloff": 1.5, "fade": 0.09},
+ "sharpen": {"amount": 0.45, "sigma": 1.1, "threshold": 1.0},
+ "webp_quality": 82,
+ "limits": {"frame_edge": 1, "label_detail": 0.85, "colour_mean": 2.0, "colour_worst": 8.0, "size_in_frame": [0.6, 0.93], "shadow": [8, 118], "lost_product": 0.003}
+}

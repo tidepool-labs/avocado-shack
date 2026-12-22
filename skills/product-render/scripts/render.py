@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Render a product photo the Avocado Shack way: the product alone, floating on the page colour. See ../SKILL.md.
+
+render.py --out DIR PHOTO [PHOTO ...]     one <stem>.webp and one <stem>.json (manifest with the checks) per photo
+render.py --out DIR --list FILE           the photos named in FILE, one path per line
+
+Exit 0: every picture passed its checks. Exit 1: at least one was held (its .json says why; no .webp is written for it).
+Exit 2: wrong use or a missing tool. Same photo, same style.json, same model file: same bytes out.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import checks  # noqa: E402
+import matte  # noqa: E402
+
+STYLE = HERE.parent / "style.json"
+
+
+class Held(Exception):
+    """This photo cannot be rendered to the standard; the text says why in plain words."""
+
+
+def sha(data) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_style(path=STYLE):
+    st = json.loads(Path(path).read_text("utf-8"))
+    st["page_rgb"] = [int(st["page"][i:i + 2], 16) for i in (1, 3, 5)]
+    return st
+
+
+def open_photo(data):
+    im = Image.open(io.BytesIO(data))
+    im.load()
+    return ImageOps.exif_transpose(im).convert("RGB")
+
+
+# ------------------------------------------------------------------ light: turn the photo's own paper into the page colour
+def paper(rgb, product, st):
+    """The bare background as a smooth surface, fitted to empty cells; a cast shadow gets almost no say."""
+    n, k = 64, np.zeros(6)
+    h, w = product.shape
+    small = cv2.resize(rgb, (n, n), interpolation=cv2.INTER_AREA)
+    near = cv2.dilate((cv2.resize(product, (n, n), interpolation=cv2.INTER_AREA) > .008).astype(np.uint8), np.ones((5, 5), np.uint8))
+    free = near.ravel() == 0
+    if free.sum() < n * n // 12:
+        raise Held("the product fills the whole photo; there is no background left to measure")
+    yy, xx = np.mgrid[0:n, 0:n] / (n - 1) - .5
+    term = lambda x, y: np.stack([np.ones_like(x), x, y, x * y, x * x, y * y], -1)  # noqa: E731
+    a = term(xx, yy).reshape(-1, 6)[free]
+    big = term(*np.meshgrid((np.arange(w) + .5) / w * n / (n - 1) - .5 / (n - 1) - .5, (np.arange(h) + .5) / h * n / (n - 1) - .5 / (n - 1) - .5))
+    out = np.empty_like(rgb)
+    for c in range(3):
+        v = small[..., c].ravel()[free].astype(np.float64)
+        weight = np.where(np.abs(v - np.quantile(v, .7)) < 12, 1.0, .01)
+        for _ in range(8):
+            k = np.linalg.solve(a.T @ (a * weight[:, None]) + np.eye(6) * 1e-9, a.T @ (v * weight))
+            left = v - a @ k
+            weight = np.where(left < -2.5, .02, 1 / (1 + np.abs(left)))
+        out[..., c] = np.maximum(big @ k, 1)
+    lo, hi = st["light"]["paper_gain"]
+    gain = np.array(st["page_rgb"]) / out.reshape(-1, 3).mean(0)
+    if not ((gain >= lo) & (gain <= hi)).all():
+        raise Held("the background is not plain pale paper; clean the photo first (photo_polish)")
+    return out, gain
+
+
+def missed(rgb, mask):
+    """Goods beside the product that the outline model left out (a whole orange behind a jar), never a warm shadow."""
+    rim = np.concatenate([rgb[:20].reshape(-1, 3), rgb[-20:].reshape(-1, 3), rgb[:, :20].reshape(-1, 3), rgb[:, -20:].reshape(-1, 3)])
+    share = rgb / np.maximum(np.median(rim, axis=0), 1)
+    tint, luma = share.max(2) - share.min(2), share.mean(2)
+    weak = ((tint > .15) | (luma < .66)).astype(np.uint8)
+    strong = (tint > .38) | (luma < .45)
+    core = (mask > .5).astype(np.uint8)
+    left = cv2.morphologyEx(weak & (1 - cv2.dilate(core, np.ones((5, 5), np.uint8))), cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+    n, lab, stat, _ = cv2.connectedComponentsWithStats(left, connectivity=8)
+    keep = np.zeros(core.shape, np.uint8)
+    for i in range(1, n):
+        one = lab == i
+        if stat[i, cv2.CC_STAT_AREA] > .002 * core.size and strong[one].mean() > .4:
+            keep |= one.astype(np.uint8)
+    if not keep.any():
+        return mask
+    keep |= cv2.dilate(keep, np.ones((7, 7), np.uint8)) & weak
+    return np.maximum(mask, cv2.GaussianBlur(keep.astype(np.float32), (0, 0), 1.2))
+
+
+def tidy(mask):
+    """Firm the outline and drop crumbs of paper texture."""
+    a = np.clip((mask - .06) / .86, 0, 1)
+    n, lab, stat, _ = cv2.connectedComponentsWithStats((a > .5).astype(np.uint8), connectivity=8)
+    if n < 2:
+        raise Held("no product found in the photo")
+    big = stat[1:, cv2.CC_STAT_AREA].max()
+    for i in range(1, n):
+        if stat[i, cv2.CC_STAT_AREA] < big * .0006:
+            a[lab == i] = 0
+    return a
+
+
+# ------------------------------------------------------------------ frame: same size, same ground line for every product
+def place(flat, a, st):
+    ys, xs = np.nonzero(a > .5)
+    box = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+    _col, al, mat, _raw = fit(flat, a, box, st)
+    ys, xs = np.nonzero(al > .06)  # clear rims reach past the firm outline: fit again to everything that shows
+    k, left, top = mat[0, 0], mat[0, 2], mat[1, 2]
+    wide = (xs.min() - left) / k, (xs.max() + 1 - left) / k, (ys.min() - top) / k, (ys.max() + 1 - top) / k
+    return fit(flat, a, (min(box[0], wide[0]), max(box[1], wide[1]), min(box[2], wide[2]), max(box[3], wide[3])), st)
+
+
+def fit(flat, a, box, st):
+    s, f, page = st["size"], st["frame"], np.array(st["page_rgb"], np.float32)
+    x0, x1, y0, y1 = box
+    k = min(f["fill"] * s / max(x1 - x0, y1 - y0), f["max_enlarge"])
+    mid = .5 + (y1 - y0) * k / s / 2
+    foot = min(f["ground"], mid + f["pull_to_ground"] * max(0, f["ground"] - mid))
+    mat = np.float32([[k, 0, s / 2 - (x0 + x1) / 2 * k], [0, k, foot * s - y1 * k]])
+    if k < 1 and (sig := .45 * (1 / k - 1)) > .05:
+        flat, a = cv2.GaussianBlur(flat, (0, 0), sig), cv2.GaussianBlur(a, (0, 0), sig)
+    seen = cv2.warpAffine(flat, mat, (s, s), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_CONSTANT, borderValue=st["page_rgb"])
+    al = np.clip(cv2.warpAffine(a, mat, (s, s), flags=cv2.INTER_CUBIC), 0, 1)
+    # clear plastic and glass rims: fine lines right beside the product, as thin as they are in the photo
+    g = seen.mean(2)
+    fine = np.abs(g - cv2.GaussianBlur(g, (0, 0), 6))
+    line = cv2.GaussianBlur(np.clip((fine - 1.6) / 3, 0, 1).astype(np.float32), (0, 0), 1.5)
+    zone = cv2.GaussianBlur(cv2.dilate((al > .5).astype(np.float32), np.ones((37, 37), np.uint8)), (0, 0), 3)
+    need = np.maximum((page - seen) / page, (seen - page) / (255 - page)).max(2)
+    al = np.maximum(al, np.clip(need * line * zone, 0, 1))
+    thin = np.clip(al, .02, 1)[..., None]
+    return np.clip((seen - (1 - thin) * page) / thin, 0, 255), al, mat, seen
+
+
+def sharpen(col, al, st):
+    p = st["sharpen"]
+    hi = col - cv2.GaussianBlur(col, (0, 0), p["sigma"])
+    hi = np.sign(hi) * np.maximum(np.abs(hi) - p["threshold"], 0)
+    return np.clip(col + p["amount"] * hi * (al > .98)[..., None], 0, 255)
+
+
+# ------------------------------------------------------------------ shadow: one soft light from above, the same for all
+def shadow(al, st):
+    p, s = st["shadow"], st["size"]
+    ins = al > .5
+    low = np.where(ins.any(0), s - 1 - np.argmax(ins[::-1], 0), -1)
+    foot = low.max()
+    line, pool = np.zeros((s, s), np.float32), np.zeros((s, s), np.float32)
+    for x in np.nonzero(low >= 0)[0]:
+        f = max(0.0, 1 - (foot - low[x]) / p["reach"]) ** p["falloff"]
+        line[max(0, low[x] - 5):low[x] + 4, x] = f
+        pool[max(0, low[x] - 16):low[x] + 12, x] = f
+    a = p["line"] * cv2.GaussianBlur(line, (0, 0), sigmaX=p["line_blur"][0], sigmaY=p["line_blur"][1])
+    a += p["pool"] * cv2.GaussianBlur(pool, (0, 0), sigmaX=p["pool_blur"][0], sigmaY=p["pool_blur"][1])
+    e = np.minimum(np.arange(s), s - 1 - np.arange(s)).astype(np.float32) / s
+    t = np.clip((e - st["bare_frame"] - .004) / p["fade"], 0, 1)
+    t = t * t * (3 - 2 * t)
+    return np.clip(a, 0, .6) * np.outer(t, t)
+
+
+def layers(col, al, sh, st):
+    tone = np.array(st["shadow"]["rgb"], np.float32)
+    a = al + sh * (1 - al)
+    c = (col * al[..., None] + tone * (sh * (1 - al))[..., None]) / np.maximum(a, 1e-4)[..., None]
+    c = np.where((a < 1e-3)[..., None], tone, c)
+    return Image.fromarray(np.clip(np.dstack([c, a * 255]) + .5, 0, 255).astype(np.uint8), "RGBA")
+
+
+def render(data, st, model, cache=None):
+    """(webp bytes, manifest). Raises Held when the photo cannot meet the standard."""
+    im = open_photo(data)
+    side = max(im.size)
+    if min(im.size) < st["min_photo_px"]:
+        raise Held(f"the photo is only {min(im.size)} px on its short side; {st['min_photo_px']} is the minimum")
+    if side > 2400:
+        im.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
+    rgb = np.asarray(im, np.float32)
+    mask = missed(rgb, matte.outline(im, model, cache, sha(data)))
+    bg, gain = paper(rgb, mask, st)
+    flat = np.clip(rgb * (np.array(st["page_rgb"], np.float32) / bg), 0, 255)
+    col, al, mat, raw = place(flat, tidy(mask), st)
+    picture = layers(sharpen(col, al, st), al, shadow(al, st), st)
+    buf = io.BytesIO()
+    picture.save(buf, "WEBP", quality=st["webp_quality"], alpha_quality=100, method=6)
+    webp = buf.getvalue()
+    page = np.array(st["page_rgb"], np.float32)
+    source_on_page = col * al[..., None] + page * (1 - al[..., None])
+    found = checks.measure(webp, source_on_page, al, raw, st)
+    fails = checks.fails(found, st)
+    return webp, {"style": st["version"], "photo_sha256": sha(data), "matte_model_sha256": matte.model_sha(model),
+                  "picture_sha256": sha(webp), "bytes": len(webp), "paper_gain": [round(float(g), 4) for g in gain],
+                  "transform": [[round(float(v), 4) for v in row] for row in mat], "checks": found, "fails": fails}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--list")
+    ap.add_argument("--style", default=str(STYLE))
+    ap.add_argument("--model", default=os.environ.get("PRODUCT_RENDER_MODEL", str(matte.MODEL)))
+    ap.add_argument("--cache", default=os.environ.get("PRODUCT_RENDER_CACHE", str(matte.CACHE)))
+    ap.add_argument("photos", nargs="*")
+    args = ap.parse_args(argv)
+    photos = args.photos + ([p for p in Path(args.list).read_text("utf-8").splitlines() if p.strip()] if args.list else [])
+    if not photos:
+        ap.error("no photo given")
+    if not Path(args.model).is_file():
+        print(f"outline model missing: {args.model} (see SKILL.md, set-up)", file=sys.stderr)
+        return 2
+    cv2.setNumThreads(1)  # the same sums in the same order every time
+    st, out, held = load_style(args.style), Path(args.out), 0
+    out.mkdir(parents=True, exist_ok=True)
+    for photo in photos:
+        stem = Path(photo).stem
+        try:
+            webp, note = render(Path(photo).read_bytes(), st, args.model, args.cache)
+        except (Held, OSError) as e:
+            webp, note = b"", {"style": st["version"], "fails": [str(e)]}
+        note = {"photo": Path(photo).name, "result": "held" if note["fails"] else "pass", **note}
+        target = out / f"{stem}.webp"
+        if note["fails"]:
+            held += 1
+            target.unlink(missing_ok=True)
+        else:
+            target.write_bytes(webp)
+        (out / f"{stem}.json").write_text(json.dumps(note, indent=1, sort_keys=True) + "\n")
+        print(f"{note['result']:4} {stem} {'; '.join(note['fails'])}".rstrip(), flush=True)
+    return 1 if held else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

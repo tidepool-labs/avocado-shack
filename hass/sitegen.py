@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import html
 import json
 import os
@@ -494,6 +495,8 @@ def _public_community_json(content: Content) -> bytes:
 # do answer /api/community, never carry it; a host that adds the service drops this marker.
 NO_CLUB_SERVICE_MARKER = '<meta name="club-service" content="none">'
 NO_CLUB_SERVICE_PAGES = ("index.html", "hike/index.html")
+VERSION_HOME_ASSETS = b"<!-- version-home-assets -->"
+HOME_ASSET_LINK = re.compile(rb'(?P<link>(?:href|src)=")(?P<asset>style\.css|(?:catalog-products|producers|script|shop|community)\.js)"')
 
 
 def _mark_no_club_service(rel: str, page: bytes) -> bytes:
@@ -581,6 +584,15 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
         if _linked(site, rel) or not (site / rel).is_file():
             raise OSError(errno.ENOENT, f"publish source missing or a symlink: {rel}")
         files[rel] = (site / rel).read_bytes()
+    if VERSION_HOME_ASSETS in files["index.html"]:
+        # Opt-in preserves exact rebuilds of old releases. Use the public bytes
+        # so every version bypasses browser caches holding pre-release assets.
+        def version_link(match):
+            asset = match["asset"]
+            version = hashlib.sha256(files[asset.decode("ascii")]).hexdigest()[:16].encode("ascii")
+            return match["link"] + asset + b"?v=" + version + b'"'
+
+        files["index.html"] = HOME_ASSET_LINK.sub(version_link, files["index.html"]).replace(VERSION_HOME_ASSETS, b"")
     return files
 
 

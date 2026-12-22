@@ -2142,6 +2142,20 @@ class PureTests(unittest.TestCase):
         for value in ('-----BEGIN', 'AKIA' + 'A'*16, 'sk-' + 'a'*20, 'xoxb-abc', '/home/fixture/data', '127.0.0.1', 'x.sqlite3', 'iMessage;fixture'):
             self.assertTrue(p.privacy({'new': value.encode()}, {}, ''))
 
+    def test_baseline_privacy_carries_forward_only_the_unchanged_newsletter_mailbox(self):
+        address = 'mike@theavocadoman.com'
+        path = p.sitegen.NEWSLETTER_PAGE
+        page = {path: f'<a href="mailto:{address}">{address}</a>'.encode()}
+        forbidden = (address,)
+        self.assertEqual(p.baseline_privacy(page, page, '', forbidden), [])
+        self.assertEqual(p.baseline_privacy(page, {}, '', forbidden), ['email', 'owner'])
+        changed = {path: page[path] + b'<p>New text</p>'}
+        self.assertEqual(p.baseline_privacy(changed, page, '', forbidden), ['email', 'owner'])
+        elsewhere = {**page, 'index.html': address.encode()}
+        self.assertEqual(p.baseline_privacy(elsewhere, elsewhere, '', forbidden), ['email', 'owner'])
+        extra = {path: page[path] + b' private@gmail.com'}
+        self.assertEqual(p.baseline_privacy(extra, extra, '', forbidden), ['email'])
+
     def test_privacy_finds_owner_contact_variants_in_files_and_commit_message(self):
         # Exact-string matching alone would miss reformatted numbers and chat addresses.
         # An unchanged public file still has to pass the owner check.

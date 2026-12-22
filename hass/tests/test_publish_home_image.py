@@ -6,6 +6,7 @@ Run: python3 -B -m unittest hass.tests.test_publish_home_image -v
 
 import copy
 import errno
+import hashlib
 import os
 import re
 import shutil
@@ -69,6 +70,20 @@ class HomeImagePublish(unittest.TestCase):
         expected |= set(sitegen.PUBLISH_ASSETS) | {p["image"] for p in self.base.active_products()}
         self.assertEqual(sorted(files), sorted(expected))
         self.assertNotIn(PHOTO, files)
+
+    def test_marked_home_page_links_each_asset_by_the_hash_of_the_published_bytes(self):
+        template = self.repo / "hass" / "templates" / "index.html"
+        original = template.read_bytes()
+        self.addCleanup(template.write_bytes, original)
+        plain = sitegen.publish_files(self.content(home=False), self.repo)
+        self.assertNotIn(b"?v=", plain["index.html"])
+        template.write_bytes(original + sitegen.VERSION_HOME_ASSETS)
+        files = sitegen.publish_files(self.content(home=False), self.repo)
+        page = files["index.html"]
+        self.assertNotIn(sitegen.VERSION_HOME_ASSETS, page)
+        for asset in ("style.css", "catalog-products.js", "producers.js", "script.js", "shop.js", "community.js"):
+            version = hashlib.sha256(files[asset]).hexdigest()[:16]
+            self.assertIn(f'="{asset}?v={version}"'.encode("ascii"), page)
 
     def test_photo_shared_with_a_product_is_copied_once_without_error(self):
         without = sitegen.publish_files(self.content(home=False, product_image=True), self.repo)

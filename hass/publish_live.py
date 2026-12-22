@@ -218,6 +218,18 @@ def privacy(files, baseline, message, forbidden=()):
     return sorted(found)
 
 
+def baseline_privacy(files, published, message, forbidden=()):
+    """Scan the full release, carrying forward only the reviewed business mailbox."""
+    path = sitegen.NEWSLETTER_PAGE
+    newsletter = files.get(path)
+    if newsletter is not None and newsletter == published.get(path):
+        text = newsletter.decode('latin1')
+        text = SCREEN_EMAIL.sub(lambda hit: ' ' if hit.group().casefold() == 'mike@theavocadoman.com'
+                                else hit.group(), text)
+        files = {**files, path: text.encode('latin1')}
+    return privacy(files, {}, message, forbidden)
+
+
 def sha(data): return hashlib.sha256(data).hexdigest()
 def utcnow(): return datetime.now(timezone.utc)
 
@@ -1185,7 +1197,8 @@ class LiveEditor(conversation.Editor):
                 changed = {p for p in before.keys() | files.keys() if before.get(p) != files.get(p)}
                 if any(p not in allowed and (design or not (p.startswith('assets/products/photo-') and p not in before)) for p in changed):
                     raise ValueError('unexplained-diff')
-            if privacy(files, {} if j['kind'] == 'baseline' else old, self.message(j), self.private_values()): raise ValueError('privacy')
+            scan = baseline_privacy if j['kind'] == 'baseline' else privacy
+            if scan(files, old, self.message(j), self.private_values()): raise ValueError('privacy')
             manifest = {p: sha(b) for p, b in files.items() if old.get(p) != b}
             removed = sorted(old.keys() - files.keys())  # e.g. an undo's photo no page refers to any more
             if not manifest and not removed: raise ValueError('empty-build')
@@ -1467,7 +1480,7 @@ class LiveEditor(conversation.Editor):
                 head = self.git('rev-parse', 'HEAD', cwd=self.wt)
                 files = self.build(head, self.day(), 'baseline', 'baseline', checks=True)
                 manifest = sha(json.dumps({p: sha(b) for p, b in files.items()}, sort_keys=True).encode())[:12]
-                risks = privacy(files, {}, 'hass baseline: ' + head, self.private_values())
+                risks = baseline_privacy(files, self.tree(), 'hass baseline: ' + head, self.private_values())
                 if confirm != manifest or risks:
                     # The exact pages this baseline would publish (writer HEAD, today's date), for G to open and look at.
                     shown = self.root / 'build' / 'baseline-preview'

@@ -129,7 +129,7 @@ def fails(found, st):
     if not lim["size_in_frame"][0] <= found["size_in_frame"] <= lim["size_in_frame"][1]:
         bad.append("the product is too small or too large in the picture")
     if not lim["shadow"][0] <= found["shadow"] <= lim["shadow"][1]:
-        bad.append("the soft shadow under the product is missing or too strong")
+        bad.append("something dark was added under the product")
     if found["lost_product"] > lim["lost_product"]:
         bad.append("a part of the product was cut away")
     if found.get("outline_width", 0) > lim["outline_width"]:

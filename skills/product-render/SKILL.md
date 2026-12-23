@@ -4,7 +4,7 @@ description: Use when a product photo goes on the site. Floats it.
 ---
 # Product photo, floating on the page colour
 
-One photo in, one picture out: the product alone on the site's page colour, no photo box, a soft shadow at its foot. The label comes from the photo and is never redrawn.
+One photo in, one picture out: the product alone on the site's page colour, no photo box, nothing added. On plain paper the photo's own soft shadow fades out close round it. The label comes from the photo and is never redrawn.
 
 **The photo must be a real one.** This tool only promises that the picture's label is the same as in the photo it was given. The site's old product pictures (`photo-product-NNN`) were made by an image model and some of their labels are wrong: 070 says Boca Roots, the real tray says Jayleaf. For a labelled pack, use a real photo from the shop, or compare every readable word with one before release. `labels.csv` holds what was compared.
 
@@ -42,7 +42,7 @@ The skill measures how plain the background is (`plain` in the `.json`; studio p
 | label_detail | fine print is less than 0.85 alike in its weakest 1 percent of windows |
 | colour_mean, colour_worst | the product's colour moved by more than 2.0 on average or 8.0 at worst (Lab) |
 | size_in_frame | the product fills less than 60 or more than 93 percent |
-| shadow | the added shadow is missing or above the style's own cap |
+| shadow | something dark was added under the product |
 | lost_product | more than 0.3 percent of the product is in the photo but bare page in the picture. Only pieces at least 9 px thick with a sharp outer edge count; a shadow fades out |
 | outline_width (busy place) | the soft edge is wider than 4 px on average: the outline is not sure |
 | extra_pieces (busy place) | a second thing was cut out too |
@@ -54,7 +54,7 @@ The skill measures how plain the background is (`plain` in the `.json`; studio p
 - Whether the words are right for the item. Read the label against the listing's title yourself.
 - A pale part cut away from a pale product (a white tub), or a strip thinner than 9 px. Look at the picture.
 - Leftover grey under or around clear plastic, roots and leaves. Look at the picture.
-- How natural the shadow looks. The check only knows that it is there.
+- How natural the photo's own shadow looks.
 
 ## When a photo is held
 
@@ -66,4 +66,4 @@ The skill measures how plain the background is (`plain` in the `.json`; studio p
 
     python3 -B -m unittest discover -s skills/product-render/tests
 
-Each test makes one fault (changed print, changed colour, visible box, missing shadow, missing part) and expects the matching check to find it.
+Each test makes one fault (changed print, changed colour, visible box, added shadow, missing part, busy background, goods cut off by the photo) and expects the matching check to find it.

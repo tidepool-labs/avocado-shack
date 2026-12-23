@@ -105,10 +105,10 @@ class ProductRender(unittest.TestCase):
             im.paste(Image.alpha_composite(sheet, im))
         self.assertIn("the picture's edge shows against the page colour", self.verdict(changed(self.webp, tint)))
 
-    def test_no_shadow_is_caught(self):
-        flat = json.loads(json.dumps(ST))
-        flat["shadow"].update(line=0, pool=0)
-        self.assertIn("the soft shadow under the product is missing or too strong", run(self.data, flat)[1]["fails"])
+    def test_an_added_shadow_is_caught(self):
+        dark = json.loads(json.dumps(ST))
+        dark["shadow"].update(line=.62, pool=.3)
+        self.assertIn("something dark was added under the product", run(self.data, dark)[1]["fails"])
 
     def test_goods_the_outline_missed_are_kept(self):
         webp, note, _ = run(photo(orange=True))

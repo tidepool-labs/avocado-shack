@@ -65,7 +65,7 @@ class Draft:
 
     def render(self, code):
         """The owner-facing text: the change, any warnings, and the one line that names the code."""
-        out = list(self.lines) + [f"Note: {w}" for w in self.warnings]
+        out = list(self.lines) + [f"Note: {w}" for w in self.warnings] + ([SAME_SECOND] if self.kind in _OWN else [])
         out.append(f"Reply yes {code} to do this, or no {code} to drop it. Nothing changes until you say yes.")
         return "\n".join(out)
 
@@ -79,6 +79,8 @@ def _base(item):
     return {"modifiedTime": item.modified_time, "stockModifiedTime": item.stock_modified}
 
 
+# The one round trip Clover leaves open (CLOVER.md, "Stale check at apply"): in the preview of every kind of _OWN and of its undo.
+SAME_SECOND = "If somebody changes the same thing on this item in Clover in the very second I write, theirs is replaced."
 # What a change that leaves the count alone reads and writes. A sale moves only the stock's own time, so for these kinds it is no edit: a busy
 # item's price could otherwise never be approved, or undone, once one was sold. An edit in Clover moves the item's time.
 _OWN = {"set_price": lambda i: {"price": i.price_cents}, "set_sku": lambda i: {"sku": i.sku}, "set_hidden": lambda i: {"hidden": i.hidden},
@@ -254,16 +256,13 @@ def build_set_price(item, new_cents, config, *, writes_today=0):
                  warnings=tuple(warnings))
 
 
-SAME_SECOND = "  If somebody changes this {} in Clover in the very second I write, theirs is replaced."
-
-
 def _cost_draft(item, new_cents, headline, *, warnings=(), undo_of=None):
     before = item.cost_cents or 0   # Clover keeps 0 for "never filled in"
 
     def said(cents):
         return f"{format_money(cents)}{_per(item)}" if cents else "not filled in"
     return Draft("set_cost", item.id, item.name, (headline, f"  Your cost: {said(before)} -> {said(new_cents)}",
-                 "  The price at the register stays as it is. Your cost never goes on the website.", SAME_SECOND.format("cost")),
+                 "  The price at the register stays as it is. Your cost never goes on the website."),
                  {"cost": before}, {"cost": new_cents},
                  ({"method": "POST", "path": f"/items/{item.id}", "json": {"cost": new_cents}},), _base(item), warnings=tuple(warnings), undo_of=undo_of)
 
@@ -300,7 +299,7 @@ def sold_as(v):
 
 def _unit_draft(item, after, headline, *, warnings=(), undo_of=None):
     before = _unit_values(item)
-    return Draft("set_unit", item.id, item.name, (headline, f"  Now: {sold_as(before)}", f"  After: {sold_as(after)}", SAME_SECOND.format("price")), before, after,
+    return Draft("set_unit", item.id, item.name, (headline, f"  Now: {sold_as(before)}", f"  After: {sold_as(after)}"), before, after,
                  _unit_request(item, after), _base(item), warnings=tuple(warnings), undo_of=undo_of)
 
 
@@ -312,7 +311,7 @@ def build_set_unit(item, new_cents, unit, config, *, writes_today=0):
     after = {"price": new_cents, "priceType": "PER_UNIT" if unit else "FIXED", "unitName": unit or ""}
     if (item.price_type, item.unit_name) == (after["priceType"], after["unitName"]):
         price = build_set_price(item, new_cents, config, writes_today=writes_today)
-        return replace(price, kind="set_unit", lines=(*price.lines, SAME_SECOND.format("price")), before=_unit_values(item), after=after, requests=_unit_request(item, after))
+        return replace(price, kind="set_unit", before=_unit_values(item), after=after, requests=_unit_request(item, after))
     _gate(config, writes_today)
     if type(new_cents) is not int or not 0 < new_cents <= config.max_price_cents:
         raise DraftRefused(f"A price has to be between $0.01 and {format_money(config.max_price_cents)}.")

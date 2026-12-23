@@ -27,7 +27,7 @@ What always waits for a person: every write to Clover.
 | C. Hide | `hidden` only, and only from showing to hidden; showing an item stays its own yes | a person's list | show it again |
 | N. Names | `name` only; never a name another till item has | a person's list, or `rename X to Y on the till` | the old name |
 | G. Categories | an item's category, only when the till says in full that it has none (an answer without its categories is no proof; they are compared by id, not by name); the category must exist on the till | a person's list, or `put X in Y on the till` | take the item out of that one category again; the item and the category stay |
-| M. Move | one item from its one category to another, by text only: `put X in Y on the till` when it is in one already. Two steps, first in, then out, so it is never in none; a stop in between leaves it in both | a person's words | the same two steps back, or only the first one's |
+| M. Move | one item from its one category to another, by text only: `put X in Y on the till` when it is in one already. Two steps, first in, then out; a stop in between leaves it in both. Gate 7 says when it can end in none | a person's words | the same two steps back, or only the first one's |
 | K. New categories | an empty category, by name; never a second one with a name the till has | a person's list | none: Hass never deletes a category. An empty one changes no item, and a person can delete it in Clover |
 | R. Category name | another name for one category, by text only: `rename category X to Y on the till`. Its items stay in it: Clover links them by id. Never a name another category has | a person's words | the old name back, when it still has ours |
 | L. Label | one label (Clover's API: tag) on one item or off it, by text only: `label X as Y on the till`, `take the label Y off X on the till`. Only a label the till has; its other labels stay. Refused when the till does not say in full which it has | a person's words | the reverse, when its labels are still ours |
@@ -60,7 +60,7 @@ Order of introduction: A, then B, then C. D and E stay one change per yes until 
    - A, barcode or SKU: a value somebody types into the same empty field of the same item in that moment is replaced without a warning, and an undo empties the field.
    - C, hide: nothing is lost; the other person asked for the same state.
    - N, name: a name somebody saves on the same item in that moment is replaced without a warning.
-   - M, move: nothing is lost. A category somebody adds in that moment stays, and the read-back stops the move and names the item.
+   - M, move: a category somebody adds in that moment stays. But when somebody takes the item out of the category it goes to, in the round trip of the second step, Hass takes it out of the other one and it is in none (forward and undo). The read-back shows it, the answer names the item, and `put X in Y on the till` puts it back in one.
    - G, category: nothing is lost. If somebody puts the same item in another category in that moment, it is in both; the read-back stops the list and names it.
    - B, new item: if somebody adds the same one in that moment, the till has two. The check after the write stops the list and names it; ours is still hidden, and Hass deletes nothing.
      Hass looks three times over about four seconds after every row with a new item, name, SKU or barcode, and again at every later row for all rows done. A double that

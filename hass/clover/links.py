@@ -4,16 +4,21 @@ Cache and local products only: no token, no network, no editor call, so a link o
 (mapper.norm_name) on exactly one unlinked active site product and exactly one unlinked till item is suggested; two-sided clashes and
 one-sided items are listed and never linked. Files are private (folder 0700, files 0600, atomic replace).
 """
+import fcntl
 import hashlib
 import json
 import os
+import stat
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from hass.clover import cache, reports
 from hass.clover.mapper import norm_name
 
 DRAFT = "link-draft.json"
+RECEIPTS = "link-reviews.json"   # what each applied list changed, row by row: the undo and the crash recovery
+NOTES = "link-notes.json"   # {product id: {"why", "cloverId"?, "note"?}}: why an active product has no link of its own
 
 
 def _ident(item, group):
@@ -94,14 +99,18 @@ def suggest(snapshot, content, links):
     return (pairs, *rows)
 
 
-def write(path, value):
-    """Atomic private write of a JSON value or text; an existing destination that is not our private regular file is refused."""
-    path = Path(path)
+def _writable(path):
     cache._private_dir(path.parent, True)
     if path.exists() or path.is_symlink():
         st = path.lstat()
         if not path.is_file() or path.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_nlink != 1:
             raise cache.CacheUnsafe("links")
+
+
+def write(path, value):
+    """Atomic private write of a JSON value or text; an existing destination that is not our private regular file is refused."""
+    path = Path(path)
+    _writable(path)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".link-")   # created 0600
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as out:
@@ -116,6 +125,126 @@ def write(path, value):
 
 def table(state):
     return Path(state) / "clover" / "links.json"
+
+
+def _fields(row, need, may=()):
+    if not isinstance(row, dict) or not need <= row.keys() <= need | set(may) or not all(isinstance(v, str) and v.strip() for v in row.values()):
+        raise ValueError("link review: shape")
+    return row
+
+
+def reviewed(doc, snapshot, content, links):
+    """(pairs, notes) from a list a person checked: {"pairs": [{site, siteName, till, tillName}], "unlinked": [{site, siteName, why, till?,
+    tillName?, note?}]}. Both names must still be the ones the reviewer saw, so a renamed or replaced item stops the whole list. A till
+    item is held once; a product appears once. Any fault raises ValueError with a fixed reason and the caller writes nothing."""
+    products = {p["id"]: p for p in _checked(content, links) if p.get("status") == "active"}
+    till = {i.id: i for i in snapshot.items}
+    if not isinstance(doc, dict) or doc.keys() != {"pairs", "unlinked"} or not all(isinstance(v, list) for v in doc.values()):
+        raise ValueError("link review: shape")
+    pairs, notes, held = {}, {}, {cid: pid for pid, cid in holders(snapshot.items, links).items()}
+    for row, linked in [(r, True) for r in doc["pairs"]] + [(r, False) for r in doc["unlinked"]]:
+        row = _fields(row, {"site", "siteName", "till", "tillName"}) if linked else _fields(
+            row, {"site", "siteName", "why"} | ({"till", "tillName"} if isinstance(row, dict) and row.get("why") == "shared" else set()),
+            ("till", "tillName", "note"))
+        pid, cid = row["site"], row.get("till")
+        if pid in pairs or pid in notes:
+            raise ValueError("link review: product twice")
+        if pid not in products or norm_name(products[pid]["name"]) != norm_name(row["siteName"]):
+            raise ValueError("link review: site item changed")
+        if cid is not None and (cid not in till or norm_name(till[cid].name) != norm_name(row.get("tillName", "")) or till[cid].hidden):
+            raise ValueError("link review: till item changed")
+        if not linked:
+            if row["why"] not in reports.WHY:
+                raise ValueError("link review: reason")
+            if pid in links:
+                raise ValueError("link review: already linked")
+            notes[pid] = {"why": row["why"], **({"cloverId": cid} if cid else {}), **({"note": row["note"]} if "note" in row else {})}
+            continue
+        if held.setdefault(cid, pid) != pid:
+            raise ValueError("link review: till item held twice")
+        pairs[pid] = {"cloverId": cid, **({"sku": till[cid].sku} if till[cid].sku else {})}
+        if pid in links and links[pid] != pairs[pid]:
+            raise ValueError("link review: already linked")
+    return pairs, notes
+
+
+@contextmanager
+def locked(state):
+    """The one lock every link writer holds from its read to its last write: `link review`, `link all`, `link X to`, `unlink X`."""
+    folder = Path(state) / "clover"
+    cache._private_dir(folder, True)
+    fd = os.open(folder / "links.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_nlink != 1:
+            raise cache.CacheUnsafe("links")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        settle(state)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _receipts(state):
+    """{code: {"state": "started"|"done", "undoes"?: code, "links"|"notes": {product id: [before, after]}}}; None stands for no entry."""
+    try:
+        return json.loads(reports._read_regular(Path(state) / "clover" / RECEIPTS))
+    except FileNotFoundError:
+        return {}
+
+
+def _files(state):
+    return {"links": table(state), "notes": Path(state) / "clover" / NOTES}
+
+
+def _present(state):
+    return {"links": reports.read_links(state), "notes": reports.read_notes(state)}
+
+
+def settle(state):
+    """Under the lock: finish a change whose receipt was written but not closed (a crash or a failed write in between). Each row moves
+    only from exactly its recorded before to its after, so running it again changes nothing and a newer value stays."""
+    receipts = _receipts(state)
+    for r in receipts.values():
+        if r["state"] == "started":
+            now = _present(state)
+            for kind, path in _files(state).items():
+                new = dict(now[kind])
+                for pid, (before, after) in r[kind].items():
+                    if new.get(pid) == before:
+                        new.pop(pid, None) if after is None else new.update({pid: after})
+                if new != now[kind]:
+                    write(path, new)
+            r["state"] = "done"
+            write(Path(state) / "clover" / RECEIPTS, receipts)
+
+
+def review(state, snapshot, content, doc=None, undo=None, confirm=None):
+    """Counts and a confirm code; with that code, write exactly this list, or take back the applied list with the code ``undo``. Reads
+    and writes under the lock. The code covers every row's before and after, all present links and reasons and how many lists were applied
+    before, so any change in between asks for a new look and the same list applied again later gets a code, and an undo, of its own. A row that already is as wanted is not ours and undo leaves it; so is a row somebody changed after us."""
+    with locked(state):
+        now, receipts = _present(state), _receipts(state)
+        if undo is None:
+            pairs, notes = reviewed(doc, snapshot, content, now["links"])
+            want = {"links": pairs, "notes": {**{p: None for p in pairs}, **notes}}
+            change = {k: {p: [now[k].get(p), v] for p, v in want[k].items() if now[k].get(p) != v} for k in want}
+        else:
+            if undo not in receipts or any(r.get("undoes") == undo for r in receipts.values()):
+                raise ValueError("link review: nothing to undo")
+            change = {k: {p: [after, before] for p, (before, after) in receipts[undo][k].items() if now[k].get(p) == after} for k in now}
+        code = hashlib.sha256(json.dumps([change, undo, now, len(receipts)], sort_keys=True).encode()).hexdigest()[:12]
+        count = {"links": len(change["links"]), "reasons": len(change["notes"]), "confirm": code}
+        if not any(change.values()):
+            return {"result": "nothing", **count}
+        if confirm != code:
+            return {"result": "ready" if confirm is None else "stale", **count}
+        for path in _files(state).values():
+            _writable(path)                                    # refuse before the first write, not between two
+        receipts[code] = {"state": "started", **({"undoes": undo} if undo else {}), **change}
+        write(Path(state) / "clover" / RECEIPTS, receipts)
+        settle(state)
+        return {"result": "undone" if undo else "linked", **count}
 
 
 def draft(state, snapshot, content, links):

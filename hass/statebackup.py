@@ -56,6 +56,8 @@ SITE_REPORT = re.compile(r"clover/reports/(?:site-stock-totals\.json|stock-recon
 STORES = (DB, INBOX, TRANSCRIPT, CLOVER, JOURNAL, BUNDLES, REHEARSAL)
 LOCKS = {JOURNAL: "clover/journal.lock", BUNDLES: "clover/bundles.lock", REHEARSAL: "clover/rehearsal.lock"}
 SITE_LOCK = "clover/site-stock.lock"
+LINK_LOCK = "clover/links.lock"  # hass/clover/links.py: held by every link writer, and here from the listing to the last copy; never archived
+LINK_STATE = (LINK_LOCK, LINKS, "clover/link-notes.json", "clover/link-reviews.json")
 JOURNAL_SUFFIX = "-journal"  # sqlite's rollback journal beside a store, present only while a write is in flight (or after a crash)
 LOCK_WAIT = 5.0  # seconds create waits for a till store's flock (a write in flight) before answering `busy`
 BUNDLE = "content.bundle"  # FAV-07: git bundle of the writer worktree's HEAD == contentCommit
@@ -69,7 +71,7 @@ FILE_RE = re.compile(r"config\.json|conversation\.sqlite3|inbox\.sqlite3|transcr
                      r"|clover/(?:journal|bundles)\.sqlite3|clover/links\.json"
                      rf"|{RECEIPT}|{GATE_DIR}/(?:STOP|FENCE)"
                      rf"|{re.escape(REHEARSAL)}|{re.escape(SITE)}|{SITE_REPORT.pattern}"
-                     r"|clover/link-draft\.json"
+                     r"|clover/link-(?:draft|notes|reviews)\.json"
                      rf"|{REPORT_DIR}/(?:link-suggest\.md|pos-totals\.json|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}-(?:stock|mismatch|pos)\.md)"
                      r"|(drafts|changes)/chg-[0-9A-Za-z_-]+\.json"
                      r"|screenshots/[0-9A-Za-z_-][0-9A-Za-z._-]*\.png"
@@ -148,7 +150,7 @@ def _store_lock(sdir: Path, rel: str):
     snapshot. The lock file is opened without following a symlink, created 0600 if its writer has not yet, and must be
     a private regular file of ours (as the writer requires); it is never copied. Waits LOCK_WAIT s, then _StoreBusy."""
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
-    lock = SITE_LOCK if rel == SITE else LOCKS[rel]
+    lock = {SITE: SITE_LOCK, LINKS: LINK_LOCK}.get(rel) or LOCKS[rel]
     try: fd = os.open(sdir / lock, flags, 0o600)
     except OSError as exc: raise UnsafeState(f"unsafe till lock: {lock} ({exc.strerror})") from None
     with os.fdopen(fd, "r+b"):
@@ -198,7 +200,7 @@ def _scan(sdir: Path):
                 rel = f"{entry.name}/{sub.name}"
                 if sub.is_symlink(): bad.append(f"symlink: {rel}")
                 elif sub.is_file(follow_symlinks=False) and FILE_RE.fullmatch(rel): files.append(rel)
-                elif rel in LOCKS.values() or rel == SITE_LOCK:
+                elif rel in LOCKS.values() or rel in (SITE_LOCK, LINK_LOCK):
                     if not _private_lock(sub.stat(follow_symlinks=False)): bad.append(f"unsafe lock: {rel}")
                 elif rel in CLOVER_DIRS and sub.is_dir(follow_symlinks=False):
                     if rel == GATE_DIR and ((st := sub.stat(follow_symlinks=False)).st_uid != os.getuid()
@@ -351,7 +353,16 @@ def create(state, out, now=None, media=None) -> dict:
             except _StoreBusy: return {'result': 'busy', 'problems': ['website stock in use']}
             except UnsafeState: return {'result': 'refused', 'problems': [f'unsafe lock: {SITE_LOCK}']}
             site_locked = True
+        # The links, their reasons and the receipts change together (hass/clover/links.py). Hold their lock before the listing and until
+        # the last copy. A change that was interrupted keeps its open receipt and is finished after a restore. A till without any link
+        # gets no lock file; a first link that appears while we list means: try again.
+        linked = not till.is_symlink() and till.is_dir() and any(os.path.lexists(sdir / rel) for rel in LINK_STATE)
+        if linked:
+            try: guards.enter_context(_store_lock(sdir, LINKS))
+            except _StoreBusy: return {'result': 'busy', 'problems': ['website links in use']}
+            except UnsafeState: return {'result': 'refused', 'problems': [f'unsafe lock: {LINK_LOCK}']}
         files, bad = _scan(sdir)
+        if not linked and os.path.lexists(sdir / LINK_LOCK): return {'result': 'busy', 'problems': ['website links in use']}
         if any(rel == SITE or SITE_REPORT.fullmatch(rel) for rel in files):
             if not site_locked or SITE not in files: bad.append('incomplete website stock state')
             elif not _settled(sdir, SITE): return {'result': 'unsettled', 'problems': ['website stock is not settled']}

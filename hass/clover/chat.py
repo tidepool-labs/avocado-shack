@@ -285,6 +285,13 @@ class TillDesk:
         if kind in ("yes", "no"):
             return self._stock(kind == "yes", a)
         try:
+            with linkmod.locked(self.state):   # from the read to the write: another link writer waits
+                return self._link_now(kind, a, b, worktree)
+        except (OSError, ValueError, cache.CacheUnsafe):
+            return "I couldn't read or save the links, so please check them before trying again."
+
+    def _link_now(self, kind, a, b, worktree):
+        try:
             snapshot, _ = self._snapshot()
             content, links = reports.read_inputs(self.state, worktree())
         except Exception:  # noqa: BLE001 - no worktree, or the website or the links cannot be read: nothing is linked

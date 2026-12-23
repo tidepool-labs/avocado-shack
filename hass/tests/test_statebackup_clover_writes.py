@@ -7,9 +7,11 @@ Fixtures only: synthetic rows in throwaway sqlite stores under the test's temp d
 import contextlib, fcntl, hashlib, io, json, os, shutil, sqlite3, threading  # noqa: E401
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from hass import statebackup
+from hass.clover import links
 
 from hass.tests.test_clover_client import NoNetwork
 from hass.tests.test_clover_sender import sandboxed_open
@@ -96,11 +98,81 @@ class TillWriteStateBackupTests(NoNetwork, BackupTestCase):
         self.assertEqual((code, out["result"]), (0, "ok"), out)
         self.assert_till_copy(drilled)
 
+    # The links, their reasons and the receipts are one state. Bug caught (review of #857): a link review finished between two copies, so
+    # the backup held old reasons beside a closed receipt and nothing could repair it after a restore.
+    LIST = {"pairs": [{"site": "p1", "siteName": "Jam", "till": "T1", "tillName": "Jam"}], "unlinked": [{"site": "p2", "siteName": "Tea", "why": "not-on-till"}]}
+
+    def review(self, confirm=None):
+        till = SimpleNamespace(items=[SimpleNamespace(id="T1", name="Jam", sku="", hidden=False)])
+        site = {"products": [{"id": "p1", "name": "Jam", "status": "active"}, {"id": "p2", "name": "Tea", "status": "active"}]}
+        return links.review(self.repo.state, till, site, self.LIST, None, confirm)
+
+    def link_state(self, root):
+        return [json.loads((root / rel).read_text()) if (root / rel).exists() else None
+                for rel in (LINKS, "clover/link-notes.json", "clover/link-reviews.json")]
+
+    def test_a_link_review_waits_for_the_backup_and_the_copy_is_one_state(self):
+        self.make_till()
+        code, before = self.review()["confirm"], self.link_state(self.repo.state)
+        done, real, threads = [], statebackup._write_new, []
+
+        def slow(path, data):
+            if not threads:   # the first copy: from here on the listing is fixed
+                threads.append(threading.Thread(target=lambda: done.append(self.review(code)["result"])))
+                threads[0].start()
+                threads[0].join(0.5)
+                self.assertEqual(done, [])
+            real(path, data)
+        with mock.patch.object(statebackup, "_write_new", slow):
+            backup = self.backup_at()
+        threads[0].join(10)
+        self.assertEqual(done, ["linked"])
+        self.assertEqual(self.link_state(backup), before)                                       # all of it from before the review
+        self.assertEqual(set(self.link_state(self.backup_at(1))[1]), {"p2"})                    # the next backup has all of it from after
+
+    def test_an_interrupted_link_change_is_finished_after_a_restore(self):
+        self.make_till()
+        real = links.write
+
+        def fail(path, value):
+            if str(path).endswith("link-notes.json"):
+                raise OSError("disk")
+            real(path, value)
+        with mock.patch.object(links, "write", fail), self.assertRaises(OSError):
+            self.review(self.review()["confirm"])
+        new = self.tmp / "restored-links"
+        self.assertEqual(self.cli("restore", self.backup_at(), "--into", new, "--worktree", self.drill_wt)[0], 0)
+        self.assertIsNone(self.link_state(new)[1])
+        with links.locked(new):
+            pass
+        self.assertEqual(self.link_state(new)[1], {"p2": {"why": "not-on-till"}})
+
+    def test_a_first_link_during_the_listing_means_try_again(self):
+        self.make_till()
+        for rel in (LINKS, RECEIPT):
+            (self.repo.state / rel).unlink()
+        real = statebackup._scan
+
+        def scan(sdir):
+            if (sdir / "clover").is_dir() and not (sdir / "clover/links.lock").exists() and sdir == Path(self.repo.state) and scans:
+                self.review(self.review()["confirm"])   # creates the lock and the first link while we list
+            scans.append(1)
+            return real(sdir)
+        scans = []
+        with mock.patch.object(statebackup, "_scan", scan):
+            self.assertEqual(statebackup.create(str(self.repo.state), str(self.bk)), {"result": "busy", "problems": ["website links in use"]})
+        self.assertEqual(set(self.link_state(self.backup_at())[1]), {"p2"})
+
+    def test_a_held_link_lock_makes_the_backup_busy(self):
+        self.make_till()
+        with links.locked(self.repo.state), mock.patch.object(statebackup, "LOCK_WAIT", 0.1):
+            self.assertEqual(statebackup.create(str(self.repo.state), str(self.bk)), {"result": "busy", "problems": ["website links in use"]})
+
     # Settled writer output must not block backups. In particular a restore must not drop an asserted STOP.
     def test_c1_settled_gate_links_and_reports_round_trip(self):
         self.make_till()
         state = self.repo.state
-        extra = {"clover/gate/STOP", "clover/gate/FENCE", "clover/link-draft.json",
+        extra = {"clover/gate/STOP", "clover/gate/FENCE", "clover/link-draft.json", "clover/link-notes.json", "clover/link-reviews.json",
                  "clover/reports/link-suggest.md", "clover/reports/pos-totals.json", "clover/reports/2026-11-02-pos.md",
                  "clover/reports/2026-11-02-stock.md", "clover/reports/2026-11-02-mismatch.md"}
         for folder in ("clover/gate", "clover/reports"):
@@ -113,6 +185,7 @@ class TillWriteStateBackupTests(NoNetwork, BackupTestCase):
         self.assertEqual(statebackup.create(state, self.bk), {"result": "refused", "problems": ["unknown entry: clover/other.lock"]})
         other.unlink()
         (state / "till-approvals.lock").touch(mode=0o600)
+        (state / "clover/links.lock").touch(mode=0o600)   # a link was made: the backup still runs and leaves the lock out
         (state / "clover/gate/STOP").write_bytes(b"do not archive")
         backup = self.backup_at()
         self.assertEqual({p for p in self.files(backup) if p.startswith("clover/")}, extra | set(TILL))

@@ -97,7 +97,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(totals(shop(), DEC2), {"merchandise": 2299, "discounts": 100, "refunds": 0, "orders": 2,
                                                 "units": ((each, Decimal(2)), (lb, Decimal("1.5"))), "returned_units": ()})
         self.assertEqual(totals(shop(), DEC3), {"merchandise": 250, "discounts": 0, "refunds": 500, "orders": 1,   # 545 less 45 tax, on its own day
-                                                "units": ((each, Decimal(1)),), "returned_units": ((each, Decimal(1)),)})
+                                                "units": ((each, Decimal(1)),), "returned_units": None})   # Clover never says how much came back
 
     def test_nothing_about_people_or_cards_comes_along(self):
         orders = shop()
@@ -122,14 +122,16 @@ class RecordTests(unittest.TestCase):
         voided = order("O1", at, line("L", 500), refunds=[refund("R", at, 500, voided=True)])
         self.assertEqual(totals([voided], DEC2)["refunds"], 0)
 
-    def test_a_part_of_a_line_that_came_back_is_not_the_whole_line(self):
+    def test_how_much_came_back_is_never_guessed(self):
         at, named = ms(2026, 12, 2, 18), {"lineItems": {"elements": [{"id": "L"}]}}
         pound = line("L", 400, 600, unitQty=1500, unitName="lb")
-        for sold, amounts, units in ((pound, (200,), None), (pound, (200, 200), None), (line("L", 500), (100,), None), (line("L", 500, 500, 450), (500,), None),
-                                     (pound, (600,), (("lb", Decimal("1.5")),)), (line("L", 500, 500, 450), (450,), (("each", Decimal(1)),))):
+        for sold, amounts in ((pound, (200,)), (pound, (200, 200)), (pound, (600,)), (pound, (600, 600)), (line("L", 500), (100,)), (line("L", 500), (500, 500))):
             with self.subTest(sold=sold["price"], amounts=amounts):
-                got = totals([order("O1", at, sold, state="PARTIALLY_REFUNDED", refunds=[refund(f"R{n}", at, a, **named) for n, a in enumerate(amounts)])], DEC2)
-                self.assertEqual((got["returned_units"], got["refunds"]), (units, sum(amounts)))
+                orders = [order("O1", at, sold, state="PARTIALLY_REFUNDED", refunds=[refund(f"R{n}", at + n * sales.DAY_MS, a, **named) for n, a in enumerate(amounts)])]
+                for window, amount in zip((DEC2, DEC3), amounts):   # a second refund on the next day
+                    got = totals(orders, window)
+                    self.assertEqual((got["returned_units"], got["refunds"]), (None, amount))
+                self.assertEqual(totals(orders, DEC2)["units"], ((("lb", Decimal("1.5")),) if sold is pound else (("each", Decimal(1)),)))
 
     def test_a_missing_weight_is_not_one_piece(self):
         for qty in ({}, {"unitQty": None}, {"unitQty": 0}):

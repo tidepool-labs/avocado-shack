@@ -174,6 +174,26 @@ class Locks(Case):
         self.assertEqual(self.wrong(5, later), [False] * 4 + [True])
         self.assertFalse(self.works(NOW + timedelta(days=30)))   # ten in a day: until he uses a new link
 
+    def test_a_sign_in_does_not_wipe_the_quarter_of_an_hour(self):
+        """Three wrong, a sign-in, two wrong: that is five. Also when the sign-in finishes while one of the five is being checked."""
+        for overlapping in (False, True):
+            with self.subTest(overlapping=overlapping):
+                self.setUp()
+                self.signed_in()
+                got = self.store.password(MIKE, GOOD, NOW)
+
+                def sign_in():
+                    self.assertIsNotNone(self.store.confirm(got.pending, got.code, NOW)[0])   # noqa: B023
+                self.assertEqual(self.wrong(3), [False] * 3)
+                if overlapping:
+                    self.assertFalse(SigningIn.during(self, sign_in, "wrong guess").locked)
+                else:
+                    sign_in()
+                    self.assertEqual(self.wrong(1), [False])
+                self.assertEqual(self.wrong(1, NOW + 14 * MINUTE), [True])
+                self.assertFalse(self.works(NOW + 28 * MINUTE))
+                self.assertTrue(self.works(NOW + 29 * MINUTE))
+
     def test_a_right_try_takes_back_only_its_own_lock(self):
         """His right password is the fifth try and locks for a moment. While it is checked, a wrong code locks too: that lock stays."""
         self.signed_in()
@@ -190,7 +210,7 @@ class Locks(Case):
         got = self.store.password(MIKE, GOOD, NOW)
         self.assertFalse(got.locked and got.pending is None)
         self.assertIsNotNone(self.store.confirm(got.pending, got.code, NOW)[0])
-        self.assertEqual(self.wrong(4), [False] * 4)   # signing in wiped the old ones
+        self.assertEqual(self.wrong(1), [True])   # the four still count: this is the fifth wrong one
 
     def test_guesses_at_the_same_moment_count_one_by_one(self):
         self.signed_in()

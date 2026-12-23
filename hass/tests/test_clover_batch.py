@@ -29,6 +29,10 @@ def raw(n, name, **over):
             "categories": {"elements": []}, **over}
 
 
+def tail_id(req):
+    return req.url.rsplit("/", 1)[1]
+
+
 class ListTill(NewItemTill):
     """The synthetic till, answering 404 for an item that is not there, as Clover does."""
 
@@ -57,6 +61,8 @@ class ListTill(NewItemTill):
         if len(tail) == 2 and tail[1] not in self.items:
             return Response(404, {}, b"{}")
         reply = super().__call__(req)
+        if req.method == "PUT" and "/item_stocks/" in req.url:   # Clover answers with the count, not the item
+            return Response(200, {}, json.dumps({"item": {"id": tail_id(req)}, **self.items[tail_id(req)]["itemStock"]}).encode())
         if req.method == "POST" and req.url.endswith("/items"):   # each new item its own id
             made = self.items.pop("NEWITEM")
             made["id"] = f"MADE{sum(i.startswith('MADE') for i in self.items) + 1:05d}"
@@ -1335,31 +1341,46 @@ class Counts(Lists):
         self.assertEqual([self.stock(n) for n in ("Plum jam", "Rye loaf", "Fig bar")], [-3, 10, 2.5])
 
     def test_undo_leaves_a_later_count_alone_also_at_our_number(self):
-        """We wrote 7; one was sold and a person counted 7 again. That 7 is his. The same when the till gave no time at our read-back."""
-        for what in ("recounted", "no time"):
+        """We wrote 7; one was sold and a person counted 7 again. That 7 is his: after our read-back, or already before it. And when Clover's
+        answer to our write was lost or doesn't say when it saved it or how many, nothing proves the 7 on the till is ours."""
+        def again():
+            self.sells("Plum jam")
+            self.sells("Plum jam", by=-1)
+        for what in ("later", "before the read-back", "no time", "no number", "another item", "lost"):
             with self.subTest(what=what):
                 self.setUp()
                 self.open()
                 code = self.counts(**{"Plum jam": 7, "Rye loaf": 11})[0]
-                if what == "no time":
-                    real, wrote = self.till, []
+                real, wrote = self.till, []
 
-                    def transport(req):
-                        reply = real(req)   # noqa: B023
-                        if req.method != "GET" and not wrote:   # noqa: B023
-                            wrote.append(1)   # noqa: B023
-                            real.items[self.ids["Plum jam"]]["itemStock"].pop("modifiedTime")   # noqa: B023
+                def transport(req):
+                    reply = real(req)   # noqa: B023
+                    if req.method == "GET" or wrote:   # noqa: B023
                         return reply
-                    self.engine = self.make(transport=transport)
+                    wrote.append(1)   # noqa: B023
+                    said = json.loads(reply.body)
+                    if what == "before the read-back":   # noqa: B023
+                        again()
+                    elif what == "lost":   # noqa: B023
+                        raise OSError("lost")
+                    elif what != "later":   # noqa: B023
+                        said.update(item={"id": self.ids["Rye loaf"]}) if what == "another item" else said.pop({"no time": "modifiedTime", "no number": "quantity"}[what])   # noqa: B023
+                    return Response(200, {}, json.dumps(said).encode())
+                self.engine = self.make(transport=transport)
                 self.said(code)
                 self.assertEqual((self.outcome(code)[0], self.stock("Plum jam")), (["done", "done"], 7))
-                if what == "recounted":
-                    self.sells("Plum jam")
-                    self.sells("Plum jam", by=-1)
+                if what == "later":
+                    again()
                 back, text = self.engine.undo(code, sender="mike", chat="private")
                 self.assertIn("Left alone, sold or counted since, or it had no count before: Plum jam", voice.plain(text))
                 self.said(back)
                 self.assertEqual((self.stock("Plum jam"), self.stock("Rye loaf")), (7, 12))
+
+    def test_no_undo_is_offered_that_can_not_be(self):
+        self.open()
+        text = self.said(self.counts(**{"Fig bar": "2.5"})[0])   # never counted before
+        self.assertIn("I can't undo this: the till had no count before, or did not say when it saved mine.", text)
+        self.assertNotIn("say undo", text)
 
     def test_a_moment_just_ahead_is_no_moment(self):
         """Counted, then one sold, and the count says half a minute from now: it would look newer than the sale."""

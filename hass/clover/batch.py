@@ -407,6 +407,15 @@ def _receipt(reply, known):
     return new_id
 
 
+def _clock(reply, row):
+    """When Clover saved our count, from its own answer to our write. A read after it can show the time of somebody's later count: no proof, so None."""
+    try:
+        ours = reply.get("item", {}).get("id", row["id"]) == row["id"] and Decimal(str(reply["quantity"])) == Decimal(row["after"])
+        return reply["modifiedTime"] if ours and type(reply["modifiedTime"]) is int else None
+    except (ArithmeticError, AttributeError, KeyError, TypeError):
+        return None
+
+
 def _shows(item, row):
     """The till shows what was approved."""
     if row["field"] != "new":
@@ -540,7 +549,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 if right:
                     break
             if row["field"] == "stock" and right:   # the undo needs it: a sale and a new count can end at our number again
-                row = entry["rows"][n] = {**row, "clock": item.stock_modified}
+                row = entry["rows"][n] = {**row, "clock": _clock(reply, row)}
             mark(n, "done" if right else "wrong")
             other = False
             if row["field"] == "made":
@@ -633,6 +642,8 @@ def report(made, code):
         lines.append("They are empty until items go in. I never delete a category; you can do that in Clover.")
         if made["stopped"] != "pair":
             lines.append("I saw no double, but Clover can show one late. If you made a category just now too, please look at the list in Clover.")
+    elif done and made["batch"] == "D" and not made["undo_of"] and not any(r.get("clock") is not None and r["before"] is not None for r in rows):
+        lines.append("I can't undo this: the till had no count before, or did not say when it saved mine.")
     elif done and not made["undo_of"]:
         lines.append(f"To put the done rows back, say undo {code}.")
     if made["stopped"] != "twice" and any(o["status"] == "done" and r["field"] in DOUBLES and r["after"] for r, o in zip(rows, made["outcome"])):

@@ -90,6 +90,7 @@ Only when the till is connected for changes (a Clover write setup; without one H
 - `hide Sunshine olive oil on the till`, `show Sunshine olive oil on the till` — Draft to hide or show the item on the till. Nothing is ever deleted.
 - `rename Sunshine olive oil to Sunshine olive oil 500 ml on the till` — Draft to change the item's name on the till. The website name stays as it is.
 - `put Sunshine olive oil in Pantry on the till` — Draft to put an item in a category the till already has. When it is in another one, it moves: first in, then out of the old one, and `undo` moves it back.
+- `rename category Snacks to Chips and nuts on the till` — Draft to give a till category another name. Its items stay in it; `undo` gives the old name back.
 - `counts on the till: Sunshine olive oil 7; Navel oranges 30` — Draft for up to 25 shelf counts with one yes, also one per line. Send it right after counting: an item sold after your message is left out and named, before and after your yes. A name that is not exactly a till item is named too, and the rest is offered.
 - `yes <code>` / `no <code>` — `yes` makes the change, reads the item back from the till and replies `Done, and I read the till back: ...`; `no` drops it.
 - `undo <code>` — Drafts the change back (its own yes); it refuses when the item changed again since.

@@ -33,6 +33,7 @@ TILL_WRITES = (("received", re.compile(r"(?:we )?received (?P<n>\d+(?:\.\d+)?) (
                ("cost", re.compile(r"(?P<q>.+?) costs us (?P<n>\$?[\d,]+(?:\.\d+)?)(?: each| (?:per|a) (?:lb|pound))?", re.I)),
                ("new", re.compile(r"new (?:(?P<v>hidden) )?(?:till )?item ?: ?(?P<q>.+)", re.I)),
                ("hide", re.compile(r"(?P<v>hide|show) (?P<q>.+?) on the till", re.I)),
+               ("category_name", re.compile(r"(?:rename|change the name of) (?:the )?category (?P<q>.+?) to (?P<n>.+) on the till", re.I)),   # before an item's
                ("rename", re.compile(r"(?:rename|change the name of) (?P<q>.+?) to (?P<n>.+) on the till", re.I)),   # AGE-7674: a list of one
                ("category", re.compile(r"put (?P<q>.+) in(?:to)? (?P<n>.+?) on the till", re.I)),   # the last "in": item names have one too
                # AGE-2237: take off = hidden + not for sale (undo puts it back); delete = gone for good, only with "permanently"
@@ -58,7 +59,8 @@ HELP = "Till (each needs your yes and its code): " + "; ".join(map(voice.quote, 
     "sell Navel oranges by the pound at 3.99", "sell Navel oranges each at 1.25", "Navel oranges costs us 0.60",
     "new counted till item: Sunshine olive oil, 12.50, stock 7",
     "hide Sunshine olive oil on the till", "show Sunshine olive oil on the till", "rename Sunshine olive oil to Sunshine olive oil 500 ml on the till",
-    "put Sunshine olive oil in Pantry on the till", "counts on the till: Sunshine olive oil 7; Navel oranges 30",
+    "put Sunshine olive oil in Pantry on the till", "rename category Snacks to Chips and nuts on the till",
+    "counts on the till: Sunshine olive oil 7; Navel oranges 30",
     "take Sunshine olive oil off the till",
     "delete Sunshine olive oil from the till permanently", "undo <code>"))) + "." \
        + " Website links (owner only): " + "; ".join(map(voice.quote, ("link all <code>", "link Sunshine olive oil to <SKU>", "unlink Sunshine olive oil",
@@ -375,7 +377,7 @@ class TillDesk:
                 return self.engine.undo(intent[1], sender=sender, chat=chat, site=lambda iid: self._site(iid, worktree))[1]
             if intent[1] == "counts":
                 return batch.counts(self.engine, intent[2], now, sender=sender, chat=chat)[1]
-            if one := {"rename": batch.rename, "category": batch.categorize}.get(intent[1]):
+            if one := {"rename": batch.rename, "category_name": batch.rename_category, "category": batch.categorize}.get(intent[1]):
                 return one(self.engine, *intent[2:], sender=sender, chat=chat)[1]
             return self.engine.offer(self._draft(*intent[1:], worktree), sender=sender, chat=chat)[1]
         except MapError as exc:   # DraftRefused, NotExact, a bad price and SITE_UNKNOWN are plain sentences for the owner

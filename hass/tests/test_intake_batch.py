@@ -1,0 +1,175 @@
+"""Bulk intake: photos to products to a till verdict, never guessed. Fixtures only: no model, scanner, network or till.
+Run: python3 -m unittest discover -s hass/tests -p 'test_intake_batch.py' -v
+"""
+import json
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace as Item
+
+from PIL import Image
+
+from hass import intake_batch as intake
+from hass import label_reader
+
+JAM, TEA, UNKNOWN = "036000291452", "012345678905", "4006381333931"
+T = lambda id_, name, code="", hidden=False: Item(id=id_, name=name, code=code, hidden=hidden)  # noqa: E731
+TILL = [T("T1", "Linns Boysenberry Preserves 10 Oz", JAM), T("T2", "Green Tea", TEA), T("T3", "Green Tea Loose", TEA), T("T4", "Jayleaf Arugula", "073366118108"),
+        T("T5", "Organic Lemons"), T("T6", "Old Syrup", "5901234123457", True)]
+FRONT = {"name": "Boysenberry preserves", "brand": "Linn's", "size": "10 oz"}
+
+
+class IntakeTests(unittest.TestCase):
+    def run_(self, photos, site=(), links=None, makers=()):
+        """photos: {name: (codes, label)}"""
+        looks = [{"photo": n, "sha": n, "codes": c, "label": v} for n, (c, v) in photos.items()]
+        return intake.run(looks, TILL, list(site), links or {}, makers)
+
+    def one(self, codes, label, **kw):
+        rows = self.run_({"a.jpg": (codes, label)}, **kw)["products"]
+        self.assertEqual(len(rows), 1)
+        return rows[0]
+
+    def test_barcode_links_and_ean13_is_the_same_as_upc(self):
+        for code in (JAM, "0" + JAM):
+            row = self.one([code], FRONT)
+            self.assertEqual((row["verdict"], row["till"][0]["id"]), ("linked", "T1"))
+
+    def test_front_and_back_of_one_product_make_one_row(self):
+        out = self.run_({"1.jpg": ([], FRONT), "2.jpg": ([JAM], FRONT), "3.jpg": ([JAM], {}), "4.jpg": ([], {"name": "Lemons"})})
+        self.assertEqual([r["photos"] for r in out["products"]], [["1.jpg", "2.jpg", "3.jpg"], ["4.jpg"]])
+        self.assertEqual(out["products"][0]["verdict"], "linked")
+
+    def test_a_lone_barcode_photo_is_never_joined_to_its_neighbour(self):
+        out = self.run_({"1.jpg": ([], FRONT), "2.jpg": ([JAM], {})})
+        self.assertEqual([r["verdict"] for r in out["products"]], ["ask", "ask"])
+        self.assertEqual(out["products"][1]["neighbours"], ["1.jpg"])
+
+    def test_the_same_name_in_another_size_is_another_product(self):
+        self.assertEqual(len(self.run_({"1.jpg": ([], FRONT), "2.jpg": ([], {**FRONT, "size": "5 oz"})})["products"]), 2)
+
+    def test_questions_instead_of_guesses(self):
+        for codes, label, why in [([TEA], {"name": "Green tea", "brand": "X"}, "more than one item"),
+                                  (["073366118108"], {"name": "Wild rocket", "brand": "Boca Roots"}, "do not agree"),
+                                  (["5901234123457"], {"name": "Old syrup", "brand": "X"}, "hidden"),
+                                  ([JAM, UNKNOWN], FRONT, "more than one barcode"), ([JAM], {}, "not readable"), ([], FRONT, "names are close"),
+                                  ([UNKNOWN], FRONT, "names are close"), ([], {"name": "Dragonfruit", "brand": "Zed"}, "barcode side is needed")]:
+            with self.subTest(why):
+                row = self.one(codes, label)
+                self.assertEqual(row["verdict"], "ask")
+                self.assertIn(why, row["why"])
+
+    def test_not_on_the_till_needs_a_readable_barcode(self):
+        self.assertEqual(self.one([UNKNOWN], {"name": "Dragonfruit", "brand": "Zed"})["verdict"], "not on the till")
+
+    def test_a_misread_barcode_does_not_count(self):
+        self.assertEqual(self.one([JAM[:-1] + "9"], FRONT)["barcode"], [])
+        self.assertEqual(self.one([], {**FRONT, "barcode": JAM})["verdict"], "linked")
+
+    def test_a_shelf_photo_with_several_products_is_reported_not_split(self):
+        out = self.run_({"shelf.jpg": ([JAM], {**FRONT, "several": True}), "1.jpg": ([], FRONT)})
+        self.assertEqual([r["photos"] for r in out["products"]], [["1.jpg"]])          # its barcode is not lent to the front photo either
+        self.assertEqual(out["products"][0]["barcode"], [])
+        self.assertIn("one photo per product", out["unusable"][0]["why"])
+
+    def test_the_same_picture_twice_counts_once(self):
+        looks = [{"photo": n, "sha": "s", "codes": [], "label": FRONT} for n in ("a.jpg", "b.jpg")]
+        out = intake.run(looks, TILL, [], {})
+        self.assertEqual((len(out["products"]), out["unusable"]), (1, [{"photo": "b.jpg", "why": "the same picture as a.jpg"}]))
+
+    def test_already_listed_products_get_no_second_draft(self):
+        row = self.one([JAM], FRONT, links={"p-9": {"cloverId": "T1"}})
+        self.assertEqual((row["on_site"], row["draft"]), ("p-9", None))
+        row = self.one([], FRONT, site=[{"id": "p-4", "name": "Boysenberry Preserves", "brand": "Linn's"}])
+        self.assertEqual((row["on_site"], row["draft"]), ("p-4", None))
+
+    def test_a_product_that_may_be_listed_under_a_longer_name_is_asked_not_drafted(self):
+        site = [{"id": "p-1", "name": "True Boysenberry Preserves Jar", "brand": "Linn's"}, {"id": "p-2", "name": "Blueberry Preserves", "brand": "Linn's"}]
+        row = self.one([JAM], FRONT, site=site)
+        self.assertEqual((row["draft"], [p["id"] for p in row["maybe_on_site"]]), (None, ["p-1"]))
+
+    def test_a_draft_uses_the_makers_name_on_the_site_and_flags_claims(self):
+        draft = self.one([JAM], {**FRONT, "brand": "LINN'S", "printed_claims": ["organic"]}, makers=["Linn's"])["draft"]
+        self.assertEqual((draft["name"], draft["maker"], draft["maker_known"], draft["check"]), ("Boysenberry Preserves", "Linn's", True, ["organic"]))
+        self.assertFalse(self.one([JAM], FRONT)["draft"]["maker_known"])
+
+    def test_the_page_escapes_label_text(self):
+        looks = [{"photo": "a.jpg", "sha": "a", "codes": [], "label": {"name": "<script>x</script>", "brand": "B"}, "thumb": "AA=="}]
+        text = intake.page(intake.run(looks, TILL, [], {}), looks, datetime(2026, 12, 22, 9, 5))
+        self.assertNotIn("<script>", text)
+        self.assertIn("Questions: 1", text)
+
+
+class Reader:
+    def __init__(self, label, error=None):
+        self.label, self.last_error, self.seen = label, error, []
+
+    def read(self, data, categories):
+        self.seen.append(data)
+        return self.label
+
+
+class LookTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def photo(self, name="IMG_1.jpg"):
+        exif = Image.Exif()
+        exif[0x0112], exif[0x010F] = 6, "SecretPhone"                                      # lying on its side; the phone's maker
+        exif.get_ifd(0x8825)[1] = "N"                                                      # GPS
+        Image.new("RGB", (60, 40), "red").save(self.dir / name, exif=exif)
+        return self.dir / name
+
+    def look(self, path, reads, reader):
+        return intake.look(path, path.name, reads, reader, ("general",), scanner=lambda im: [JAM])
+
+    def test_the_reader_gets_an_upright_copy_without_metadata(self):
+        path, reader = self.photo(), Reader(FRONT)
+        self.assertIn(b"SecretPhone", path.read_bytes())
+        self.look(path, {}, reader)
+        self.assertNotIn(b"SecretPhone", reader.seen[0])
+        self.assertNotIn(b"Exif", reader.seen[0])
+        copy = self.dir / "copy.jpg"
+        copy.write_bytes(reader.seen[0])
+        with Image.open(copy) as im:
+            self.assertEqual((im.size, len(im.getexif())), ((40, 60), 0))
+
+    def test_a_read_photo_is_not_read_again_but_a_failed_one_is(self):
+        path, reads = self.photo(), {}
+        self.assertIn("run it again", self.look(path, reads, Reader({}, "timeout"))["why"])
+        self.assertEqual(reads, {})
+        good = Reader(FRONT)
+        first = self.look(path, reads, good)
+        self.assertEqual(self.look(path, json.loads(json.dumps(reads)), good), first)
+        self.assertEqual(len(good.seen), 1)
+
+    def test_files_that_do_not_open_are_reported(self):
+        bad = self.dir / "a.heic"
+        bad.write_bytes(b"x")
+        out = intake.run([self.look(bad, {}, Reader({}))], TILL, [], {})
+        self.assertIn("JPEG", out["unusable"][0]["why"])
+
+    def test_folder_order_and_what_is_left_alone(self):
+        for name in ("IMG_10.jpg", "IMG_2.JPG", "note.txt", "._IMG_2.jpg"):
+            (self.dir / name).write_bytes(b"x")
+        (self.dir / "link.jpg").symlink_to("/etc/hostname")
+        self.assertEqual([n for _, n in intake.photos_in(self.dir)], ["IMG_2.JPG", "IMG_10.jpg"])
+
+    def test_the_extra_question_reaches_the_reader_and_only_a_plain_true_counts(self):
+        sent = []
+
+        def transport(url, body, headers, timeout):
+            sent.append(json.loads(body)["messages"][0]["content"])
+            return 200, json.dumps({"done": True, "message": {"content": json.dumps({"name": "Jam", "several": answer})}}).encode()
+        for answer, want in ((True, {"name": "Jam", "several": True}), ("true", {"name": "Jam"}), (False, {"name": "Jam"})):
+            reader = intake.OneProductReader("http://127.0.0.1:1", "m", transport=transport)
+            self.assertEqual(reader.read(b"\xff\xd8\xff", ("general",)), want)
+        self.assertIn("return several", sent[0])
+        self.assertNotIn("return several", label_reader.PROMPT)                            # Mike's own photos are read as before
+
+
+if __name__ == "__main__":
+    unittest.main()

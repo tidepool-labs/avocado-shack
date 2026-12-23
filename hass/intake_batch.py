@@ -1,0 +1,312 @@
+"""A folder of shop photos -> products, each with a till verdict and a draft. Reads and reports only: no listing, no link, no till change.
+
+    python3 -B hass/intake_batch.py --host host.json --inbox PHOTOS --work PRIVATE_DIR --page intake.html
+
+Needs Pillow and zxing-cpp (a venv of its own; the Hass services do not import this file). Every photo is turned upright and copied without
+its metadata (place, phone) first; only that copy is scanned here and read by Hass's own label reader (hass/label_reader.py, the route in
+host.json). Readings are kept in ``reads.json`` by picture, so a stopped run goes on where it was and a photo is never read twice.
+
+Rules, in this order:
+  1. Photos belong together when they show the same barcode, or the same maker, name and size. Nothing else joins them: a photo with only
+     a barcode, or only a front, is asked about with its neighbours in the folder, never joined by guess.
+  2. A barcode with a right check digit on exactly one till item may link, and only if label and till name share a word. A till item with
+     the same barcode twice, or a label that says something else, is a question.
+  3. A name never links. It only lists till items to choose from.
+  4. A shelf photo with several products is reported, never split and never joined to anything.
+  5. A product that is on the website, or may be under a longer or shorter name, gets no draft: one listing per product.
+Verdicts: ``linked`` | ``ask`` | ``not on the till``. A product without a readable name is always ``ask``.
+"""
+import argparse
+import base64
+import hashlib
+import html
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from PIL import Image, ImageOps
+
+from hass import label_reader
+from hass.clover.mapper import norm_name
+
+PICTURES = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif")
+MAX_BYTES, LONG_SIDE = 60_000_000, 2048
+
+SMALL = frozenset("a an and the of in with for by from oz fl lb lbs g kg ml l ct pack organic fresh local natural original large small medium".split())
+
+
+def check_digit(code):
+    """Is this a whole retail barcode (EAN-8, UPC-A, EAN-13, GTIN-14) with its own check digit right?"""
+    if not re.fullmatch(r"\d{8}|\d{12,14}", str(code or "")):
+        return False
+    return sum(int(c) * (3 if i % 2 else 1) for i, c in enumerate(reversed(str(code)))) % 10 == 0
+
+
+def key(code):
+    """One number for UPC-A and the same code read as EAN-13: no leading zeros."""
+    return str(code).strip().lstrip("0")
+
+
+def words(*texts):
+    out = set()
+    for t in texts:
+        out |= {w[:-1] if len(w) > 3 and w.endswith("s") else w for w in re.findall(r"[a-z]+|\d+", norm_name(str(t or "")).replace("'", ""))}
+    return {w for w in out if w not in SMALL and len(w) > 1}
+
+
+def group(seen):
+    """[[photo names]] that show one product, in folder order. ``seen``: {photo: {"codes": set, "label": dict}}."""
+    names, parent = list(seen), {n: n for n in seen}
+
+    def root(n):
+        while parent[n] != n:
+            n = parent[n]
+        return n
+
+    first = {}
+    for n in names:
+        s = seen[n]
+        marks = [("code", c) for c in s["codes"]]
+        lab = s["label"]
+        if lab.get("name") and lab.get("brand"):
+            marks.append(("label", "|".join(norm_name(lab.get(k) or "") for k in ("brand", "name", "size"))))
+        for m in marks:
+            if m in first:
+                parent[root(n)] = root(first[m])
+            else:
+                first[m] = n
+    out = {}
+    for n in names:
+        out.setdefault(root(n), []).append(n)
+    return list(out.values())
+
+
+def candidates(label, till, limit=5):
+    """Till items that share words with the label, best first. Two shared words, or every word of a short till name."""
+    mine = words(label.get("brand"), label.get("name"))
+    rows = []
+    for t in till:
+        theirs = words(t.name)
+        both = len(mine & theirs)
+        if theirs and (both >= 2 or both == len(theirs)):
+            rows.append((-both / len(theirs), -both, t.name, t))
+    return [r[3] for r in sorted(rows, key=lambda r: r[:3])[:limit]]
+
+
+def alike(label, site):
+    """Website products whose name says the same with more or fewer words: every word of one is in the other, two at least."""
+    mine = words(label.get("brand"), label.get("name"))
+    out = []
+    for p in site:
+        theirs = words(p.get("displayBrand") or p.get("brand"), p["name"])
+        if len(mine & theirs) >= 2 and (mine <= theirs or theirs <= mine):
+            out.append({"id": p["id"], "name": p["name"]})
+    return out
+
+
+def verdict(codes, label, till, links):
+    """(verdict, reason, [till items])."""
+    if len(codes) > 1:
+        return "ask", "these photos show more than one barcode", []
+    if not label.get("name"):
+        return "ask", "the product name is not readable; a clear photo of the front is needed", []
+    if codes:
+        code = next(iter(codes))
+        hits = [t for t in till if t.code and check_digit(t.code) and key(t.code) == key(code)]
+        if len(hits) > 1:
+            return "ask", "the till has this barcode on more than one item", hits
+        if hits:
+            if hits[0].hidden:
+                return "ask", "the till item with this barcode is hidden", hits
+            if not words(label.get("brand"), label["name"]) & words(hits[0].name):
+                return "ask", f"the label and the till name do not agree: {label.get('brand') or ''} {label['name']} / {hits[0].name}".replace("  ", " "), hits
+            return "linked", "same barcode", hits
+    near = candidates(label, [t for t in till if not t.hidden])
+    if near:
+        return "ask", "the barcode is not on the till, but these names are close" if codes else "no readable barcode; these till names are close", near
+    return ("not on the till", "no till item has this barcode or a close name", []) if codes else ("ask", "no readable barcode and no close till name; a photo of the barcode side is needed", [])
+
+
+def run(looks, till, site, links, makers=()):
+    """One row per product, plus photos that could not be used. ``looks``: one dict per photo in folder order, from ``look`` below.
+    ``till`` items need id, name, code, hidden; ``site`` is the product list; ``makers`` the maker names on the site."""
+    seen, unusable, same = {}, [], {}
+    for one in looks:
+        name = one["photo"]
+        if one.get("why"):
+            unusable.append({"photo": name, "why": one["why"]})
+        elif one["sha"] in same:
+            unusable.append({"photo": name, "why": f"the same picture as {same[one['sha']]}"})
+        elif one["label"].get("several"):
+            unusable.append({"photo": name, "why": "several products in one photo; take one photo per product, front first, then the barcode side"})
+        else:
+            found = {key(c): c for c in [*one["codes"], one["label"].get("barcode")] if check_digit(c)}
+            seen[name] = {"codes": set(found), "label": one["label"]}
+        same.setdefault(one.get("sha"), name)
+    listed = {v.get("cloverId"): p for p, v in links.items() if isinstance(v, dict)}
+    by_name = {}
+    for p in site:
+        by_name.setdefault((norm_name(p.get("displayBrand") or p.get("brand") or ""), norm_name(p["name"])), p["id"])
+    known = {norm_name(m): m for m in makers}
+    order, rows = list(seen), []
+    for members in group(seen):
+        front = max(members, key=lambda n: (bool(seen[n]["label"].get("name")) + bool(seen[n]["label"].get("brand")), len(seen[n]["label"])))
+        label = seen[front]["label"]
+        got = set().union(*(seen[n]["codes"] for n in members))
+        say, why, items = verdict(got, label, till, links)
+        already = listed.get(items[0].id) if say == "linked" else None
+        already = already or by_name.get((norm_name(label.get("brand") or ""), norm_name(label.get("name") or "")))
+        i, brand = order.index(members[0]), label.get("brand")
+        maybe = [] if already else alike(label, site)
+        draft = None
+        if label.get("name") and not already and not maybe:
+            draft = {"name": label_reader.identity_text("name", label["name"], title=True), "maker": known.get(norm_name(brand or ""), brand),
+                     "maker_known": norm_name(brand or "") in known, "size": label.get("size"), "category": label.get("category"), "photo": front,
+                     "check": label.get("printed_claims", [])}
+        rows.append({"photos": members, "name": label.get("name"), "brand": brand, "size": label.get("size"), "barcode": sorted(got),
+                     "verdict": say, "why": why, "till": [{"id": t.id, "name": t.name} for t in items], "on_site": already, "maybe_on_site": maybe, "draft": draft,
+                     "neighbours": [order[j] for j in (i - 1, i + len(members)) if 0 <= j < len(order) and order[j] not in members] if say == "ask" and not items else []})
+    return {"products": rows, "unusable": unusable}
+
+
+class OneProductReader(label_reader.LabelReader):
+    """Hass's label reader with one more question: is this one product or a shelf?"""
+    PROMPT = ("Also return several: true when the photo shows two or more DIFFERENT products (a shelf, a display, a group), false when it "
+              "shows one product or more packs of the same one. ") + label_reader.PROMPT
+
+    @staticmethod
+    def keep(result, categories):
+        return {**label_reader.keep(result, categories), **({"several": True} if result.get("several") is True else {})}
+
+
+def upright(path):
+    """The picture turned the right way, as pixels only: whatever else the file said (place, time, phone) stays behind."""
+    with Image.open(path) as im:
+        return ImageOps.exif_transpose(im).convert("RGB")
+
+
+def jpeg(im, side, quality):
+    out = io.BytesIO()
+    small = ImageOps.contain(im, (side, side)) if max(im.size) > side else im
+    Image.frombytes("RGB", small.size, small.tobytes()).save(out, "JPEG", quality=quality)
+    return out.getvalue()
+
+
+def scan(im):
+    """The barcodes a scanner finds at full size and at two smaller ones."""
+    import zxingcpp
+    grey, out = im.convert("L"), set()
+    for side in (0, 1600, 1000):
+        picture = ImageOps.contain(grey, (side, side)) if side else grey
+        out |= {r.text for r in zxingcpp.read_barcodes(picture, try_rotate=True, try_downscale=True)}
+    return sorted(out)
+
+
+def look(path, name, reads, reader, categories, scanner=scan):
+    """One photo -> {"photo", "sha", "codes", "label"} or {"photo", "why"}. A failed reading is not kept, so the next run asks again."""
+    if path.stat().st_size > MAX_BYTES:
+        return {"photo": name, "why": "the file is too large"}
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    if sha not in reads:
+        try:
+            im = upright(path)
+        except (OSError, ValueError, Image.DecompressionBombError):
+            return {"photo": name, "why": "the file does not open; export it from Photos as JPEG"}
+        label = reader.read(jpeg(im, LONG_SIDE, 90), categories)
+        if reader.last_error:
+            return {"photo": name, "why": f"not read yet ({reader.last_error}); run it again"}
+        reads[sha] = {"codes": scanner(im), "label": label, "thumb": base64.b64encode(jpeg(im, 320, 70)).decode("ascii")}
+    return {"photo": name, "sha": sha, **reads[sha]}
+
+
+def photos_in(inbox):
+    """[(path, name)] in the order a person sees them (IMG_2 before IMG_10). Links and hidden files are left alone."""
+    inbox = Path(inbox)
+    found = [p for p in inbox.rglob("*") if p.suffix.lower() in PICTURES and not p.is_symlink() and p.is_file()
+             and not any(part.startswith(".") for part in p.relative_to(inbox).parts)]
+    return [(p, str(p.relative_to(inbox))) for p in sorted(found, key=lambda p: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", str(p))])]
+
+
+CSS = ("body{font:16px/1.45 system-ui;margin:1rem auto;max-width:60rem;padding:0 1rem;background:#f7f2e7;color:#222}article{background:#fff;border-radius:8px;"
+       "padding:.7rem 1rem;margin:.7rem 0;overflow:hidden}img{height:110px;margin:.3rem .5rem .3rem 0;border-radius:4px}h3{margin:.2rem 0}small{color:#555}")
+TITLES = (("ask", "Questions"), ("linked", "Found on the till by barcode"), ("not on the till", "Not on the till yet"))
+
+
+def page(out, looks, now):
+    esc = html.escape
+    thumbs = {o["photo"]: o.get("thumb") for o in looks}
+
+    def card(r):
+        shown = " ".join(x for x in (r["brand"], r["name"], r["size"]) if x) or "Name not readable"
+        notes = [r["why"][:1].upper() + r["why"][1:] + "."]
+        if r["till"]: notes.append("Till: " + "; ".join(t["name"] for t in r["till"]) + ".")
+        if r["on_site"]: notes.append(f"Already on the website ({r['on_site']}).")
+        if r["maybe_on_site"]: notes.append("Is it one of these on the website? " + "; ".join(p["name"] for p in r["maybe_on_site"]) + ".")
+        if r["neighbours"]: notes.append("Photos next to it: " + ", ".join(r["neighbours"]) + ".")
+        if r["draft"]:
+            d = r["draft"]
+            notes.append(f"Draft: {d['name']}" + (f", {d['size']}" if d["size"] else "") + (f". Maker {d['maker']}" + ("" if d["maker_known"] else " (new)") if d["maker"] else ". Maker not readable") + ".")
+            if d["check"]: notes.append("Words to check before use: " + "; ".join(d["check"]) + ".")
+        return (f"<article><h3>{esc(shown)}</h3>" + "".join(f'<img alt="{esc(p)}" src="data:image/jpeg;base64,{thumbs[p]}">' for p in r["photos"] if thumbs.get(p))
+                + "".join(f"<p>{esc(n)}</p>" for n in notes) + f"<small>{esc(', '.join(r['photos']))}</small></article>")
+
+    parts = []
+    for say, title in TITLES:
+        rows = [r for r in out["products"] if r["verdict"] == say]
+        parts.append(f"<h2>{title}: {len(rows)}</h2>" + "".join(map(card, rows)))
+    parts.append(f"<h2>Photos not used: {len(out['unusable'])}</h2><ul>" + "".join(f"<li>{esc(u['photo'])}: {esc(u['why'])}</li>" for u in out["unusable"]) + "</ul>")
+    return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">'
+            f"<title>Avocado Shack photo intake</title><style>{CSS}</style><h1>Photo intake</h1><p>Made {now:%B %-d, %Y, %-I:%M %p}. Nothing here is on the website or the till.</p>"
+            + "".join(parts) + "</html>\n")
+
+
+def write(path, text, mode=0o600):
+    fd, tmp = tempfile.mkstemp(dir=Path(path).parent, prefix=".intake-")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def main(argv=None):
+    from hass import editor, host
+    from hass.clover import cache, cli, reports
+    from hass.content_model import CATEGORIES
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for name in ("--host", "--inbox", "--work", "--page"):
+        ap.add_argument(name, required=True)
+    args = ap.parse_args(argv)
+    clover, state = cli._setup(args.host)
+    snapshot, _ = cache.read(state, cache.identity_of(clover))
+    if snapshot is None:
+        raise SystemExit("no till cache")
+    content, links = reports.read_inputs(state, editor._load(str(state))[2])
+    work = Path(args.work)
+    work.mkdir(mode=0o700, parents=True, exist_ok=True)
+    kept = work / "reads.json"
+    reads = json.loads(kept.read_text("utf-8")) if kept.exists() else {}
+    reader = host.labels_of(host.load_host(args.host)["interpreter"], OneProductReader)
+    looks = []
+    for path, name in photos_in(args.inbox):
+        before = len(reads)
+        looks.append(look(path, name, reads, reader, CATEGORIES))
+        if len(reads) > before:
+            write(kept, json.dumps(reads))
+    out = run(looks, snapshot.items, [p for p in content["products"] if p.get("status") == "active"], links,
+              [m["name"] for m in content.get("makers", {}).values() if isinstance(m, dict) and m.get("name")])
+    write(work / "report.json", json.dumps(out, indent=1, ensure_ascii=False))
+    write(args.page, page(out, looks, datetime.now(ZoneInfo("America/Los_Angeles"))), 0o644)
+    print(json.dumps({"photos": len(looks), "not used": len(out["unusable"]), **{say: sum(r["verdict"] == say for r in out["products"]) for say, _ in TITLES}}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

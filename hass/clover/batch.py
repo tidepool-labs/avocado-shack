@@ -338,14 +338,28 @@ def _code(stored):
     return hashlib.sha256(stored.encode()).hexdigest()[:8]
 
 
-def offer(engine, batch, *, sender, chat):
-    """Store the list for this owner's one yes: (code, the text that shows every row)."""
+def _offer_owner(engine, sender, chat):
     if (sender, chat) not in engine.owners or ";+;" in chat:
         raise d.DraftRefused("Only the owner, in his own private chat, can approve a list of till changes.")
     if engine.config.single_key_testitem:
         raise d.DraftRefused(admission.TESTITEM_ONLY)
+
+
+def _preview_start(engine, sender, chat):
+    """Check the draft authority before loading the read credential or reading the till."""
+    _offer_owner(engine, sender, chat)
+    with engine.journal.locked() as db:
+        sess = engine._gate(db, None)
+    return sess["id"] if sess else None
+
+
+def offer(engine, batch, *, sender, chat, preview_session=None):
+    """Store the list for this owner's one yes: (code, the text that shows every row)."""
+    _offer_owner(engine, sender, chat)
     with engine.journal.locked() as db:
         sess = engine._gate(db, batch["undo_of"])
+        if preview_session is not None and (sess is None or sess["id"] != preview_session):
+            raise d.DraftRefused("That till session changed while I was reading. Please ask again in the open session.")
         _room(engine, db, batch)
         _require_unanswered(db, batch)
         stored = json.dumps({**batch, "session": sess["id"]} if sess else batch, sort_keys=True)
@@ -760,9 +774,12 @@ def _require_unanswered(db, entry):
 
 def next_prepared(engine, prepared, *, sender, chat):
     """`next till change`: (code, text) of the first prepared change that still fits the till as it is now, as a list of one."""
+    preview_session = _preview_start(engine, sender, chat)
     with engine.journal.locked() as db:
         answered = _answered(db)
-    client = engine._client()
+    if not prepared:
+        raise d.DraftRefused("There is no prepared till change left.")
+    client = engine._preview_client()
     items, categories = parse_items(client.list_items())[0], parse_categories(client.list_categories())
     ready, unfit = [], 0
     for kind, row in ((p["kind"], row) for p in prepared for row in p["rows"]):
@@ -775,7 +792,7 @@ def next_prepared(engine, prepared, *, sender, chat):
     out = f"\n{unfit} prepared {'change does' if unfit == 1 else 'changes do'} not fit the till any more, so I leave {'it' if unfit == 1 else 'them'} out." if unfit else ""
     while ready:
         try:
-            code, text = offer(engine, ready.pop(0), sender=sender, chat=chat)
+            code, text = offer(engine, ready.pop(0), sender=sender, chat=chat, preview_session=preview_session)
         except Answered:   # while we were reading the till
             continue
         more = len(ready)
@@ -842,7 +859,8 @@ def counts(engine, text, sent, *, sender, chat):
     parts = list(filter(None, map(str.strip, re.split(r"[;\n]|(?<=\d),\s", text))))
     if len(parts) > 1 == engine.config.list_rows:   # how many he sent, usable or not; `offer` and the yes count again (_room)
         raise d.DraftRefused(f"Each count needs its own yes, so send them one at a time, like: count on the till: {voice.quote(parts[0])}. Nothing was changed.")
-    items, rows, out = parse_items(engine._client().list_items())[0], [], []
+    preview_session = _preview_start(engine, sender, chat)
+    items, rows, out = parse_items(engine._preview_client().list_items())[0], [], []
     for part in parts:
         found = COUNTED.fullmatch(part)
         try:
@@ -860,7 +878,7 @@ def counts(engine, text, sent, *, sender, chat):
     left = "".join(f"\n  Not on the list. {why}" for why in out)
     if not rows:
         raise d.DraftRefused("I could not take any of those counts." + left)
-    code, shown = offer(engine, build("D", rows, items, max_stock=engine.config.max_stock), sender=sender, chat=chat)
+    code, shown = offer(engine, build("D", rows, items, max_stock=engine.config.max_stock), sender=sender, chat=chat, preview_session=preview_session)
     return code, "I take these as counted when you sent your message. If one was sold between your count and your message, count it again." + left + "\n" + shown
 
 

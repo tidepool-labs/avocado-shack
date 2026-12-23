@@ -20,6 +20,10 @@ def _read_only_check():
     raise SessionEnded("the shared key needs an attended TESTITEM admission")
 
 
+def _preview_only():
+    raise SessionEnded("a till preview cannot send a change")
+
+
 def _stored(draft, image_sha256=None, session=None):
     """The journal's draft text. The routine's listing photo (sha256 hex) is part of it, so G's yes binds that picture too.
     In an attended session the issuing session's id is part of it too: its code is good only in that session."""
@@ -76,6 +80,10 @@ class ApplyEngine:
         if self.config.single_key_testitem:
             return self.factory(load_token(self.config.token_file), check=_read_only_check)
         return self.factory(load_write_token(self.config))
+
+    def _preview_client(self):
+        """Draft discovery needs live reads, not write authority, even if the configured read key is over-scoped."""
+        return self.factory(load_token(self.config.token_file), check=_preview_only)
 
     def _day(self):
         return datetime.fromtimestamp(self.clock(), ZoneInfo("America/Los_Angeles")).date().isoformat()

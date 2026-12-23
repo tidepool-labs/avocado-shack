@@ -11,9 +11,9 @@ from datetime import datetime, timezone
 from unittest import mock
 
 from hass import statebackup, voice
-from hass.clover import admission, batch, cache, chat, cli, drafts as d, dryrun
+from hass.clover import admission, batch, cache, chat, cli, credential, drafts as d, dryrun
 from hass.clover.chat import BundleEngine
-from hass.clover.client import CloverRefused, CloverWriteClient, Response, check_write
+from hass.clover.client import CloverRefused, CloverWriteClient, Response, SessionEnded, check_write
 from hass.clover.config import ConfigProblem, from_settings
 from hass.clover.mapper import barcode, parse_items
 from hass.tests.test_clover_admission import Admitted, voiced
@@ -91,6 +91,7 @@ class ListTill(NewItemTill):
 class Lists(Admitted):
     def setUp(self):
         super().setUp()
+        self.write_token("fake-read")
         waits = mock.patch.object(batch, "READ_AGAIN", (0, 0, 0))
         waits.start()
         self.addCleanup(waits.stop)
@@ -506,13 +507,63 @@ class NextTillChange(Lists):
     def queue(self, lists):
         (self.state / batch.PREPARED).write_text(json.dumps({"lists": lists}))
 
-    def next(self, sender="mike"):
+    def next(self, sender="mike", private_chat="private"):
         """(code or None, the answer) as the chat gives it."""
         desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
-        self.assertEqual(desk.first("Next till change.", sender, "private"), ("till", "next", None, None))
-        text = voice.plain(desk.answer(("till", "next", None, None), None, sender=sender, chat="private"))
+        intent = desk.first("Next till change.", sender, private_chat)
+        self.assertEqual(intent, ("till", "next", None, None))
+        text = voice.plain(desk.answer(intent, None, sender=sender, chat=private_chat))
         found = re.search(r"yes ([0-9a-f]{8})", text)
         return found and found[1], text
+
+    def test_preview_is_inert_outside_the_owner_window(self):
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        for state in ("stranger", "group", "closed", "expired"):
+            with self.subTest(state=state):
+                if state == "closed":
+                    self.assertEqual(admission.close_session(self.engine.journal, self.clock)["result"], "ok")
+                if state == "expired":
+                    self.open(minutes=1)
+                    self.clock.now += 61
+                owner = "other" if state == "stranger" else "mike"
+                private = "private;+;other" if state == "group" else "private"
+                self.till.seen.clear()
+                expected = "Only the owner" if state in ("stranger", "group") else "session is not open"
+                self.assertIn(expected, self.next(owner, private)[1])
+                counts = desk.first("count on the till: Fig bar 7", owner, private)
+                self.assertIn(expected, voice.plain(desk.answer(counts, Counts.AT, sender=owner, chat=private)))
+                self.assertEqual(self.till.seen, [])
+                self.assertEqual(self.rows(), {})
+
+    def test_preview_uses_only_read_authority(self):
+        with (mock.patch("hass.clover.apply.load_token", wraps=credential.load_token) as read,
+              mock.patch("hass.clover.apply.load_write_token", side_effect=AssertionError("preview tried the write loader")) as write):
+            code, text = self.next()
+        self.assertTrue(code, text)
+        read.assert_called_once_with(self.engine.config.token_file)
+        write.assert_not_called()
+        self.assertTrue(self.till.seen)
+        self.assertEqual(self.writes(), [])
+        with self.assertRaisesRegex(SessionEnded, "a till preview cannot send"):
+            self.engine._preview_client().write("POST", f"/items/{self.ids['Fig bar']}", {"hidden": True})
+        self.assertEqual(self.writes(), [])
+
+    def test_inflight_preview_does_not_cross_into_the_next_window(self):
+        real = self.engine._preview_client
+
+        def change_window():
+            client = real()
+            self.assertEqual(admission.close_session(self.engine.journal, self.clock)["result"], "ok")
+            self.clock.now += 1
+            self.open()
+            return client
+
+        with mock.patch.object(self.engine, "_preview_client", change_window):
+            code, answer = self.next()
+        self.assertIsNone(code)
+        self.assertIn("session changed while I was reading", answer)
+        self.assertEqual(self.rows(), {})
+        self.assertTrue(self.next()[0])
 
     def test_one_after_the_other_in_order(self):
         for name, left in (("Fig bar", "2 more are prepared. For the next one say: next till change."), ("Plum jam", "1 more is prepared."), ("Rye loaf", "This is the last prepared one.")):
@@ -600,7 +651,7 @@ class NextTillChange(Lists):
         for how in ("no", "yes and undo"):
             with self.subTest(how=how):
                 self.setUp()
-                first, real, once = self.next()[0], self.engine._client, []
+                first, real, once = self.next()[0], self.engine._preview_client, []
 
                 def meanwhile():
                     if not once:
@@ -612,7 +663,7 @@ class NextTillChange(Lists):
                             self.said(self.engine.undo(first, sender="mike", chat="private")[0])   # noqa: B023
                         self.till.items[self.ids["Fig bar"]]["modifiedTime"] += 1000
                     return real()   # noqa: B023
-                with mock.patch.object(self.engine, "_client", meanwhile):
+                with mock.patch.object(self.engine, "_preview_client", meanwhile):
                     text = self.next()[1]
                 self.assertIn("  1. Plum jam: ", text)
                 self.assertIn("1 more is prepared.", text)

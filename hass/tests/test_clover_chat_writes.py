@@ -42,10 +42,15 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
         token = Path(keys.name) / "write.token"
         token.write_text(FAKE_TOKEN)
         token.chmod(0o600)
-        self.block = {**BLOCK, "writeTokenFile": str(token), "writes": True, "liveApproved": True, "categoryMap": {"pantry": "Pantry"}}
+        read = Path(keys.name) / "read.token"
+        read.write_text(FAKE_TOKEN)
+        read.chmod(0o600)
+        self.block = {**BLOCK, "tokenFile": str(read), "writeTokenFile": str(token), "writes": True, "liveApproved": True,
+                      "categoryMap": {"pantry": "Pantry"}}
         self.till = Till()
         engine = chat.BundleEngine(self.state, from_settings(self.block),
-                                   lambda t: CloverWriteClient("FAKEMERCH0001", t, self.till, min_interval=0), mike=(OWNER, CHAT))
+                                   lambda t, check=None: CloverWriteClient("FAKEMERCH0001", t, self.till, min_interval=0, check=check),
+                                   mike=(OWNER, CHAT))
         self.conv = self.open(conversation.Editor(str(self.state)))
         self.conv.till = self.desk = chat.TillDesk(str(self.state), self.block, engine=engine)
         self.calls, real = [], self.interp.interpret

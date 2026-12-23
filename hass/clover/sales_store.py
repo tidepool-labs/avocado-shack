@@ -13,7 +13,7 @@ Still to be checked with the real key, before any figure is shown: that a refund
 import json
 import sqlite3
 from collections import namedtuple
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -68,6 +68,39 @@ def _range(meta):
     return (int(meta["from"]), int(meta["to"])) if "from" in meta else None
 
 
+def _proven(span):
+    """The part of a range that is proven: a register's clock can differ from Clover's, so its first minutes are not. The one answer of sync and load."""
+    return _when(min(span[0] + OVERLAP_MS, span[1])), _when(span[1])
+
+
+@contextmanager
+def _change(db):
+    """One transaction that nobody else can write into: everything in it is saved, or nothing."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        db.execute("COMMIT")
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+
+
+def _put(db, **values):
+    db.executemany("INSERT OR REPLACE INTO meta VALUES(?,?)", [(k, str(v)) for k, v in values.items()])
+
+
+def _aim(db, identity, since):
+    """The range as it stands and the first day wanted. That day only ever moves back: a run that asks for less never ends somebody's older load."""
+    with _change(db):
+        meta = _meta(db, identity)
+        asked = [int(meta["since"])] if "since" in meta else []
+        asked += [_ms(since)] if since else []
+        if not asked:
+            raise StoreRefused("since")
+        _put(db, **_identity(identity), since=min(asked))
+        return _range(meta), min(asked)
+
+
 def _open(state):
     path = path_for(state)
     cache._private_dir(path.parent.parent, create=True)
@@ -91,11 +124,11 @@ def _record(text):
 
 
 def _save(db, identity, orders, before, after):
-    """The orders of one read and the range they complete, together or not at all."""
+    """The orders of one read and the range they complete, together or not at all. Returns that range and the first day wanted by now."""
     parsed = [(raw["id"], raw["modifiedTime"], own) for raw, own in ((raw, sales.records([raw])) for raw in orders)]   # Unreadable: nothing is saved
-    db.execute("BEGIN IMMEDIATE")
-    try:
-        if _range(_meta(db, identity)) != before:
+    with _change(db):
+        meta = _meta(db, identity)
+        if _range(meta) != before:
             raise StoreRefused("busy")
         for oid, version, own in parsed:
             kept = db.execute("SELECT version FROM orders WHERE id=?", (oid,)).fetchone()
@@ -104,34 +137,26 @@ def _save(db, identity, orders, before, after):
             db.execute("INSERT OR REPLACE INTO orders VALUES(?,?)", (oid, version))
             db.execute("DELETE FROM events WHERE ord=?", (oid,))
             db.executemany("INSERT INTO events VALUES(?,?,?,?)", [(r["event"], oid, _ms(r["at"]), _row(r)) for r in own])
-        db.executemany("INSERT OR REPLACE INTO meta VALUES(?,?)", {**_identity(identity), "from": str(after[0]), "to": str(after[1])}.items())
-        db.execute("COMMIT")
-    except BaseException:
-        db.execute("ROLLBACK")
-        raise
-    return after
+        _put(db, **{"from": after[0], "to": after[1]})
+    return after, int(meta["since"])
 
 
 def sync(state, identity, client, clock, since=None, steps=STEPS_BACK):
-    """Read what changed since the last run, then up to `steps` older weeks back to `since` (kept once given). Returns ((from, to), done): done
-    when the store reaches back to `since`. Each week is saved by itself, so a failure keeps what was read."""
+    """Read what changed since the last run, then up to `steps` older weeks back to the earliest `since` ever given. Returns ((from, to), done):
+    what is proven, as load() says it, and whether that reaches back to that day. Each week is saved by itself, so a failure keeps what was read."""
     with closing(_open(state)) as db:
-        meta, now = _meta(db, identity), _ms(clock())
-        span = _range(meta)
-        since = _ms(since) if since else int(meta["since"]) if "since" in meta else None
-        if since is None:
-            raise StoreRefused("since")
+        now = _ms(clock())
+        span, since = _aim(db, identity, since)
         while span is None or span[1] < now:   # forward first: whatever changes from here on is in a later run's range
-            low = max(since, now - STEP_MS) if span is None else span[1] - OVERLAP_MS
+            low = max(since - OVERLAP_MS, now - STEP_MS) if span is None else span[1] - OVERLAP_MS
             high = min(low + STEP_MS, now)
-            span = _save(db, identity, client.orders(low, high, by="modifiedTime"), span, (low if span is None else span[0], high))
-        db.execute("INSERT OR REPLACE INTO meta VALUES('since',?)", (str(since),))
+            span, since = _save(db, identity, client.orders(low, high, by="modifiedTime"), span, (low if span is None else span[0], high))
         for _ in range(steps):
-            if span[0] <= since:
+            if span[0] <= since - OVERLAP_MS:   # so that the first day itself is proven
                 break
-            low = max(since, span[0] - STEP_MS)
-            span = _save(db, identity, client.orders(low, span[0], by="modifiedTime"), span, (low, span[1]))
-        return (_when(span[0]), _when(span[1])), span[0] <= since
+            low = max(since - OVERLAP_MS, span[0] - STEP_MS)
+            span, since = _save(db, identity, client.orders(low, span[0], by="modifiedTime"), span, (low, span[1]))
+        return _proven(span), span[0] <= since - OVERLAP_MS
 
 
 def load(state, identity, start=None, end=None):
@@ -150,5 +175,4 @@ def load(state, identity, start=None, end=None):
             return None
         low, high = (_ms(start) if start else 0), (_ms(end) if end else 1 << 62)
         rows = db.execute("SELECT record FROM events WHERE at>=? AND at<? ORDER BY at, event", (low, high)).fetchall()
-    first = min(span[0] + OVERLAP_MS, span[1])   # a register's clock can differ from Clover's, so the first minutes are not proven
-    return Stored([_record(r[0]) for r in rows], (_when(first), _when(span[1])), _when(span[1]))
+    return Stored([_record(r[0]) for r in rows], _proven(span), _when(span[1]))

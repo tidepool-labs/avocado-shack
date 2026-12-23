@@ -205,6 +205,13 @@ def status(args):
     return ({"result": "ok", **facts} if facts else {"result": "no-cache"}), 0
 
 
+def _same_file(a, b):
+    try:
+        return bool(a and b) and os.path.samefile(a, b)
+    except OSError:   # one of them is not there
+        return False
+
+
 def sales_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic, clock=_now):
     from hass.clover import sales, sales_store
     clover, state = _setup(args.host)
@@ -221,6 +228,8 @@ def sales_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic, 
             raise Stop({"result": "sales", "problem": "since"}) from None
         if since and not datetime(2010, 1, 1, tzinfo=timezone.utc) < since < clock():   # Clover's first year
             raise Stop({"result": "sales", "problem": "since"})
+        if _same_file(clover.sales_token_file, clover.effective_write_token_file):   # two names for the key that can write; it is not opened
+            raise Stop({"result": "token", "problem": "write-key"})
         try:
             token = credential.load_token(clover.sales_token_file)
         except credential.CredentialError as exc:

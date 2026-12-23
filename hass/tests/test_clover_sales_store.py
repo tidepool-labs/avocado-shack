@@ -3,7 +3,8 @@ Run: python3 -B -m unittest hass.tests.test_clover_sales_store
 
 Believable bugs caught: a refund of an order sold before the first day missed; an order that changes while older weeks are read lost, or put back
 to its old state; a line taken off an order still counted; a failed run that claims the range it did not read; two runs at once; another till's
-sales; the nightly backup refusing the folder; sales read with the inventory key.
+sales; the nightly backup refusing the folder; sales read with the inventory key or with the key that can write; an older load that a second
+run with a later first day ends for good.
 """
 import json
 import os
@@ -54,14 +55,15 @@ class SalesStoreTests(StoreCase):
     def test_it_fills_newest_first_and_says_what_it_covers(self):
         register = Register([sold(f"O{n}", now_ms - n * 26 * HOUR - 1) for n in range(1, 60)])
         (low, high), done = self.sync(register, steps=2)
-        self.assertEqual((low, high, done), (NOW - timedelta(days=21), NOW, False))
+        self.assertEqual((low, high, done), (NOW - timedelta(days=21) + timedelta(minutes=10), NOW, False))
+        self.assertEqual(store.load(self.state, TILL).span, (low, high))
         self.assertEqual(self.events(), self.truth(register, NOW - timedelta(days=21)))
         (low, high), done = self.sync(register, since=None)          # `since` is kept
         self.assertEqual((low, high, done), (SINCE, NOW, True))
         self.assertEqual(self.events(), self.truth(register))
         got = store.load(self.state, TILL, NOW - timedelta(days=3), NOW - timedelta(days=1))
         self.assertEqual((sorted(r["order"] for r in got.records), got.as_of), (["O1", "O2"], NOW))
-        self.assertEqual(got.span, (SINCE + timedelta(minutes=10), NOW))
+        self.assertEqual(got.span, (SINCE, NOW))
         qual = sales_source.Qualification(sales.SOURCE, "USD", frozenset(sales_source.COMPONENTS), (got.span,), got.as_of, timedelta(hours=2))
         self.assertIsNone(sales_source.normalize(store.load(self.state, TILL).records, qual).refused)   # what comes back out fits the gate
 
@@ -143,6 +145,36 @@ class SalesStoreTests(StoreCase):
             with self.assertRaisesRegex(store.StoreRefused, "identity"):
                 call(cache.Identity("production", "FAKEMERCH0002"))
 
+    def test_two_runs_with_different_first_days(self):
+        """Whoever asks for the older day, first or in the middle, and whatever happens to his run: later runs without a day go on back to it."""
+        near = NOW - timedelta(days=5)
+        for outer, inner in ((SINCE, near), (near, SINCE)):
+            for ready in (False, True):      # True: nothing new to read, so only the first day moves
+                for steps in (0, 1):         # of the run in the middle
+                    with self.subTest(outer=outer, ready=ready, steps=steps):
+                        for leftover in store.path_for(self.state).parent.glob("*"):
+                            leftover.unlink()
+                        register = Register([sold(f"O{n}", now_ms - n * 26 * HOUR - 1) for n in range(1, 60)])
+                        if ready:
+                            self.sync(register, since=near)
+
+                        def cut(r):
+                            r.between = lambda r: None
+                            self.sync(Register(r.orders), since=inner, steps=steps)   # noqa: B023
+                            raise OSError("the first run dies here")
+                        register.between = cut
+                        try:
+                            self.sync(register, since=outer)
+                        except (OSError, cl.CloverError, store.StoreRefused):
+                            pass
+                        register.between = lambda r: None
+                        if (outer, ready) == (near, True):   # nothing to read for it: the older day comes from the other one
+                            self.sync(register, since=inner, steps=0)
+                        self.sync(register, since=near, steps=0)   # and a later day, asked for on purpose, does not end it either
+                        span, done = self.sync(register, since=None)
+                        self.assertEqual((span, done), ((SINCE, NOW), True))
+                        self.assertEqual((store.load(self.state, TILL).span, self.events()), (span, self.truth(register)))
+
     def test_the_files_are_private_and_hold_no_answer_of_clover(self):
         o = sold("O1", now_ms - HOUR)
         o["customers"] = {"elements": [{"firstName": "PRIVATE-NAME"}]}
@@ -185,7 +217,9 @@ class SalesCommandTests(StoreCase):
         code, out, text = self.run_cli("sales", "sync", "--since", "2026-11-01", transport=transport)
         self.assertEqual((code, out), (0, {"result": "ok", "from": "2026-11-01T07:00:00+00:00", "asOf": "2026-12-20T20:00:00+00:00", "older": "done"}))
         self.assertEqual(keys, {"Bearer FAKE-SALES-KEY-0002"})
-        text += self.run_cli("sales", "status")[2]
+        status = self.run_cli("sales", "status")
+        self.assertEqual({k: status[1][k] for k in ("from", "asOf")}, {k: out[k] for k in ("from", "asOf")})
+        text += status[2]
         self.assertNotIn("98765", text)
         self.now = NOW + timedelta(minutes=30)
         down = self.run_cli("sales", "sync", transport=lambda request: cl.Response(401, {}, b""))
@@ -194,6 +228,22 @@ class SalesCommandTests(StoreCase):
         register.orders[0]["modifiedTime"] = now_ms
         self.now = NOW + timedelta(hours=1)
         self.assertEqual(self.run_cli("sales", "sync", transport=transport)[:2], (1, {"result": "bad-data", "field": "paymentState"}))
+
+    def test_the_key_that_can_write_never_reads_sales(self):
+        """In both ways to name it; and under a second name in the folder, where only the file itself shows it."""
+        both = self.block(writeTokenFile="/keys/write")
+        one = self.block(liveApproved=True, writes=True, writeMode="live", singleKeyTestitem=True)
+        self.assertEqual(from_settings({**one, "salesTokenFile": "/keys/sales"}).effective_write_token_file, one["tokenFile"])
+        for block, key in ((both, "/keys/write"), (both, "/keys/../keys//write"), (one, one["tokenFile"]), (one, one["tokenFile"].replace("/", "//", 1) + "/.")):
+            with self.subTest(key=key), self.assertRaises(ConfigProblem) as caught:
+                from_settings({**block, "salesTokenFile": key})
+            self.assertEqual(caught.exception.fields, ("salesTokenFile",))
+        write = self.secret_dir / "write.token"
+        os.link(self.sales_file, write)
+        self.write_host(self.block(writeTokenFile=str(write), salesTokenFile=str(self.sales_file)))
+        register = Register([])
+        self.assertEqual(self.run_cli("sales", "sync", "--since", "2026-11-01", transport=register)[:2], (2, {"result": "token", "problem": "write-key"}))
+        self.assertEqual(register.seen, [])
 
     def test_the_setting(self):
         block = self.block(writeTokenFile="/keys/write")

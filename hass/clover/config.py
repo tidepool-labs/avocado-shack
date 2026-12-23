@@ -6,6 +6,7 @@ Closed keys, no defaults for the three identity keys, every number range-checked
 Omit `writeMode` to stay read-only. `dry-run` rehearses with the read token;
 `live` requires all existing write gates, even in sandbox.
 """
+import os
 from dataclasses import dataclass, field
 
 from hass.clover.mapper import CATEGORIES, MAX_PRICE_CENTS
@@ -63,6 +64,11 @@ def _int(v, low, high):
     return type(v) is int and low <= v <= high
 
 
+def _spelled(path):
+    """One spelling for an absolute path (normpath alone keeps a leading "//")."""
+    return os.path.normpath("/" + path.lstrip("/"))
+
+
 def from_settings(raw):
     """Validate a settings dict into a CloverConfig, or raise ConfigProblem(field names)."""
     if not isinstance(raw, dict):
@@ -75,7 +81,7 @@ def from_settings(raw):
         "tokenFile": isinstance(raw.get("tokenFile"), str) and 0 < len(raw["tokenFile"]) <= 4096 and raw["tokenFile"].startswith("/"),
         "writeTokenFile": isinstance(raw.get("writeTokenFile", ""), str) and ("writeTokenFile" not in raw or (raw["writeTokenFile"].startswith("/") and raw["writeTokenFile"] != raw.get("tokenFile"))),
         "salesTokenFile": isinstance(raw.get("salesTokenFile", ""), str) and ("salesTokenFile" not in raw or (
-            raw["salesTokenFile"].startswith("/") and len(raw["salesTokenFile"]) <= 4096 and raw["salesTokenFile"] != raw.get("writeTokenFile"))),
+            raw["salesTokenFile"].startswith("/") and len(raw["salesTokenFile"]) <= 4096)),
         "writes": type(raw.get("writes", False)) is bool,
         "singleKeyTestitem": type(raw.get("singleKeyTestitem", False)) is bool,
         "writeMode": raw.get("writeMode") in ("dry-run", "live"),
@@ -99,6 +105,9 @@ def from_settings(raw):
                         raw.get("singleKeyTestitem", False), raw.get("salesTokenFile", ""))
     if cfg.single_key_testitem and (not cfg.writes_allowed or "writeTokenFile" in raw):
         raise ConfigProblem(["singleKeyTestitem"])
+    write_key = cfg.effective_write_token_file   # the shared key in singleKeyTestitem mode
+    if cfg.sales_token_file and write_key and _spelled(cfg.sales_token_file) == _spelled(write_key):
+        raise ConfigProblem(["salesTokenFile"])
     if cfg.write_mode == "live" and not cfg.writes_allowed:
         raise ConfigProblem(["writeMode"])
     return cfg

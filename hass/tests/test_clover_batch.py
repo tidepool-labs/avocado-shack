@@ -516,9 +516,42 @@ class SomebodyElse(Lists):
         self.assertIn("Please look at Mint tea on the till: there are two now.", text)
         self.assertEqual([i["hidden"] for i in self.till.items.values() if i["name"].casefold() == "mint tea"], [False, True])
 
+    def test_a_double_that_the_reads_show_late(self):
+        """In the moment of our first write somebody gives another item the same name or SKU, or adds the same one. The first `hidden` lists after it
+        do not show that yet. Found at any of the later looks it stops the list, and always names the first row, not the last one done."""
+        for kind, theirs, name in (("B", raw(9, "mint TEA"), "Mint tea"), ("N", {"name": "damson JAM"}, "Plum jam"), ("A", None, "Plum jam")):
+            for hidden, outcome in ((1, ["done", "waiting"]), (2, ["done", "waiting"]), (3, ["done", "waiting"]), (4, ["done", "done"]), (6, ["done", "done"]), (99, None)):
+                with self.subTest(kind=kind, hidden=hidden):
+                    if kind == "A":
+                        self.setUp()
+                        self.open()
+                        made = batch.build("A", [{"id": self.ids[n], "name": n, "sku": True} for n in ("Plum jam", "Rye loaf")], self.items())
+                        code, theirs = batch.offer(self.engine, made, sender="mike", chat="private")[0], {"sku": made["rows"][0]["after"]}
+                    else:
+                        code, _ = self.ready(kind)
+                    real, reads, other = self.till, [], "BATCH00009" if kind == "B" else "BATCH00004"
+                    before = dict(real.items.get(other, {}))
+
+                    def transport(req):
+                        if req.method == "POST" and not reads:   # noqa: B023
+                            real.items.setdefault(other, {}).update(theirs)   # noqa: B023
+                            reads.append(0)   # noqa: B023
+                        reply = real(req)   # noqa: B023
+                        if req.method == "GET" and req.url.split("?", 1)[0].endswith("/items") and reads:   # noqa: B023
+                            reads.append(1)   # noqa: B023
+                            if sum(reads) <= hidden:   # noqa: B023
+                                shown = [i for k, i in real.items.items() if k != other] + ([before] if before else [])   # noqa: B023
+                                return Response(200, {}, json.dumps({"elements": shown}).encode())
+                        return reply
+                    self.engine = self.make(transport=transport)
+                    text = self.said(code)
+                    self.assertEqual(self.outcome(code), (outcome, "twice", "failed") if outcome else (["done", "done"], None, "applied"))
+                    self.assertEqual(f"Please look at {name} on the till: there are two now." in text, bool(outcome))
+                    self.assertEqual("I saw no double, but Clover can show one late." in text, kind == "B" and not outcome)
+
     def test_the_preview_says_what_can_happen(self):
         for kind, words in (("A", "I could replace what you type without noticing"), ("N", "I could replace a name you save at the same moment without noticing"),
-                            ("C", "until I answer: I would stop there"), ("B", "the till has it twice; I would stop and tell you which"),
+                            ("C", "until I answer: I would stop there"), ("B", "the till has it twice; I look for that for a few seconds, then stop and tell you which"),
                             ("G", "it is in both; I would stop and tell you which")):
             made = batch.build(kind, self.lists()[kind], self.items(), categories=Categories.HAVE)
             text = batch.render(made, "ab12cd34")

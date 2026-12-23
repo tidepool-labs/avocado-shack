@@ -50,7 +50,7 @@ STOPPED = {"ended": "The till session ended or was stopped", "wrong": "One item 
            "edited": "Somebody changed an item in Clover while I was working"}
 
 RISK = {"A": "I could replace what you type without noticing", "C": "I would stop there", "N": "I could replace a name you save at the same moment without noticing",
-        "B": "if you add the same item at the same moment, the till has it twice; I would stop and tell you which",
+        "B": "if you add the same item at the same moment, the till has it twice; I look for that for a few seconds, then stop and tell you which",
         "G": "if you put one of these in a category at the same moment, it is in both; I would stop and tell you which",
         "M": "if you change its categories at the same moment, yours stay too; I would stop and tell you",
         "K": "if you make the same category at the same moment, the till has it twice; I look for that for a few seconds, then stop and tell you which"}   # in that one round trip
@@ -325,6 +325,11 @@ def _taken(row, listed):
     return (_named if row["field"] == "name" else _holds)(listed, row["id"], row["after"])
 
 
+def _double(listed, rows):
+    """The name of the first of these done rows whose number or name another till item has too, or None."""
+    return next((r["name"] for r in rows if _taken(r, listed)), None)
+
+
 def _pair(groups, row):
     """The till has another category with this row's name."""
     return any(c[0] != row["id"] and norm_name(c[1]) == norm_name(row["name"]) for c in groups)
@@ -426,7 +431,9 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 if row["field"] != "new":
                     seen = next((i for i in listed if i.id == row["id"]), None)
                     why = _moved(row, seen)
-            why = why or ("taken" if _taken(row, listed) else "edited" if _edited(listed, known) else None)
+            if row["field"] != "made" and not why:
+                twin = _double(listed, ours)   # as above, of an item
+            why = why or ("twice" if twin else "taken" if _taken(row, listed) else "edited" if _edited(listed, known) else None)
         except CloverNotFound:
             why = "gone"
         except Exception:  # noqa: BLE001 - not readable now
@@ -438,7 +445,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
         listed = parse_items(client.list_items())[0]
     except Exception:  # noqa: BLE001 - the till can't be read: nothing was sent
         listed, stop = [], "unread"
-    known = {i.id: [i] for i in listed}
+    known, ours = {i.id: [i] for i in listed}, []   # ours: the rows done so far
     for n, row in enumerate(entry["rows"]):
         if stop:
             break
@@ -488,6 +495,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 cats.add((row["id"], row["name"]))
             else:
                 known.setdefault(row["id"], [None]).append(item)
+                ours += [row] if right else []
                 own = {row["field"]: None, **({"category_ids": None} if row["field"] == "categories" else {})}
                 other = row["field"] != "new" and _plain(item, **own) != _plain(seen, **own)   # somebody saved this very item while our write was on its way
             stop = "wrong" if not right else "edited" if other else None
@@ -506,8 +514,13 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                             break
                     stop = "pair" if twin else "edited" if more and set(groups) != cats else None
                 else:
-                    listed = parse_items(client.list_items())[0]
-                    stop = "twice" if _taken(row, listed) else "edited" if more and _edited(listed, known) else None
+                    for wait in READ_AGAIN if row["field"] in ("new", "name", "sku", "code") else (0,):   # only these can end up on two items
+                        time.sleep(wait)
+                        listed = parse_items(client.list_items())[0]
+                        twin = _double(listed, ours)
+                        stop = "twice" if twin else "edited" if more and _edited(listed, known) else None
+                        if stop:
+                            break
             except Exception:  # noqa: BLE001 - this row is done; the next one can't be checked
                 stop = "unread"
     if admitted and not spent:
@@ -537,8 +550,8 @@ def report(made, code):
     for r, o in zip(made["rows"], made["outcome"]):
         by.setdefault((o["status"], o["why"]), []).append(voice.quote(r["name"]))
 
-    def names(key, last=False):
-        got = by[key][-1:] if last else by[key]
+    def names(key):
+        got = by[key]
         return ", ".join(got[:5]) + (f" and {len(got) - 5} more" if len(got) > 5 else "")
 
     done, practiced = len(by.get(("done", None), ())), len(by.get(("practiced", None), ()))
@@ -547,10 +560,8 @@ def report(made, code):
     lines += [f"Skipped, {SKIPPED[why]}: {names((s, why))}." for s, why in by if s == "skipped"]
     if made["stopped"]:
         lines.append(f"{STOPPED[made['stopped']]}, so I stopped there.")
-    if made["stopped"] == "pair":
+    if made["stopped"] in ("twice", "pair"):
         lines.append(f"Please look at {voice.quote(made['twin'])} on the till: there are two now.")
-    if made["stopped"] == "twice":   # found right after its own write, so it is the last one done
-        lines.append(f"Please look at {names(('done', None), last=True)} on the till: there are two now.")
     if ("wrong", None) in by:
         lines.append(f"Does not show the approved value: {names(('wrong', None))}.")
     if ("sent", None) in by:
@@ -561,6 +572,8 @@ def report(made, code):
         lines.append("It is in both categories now, so nothing is lost.")
     if done and made["batch"] == "B":
         lines.append(f"They are hidden at the register. If some are shown later, undo {code} hides them again; I never delete an item.")
+        if made["stopped"] != "twice":
+            lines.append("I saw no double, but Clover can show one late. If you added one of these just now too, please look at the items in Clover.")
     elif done and made["batch"] == "K":
         lines.append("They are empty until items go in. I never delete a category; you can do that in Clover.")
         if made["stopped"] != "pair":

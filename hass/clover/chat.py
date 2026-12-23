@@ -60,7 +60,7 @@ HELP = "Till (each needs your yes and its code): " + "; ".join(map(voice.quote, 
     "new counted till item: Sunshine olive oil, 12.50, stock 7",
     "hide Sunshine olive oil on the till", "show Sunshine olive oil on the till", "rename Sunshine olive oil to Sunshine olive oil 500 ml on the till",
     "put Sunshine olive oil in Pantry on the till", "rename category Snacks to Chips and nuts on the till",
-    "counts on the till: Sunshine olive oil 7; Navel oranges 30",
+    "count on the till: Sunshine olive oil 7",
     "take Sunshine olive oil off the till",
     "delete Sunshine olive oil from the till permanently", "undo <code>"))) + "." \
        + " Website links (owner only): " + "; ".join(map(voice.quote, ("link all <code>", "link Sunshine olive oil to <SKU>", "unlink Sunshine olive oil",

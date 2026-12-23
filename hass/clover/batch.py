@@ -750,6 +750,8 @@ def counts(engine, text, sent, *, sender, chat):
     left = "".join(f"\n  Not on the list. {why}" for why in out)
     if not rows:
         raise d.DraftRefused("I could not take any of those counts." + left)
+    if len(rows) > 1 == engine.config.list_rows:   # `offer` and the yes refuse it too (_room); this says what to do
+        raise d.DraftRefused(f"Each count needs its own yes, so send them one at a time, like: count on the till: {rows[0]['name']} {rows[0]['count']}. Nothing was changed." + left)
     code, shown = offer(engine, build("D", rows, items, max_stock=engine.config.max_stock), sender=sender, chat=chat)
     return code, "I take these as counted when you sent your message. If one was sold between your count and your message, count it again." + left + "\n" + shown
 

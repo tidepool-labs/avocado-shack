@@ -425,6 +425,24 @@ class OneAtATime(Lists):
         self.said(back)
         self.assertEqual(self.outcome(back)[0], ["done", "done"])
 
+    def test_two_counts_in_one_message_never_share_a_yes(self):
+        """Not when he sends them, and not with a list from before the setting changed. One count goes through."""
+        sent, text = Counts.AT, "counts on the till: Plum jam 7; Rye loaf 11"
+        self.open()
+
+        def says(text):
+            desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+            return voice.plain(desk.answer(desk.first(text, "mike", "private"), sent, sender="mike", chat="private"))
+        self.assertIn("Make 2 counts on the till?", says(text))
+        old = next(iter(self.rows()))
+        self.engine = self.make(cfg=self.one())
+        self.assertIn("Each till change needs its own yes", self.said(old))
+        self.assertIn("Each count needs its own yes, so send them one at a time, like: count on the till: Plum jam 7. Nothing was changed.", says(text))
+        self.assertEqual((list(self.rows()), self.writes()), ([old], []))
+        self.assertIn("  1. Plum jam: count ", says("count on the till: Plum jam 7"))
+        self.said(next(c for c in self.rows() if c != old))
+        self.assertEqual((len(self.writes()), self.till.items[self.ids["Plum jam"]]["itemStock"]["quantity"]), (1, 7))
+
     def test_a_window_that_is_open_already_asks_for_the_limit_at_the_yes(self):
         """The sender started with 25 and keeps running. The setting is lowered, or can't be read, between the question and the yes. A higher one waits for the next window."""
         for now, status in ((lambda: 1, "draft"), (lambda: 1 / 0, "draft"), (lambda: 2, "applied"), (lambda: 25, "applied")):

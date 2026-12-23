@@ -52,7 +52,9 @@ class WriteShapes(NoNetwork):
     def test_copied_sample_bodies_one_sided_links_and_bulk_deletes_are_refused(self):
         bad = (("POST", "/items/ABC123", {"hidden": False, "available": True, "autoManage": False, "defaultTaxRates": True,
                                           "isRevenue": False}),                       # Clover's own sample update body
-               ("POST", "/items/ABC123", {"price": 100, "cost": 50}),                # cost is never written
+               ("POST", "/items/ABC123", {"price": 100, "cost": 50}),                # a cost goes alone, never next to a price
+               ("POST", "/items", {"cost": 50}), ("POST", "/items/ABC123", {"cost": "50"}), ("POST", "/items/ABC123", {"cost": -1}),
+               ("POST", "/items/ABC123", {"cost": 0.5}), ("POST", "/items/ABC123", {"cost": True}),
                ("POST", "/items/ABC123", {"itemStock": {"quantity": 1}}),
                ("POST", "/items/ABC123", {"id": "OTHER", "hidden": True}),
                ("POST", "/items/ABC123", {}),

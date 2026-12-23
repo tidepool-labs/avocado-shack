@@ -46,6 +46,8 @@ def _compared_values(entry, raw):
               "autoManage": item.auto_manage}
     if entry.get("kind") == "create_item" and entry["after"].get("priceType") == "PER_UNIT":
         values.update(priceType=raw.get("priceType"), unitName=raw.get("unitName"))
+    if entry.get("kind") == "set_cost":   # no answer from the till about the cost is None, never 0
+        values["cost"] = item.cost_cents
     if entry.get("kind") == "set_unit":   # the till's own word for it, never the mapper's default; a unit left on an item sold each means nothing
         values.update(priceType=raw.get("priceType"), unitName=item.unit_name)
     return values

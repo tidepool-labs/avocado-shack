@@ -24,7 +24,7 @@ from hass.clover.mapper import (CATEGORIES, MapError, clean_name, create_payload
 from hass.clover.mapper import parse_selling_price
 
 DATA_CLASS = "finance-local"   # prices and counts: local code only; no cloud model ever sees a draft or a Clover answer
-KINDS = ("create_item", "set_price", "set_stock", "set_sku", "set_hidden", "take_off", "delete_item", "set_unit")
+KINDS = ("create_item", "set_price", "set_stock", "set_sku", "set_hidden", "take_off", "delete_item", "set_unit", "set_cost")
 SITE_WORDS = {"yes": "Available today", "limited": "Limited", "no": "Sold out"}
 
 
@@ -82,7 +82,7 @@ def _base(item):
 # What a change that leaves the count alone reads and writes. A sale moves only the stock's own time, so for these kinds it is no edit: a busy
 # item's price could otherwise never be approved, or undone, once one was sold. An edit in Clover moves the item's time.
 _OWN = {"set_price": lambda i: {"price": i.price_cents}, "set_sku": lambda i: {"sku": i.sku}, "set_hidden": lambda i: {"hidden": i.hidden},
-        "set_unit": lambda i: _unit_values(i)}
+        "set_unit": lambda i: _unit_values(i), "set_cost": lambda i: {"cost": i.cost_cents or 0}}
 
 
 def _touched(kind, base, item):
@@ -252,6 +252,27 @@ def build_set_price(item, new_cents, config, *, writes_today=0):
     return Draft("set_price", item.id, item.name, lines, {"price": item.price_cents}, {"price": new_cents},
                  ({"method": "POST", "path": f"/items/{item.id}", "json": {"price": new_cents}},), _base(item),
                  warnings=tuple(warnings))
+
+
+def _cost_draft(item, new_cents, headline, *, warnings=(), undo_of=None):
+    before = item.cost_cents or 0   # Clover keeps 0 for "never filled in"
+
+    def said(cents):
+        return f"{format_money(cents)}{_per(item)}" if cents else "not filled in"
+    return Draft("set_cost", item.id, item.name, (headline, f"  Your cost: {said(before)} -> {said(new_cents)}",
+                 "  The price at the register stays as it is. Your cost never goes on the website."), {"cost": before}, {"cost": new_cents},
+                 ({"method": "POST", "path": f"/items/{item.id}", "json": {"cost": new_cents}},), _base(item), warnings=tuple(warnings), undo_of=undo_of)
+
+
+def build_set_cost(item, new_cents, config, *, writes_today=0):
+    """'X costs us 6.20': what the shop pays for one (or one pound), for margins. Never the price."""
+    _gate(config, writes_today)
+    if type(new_cents) is not int or not 0 < new_cents <= config.max_price_cents:
+        raise DraftRefused(f"A cost has to be between $0.01 and {format_money(config.max_price_cents)}.")
+    if new_cents == item.cost_cents:
+        raise DraftRefused(f"The till already has {format_money(new_cents)} as your cost for {voice.quote(item.name)}. Nothing to change.")
+    warnings = [f"you sell it for {format_money(item.price_cents)}, so you would earn nothing on it"] if item.price_cents and new_cents >= item.price_cents else []
+    return _cost_draft(item, new_cents, f"Change what {_label(item)} costs you?", warnings=warnings)
 
 
 def _unit_values(item):
@@ -503,6 +524,10 @@ def build_undo(entry, current, config, *, site_product=None):
         if current.price_cents != entry["after"]["price"]:
             raise moved
         return _undo_price(current, entry["before"]["price"], cid)
+    if kind == "set_cost":
+        if current.cost_cents != entry["after"]["cost"]:
+            raise moved
+        return _cost_draft(current, entry["before"]["cost"], f"Undo: put your cost of {_label(current)} back?", undo_of=cid)
     if kind == "set_unit":
         if _unit_values(current) != entry["after"]:
             raise moved

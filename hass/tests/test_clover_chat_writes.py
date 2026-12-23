@@ -138,6 +138,37 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
                                  {k: v for k, v in was.items() if k not in ("price", "priceType", "unitName", "modifiedTime")})
         self.assertEqual((self.calls, self.drafts(), self.runner.called), ([], [], False))
 
+    def test_what_an_item_costs_him_and_back(self):
+        for text, line, undo_line, sent in (("Hass avocado costs us 0.75.", "$0.60 each -> $0.75 each", "$0.75 each -> $0.60 each", (75, 60)),
+                                            ("Heirloom tomatoes costs us $2.10 per lb", "not filled in -> $2.10 per lb", "$2.10 per lb -> not filled in", (210, 0))):
+            with self.subTest(text=text):
+                reply, code = self.draft(text)
+                self.assertIn(f"  Your cost: {line}", reply.replace("“", "").replace("”", "").splitlines())
+                self.assertIn("never goes on the website", reply)
+                self.assertIn(f"now costs you ${sent[0] / 100:.2f}", self.yes(code)[0])
+                self.assertEqual(self.say(f"undo {code}"), "till-undo")
+                back = self.replies()[0]
+                self.assertIn(f"  Your cost: {undo_line}", back.replace("“", "").replace("”", "").splitlines())
+                self.assertIn("Done, and I read the till back", self.yes(re.search(r"Reply yes ([0-9a-f]{8})", back)[1])[0])
+                self.assertEqual([json.loads(r.body) for r in self.till.seen if r.method != "GET"][-2:], [{"cost": c} for c in sent])
+        self.assertEqual((self.item("FAKEITEM00002")["price"], self.item("FAKEITEM00005")["price"]), (150, 399))
+        self.assertIn("you would earn nothing on it", self.draft("Hass avocado costs us 1.50")[0])
+        for text, why in (("Hass avocado costs us 0.60", "Nothing to change"), ("Hass avocado costs us 0", "more than $0.00")):
+            self.say(text)
+            self.assertIn(why, self.replies()[0])
+        self.assertIsNone(self.desk.parse("the new sign costs us 40"))   # not a till item: other talk goes on as before
+        self.assertEqual((self.calls, self.runner.called), ([], False))
+        _, code = self.draft("Hass avocado costs us 0.90")
+        real = self.till.__class__.__call__
+
+        def silent(till, req):   # the till answers without a cost: no proof
+            reply = real(till, req)
+            if req.method == "POST":
+                self.item("FAKEITEM00002").pop("cost")
+            return reply
+        with mock.patch.object(self.till.__class__, "__call__", silent):
+            self.assertIn("did not show the change", self.yes(code)[0])
+
     def test_the_way_of_selling_is_never_guessed(self):
         reply, _ = self.draft("sell Heirloom tomatoes by the pound at 4.50")   # by the pound already: only the price
         self.assertIn("Change the price of", reply)

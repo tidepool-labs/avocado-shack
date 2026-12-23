@@ -538,6 +538,46 @@ class NextTillChange(Lists):
         self.said(self.engine.undo(code, sender="mike", chat="private")[0])
         self.assertIn("Rye loaf", self.next()[1])
 
+    def test_an_answer_blocks_a_competing_prepared_code_before_admission(self):
+        for decision in ("no", "yes and undo"):
+            with self.subTest(decision=decision):
+                self.setUp()
+                item = self.till.items[self.ids["Fig bar"]]
+                before = item["modifiedTime"]
+                first, _ = self.next()
+                item["modifiedTime"] = before + 2
+                competing, _ = self.next()
+                self.assertTrue(competing)
+                self.assertNotEqual(first, competing)
+                if decision == "no":
+                    chat.TillDesk(self.state, self.settings, engine=self.engine).answer(("no", first), None, sender="mike", chat="private")
+                else:
+                    # Model a later read showing the first snapshot again. Apply and undo advance its time to the competing draft's base.
+                    item["modifiedTime"] = before
+                    self.assertEqual(self.yes(first), "applied")
+                    undo, _ = self.engine.undo(first, sender="mike", chat="private")
+                    self.assertEqual(self.yes(undo), "applied")
+                self.assertFalse(item["hidden"])
+                self.assertEqual(item["modifiedTime"], before + 2)
+                requests = len(self.till.seen)
+                self.assertIn("That prepared change has its answer already", voice.plain(self.said(competing)))
+                self.assertEqual(len(self.till.seen), requests)
+                self.assertNotIn(competing, self.rows("admissions"))
+                self.assertIn("  1. Plum jam: ", self.next()[1])
+
+    def test_a_stale_unsent_preview_does_not_consume_the_prepared_row(self):
+        first, _ = self.next()
+        self.till.items[self.ids["Fig bar"]]["modifiedTime"] += 1
+        current, _ = self.next()
+        self.assertTrue(current)
+        self.assertNotEqual(first, current)
+        self.assertEqual(self.yes(first), "failed")
+        self.assertEqual(self.outcome(first)[0], ["skipped"])
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.next()[0], current)
+        self.assertEqual(self.yes(current), "applied")
+        self.assertEqual(len(self.writes()), 1)
+
     def test_another_change_of_the_same_item_is_another_change(self):
         """A no to one name says nothing about another name, and what he did himself, or took back, says nothing about a prepared change."""
         plum = {"id": self.ids["Plum jam"], "name": "Plum jam"}

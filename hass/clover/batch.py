@@ -347,8 +347,7 @@ def offer(engine, batch, *, sender, chat):
     with engine.journal.locked() as db:
         sess = engine._gate(db, batch["undo_of"])
         _room(engine, db, batch)
-        if batch.get("prepared") in _answered(db):   # in the same lock that stores it: nobody can answer it in between
-            raise Answered("That prepared change has its answer already.")
+        _require_unanswered(db, batch)
         stored = json.dumps({**batch, "session": sess["id"]} if sess else batch, sort_keys=True)
         code = _code(stored)
         old = db.execute("SELECT draft, sender, chat, status FROM changes WHERE code=?", (code,)).fetchone()
@@ -514,6 +513,7 @@ def run(engine, db, code, stored, started=None, practice=False):
     entry = json.loads(stored)
     if _code(stored) != code:   # a row changed after the owner saw the list: his yes was not for this one
         raise d.DraftRefused("That is not a current till approval code.")
+    _require_unanswered(db, entry)   # a different preview code may have answered this row before the sender got the lock
     engine._gate(db, entry["undo_of"])
     _room(engine, db, entry)
     admitted = engine.session.admit(db, code, stored, started) if engine.session else None
@@ -750,6 +750,12 @@ def _answered(db):
         if mark and (status == "dropped" or db.execute("SELECT 1 FROM batch_rows WHERE code=? AND status IN ('sent','done','wrong')", (code,)).fetchone()):
             got.add(mark)
     return got
+
+
+def _require_unanswered(db, entry):
+    # Use the same journal lock for this check and for storing or spending the draft.
+    if (mark := entry.get("prepared")) and mark in _answered(db):
+        raise Answered("That prepared change has its answer already.")
 
 
 def next_prepared(engine, prepared, *, sender, chat):

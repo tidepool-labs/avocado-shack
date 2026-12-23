@@ -40,6 +40,7 @@ KIND = "batch"
 MAX_ROWS = 25
 READ_AGAIN = (0, 1, 3)   # seconds before each try of a read-back: Clover's reads can lag a moment behind a write. Only reads are repeated.
 BY_WEIGHT = re.compile(r"(.+?)\s*(?:/|per|a)\s*(?:lb|pound)\.?", re.I)
+COUNTED = re.compile(r"(.+?)\s*[ :=]\s*(\d+(?:\.\d+)?)")   # the last number is the count: a name can have one too
 FIELDS = {"A": ("code", "sku"), "B": ("new",), "C": ("hidden",), "N": ("name",), "G": ("categories",), "M": ("categories",), "K": ("made",), "R": ("renamed",), "L": ("tags",), "D": ("stock",)}
 LABELS = {"A": "barcode or SKU change", "B": "new item", "C": "hide change", "N": "name change", "G": "category change", "M": "move step", "K": "new category", "R": "category name change", "L": "label change", "D": "count"}
 DOUBLES = ("new", "name", "sku", "code")   # what can end up on two items
@@ -825,6 +826,36 @@ def categorize(engine, query, category, *, sender, chat):
     made = _entry("M", _move(item, category, categories)) if item.categories else build(
         "G", [{"id": item.id, "name": item.name, "category": category}], items, categories=categories)
     return offer(engine, made, sender=sender, chat=chat)
+
+
+def counts(engine, text, sent, *, sender, chat):
+    """`counts on the till: X 7; Y 12`, one per line or with ";" or ", " between: (code, text) of a kind D list. `sent` is when the owner sent the
+    message (ISO, None: not known), so a sale after it stops that count. A row that can't go in is named with its reason and the rest is offered."""
+    if sent is None:
+        raise d.DraftRefused("I can't tell when you sent those counts, so I can't tell whether something was sold since. Please send them again.")
+    parts = list(filter(None, map(str.strip, re.split(r"[;\n]|(?<=\d),\s", text))))
+    if len(parts) > 1 == engine.config.list_rows:   # how many he sent, usable or not; `offer` and the yes count again (_room)
+        raise d.DraftRefused(f"Each count needs its own yes, so send them one at a time, like: count on the till: {voice.quote(parts[0])}. Nothing was changed.")
+    items, rows, out = parse_items(engine._client().list_items())[0], [], []
+    for part in parts:
+        found = COUNTED.fullmatch(part)
+        try:
+            if not found:
+                raise d.DraftRefused(f"{voice.quote(part)}: I need a name and then one number.")
+            item = resolve_exact(found[1], items)
+            row = {"id": item.id, "name": item.name, "count": found[2], "counted": sent}
+            build("D", [row], items, max_stock=engine.config.max_stock)
+        except d.DraftRefused as exc:
+            out.append(str(exc).removeprefix("Row 1: "))
+        except MapError as exc:   # no item with exactly that name, or two
+            out.append(f"{voice.quote(found[1])}: {exc}")
+        else:
+            rows.append(row)
+    left = "".join(f"\n  Not on the list. {why}" for why in out)
+    if not rows:
+        raise d.DraftRefused("I could not take any of those counts." + left)
+    code, shown = offer(engine, build("D", rows, items, max_stock=engine.config.max_stock), sender=sender, chat=chat)
+    return code, "I take these as counted when you sent your message. If one was sold between your count and your message, count it again." + left + "\n" + shown
 
 
 def undo(engine, code, *, sender, chat):

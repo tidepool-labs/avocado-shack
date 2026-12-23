@@ -1656,7 +1656,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                     self._record(msg, disposition)
                     return disposition, None
                 self._till_job = till[1]
-            else: self._reply(self.till.answer(till, now, sender=self._asker, chat=msg.chat, worktree=lambda: editor_mod._load(str(self.sdir))[2]), long_ok=True)
+            else: self._reply(self.till.answer(till, _sent_at(msg, now) if till[:2] == ("till", "counts") else now, sender=self._asker, chat=msg.chat, worktree=lambda: editor_mod._load(str(self.sdir))[2]), long_ok=True)
             disposition = "paused" if till[0] == "yes" and paused else {"write": "till-write-refused", "till": "till-draft", "yes": "till-approved", "no": "till-cancelled", "undo": "till-undo"}.get(till[0], "till-read")
             self._record(msg, disposition)
             return disposition, None

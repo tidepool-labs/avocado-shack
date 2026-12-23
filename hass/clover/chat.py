@@ -42,6 +42,7 @@ TILL_WRITES = (("received", re.compile(r"(?:we )?received (?P<n>\d+(?:\.\d+)?) (
                ("delete", re.compile(r"(?:delete|remove) (?P<q>.+?) (?:from|off) the till (?:permanently|for good|forever)", re.I)),
                ("delete", re.compile(r"permanently (?:delete|remove) (?P<q>.+?) (?:from|off) the till", re.I)),
                ("take_off", re.compile(r"(?:take|remove) (?P<q>.+?) (?:off|from) the till", re.I)))
+COUNTS = re.compile(r"\s*counts? on the till\s*:(.+)", re.I | re.S)   # AGE-7674: many in one message, also one per line
 CODED, SITE_OPS = re.compile(r"(yes|no|undo) ([0-9a-f]{8})"), frozenset({"product.set_availability", "product.clear_availability"})
 NEXT = re.compile(r"(?:show me )?(?:the )?next till change")   # AGE-7674: the prepared changes, one yes each
 HOW = "I change the till only with a few fixed sentences, like " + voice.quote("set Sunshine olive oil to 7") + ". Say help to see them all."
@@ -62,7 +63,8 @@ HELP = "Till (each needs your yes and its code): " + "; ".join(map(voice.quote, 
     "new counted till item: Sunshine olive oil, 12.50, stock 7",
     "hide Sunshine olive oil on the till", "show Sunshine olive oil on the till", "rename Sunshine olive oil to Sunshine olive oil 500 ml on the till",
     "put Sunshine olive oil in Pantry on the till", "rename category Snacks to Chips and nuts on the till",
-    "label Sunshine olive oil as Local on the till", "take the label Local off Sunshine olive oil on the till", "next till change",
+    "label Sunshine olive oil as Local on the till", "take the label Local off Sunshine olive oil on the till",
+    "count on the till: Sunshine olive oil 7", "next till change",
     "take Sunshine olive oil off the till",
     "delete Sunshine olive oil from the till permanently", "undo <code>"))) + "." \
        + " Website links (owner only): " + "; ".join(map(voice.quote, ("link all <code>", "link Sunshine olive oil to <SKU>", "unlink Sunshine olive oil",
@@ -193,10 +195,12 @@ class TillDesk:
         return "TillDesk(read-only)"
 
     def first(self, text, sender, chat):
-        """Till words before the commands: (yes|no|undo, code) of this sender's till change here, or `show <item> on the till`, a till rename or a till category, a label."""
+        """Till words before the commands: (yes|no|undo, code) of this sender's till change here, or `show <item> on the till`, a till rename or a till category, a label or counts."""
         t = _clean(text) if self.engine is not None else ""
         if t.startswith(("show ", "rename ", "change the name of ", "put ", "label ", "take the label ", "remove the label ")) and t.endswith(" on the till"):
             return self._till_write(text)
+        if self.engine is not None and (m := COUNTS.fullmatch(text or "")):
+            return ("till", "counts", m[1].strip(), None)
         if self.engine is not None and NEXT.fullmatch(t):
             return ("till", "next", None, None)
         if m := CODED.fullmatch(t):
@@ -295,13 +299,14 @@ class TillDesk:
             return "I couldn't compare the till with the website. Nothing changed."
 
     def answer(self, intent, now, *, sender=None, chat=None, worktree=None):
-        """The reply text for a parsed intent at `now` (timezone-aware). Till names and SKUs are quoted (shown as the till has them)."""
+        """The reply text for a parsed intent at `now` (timezone-aware). Till names and SKUs are quoted (shown as the till has them).
+        For counts `now` is when the owner sent them, as ISO text, or None when that is not known."""
         if intent[0] == "write":
             return WRITE_REPLY if self.engine is None else HOW
         if intent[0] == "link":
             return voice.till(self._link(intent[1:], sender, chat, worktree))
         if intent[0] in ("till", "no", "undo", "yes"):
-            return voice.till(self._change(intent, sender, chat, worktree))
+            return voice.till(self._change(intent, sender, chat, worktree, now))
         snapshot, reachable = self._snapshot()
         if snapshot is None:
             return NEVER_READ if reachable else DOWN_NO_DATA
@@ -367,7 +372,7 @@ class TillDesk:
             return "I couldn't record that just now, so nothing was changed. Please try again in a minute."
         return "Okay, those website stock words will go up with the next till reads." if yes else "Okay, I've dropped those website stock words. Nothing was changed on the website."
 
-    def _change(self, intent, sender, chat, worktree):
+    def _change(self, intent, sender, chat, worktree, now=None):
         if intent[0] == "yes":   # only while paused; the real yes is `approve`
             return f"Changes are paused, so I haven't changed the till. Say resume changes, then reply yes {intent[1]}."
         if intent[0] == "no":
@@ -376,6 +381,8 @@ class TillDesk:
         try:
             if intent[0] == "undo":
                 return self.engine.undo(intent[1], sender=sender, chat=chat, site=lambda iid: self._site(iid, worktree))[1]
+            if intent[1] == "counts":
+                return batch.counts(self.engine, intent[2], now, sender=sender, chat=chat)[1]
             if intent[1] == "next":
                 return batch.next_prepared(self.engine, self._prepared(), sender=sender, chat=chat)[1]
             if one := {"rename": batch.rename, "category_name": batch.rename_category, "label": batch.label, "unlabel": batch.unlabel, "category": batch.categorize}.get(intent[1]):

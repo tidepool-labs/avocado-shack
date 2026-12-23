@@ -9,8 +9,9 @@ sha256 of the whole list, backup. The code is made from the full list, so a chan
 per kind and again in client.check_write; a price can't be in a kind A list.
 
 Each row, under that one yes: read the item live; skip it when it changed since the page was made; write one field once; read it back.
-Clover has no conditional write, so the item is read once more inside the send, after the wait and the connection setup: what is left open
-is one round trip. A sale does not move an item's modifiedTime, an edit does: when any other item was edited meanwhile, the list stops.
+Clover has no conditional write, so the item and then the whole till are read once more inside the send, after the wait and the connection
+setup: what is left open is one round trip (RISK says per kind what can happen in it). When anything on the till was edited meanwhile, also
+a row this list wrote before, the list stops; a sale is not an edit.
 The first row that does not read back right, or can't be read, stops the list. Nothing is ever sent twice: a row goes
 waiting -> sent -> done | wrong, and a row left at `sent` (a crash, STOP) is unclear until a person has looked.
 `undo` makes the reverse list from the rows that are done; a value somebody changed since stays and is named.
@@ -44,9 +45,13 @@ STOPPED = {"ended": "The till session ended or was stopped", "wrong": "One item 
            "unclear": "I couldn't read one item back", "unread": "I couldn't read the till", "twice": "Two till items now have the same barcode, SKU or name",
            "edited": "Somebody changed an item in Clover while I was working"}
 
+RISK = {"A": "I could replace what you type without noticing", "C": "I would stop there", "N": "I could replace a name you save at the same moment without noticing",
+        "B": "if you add the same item at the same moment, the till has it twice; I would stop and tell you which",
+        "G": "if you put one of these in a category at the same moment, it is in both; I would stop and tell you which"}   # in that one round trip
+
 
 class Moved(SessionEnded):
-    """This row must not be sent: SKIPPED's word for it, or "unread". Raised only before any byte of its write."""
+    """This row must not be sent: a word of SKIPPED (this row only) or of STOPPED (the whole list). Raised only before any byte of its write."""
 
 
 def _same(a, b):
@@ -241,7 +246,7 @@ def render(batch, code):
         lines += ["Please check every price. The items are added hidden: nobody sees them at the register until you say show and the name, on the till.",
                   "Tax is your till's usual setting. Barcodes come after, in a list of their own."]
     return "\n".join([*lines, "Nothing else on the till changes. I check each one again before I send it, and read it back.",
-                      "Please don't edit items in Clover until I answer: I could replace what you type without noticing.",
+                      f"Please don't edit items in Clover until I answer: {RISK[batch['batch']]}.",
                       f"Reply yes {code} to do this, or no {code} to drop it. Nothing changes until you say yes."])
 
 
@@ -254,10 +259,12 @@ def _taken(row, listed):
     return (_named if row["field"] == "name" else _holds)(listed, row["id"], row["after"])
 
 
-def _moved(row, item, listed):
+def _moved(row, item):
+    if item is None:
+        return "gone"
     if (item.id, norm_name(item.name), item.modified_time, _on(item, row["field"])) != (row["id"], norm_name(row["name"]), row["base"], row["before"]):
         return "changed"
-    return "taken" if _taken(row, listed) else None
+    return None
 
 
 def _receipt(reply, listed):
@@ -276,13 +283,23 @@ def _shows(item, row):
             **({"unitName": item.unit_name} if item.unit_name else {})} == row["after"]
 
 
-def _rest(item, row):
-    """Everything an edit can change on this item except the row's own field, its time, and the count (a sale moves that)."""
-    return replace(item, **{row["field"]: None}, modified_time=None, stock=None)
+def _plain(item, **without):
+    """Everything an edit can change on this item, without its time and what a sale moves: the count, and `available` where Clover sets that."""
+    return replace(item, modified_time=None, stock=None, stock_modified=None, removal_flags_known=False, available=item.available or item.auto_manage, **without)
 
 
-def _edits(items, ours):
-    return {(i.id, i.modified_time) for i in items if i.id not in ours}
+def _edited(items, known):
+    """Somebody else changed, added or removed something. `known` keeps for each item every state that is no edit: as first listed, and for a
+    row of ours also as read back (None: not on the till). A list that lags may still show an earlier one of them, with its own time; a new
+    time alone is no edit on a row of ours, but an old value with a new time is somebody putting it back."""
+    now = {i.id: i for i in items}
+
+    def expected(item, states):
+        if item is None:
+            return None in states
+        return any(s and (_plain(s), s.modified_time) == (_plain(item), item.modified_time) for s in states) or (
+            len(states) > 1 and states[-1] is not None and _plain(states[-1]) == _plain(item))
+    return not all(expected(now.get(i), known.get(i, ())) for i in now.keys() | known.keys())
 
 
 def run(engine, db, code, stored, started=None, practice=False):
@@ -310,17 +327,23 @@ def _spend(engine, db, code, entry, admitted, client, practice):
     if not practice:
         db.execute("UPDATE changes SET status='intent',day=? WHERE code=?", (engine._day(), code))
     db.executemany("INSERT INTO batch_rows VALUES(?,?,'waiting',NULL)", [(code, n) for n in range(len(entry["rows"]))])
-    stop, spent, seen, ours = None, False, None, set()
+    stop, spent, seen = None, False, None
 
-    def look(row):
+    def look(row, last=False):
+        """Raise Moved unless this row may still be sent. The last look, right before the write, ends with the whole till: that one read shows
+        the item itself, every name and number another item has by now, and the rows written before."""
         nonlocal seen, listed
+        seen = why = None
         try:
-            if row["field"] == "new":
-                listed = parse_items(client.list_items())[0]
-                why = "taken" if _taken(row, listed) else None
-            else:
+            if row["field"] != "new":
                 seen = parse_item(client.get_item(row["id"]))
-                why = _moved(row, seen, listed)
+                why = _moved(row, seen)
+            if last and not why:
+                listed = parse_items(client.list_items())[0]
+                if row["field"] != "new":
+                    seen = next((i for i in listed if i.id == row["id"]), None)
+                    why = _moved(row, seen)
+            why = why or ("taken" if _taken(row, listed) else "edited" if _edited(listed, known) else None)
         except CloverNotFound:
             why = "gone"
         except Exception:  # noqa: BLE001 - not readable now
@@ -332,6 +355,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
         listed = parse_items(client.list_items())[0]
     except Exception:  # noqa: BLE001 - the till can't be read: nothing was sent
         listed, stop = [], "unread"
+    known = {i.id: [i] for i in listed}
     for n, row in enumerate(entry["rows"]):
         if stop:
             break
@@ -342,12 +366,14 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 admitted.spend()
                 spent = True
             mark(n, "sent")   # durable before the first byte: a crash from here on leaves the row unclear, never resent
-            reply = client.write(*_call(row), last=lambda: look(row))   # noqa: B023 - called at once
+            reply = client.write(*_call(row), last=lambda: look(row, last=True))   # noqa: B023 - called at once
         except Moved as moved:
-            if str(moved) == "unread":
+            if str(moved) in STOPPED:
                 mark(n, "waiting")
-                stop = "unread"
+                stop = str(moved)
                 break
+            if row["id"]:
+                known.setdefault(row["id"], []).append(seen)   # named in the report; only a further change is news
             mark(n, "skipped", str(moved))
             continue
         except (SessionEnded, d.DraftRefused):   # raised only before any byte of this write
@@ -363,7 +389,6 @@ def _spend(engine, db, code, entry, admitted, client, practice):
         try:
             if row["field"] == "new":
                 row = entry["rows"][n] = {**row, "id": _receipt(reply, listed)}
-            ours.add(row["id"])
             for wait in READ_AGAIN:
                 time.sleep(wait)
                 item = parse_item(client.get_item(row["id"]))
@@ -371,17 +396,17 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 if right:
                     break
             mark(n, "done" if right else "wrong")
-            other = row["field"] != "new" and _rest(item, row) != _rest(seen, row)   # somebody saved this very item while our write was on its way
+            known.setdefault(row["id"], [None]).append(item)
+            own = {row["field"]: None}
+            other = row["field"] != "new" and _plain(item, **own) != _plain(seen, **own)   # somebody saved this very item while our write was on its way
             stop = "wrong" if not right else "edited" if other else None
         except Exception:  # noqa: BLE001
             stop = "unclear"
             break
         if right and not stop:
             try:
-                was, listed = listed, parse_items(client.list_items())[0]   # somebody can work in Clover at the same time; there is no lock for that
-                stop = "twice" if _taken(row, listed) else None
-                if not stop and n + 1 < len(entry["rows"]) and _edits(was, ours) != _edits(listed, ours):
-                    stop = "edited"
+                listed = parse_items(client.list_items())[0]   # somebody can work in Clover at the same time; there is no lock for that
+                stop = "twice" if _taken(row, listed) else "edited" if n + 1 < len(entry["rows"]) and _edited(listed, known) else None
             except Exception:  # noqa: BLE001 - this row is done; the next one can't be checked
                 stop = "unread"
     if admitted and not spent:
@@ -411,8 +436,8 @@ def report(made, code):
     for r, o in zip(made["rows"], made["outcome"]):
         by.setdefault((o["status"], o["why"]), []).append(voice.quote(r["name"]))
 
-    def names(key):
-        got = by[key]
+    def names(key, last=False):
+        got = by[key][-1:] if last else by[key]
         return ", ".join(got[:5]) + (f" and {len(got) - 5} more" if len(got) > 5 else "")
 
     done, practiced = len(by.get(("done", None), ())), len(by.get(("practiced", None), ()))
@@ -421,6 +446,8 @@ def report(made, code):
     lines += [f"Skipped, {SKIPPED[why]}: {names((s, why))}." for s, why in by if s == "skipped"]
     if made["stopped"]:
         lines.append(f"{STOPPED[made['stopped']]}, so I stopped there.")
+    if made["stopped"] == "twice":   # found right after its own write, so it is the last one done
+        lines.append(f"Please look at {names(('done', None), last=True)} on the till: there are two now.")
     if ("wrong", None) in by:
         lines.append(f"Does not show the approved value: {names(('wrong', None))}.")
     if ("sent", None) in by:

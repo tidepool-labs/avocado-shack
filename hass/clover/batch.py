@@ -428,8 +428,9 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 if row["field"] == "made":
                     right = (row["id"], row["name"]) in parse_categories(client.list_categories())
                 else:
-                    item = parse_item(client.get_item(row["id"]))
-                    right = item.id == row["id"] and _shows(item, row)
+                    raw = client.get_item(row["id"])
+                    item = parse_item(raw)   # a missing `hidden` reads as showing there: that is no proof
+                    right = item.id == row["id"] and _shows(item, row) and (row["field"] != "hidden" or type(raw.get("hidden")) is bool)
                 if right:
                     break
             mark(n, "done" if right else "wrong")

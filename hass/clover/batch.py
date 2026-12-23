@@ -17,6 +17,8 @@ waiting -> sent -> done | wrong, and a row left at `sent` (a crash, STOP) is unc
 import hashlib
 import html
 import json
+import re
+import time
 from dataclasses import replace
 
 from hass import voice
@@ -27,6 +29,8 @@ from hass.clover.mapper import (CATEGORIES, MAX_PRICE_CENTS, MapError, barcode, 
 
 KIND = "batch"
 MAX_ROWS = 25
+READ_AGAIN = (0, 1, 3)   # seconds before each try of a read-back: Clover's reads can lag a moment behind a write. Only reads are repeated.
+BY_WEIGHT = re.compile(r"(.+?)\s*(?:/|per|a)\s*(?:lb|pound)\.?", re.I)
 FIELDS = {"A": ("code", "sku"), "B": ("new",), "C": ("hidden",), "N": ("name",)}
 LABELS = {"A": "barcode or SKU change", "B": "new item", "C": "hide change", "N": "name change"}
 WORDS = {"code": "barcode", "sku": "SKU", "hidden": "at the register", "name": "name", "new": "new item"}
@@ -59,7 +63,7 @@ def _named(items, item_id, name):
 def shown(field, value):
     """A value as a person reads it."""
     if field == "new":
-        return f"hidden, {format_money(value['price'])} each, SKU {value['sku']}" if value else "not on the till"
+        return f"hidden, {format_money(value['price'])} {'per ' + value['unitName'] if 'unitName' in value else 'each'}, SKU {value['sku']}" if value else "not on the till"
     return ("hidden" if value else "showing") if field == "hidden" else value
 
 
@@ -113,10 +117,15 @@ def _new(n, a, now, max_price_cents):
         raise d.DraftRefused(f"Row {n}: I don't know that category.")
     if _named(now, None, name):
         raise d.DraftRefused(f"Row {n}: {voice.quote(name)} is already on the till, or twice on this list.")
+    typed = a["price"].strip() if isinstance(a["price"], str) else ""
+    pound = BY_WEIGHT.fullmatch(typed)
     try:
-        body = create_payload(name, cents_from_text(a["price"], max_price_cents), skumod.generate_sku(name, a.get("category"), now), hidden=True)
+        body = create_payload(name, cents_from_text(pound[1] if pound else re.sub(r"\s*each$", "", typed, flags=re.I), max_price_cents),
+                              skumod.generate_sku(name, a.get("category"), now), hidden=True)
     except MapError as exc:
         raise d.DraftRefused(f"Row {n}: {exc}") from None
+    if pound:
+        body.update(priceType="PER_UNIT", unitName="lb")   # as the till keeps its other goods by weight
     row = {"id": None, "name": name, "field": "new", "before": "", "after": body, "base": 0, **({"photo": a["photo"]} if a.get("photo") else {})}
     if "code" in a:
         row.update(code=_barcode(n, name, a))
@@ -127,7 +136,7 @@ def _new(n, a, now, max_price_cents):
 
 def build(kind, asked, items, max_price_cents=MAX_PRICE_CENTS):
     """The list from `asked` (A: {"id", "name", "code", "reads": [two or more], "photo": sha256} or {"id", "name", "sku": true, "category"?};
-    B: {"name", "price": "12.50" as a person typed it, "category"?, "code"?, "reads"?, "photo"?}; C: {"id", "name", "hidden": true};
+    B: {"name", "price": "12.50" or "3.99 per lb" as a person typed it, "category"?, "code"?, "reads"?, "photo"?}; C: {"id", "name", "hidden": true};
     N: {"id", "name", "to"}) and the till's items as just read. One row that is not certain refuses the whole list: it belongs on the choice page."""
     if kind not in FIELDS:
         raise d.DraftRefused("With a list I can only fill empty barcodes and SKUs, add hidden items, hide items, or change names.")
@@ -248,7 +257,8 @@ def _shows(item, row):
     """The till shows what was approved."""
     if row["field"] != "new":
         return getattr(item, row["field"]) == row["after"]
-    return {"name": item.name, "price": item.price_cents, "priceType": item.price_type, "sku": item.sku, "hidden": item.hidden} == row["after"]
+    return {"name": item.name, "price": item.price_cents, "priceType": item.price_type, "sku": item.sku, "hidden": item.hidden,
+            **({"unitName": item.unit_name} if item.unit_name else {})} == row["after"]
 
 
 def _rest(item, row):
@@ -256,8 +266,8 @@ def _rest(item, row):
     return replace(item, **{row["field"]: None}, modified_time=None, stock=None)
 
 
-def _edits(items, row):
-    return {(i.id, i.modified_time) for i in items if i.id != row["id"]}
+def _edits(items, ours):
+    return {(i.id, i.modified_time) for i in items if i.id not in ours}
 
 
 def run(engine, db, code, stored, started=None, practice=False):
@@ -285,7 +295,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
     if not practice:
         db.execute("UPDATE changes SET status='intent',day=? WHERE code=?", (engine._day(), code))
     db.executemany("INSERT INTO batch_rows VALUES(?,?,'waiting',NULL)", [(code, n) for n in range(len(entry["rows"]))])
-    stop, spent, seen = None, False, None
+    stop, spent, seen, ours = None, False, None, set()
 
     def look(row):
         nonlocal seen, listed
@@ -338,8 +348,13 @@ def _spend(engine, db, code, entry, admitted, client, practice):
         try:
             if row["field"] == "new":
                 row = entry["rows"][n] = {**row, "id": _receipt(reply, listed)}
-            item = parse_item(client.get_item(row["id"]))
-            right = item.id == row["id"] and _shows(item, row)
+            ours.add(row["id"])
+            for wait in READ_AGAIN:
+                time.sleep(wait)
+                item = parse_item(client.get_item(row["id"]))
+                right = item.id == row["id"] and _shows(item, row)
+                if right:
+                    break
             mark(n, "done" if right else "wrong")
             other = row["field"] != "new" and _rest(item, row) != _rest(seen, row)   # somebody saved this very item while our write was on its way
             stop = "wrong" if not right else "edited" if other else None
@@ -350,7 +365,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
             try:
                 was, listed = listed, parse_items(client.list_items())[0]   # somebody can work in Clover at the same time; there is no lock for that
                 stop = "twice" if _taken(row, listed) else None
-                if not stop and n + 1 < len(entry["rows"]) and _edits(was, row) != _edits(listed, row):
+                if not stop and n + 1 < len(entry["rows"]) and _edits(was, ours) != _edits(listed, ours):
                     stop = "edited"
             except Exception:  # noqa: BLE001 - this row is done; the next one can't be checked
                 stop = "unread"

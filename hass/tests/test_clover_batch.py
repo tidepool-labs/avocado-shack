@@ -45,6 +45,9 @@ class ListTill(NewItemTill):
 class Lists(Admitted):
     def setUp(self):
         super().setUp()
+        waits = mock.patch.object(batch, "READ_AGAIN", (0, 0, 0))
+        waits.start()
+        self.addCleanup(waits.stop)
         self.till = ListTill()
         self.till.items = {i["id"]: i for i in (raw(1, "Plum jam"), raw(2, "Rye loaf"), raw(3, "Fig bar"), raw(4, "Old tea", code="702168472063", sku="T-1"))}
         self.ids = {i["name"]: i["id"] for i in self.till.items.values()}
@@ -291,6 +294,29 @@ class SkipAndStop(Lists):
                 self.yes(code)
                 self.assertEqual(self.outcome(code), outcome)
 
+    def test_reads_that_lag_behind_our_own_writes(self):
+        """Clover may answer a read from just before a write: a late read-back is read again, and our own earlier rows are not somebody's edit."""
+        self.open()
+        code = self.offered()[0]
+        real, late, old = self.till, {}, {}
+
+        def transport(req):
+            item_id = req.url.split("?", 1)[0].rsplit("/items/", 1)[-1]
+            if req.method == "POST":
+                old.update({k: dict(v) for k, v in real.items.items()})
+                late[item_id] = 1
+                return real(req)
+            if late.get(item_id):   # the first read of an item after its write still shows the old one
+                late[item_id] -= 1
+                return Response(200, {}, json.dumps(old[item_id]).encode())
+            if req.url.split("?", 1)[0].endswith("/items") and old:   # the list is one write behind
+                return Response(200, {}, json.dumps({"elements": list(old.values())}).encode())
+            return real(req)
+        self.engine = self.make(transport=transport)
+        self.assertEqual(self.yes(code), "applied")
+        self.assertEqual(self.outcome(code), (["done"] * 3, None, "applied"))
+        self.assertEqual(len([r for r in real.seen if r.method == "POST"]), 3)
+
     def test_somebody_editing_in_clover_stops_the_list(self):
         self.open()
         code = self.offered()[0]
@@ -463,6 +489,15 @@ class NewItems(Lists):
         self.assertEqual([(r["id"], r["code"]) for r in rows], [("MADE00001", "850019701012")])
         self.yes(batch.offer(self.engine, batch.build("A", rows, self.items()), sender="mike", chat="private")[0])
         self.assertEqual(self.till.items["MADE00001"]["code"], "850019701012")
+
+    def test_a_price_per_pound(self):
+        self.open()
+        rows = [{"name": n, "price": p} for n, p in (("Lobster mushrooms", "49.99 per lb"), ("Horseradish", "$14.99/lb"), ("Honeydew", "5.00 each"))]
+        code, text = self.offer_new(*rows)
+        for said in ("hidden, $49.99 per lb, SKU", "hidden, $14.99 per lb, SKU", "hidden, $5.00 each, SKU"):
+            self.assertIn(said, text)
+        self.assertEqual(self.yes(code), "applied")
+        self.assertEqual([(i["price"], i["priceType"], i.get("unitName")) for i in self.made()], [(4999, "PER_UNIT", "lb"), (1499, "PER_UNIT", "lb"), (500, "FIXED", None)])
 
     def test_undo_only_hides_what_was_shown_since(self):
         self.open()

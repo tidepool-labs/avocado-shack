@@ -38,7 +38,7 @@ Order of introduction: A, then B, then C. D and E stay one change per yes until 
 - **The yes covers exactly that page.** The code is made from the full content. One changed row means a new page and a new code. A code works once and expires at the end of the session.
 - **Rows can be struck out before the yes.** The rest gets a new code.
 - **Each row is checked again just before it is sent.** If the till item changed since the page was made, that row is skipped and reported; the others go on.
-- **Each row is read back.** A row is done only when Clover shows exactly the approved value.
+- **Each row is read back.** A row is done only when Clover shows exactly the approved value. Clover's reads can lag a moment, so a read-back that does not match is read again after 1 and 3 seconds; the write is never repeated.
 - **The first wrong or unclear read-back stops the batch.** Nothing is resent. The report says which rows are done, which are not and which are unclear.
 - **The daily cap still counts rows**, not batches.
 - **Nothing is ever deleted.** Clover's delete is permanent; hiding is not.
@@ -70,7 +70,7 @@ Prices, first counts, anything with two candidates, showing an item at the regis
 ## Using the lists
 
 The input is a private JSON file (mode 600): `{"kind": "A", "rows": [...]}`. A row is `{"id", "name", "code", "reads": [two readings], "photo": path}` or
-`{"id", "name", "sku": true, "category"}`; for kind C `{"id", "name", "hidden": true}`; for kind N `{"id", "name", "to"}`; for kind B `{"name", "price": "12.50", "category", "code", "reads", "photo"}`, where the last four may be missing and a row without a price is refused. `id` and `name` are the till's. One row that is not certain refuses the whole list.
+`{"id", "name", "sku": true, "category"}`; for kind C `{"id", "name", "hidden": true}`; for kind N `{"id", "name", "to"}`; for kind B `{"name", "price": "12.50", "category", "code", "reads", "photo"}` (a price can also be `"3.99 per lb"`), where the last four may be missing and a row without a price is refused. `id` and `name` are the till's. One row that is not certain refuses the whole list.
 
 ```text
 python3 -B hass/clover/cli.py batch rehearse --file rows.json --out DIR --host host.json   # cached till, no key, nothing sent

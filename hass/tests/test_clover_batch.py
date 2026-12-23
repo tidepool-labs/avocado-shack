@@ -533,6 +533,25 @@ class HideAndRename(Lists):
         self.assertEqual(self.yes(back), "applied")
         self.assertEqual([i["hidden"] for i in self.till.items.values()], [False] * 4)
 
+    def test_a_missing_or_odd_flag_never_proves_an_item_is_showing(self):
+        for flag in (None, "false", 0):
+            with self.subTest(flag=flag):
+                self.setUp()
+                self.open()
+                code = self.offer_kind("C", self.row("Plum jam", hidden=True), self.row("Rye loaf", hidden=True))[0]
+                self.yes(code)
+                back = self.engine.undo(code, sender="mike", chat="private")[0]
+                jam = self.ids["Plum jam"]
+
+                def odd(req):
+                    reply = self.till(req)
+                    if req.method == "GET" and f"/items/{jam}" in req.url and not self.till.items[jam]["hidden"]:   # noqa: B023
+                        return Response(200, {}, json.dumps({k: v for k, v in {**self.till.items[jam], "hidden": flag}.items() if v is not None}).encode())   # noqa: B023
+                    return reply
+                self.engine = self.make(transport=odd)
+                self.assertIn("Does not show the approved value: Plum jam.", self.said(back))
+                self.assertEqual(self.outcome(back), (["wrong", "waiting"], "wrong", "failed"))
+
     def test_rename_by_text_and_undo(self):
         self.open()
         desk = chat.TillDesk(self.state, self.settings, engine=self.engine)

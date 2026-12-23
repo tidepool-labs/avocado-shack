@@ -105,7 +105,7 @@ class CloverClient:
         self._merchant, self._token, self._transport, self.environment = merchant_id, token, transport, environment
         self._page_size, self._max_retries, self._min_interval = page_size, max_retries, min_interval
         self._sleep, self._monotonic, self._last = sleep, monotonic, None
-        self._lock = threading.Lock()  # one request in flight: well inside Clover's 5-concurrent limit
+        self._lock = threading.RLock()  # one caller at a time (a write's own last look may read inside it): well inside Clover's 5-concurrent limit
 
     def __repr__(self):
         return f"CloverClient(environment={self.environment!r}, read-only)"
@@ -313,9 +313,15 @@ class CloverWriteClient(CloverClient):
         super().__init__(*args, **kwargs)
         self._check = check
 
-    def write(self, method, path, payload):
-        """One attempt only: an ambiguous write must be recovered by read-back, never retried."""
+    def write(self, method, path, payload, last=None):
+        """One attempt only: an ambiguous write must be recovered by read-back, never retried. `last` (batch.py) looks at the item once
+        more after pacing and connection setup; it raises SessionEnded to send nothing. The admission's check stays the very last step."""
         check_write(method, path, payload)
+
+        def before():
+            last()
+            if self._check:
+                self._check()
         request = self.build("GET", "/items", {})
         if payload is not None:
             request.headers["Content-Type"] = "application/json"
@@ -323,7 +329,7 @@ class CloverWriteClient(CloverClient):
                           None if payload is None else json.dumps(payload, allow_nan=False).encode())
         with self._lock:
             self._pace()
-            failure, response = self._send(request, self._check)
+            failure, response = self._send(request, before if last else self._check)
         status = failure or response.status
         if failure is None and status in (200, 201, 204):
             return self._json(response) if response.body else {}

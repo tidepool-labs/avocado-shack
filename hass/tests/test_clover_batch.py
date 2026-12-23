@@ -217,11 +217,74 @@ class SkipAndStop(Lists):
                 self.assertEqual(self.outcome(code), (["done", "waiting", "waiting"], "ended", "failed"))
                 self.assertEqual(len(self.writes()), 1)
 
+    def after_look(self, item_id, n, act):
+        """`act` runs right after the n-th read of this item: another person typing in Clover between Hass's look and its write."""
+        real, seen = self.till, []
+
+        def transport(req):
+            reply = real(req)
+            if req.method == "GET" and f"/items/{item_id}" in req.url:
+                seen.append(1)
+                if len(seen) == n:
+                    act()
+            return reply
+        self.engine = self.make(transport=transport)
+
+    def test_a_value_typed_between_the_look_and_the_write_is_kept(self):
+        jam = self.ids["Plum jam"]
+        sku = [{"id": jam, "name": "Plum jam", "sku": True}, {"id": self.ids["Rye loaf"], "name": "Rye loaf", "sku": True}]
+        for field, asked in (("code", self.ask("Plum jam", "Rye loaf")), ("sku", sku)):
+            with self.subTest(field=field):
+                self.setUp()
+                self.open()
+                code = batch.offer(self.engine, batch.build("A", asked, self.items()), sender="mike", chat="private")[0]
+                self.after_look(jam, 1, lambda: self.till.items[jam].update({field: "MIKES-OWN", "modifiedTime": 99}))   # noqa: B023
+                self.assertIn("Skipped, it changed on the till after this list was made: Plum jam.", self.said(code))
+                self.assertEqual(self.outcome(code)[0], ["skipped", "done"])
+                self.assertEqual(self.till.items[jam][field], "MIKES-OWN")
+                self.assertEqual(len(self.writes()), 1)
+
+    def test_an_undo_keeps_a_value_typed_between_the_look_and_the_write(self):
+        self.open()
+        jam, code = self.ids["Plum jam"], self.offered("Plum jam")[0]
+        self.yes(code)
+        back = self.engine.undo(code, sender="mike", chat="private")[0]
+        self.after_look(jam, 1, lambda: self.till.items[jam].update(code="012345678905", modifiedTime=99))
+        self.assertIn("Done and read back: 0.", self.said(back))
+        self.assertEqual((self.till.items[jam]["code"], len(self.writes())), ("012345678905", 1))
+
+    def test_the_last_look_gone_or_unreadable_sends_nothing(self):
+        jam = self.ids["Plum jam"]
+        for act, outcome in ((lambda: self.till.items.pop(jam), (["skipped", "done"], None, "applied")),
+                             (lambda: self.till.items[jam].update(name=7), (["waiting", "waiting"], "unread", "failed"))):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                self.open()
+                code = self.offered("Plum jam", "Rye loaf")[0]
+                self.after_look(jam, 1, act)
+                self.yes(code)
+                self.assertEqual(self.outcome(code), outcome)
+
+    def test_somebody_editing_in_clover_stops_the_list(self):
+        self.open()
+        code = self.offered()[0]
+        self.before_write(1, lambda: self.till.items["BATCH00004"].update(price=650, modifiedTime=99))
+        self.assertIn("Somebody changed an item in Clover while I was working, so I stopped there.", self.said(code))
+        self.assertEqual(self.outcome(code), (["done", "waiting", "waiting"], "edited", "failed"))
+
+    def test_a_second_item_with_the_sku_stops_the_list(self):
+        self.open()
+        rows = [{"id": self.ids[n], "name": n, "sku": True} for n in ("Plum jam", "Rye loaf")]
+        made = batch.build("A", rows, self.items())
+        code = batch.offer(self.engine, made, sender="mike", chat="private")[0]
+        self.before_write(1, lambda: self.till.items["BATCH00004"].update(sku=made["rows"][0]["after"]))
+        self.assertIn("Two till items now have the same barcode or SKU, so I stopped there.", self.said(code))
+
     def test_a_second_item_with_the_barcode_stops_the_list(self):
         self.open()
         code = self.offered()[0]
         self.before_write(1, lambda: self.till.items["BATCH00004"].update(code=CODES["Plum jam"]))   # typed in Clover at the same moment
-        self.assertIn("Two till items now have the same barcode, so I stopped there.", self.said(code))
+        self.assertIn("Two till items now have the same barcode or SKU, so I stopped there.", self.said(code))
         self.assertEqual(self.outcome(code)[0], ["done", "waiting", "waiting"])
 
     def test_a_crash_mid_list_is_unclear_never_replayed_and_the_done_rows_can_be_undone(self):

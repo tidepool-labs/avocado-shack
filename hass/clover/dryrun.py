@@ -20,10 +20,12 @@ class DryRunWriteClient:
             raise AttributeError(name)
         return getattr(self._read_client, name)
 
-    def write(self, method, path, payload):
+    def write(self, method, path, payload, last=None):
         # Match CloverWriteClient.write's checks (client.check_write: path, method and the minimal-field body). Neither
         # building a credential-bearing request nor invoking its sender is needed.
         check_write(method, path, payload)
+        if last:
+            last()
         body = json.loads(json.dumps(payload, allow_nan=False))
         self.requests.append({"method": method, "path": path, "json": body})
         if path == "/items":

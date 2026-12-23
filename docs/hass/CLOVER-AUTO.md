@@ -61,6 +61,8 @@ Order of introduction: A, then B, then C. D and E stay one change per yes until 
    - M, move: a category somebody adds in that moment stays. But when somebody takes the item out of the category it goes to, in the round trip of the second step, Hass takes it out of the other one and it is in none (forward and undo). The read-back shows it, the answer names the item, and `put X in Y on the till` puts it back in one.
    - G, category: nothing is lost. If somebody puts the same item in another category in that moment, it is in both; the read-back stops the list and names it.
    - B, new item: if somebody adds the same one in that moment, the till has two. The check after the write stops the list and names it; ours is still hidden, and Hass deletes nothing.
+     Hass looks three times over about four seconds after every row with a new item, name, SKU or barcode, and again at every later row for all rows done. A double that
+     Clover shows later than that is not found; the answer says so and asks the person to look.
    - K, new category: the same as a new item. The till then has two with one name, ours still empty; the check after the write stops the list and names it. A read can show ours
      and not yet the other one, so Hass looks three times over about four seconds, and again at every later row for all it made. A double that Clover shows
      later than that is not found; the answer says so and asks the person to look.

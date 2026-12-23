@@ -516,9 +516,93 @@ class SomebodyElse(Lists):
         self.assertIn("Please look at Mint tea on the till: there are two now.", text)
         self.assertEqual([i["hidden"] for i in self.till.items.values() if i["name"].casefold() == "mint tea"], [False, True])
 
+    def test_a_double_that_the_reads_show_late(self):
+        """In the moment of our first write somebody gives another item the same name or SKU, or adds the same one. The first `hidden` lists after it
+        do not show that yet. Found at any of the later looks it stops the list, and always names the first row, not the last one done."""
+        for kind, theirs, name in (("B", raw(9, "mint TEA"), "Mint tea"), ("N", {"name": "damson JAM"}, "Plum jam"), ("A", None, "Plum jam")):
+            for hidden, outcome in ((1, ["done", "waiting"]), (2, ["done", "waiting"]), (3, ["done", "waiting"]), (4, ["done", "done"]), (6, ["done", "done"]), (99, None)):
+                with self.subTest(kind=kind, hidden=hidden):
+                    if kind == "A":
+                        self.setUp()
+                        self.open()
+                        made = batch.build("A", [{"id": self.ids[n], "name": n, "sku": True} for n in ("Plum jam", "Rye loaf")], self.items())
+                        code, theirs = batch.offer(self.engine, made, sender="mike", chat="private")[0], {"sku": made["rows"][0]["after"]}
+                    else:
+                        code, _ = self.ready(kind)
+                    real, reads, other = self.till, [], "BATCH00009" if kind == "B" else "BATCH00004"
+                    before = dict(real.items.get(other, {}))
+
+                    def transport(req):
+                        if req.method == "POST" and not reads:   # noqa: B023
+                            real.items.setdefault(other, {}).update(theirs)   # noqa: B023
+                            reads.append(0)   # noqa: B023
+                        reply = real(req)   # noqa: B023
+                        if req.method == "GET" and req.url.split("?", 1)[0].endswith("/items") and reads:   # noqa: B023
+                            reads.append(1)   # noqa: B023
+                            if sum(reads) <= hidden:   # noqa: B023
+                                shown = [i for k, i in real.items.items() if k != other] + ([before] if before else [])   # noqa: B023
+                                return Response(200, {}, json.dumps({"elements": shown}).encode())
+                        return reply
+                    self.engine = self.make(transport=transport)
+                    text = self.said(code)
+                    self.assertEqual(self.outcome(code), (outcome, "twice", "failed") if outcome else (["done", "done"], None, "applied"))
+                    self.assertEqual(f"Please look at {name} on the till: there are two now." in text, bool(outcome))
+                    self.assertEqual("I saw no double, but Clover can show one late." in text, not outcome)
+
+    def test_a_double_is_named_also_when_the_same_read_shows_the_next_row_changed(self):
+        """The last read before a row is sent shows two things at once: that row was edited or is gone, and a double of the first row. With and without rows after it."""
+        for more in (False, True):
+            for act in ("edited", "gone"):
+                with self.subTest(more=more, act=act):
+                    self.setUp()
+                    self.open()
+                    asked = [{"id": self.ids[n], "name": n, "to": to} for n, to in (("Plum jam", "Damson jam"), ("Rye loaf", "Rye bread"), ("Fig bar", "Fig roll"))[:3 if more else 2]]
+                    code = batch.offer(self.engine, batch.build("N", asked, self.items()), sender="mike", chat="private")[0]
+                    real, rye = self.till, self.ids["Rye loaf"]
+                    looks = []
+
+                    def transport(req):
+                        reply = real(req)   # noqa: B023
+                        if req.method == "GET" and f"/items/{rye}" in req.url:   # noqa: B023
+                            looks.append(1)   # noqa: B023
+                            if len(looks) == 2:   # noqa: B023  after the last look at this item alone, before the whole till is read
+                                real.items[self.TEA]["name"] = "damson JAM"   # noqa: B023
+                                real.items[rye].update(price=777, modifiedTime=99) if act == "edited" else real.items.pop(rye)   # noqa: B023
+                        return reply
+                    self.engine = self.make(transport=transport)
+                    text = self.said(code)
+                    self.assertEqual(self.outcome(code), (["done"] + ["waiting"] * (len(asked) - 1), "twice", "failed"))
+                    self.assertIn("Please look at Plum jam on the till: there are two now.", text)
+                    self.assertNotIn("I saw no double", text)
+
+    def test_an_edit_does_not_end_the_looks_for_a_double(self):
+        """Somebody edits something else in the moment of our write too: this very item, or another one. The double shows only at the second or third look."""
+        for whose in ("BATCH00001", "BATCH00003"):
+            for hidden, outcome in ((1, (["done", "waiting"], "twice", "failed")), (2, (["done", "waiting"], "twice", "failed")), (99, (["done", "waiting"], "edited", "failed"))):
+                with self.subTest(whose=whose, hidden=hidden):
+                    code, _ = self.ready("N")
+                    real, looks, before = self.till, [], dict(self.till.items[self.TEA])
+
+                    def transport(req):
+                        if req.method == "POST":
+                            real.items[self.TEA]["name"] = "damson JAM"   # noqa: B023
+                            real.items[whose].update(price=777)   # noqa: B023
+                            real.items[whose]["modifiedTime"] += 1   # noqa: B023
+                            looks.append(0)   # noqa: B023
+                        reply = real(req)   # noqa: B023
+                        if looks and req.method == "GET" and req.url.split("?", 1)[0].endswith("/items"):   # noqa: B023
+                            looks.append(1)   # noqa: B023
+                            if sum(looks) <= hidden:   # noqa: B023
+                                return Response(200, {}, json.dumps({"elements": [before if k == self.TEA else i for k, i in real.items.items()]}).encode())   # noqa: B023
+                        return reply
+                    self.engine = self.make(transport=transport)
+                    text = self.said(code)
+                    self.assertEqual((self.outcome(code), sum(looks)), (outcome, min(hidden + 1, 3)))
+                    self.assertEqual("Please look at Plum jam on the till: there are two now." in text, hidden != 99)
+
     def test_the_preview_says_what_can_happen(self):
         for kind, words in (("A", "I could replace what you type without noticing"), ("N", "I could replace a name you save at the same moment without noticing"),
-                            ("C", "until I answer: I would stop there"), ("B", "the till has it twice; I would stop and tell you which"),
+                            ("C", "until I answer: I would stop there"), ("B", "the till has it twice; I look for that for a few seconds, then stop and tell you which"),
                             ("G", "it is in both; I would stop and tell you which")):
             made = batch.build(kind, self.lists()[kind], self.items(), categories=Categories.HAVE)
             text = batch.render(made, "ab12cd34")
@@ -1008,6 +1092,27 @@ class NewCategories(Lists):
                 self.assertEqual(self.outcome(code), outcome)
                 self.assertEqual("Please look at Cheese on the till: there are two now." in text, hidden != 99)
                 self.assertEqual("I saw no double, but Clover can show one late." in text, hidden == 99)
+
+    def test_another_new_category_does_not_end_the_looks_for_a_double(self):
+        """Somebody makes Tea and CHEESE while our Cheese is on its way; Tea shows at once, CHEESE from the third look on."""
+        self.open()
+        real, reads = self.till, []
+
+        def transport(req):
+            if req.method == "POST" and not reads:
+                real.groups += [{"id": "FAKECAT00002", "name": "CHEESE"}, {"id": "FAKECAT00003", "name": "Tea"}]
+                reads.append(0)
+            reply = real(req)
+            if req.method == "GET" and req.url.split("?", 1)[0].endswith("/categories") and reads:
+                reads.append(1)
+                if sum(reads) <= 3:   # the read-back and two looks
+                    return Response(200, {}, json.dumps({"elements": [g for g in real.groups if g["name"] != "CHEESE"]}).encode())
+            return reply
+        self.till.groups = [{"id": "FAKECAT00001", "name": "Pantry"}]
+        self.engine = self.make(transport=transport)
+        code = self.offered("Cheese", "Eggs")[0]
+        self.assertIn("Please look at Cheese on the till: there are two now.", self.said(code))
+        self.assertEqual(self.outcome(code), (["done", "waiting"], "pair", "failed"))
 
     def test_a_double_that_only_one_read_shows(self):
         """Reads can also go back: whichever one shows it, the read-back or a look, stops the list."""

@@ -2,7 +2,7 @@
 kind B, new items, always added hidden, each with a price a person typed (their barcodes follow in a kind A list: a barcode never travels with a price);
 kind C, hide items (showing one stays its own yes); kind N, a new name (`rename X to Y on the till` is a list of one);
 kind G, a category for an item that has none (`put X in Y on the till` is a list of one). A list never moves an item out of a category it has;
-kind M, that move, for one item by text only: two rows, first into the new category, then out of the old one, so it is never in none;
+kind M, that move, for one item by text only: two rows, first into the new category, then out of the old one, so a stop in between leaves it in both;
 kind K, new empty categories for those lists.
 
 A batch is ONE row in the write journal (`changes`, kind "batch") and one row per change in `batch_rows`, so every existing gate holds
@@ -53,7 +53,7 @@ STOPPED = {"ended": "The till session ended or was stopped", "wrong": "One item 
 RISK = {"A": "I could replace what you type without noticing", "C": "I would stop there", "N": "I could replace a name you save at the same moment without noticing",
         "B": "if you add the same item at the same moment, the till has it twice; I look for that for a few seconds, then stop and tell you which",
         "G": "if you put one of these in a category at the same moment, it is in both; I would stop and tell you which",
-        "M": "if you change its categories at the same moment, yours stay too; I would stop and tell you",
+        "M": "if you take it out of the new category in the very second I take it out of the old one, it is in none; one you add stays. I would stop and tell you",
         "K": "if you make the same category at the same moment, the till has it twice; I look for that for a few seconds, then stop and tell you which"}   # in that one round trip
 
 
@@ -79,10 +79,15 @@ def _on(item, field):
     return ", ".join(item.categories) if field == "categories" else getattr(item, field)
 
 
+def _ids(row, side):
+    """The category ids of a row's `side`. A list stored before moves were built names only the one category it fills in."""
+    return tuple(row["ids"][side]) if "ids" in row else (row["category"],) if row[side] else ()
+
+
 def _is(item, row, side):
     """The till shows the row's `side` ("before" or "after"). Categories count by their ids as well: two can have one name, and links the
     till did not give in full (None) are never "no category"."""
-    if row["field"] == "categories" and item.category_ids != tuple(row["ids"][side]):
+    if row["field"] == "categories" and item.category_ids != _ids(row, side):
         return False
     return _on(item, row["field"]) == row[side]
 
@@ -120,7 +125,7 @@ def _call(row):
     if row["field"] == "made":
         return "POST", "/categories", row["after"]
     if row["field"] == "categories":
-        return "POST", "/category_items" if len(row["ids"]["after"]) > len(row["ids"]["before"]) else UNLINK, {"elements": [{"category": {"id": row["category"]}, "item": {"id": row["id"]}}]}
+        return "POST", "/category_items" if len(_ids(row, "after")) > len(_ids(row, "before")) else UNLINK, {"elements": [{"category": {"id": row["category"]}, "item": {"id": row["id"]}}]}
     return ("POST", "/items", row["after"]) if row["field"] == "new" else ("POST", f"/items/{row['id']}", {row["field"]: row["after"]})
 
 
@@ -572,6 +577,9 @@ def report(made, code):
         lines.append(f"Not sent: {names(('waiting', None))}.")
     if made["batch"] == "M" and done == 1 and ("waiting", None) in by and made["stopped"] in ("ended", "unread"):
         lines.append("It is in both categories now, so nothing is lost.")
+    if made["batch"] == "M" and made["outcome"] and made["outcome"][-1]["status"] in ("wrong", "sent"):   # the step out of the old one
+        again = f"put {rows[-1]['name']} in {rows[-1]['after']} on the till"
+        lines.append(f"It may be in no category now. Please look; to put it in one, say {voice.quote(again)}.")
     if done and made["batch"] == "B":
         lines.append(f"They are hidden at the register. If some are shown later, undo {code} hides them again; I never delete an item.")
     elif done and made["batch"] == "K":
@@ -644,7 +652,7 @@ def build_undo(made, items):
             left.append(r["name"])
         else:
             rows.append({"id": item.id, "name": item.name, "field": r["field"], "before": r["after"], "after": r["before"], "base": item.modified_time,
-                         **({"category": r["category"], "ids": {"before": r["ids"]["after"], "after": r["ids"]["before"]}} if "category" in r else {})})
+                         **({"category": r["category"], "ids": {"before": list(_ids(r, "after")), "after": list(_ids(r, "before"))}} if "category" in r else {})})
     if not rows:
         raise d.DraftRefused("Those items are hidden already, and I never delete one, so there is nothing to undo." if made["batch"] == "B" and not left else
                              "There is nothing in that list I can undo.")

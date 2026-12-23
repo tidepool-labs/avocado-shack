@@ -125,6 +125,7 @@ def plain_reason(code):
             "size": "wrong image size", "type": "unreadable image", "text": "label changed",
             "ocr": "label could not be checked", "colour": "colour changed", "match": "product did not match",
             "style": "style check failed", "late": "not ready in time", "not-run": "not ready in time",
+            "held": "needs a clearer photo with space around the product", "no-cutout": "image tool unavailable",
             "no-hermes": "image tool unavailable"}.get(code, "image tool unavailable")
 
 
@@ -183,6 +184,69 @@ class HermesTransport:
             code = said.get("code") if isinstance(said, dict) else None
             return {"ok": False, "code": code if isinstance(code, str) and re.fullmatch(r"[a-z-]{1,20}", code) else "failed"}
         return {"ok": True, "code": "ok"}
+
+
+class CutoutTransport:
+    """The same seam without an image model: skills/product-render cuts the product out of Mike's photo and lays it on the page colour.
+    No pixel of the pack is painted, so no word can change; ``gate`` still checks that. Setting ``photoCutout``.
+
+    The outline model needs about 8 GB. As a plain child it would count to the worker, and systemd stops the whole worker when one of its
+    processes runs out of memory. So it gets a scope of its own with a cap; without systemd-run it does not run at all."""
+    made_by = "skills/product-render"  # for the decision record
+    on_page = True  # the picture's ground is the exact page colour: framed and checked as such
+    SCOPE = ("systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=11G", "-p", "MemorySwapMax=0", "nice", "-n", "5")
+    SCRIPT = Path(__file__).resolve().parents[1] / "skills/product-render/scripts/render.py"
+
+    _turn = threading.Lock()  # one at a time: three photos sent together must not need three times the memory
+
+    def __init__(self, python, model, cache, *, scope=SCOPE, script=SCRIPT):
+        self.python, self.model, self.cache, self.scope, self.script = python, model, cache, tuple(scope), Path(script)
+
+    def __call__(self, src, out, timeout=TIMEOUT_S):
+        if not all(Path(p).is_file() for p in (self.python, self.model, self.script)):
+            return {"ok": False, "code": "no-cutout"}
+        until = time.monotonic() + timeout
+        if not self._turn.acquire(timeout=timeout):
+            return {"ok": False, "code": "timeout"}
+        try:
+            return self._cut(src, out, max(1, until - time.monotonic()))
+        finally:
+            self._turn.release()
+
+    def _cut(self, src, out, timeout):
+        with tempfile.TemporaryDirectory(prefix="cut-", dir=Path(out).parent) as work:
+            command = [*self.scope, self.python, "-B", str(self.script), "--out", work, "--model", self.model, "--cache", self.cache, str(src)]
+            try:
+                done = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+            except subprocess.TimeoutExpired:
+                return {"ok": False, "code": "timeout"}
+            except OSError:
+                return {"ok": False, "code": "no-cutout"}
+            cut = Path(work) / f"{Path(src).stem}.webp"
+            if done.returncode == 1 and cut.with_suffix(".json").is_file():  # a check said no (small, cut off, unsure outline); a crash also exits 1 but leaves no note
+                return {"ok": False, "code": "held"}
+            if done.returncode or not cut.is_file():
+                return {"ok": False, "code": "no-cutout"}
+            Image, *_ = _pil()
+            with Image.open(cut) as im:
+                im = im.convert("RGBA")
+            Image.alpha_composite(Image.new("RGBA", im.size, (*hs.PAGE, 255)), im).convert("RGB").save(out, "PNG")
+        return {"ok": True, "code": "ok"}
+
+    def generate(self, prompt, out, timeout=TIMEOUT_S):
+        """An illustration for an item without any photo is not a cut-out; that stays with the image model."""
+        return HermesTransport().generate(prompt, out, timeout)
+
+
+def cutout_problem(value, polish):
+    """What is wrong with the ``photoCutout`` setting, or None."""
+    if value is None:
+        return None
+    if polish is not True:
+        return "photoCutout needs photo_polish true"
+    if not isinstance(value, dict) or set(value) != {"python", "model", "cache"} or not all(isinstance(v, str) and v.startswith("/") for v in value.values()):
+        return "photoCutout must be {python, model, cache} with absolute paths"
+    return None
 
 
 def generate_product(root, slots, transport=None):
@@ -295,11 +359,11 @@ def decision(root, sha, *, attempt=None):
     return got if isinstance(got, dict) and got.get("use") in ("polished", "house") else {"use": "house", "code": "bad-record"}
 
 
-def _settle(root, sha, use, code, *, jpeg=None, seconds=None, attempt=0, check=None, verdict=False) -> bool:
+def _settle(root, sha, use, code, *, jpeg=None, seconds=None, attempt=0, check=None, verdict=False, made_by=MODEL) -> bool:
     """Link one answer under the store's writer lock. A late answer never replaces earlier bytes."""
     stem = _stem(sha, attempt)
     folder = _folder(root, sha)
-    record = {"use": use, "code": code, "model": MODEL, "seconds": seconds,
+    record = {"use": use, "code": code, "model": made_by, "seconds": seconds,
               "jpeg_sha256": hashlib.sha256(jpeg).hexdigest() if jpeg else None, "verdict": verdict}
     if check:
         record["check_sha256"] = hashlib.sha256(check).hexdigest()
@@ -335,8 +399,9 @@ def polished(root, sha, *, attempt=None):
 
 # ---------------------------------------------------------------- the run
 def retryable(got):
-    """Temporary service failures and unusable edits can be retried. Never replace a usable picture."""
-    return bool(got and got.get("use") == "house" and isinstance(got.get("code"), str)
+    """Temporary service failures and unusable edits can be retried. Never replace a usable picture. ``held``: the local cut-out says the
+    same about the same photo every time, only another photo helps."""
+    return bool(got and got.get("use") == "house" and isinstance(got.get("code"), str) and got["code"] != "held"
                 and (got.get("verdict") is False or got["code"] not in (*OWNER_CHECK, "bad-record", "ok")))
 
 
@@ -394,9 +459,11 @@ def run(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, attempt=0) ->
     with _lock:
         _running.add(sha)
     try:
-        code, jpeg, check, verdict = _attempt(root, sha, transport or HermesTransport(), timeout)
+        transport = transport or HermesTransport()
+        code, jpeg, check, verdict = _attempt(root, sha, transport, timeout)
         if not _settle(root, sha, "polished" if jpeg else "house", code, jpeg=jpeg,
-                       seconds=round(time.monotonic() - began, 1), attempt=attempt, check=check, verdict=verdict):
+                       seconds=round(time.monotonic() - began, 1), attempt=attempt, check=check, verdict=verdict,
+                       made_by=vars(type(transport)).get("made_by", MODEL)):
             code = "late"
     except Exception:  # noqa: BLE001 - never crash the worker; install falls back on its own
         code = "error"
@@ -430,7 +497,7 @@ def _attempt(root, sha, transport, timeout):
             edited = out.read_bytes()
         except OSError:
             return "empty", None, None, False
-    result = gate(original, edited)
+    result = gate(original, edited, **({"on_page": True} if getattr(transport, "on_page", False) is True else {}))
     if result["ok"]:
         return "ok", result["jpeg"], None, True
     return result["code"], None, result.get("check_jpeg") if result["code"] in OWNER_CHECK else None, True
@@ -451,7 +518,7 @@ def to_check(root, sha, *, attempt=None):
 
 
 # ---------------------------------------------------------------- the fidelity gate
-def gate(original, edited) -> dict:
+def gate(original, edited, *, on_page=False) -> dict:
     """Is ``edited`` the same product as Mike's photo ``original``? {"ok", "code", "jpeg" (the edited picture as the
     catalog square, ``frame``), "metrics"}. The label is read with tesseract on both pictures: every word the edit
     shows must be in the photo at that spot (``text_changed``) and every word the photo shows on the product must still
@@ -469,7 +536,7 @@ def gate(original, edited) -> dict:
         short, long_ = sorted(im.size)
         if short < SIDE[0] or long_ > SIDE[1] or short / long_ < SQUARE:
             return fail("size", size=f"{im.width}x{im.height}")
-        made = frame(edited)
+        made = frame(edited, on_page=on_page)
     except (media.Refused, newitem_render.Refused):
         return fail("type")
     hard = set(made["check"].get("hard_failures") or ())
@@ -501,12 +568,13 @@ def gate(original, edited) -> dict:
     return {"ok": True, "code": "ok", "jpeg": made["jpeg"], "metrics": m}
 
 
-def frame(edited, spec=None) -> dict:
+def frame(edited, spec=None, *, on_page=False) -> dict:
     """{"jpeg", "check"}: the edited picture as a catalog square. The model already put the product on a plain ivory
     background, so nothing is cut out (the house cutout drops label print that sits on cream paper next to the edge):
     the picture is moved and scaled so the product fills the frame like the catalog's (``fill_max`` median, at most
     0.9), the space opened at the sides takes the picture's own border colour, and it is saved as an 800 x 800 JPEG
-    with no metadata, at the house render's qualities. Raises newitem_render.Refused for an unreadable picture."""
+    with no metadata, at the house render's qualities. Raises newitem_render.Refused for an unreadable picture.
+    ``on_page``: the ground is the exact page colour already; the outer rim is kept bare and checked against the page."""
     Image, ImageChops, _ = _pil()
     spec = spec or hs.load_spec()
     stats = spec["pictures"]["catalog"]["metrics"]
@@ -526,6 +594,8 @@ def frame(edited, spec=None) -> dict:
     canvas = Image.new("RGB", (round(side), round(side)), bg)
     canvas.paste(im, (round(side / 2 - (x0 + x1) / 2), round(side / 2 - (y0 + y1) / 2)))
     canvas = canvas.resize((newitem_render.SIZE, newitem_render.SIZE), Image.Resampling.LANCZOS)
+    if on_page:
+        canvas = Image.composite(canvas, Image.new("RGB", canvas.size, hs.PAGE), newitem_render.margin(newitem_render.SIZE))
     jpeg = b""
     for quality in newitem_render.JPEG_QUALITIES:  # the house render's rule: the first not heavier than the catalog's
         buf = io.BytesIO()
@@ -533,7 +603,7 @@ def frame(edited, spec=None) -> dict:
         jpeg = buf.getvalue()
         if len(jpeg) <= stats["bytes"]["p95"] * 1.3:
             break
-    return {"jpeg": jpeg, "check": hs.check_image(jpeg, spec)}
+    return {"jpeg": jpeg, "check": hs.check_image(jpeg, spec, on_page=on_page)}
 
 
 def _pil():

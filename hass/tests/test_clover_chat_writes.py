@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import tempfile
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -82,6 +83,28 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
         links.chmod(0o600)
         if shelf: self.site(("store.confirm_selection", {}))   # noqa: E701 - the editor's own today
         return pid
+
+    def test_counts_by_text_belong_to_the_moment_they_were_sent(self):
+        """A message that comes in late: an item sold after he sent it is left out, whatever the time is now. No model reads the counts."""
+        sent, hour = self.now, timedelta(hours=1)
+        for iid, sold in (("FAKEITEM00002", sent - hour), ("FAKEITEM00001", sent + hour / 2)):
+            self.item(iid)["itemStock"] = {"quantity": -4, "modifiedTime": int(sold.timestamp() * 1000)}
+        self.now = sent + hour
+        avocado, oil = "count on the till: Hass avocado 30", "count on the till: Sunshine olive oil 7"
+        for n, (text, received, says) in enumerate(((avocado, sent.isoformat(), ""), (oil, sent.isoformat(), "Sunshine olive oil was sold, or counted again, after that shelf count"),
+                                                    (avocado, "", "can't tell when you sent"), (avocado, (sent + 3 * hour).isoformat(), "can't tell when you sent"))):
+            with self.subTest(text=text, received=received):
+                self.assertEqual(self.conv.handle(conversation.Inbound(f"late{n}", CHAT, OWNER, text, False, "new", received)), "till-draft")
+                reply = self.replies()[0]
+                if n:
+                    self.assertIn(says, reply)
+                    self.assertNotIn("Reply yes", reply)
+                    continue
+                self.assertIn("Hass avocado: count -4 -> 30", reply)
+                code = re.search(r"Reply yes ([0-9a-f]{8})", reply)[1]
+        self.assertIn("Done and read back: 1.", self.yes(code)[0])
+        self.assertEqual([self.item(i)["itemStock"]["quantity"] for i in ("FAKEITEM00002", "FAKEITEM00001")], [30, -4])
+        self.assertEqual(self.calls, [])
 
     def test_each_kind_gives_a_draft_then_one_yes_applies_and_reads_back(self):
         cases = (("received 12 Sunshine olive oil", "  Count: 12 -> 24", lambda: "Sunshine olive oil now shows 24",

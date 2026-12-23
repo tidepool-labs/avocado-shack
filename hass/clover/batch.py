@@ -157,6 +157,11 @@ def _moved(row, item, listed):
     return "taken" if row["after"] and _holds(listed, row["id"], row["after"]) else None
 
 
+def _rest(item, row):
+    """Everything an edit can change on this item except the row's own field, its time, and the count (a sale moves that)."""
+    return replace(item, **{row["field"]: None}, modified_time=None, stock=None)
+
+
 def _edits(items, row):
     return {(i.id, i.modified_time) for i in items if i.id != row["id"]}
 
@@ -186,11 +191,13 @@ def _spend(engine, db, code, entry, admitted, client, practice):
     if not practice:
         db.execute("UPDATE changes SET status='intent',day=? WHERE code=?", (engine._day(), code))
     db.executemany("INSERT INTO batch_rows VALUES(?,?,'waiting',NULL)", [(code, n) for n in range(len(entry["rows"]))])
-    stop, spent = None, False
+    stop, spent, seen = None, False, None
 
     def look(row):
+        nonlocal seen
         try:
-            why = _moved(row, parse_item(client.get_item(row["id"])), listed)
+            seen = parse_item(client.get_item(row["id"]))
+            why = _moved(row, seen, listed)
         except CloverNotFound:
             why = "gone"
         except Exception:  # noqa: BLE001 - not readable now
@@ -233,11 +240,12 @@ def _spend(engine, db, code, entry, admitted, client, practice):
             item = parse_item(client.get_item(row["id"]))
             right = item.id == row["id"] and getattr(item, row["field"]) == row["after"]
             mark(n, "done" if right else "wrong")
-            stop = None if right else "wrong"
+            other = _rest(item, row) != _rest(seen, row)   # somebody saved this very item while our write was on its way
+            stop = "wrong" if not right else "edited" if other else None
         except Exception:  # noqa: BLE001
             stop = "unclear"
             break
-        if right:
+        if right and not stop:
             try:
                 was, listed = listed, parse_items(client.list_items())[0]   # somebody can work in Clover at the same time; there is no lock for that
                 stop = "twice" if row["after"] and _holds(listed, row["id"], row["after"]) else None

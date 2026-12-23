@@ -92,7 +92,8 @@ def rows(item_elements, stock_elements):
 
 
 def pull(client):
-    """Ask the till for every item and every stock record. Raises the client's CloverError on any failure (nothing is half-written)."""
+    """Ask the till for every item and every stock record. Raises the client's CloverError on any failure (nothing is half-written).
+    Returns (cache rows, skipped, how many items came without their whole category list)."""
     items = client.list_items()
     stocks = client.list_stocks()
-    return rows(items, stocks)
+    return *rows(items, stocks), sum(i.category_ids is None for i in mapper.parse_items(items)[0])

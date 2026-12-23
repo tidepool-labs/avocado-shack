@@ -433,7 +433,7 @@ Facts: merchant id `W68KRZHTAH801` (an identifier, not a secret); environment `p
    `merchant` may be `4xx` (the token has no Merchant permission; expected). `items: "4xx"` with `tokenAccepted: false` = Clover refused the key (wrong token or
    missing *Inventory: Read*): stop and tell G (no retries). `unreachable` = network. It never prints a header, the token, a body, a name or a price.
 4. **First sync:** `python3 -B hass/clover/cli.py sync --host ~/.local/state/hass/host/host.json`. Expected `{"asOf": "...", "counted": <n>, "elapsedMs": ...,
-   "items": <n>, "result": "ok", "skipped": 0}`; then `python3 -B hass/clover/cli.py status --host ...` shows the same `asOf` and `itemCount`.
+   "items": <n>, "result": "ok", "skipped": 0, "categoriesUnknown": <n>}` (items whose category list Clover left out or sent in part; Hass fills in no category there); then `python3 -B hass/clover/cli.py status --host ...` shows the same `asOf` and `itemCount`.
    Check `stat -c '%a %U' ~/.local/state/hass/state/clover ~/.local/state/hass/state/clover/cache.sqlite3` reads `700` and `600`.
 5. **Timer:** `cp ~/.local/share/hass/runtime/deploy/hass/hass-clover-sync.{service,timer} ~/.config/systemd/user/`, `systemctl --user daemon-reload`,
    `systemctl --user enable --now hass-clover-sync.timer`. Exit 1 (Clover down this time) is recorded and is not a failed unit; exit 2 (config, token, state) is.

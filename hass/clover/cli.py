@@ -175,7 +175,7 @@ def sync(args, transport=None, sleep=time.sleep, monotonic=time.monotonic, clock
     client = _client(clover, token, transport, sleep, monotonic)
     start = monotonic()
     try:
-        rows, skipped = syncmod.pull(client)
+        rows, skipped, unknown = syncmod.pull(client)
     except cl.CloverError as exc:
         word = next(w for kind, w in FAILURES if isinstance(exc, kind))
         failures = cache.record_failure(state, word, clock(), getattr(exc, "retry_after", None), identity=identity)
@@ -183,6 +183,7 @@ def sync(args, transport=None, sleep=time.sleep, monotonic=time.monotonic, clock
     done = clock()
     cache.write_items(state, rows, done, identity)
     return {"result": "ok", "items": len(rows), "counted": sum(1 for r in rows if r["stock"] is not None), "skipped": skipped,
+            "categoriesUnknown": unknown,   # a list never fills in a category there: an answer without the whole list is no proof of "none"
             "asOf": cache._iso(done), "elapsedMs": int(round((monotonic() - start) * 1000))}, 0
 
 

@@ -30,6 +30,7 @@ TILL_WRITES = (("received", re.compile(r"(?:we )?received (?P<n>\d+(?:\.\d+)?) (
                ("unit", re.compile(r"sell (?P<q>.+?) (?P<v>by the (?:pound|lb)|each)(?: (?:at|for) (?P<n>\$?[\d,]+(?:\.\d+)?))?", re.I)),
                ("set", re.compile(r"set (?!(?:the )?price\b)(?:the count of )?(?P<q>.+?) to (?P<n>\d+(?:\.\d+)?)", re.I)),
                ("sold_out", re.compile(r"(?P<q>.+?) (?:is |are )?(?:now )?sold out", re.I)),
+               ("cost", re.compile(r"(?P<q>.+?) costs us (?P<n>\$?[\d,]+(?:\.\d+)?)(?: each| (?:per|a) (?:lb|pound))?", re.I)),
                ("new", re.compile(r"new (?:(?P<v>hidden) )?(?:till )?item ?: ?(?P<q>.+)", re.I)),
                ("hide", re.compile(r"(?P<v>hide|show) (?P<q>.+?) on the till", re.I)),
                ("rename", re.compile(r"(?:rename|change the name of) (?P<q>.+?) to (?P<n>.+) on the till", re.I)),   # AGE-7674: a list of one
@@ -53,7 +54,7 @@ SITE_MOVED = ("The website word for that item changed after you were shown this 
 HELP = "Till (each needs your yes and its code): " + "; ".join(map(voice.quote, (
     "received 12 Sunshine olive oil", "set Sunshine olive oil to 7", "Sunshine olive oil is sold out", "new item: Sunshine olive oil, 12.50, pantry",
     "new hidden item: Sunshine olive oil, 12.50, pantry", "change price of Sunshine olive oil to 14.00",
-    "sell Navel oranges by the pound at 3.99", "sell Navel oranges each at 1.25",
+    "sell Navel oranges by the pound at 3.99", "sell Navel oranges each at 1.25", "Navel oranges costs us 0.60",
     "new counted till item: Sunshine olive oil, 12.50, stock 7",
     "hide Sunshine olive oil on the till", "show Sunshine olive oil on the till", "rename Sunshine olive oil to Sunshine olive oil 500 ml on the till",
     "put Sunshine olive oil in Pantry on the till",
@@ -223,12 +224,12 @@ class TillDesk:
         return None
 
     def _till_write(self, text):
-        """("till", kind, query, value) for a fixed sentence; `X is sold out` only when X is exactly a till item (else the site's words)."""
+        """("till", kind, query, value) for a fixed sentence; `X is sold out` and `X costs us 6.20` only when X is exactly a till item (else the site's words)."""
         o = re.sub(r"\s+", " ", (text or "").replace("\u2019", "'").strip()).rstrip(".!")
         for kind, pattern in TILL_WRITES:
             if m := pattern.fullmatch(o):
                 q = _query(m["q"].lower()) if kind != "new" else m["q"].strip()
-                if kind == "sold_out" and not ((snap := self._snapshot()[0]) is not None and reads.exact(q, snap)):
+                if kind in ("sold_out", "cost") and not ((snap := self._snapshot()[0]) is not None and reads.exact(q, snap)):
                     return None
                 if kind == "unit":
                     return ("till", kind, q, (m["n"] or "") + (" each" if m["v"].lower() == "each" else " per lb"))
@@ -410,6 +411,11 @@ class TillDesk:
             return d.build_set_price(self._shared_testitem(items), cents_from_text(value, cfg.max_price_cents), cfg)
         hidden = [i for i in items if i.hidden and norm_name(i.name) == norm_name(query)]
         item = hidden[0] if value == "show" and len(hidden) == 1 else resolve_exact(query, items)
+        if kind == "cost":
+            got = parse_item(client.get_item(item.id))   # the undo needs the cost it has now, from the item itself
+            if (got.id, got.name) != (item.id, item.name):
+                raise NotExact("The till changed. Please ask again so I can check the right item.")
+            return d.build_set_cost(got, cents_from_text(value, cfg.max_price_cents), cfg)
         if kind == "unit":
             amount, _, how = value.partition(" ")
             if not amount:
@@ -495,6 +501,7 @@ class TillDesk:
             return NOT_DONE[status], ()
         with self.engine.journal.locked() as db: e = json.loads(db.execute("SELECT result FROM changes WHERE code=?", (code,)).fetchone()[0])  # noqa: E701
         now = {"set_price": lambda a: f"now costs {format_money(a['price'])}", "set_stock": lambda a: f"now shows {a['stock']}",
+               "set_cost": lambda a: f"now costs you {format_money(a['cost'])}" if a["cost"] else "has no cost filled in",
                "set_unit": lambda a: f"is now sold {'' if a['price'] is None else 'at '}{d.sold_as(a)}",
                "create_item": lambda a: f"is in it, SKU {voice.quote(a['sku'])}", "set_hidden": lambda a: "is hidden" if a["hidden"] else "is showing",
                "take_off": lambda a: "is off the till: hidden and not for sale" if True in (a.get("hidden"), a.get("available") is False, a.get("autoManage") is False) else "is back as it was",

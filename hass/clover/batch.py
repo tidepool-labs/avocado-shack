@@ -47,7 +47,8 @@ WORDS = {"code": "barcode", "sku": "SKU", "hidden": "at the register", "name": "
 ASKED = {"code": {"id", "name", "code", "reads", "photo"}, "sku": {"id", "name", "sku", "category"},
          "hidden": {"id", "name", "hidden"}, "name": {"id", "name", "to"}, "categories": {"id", "name", "category"}, "new": {"name", "price", "category", "code", "reads", "photo"}}
 SKIPPED = {"gone": "it is not on the till any more", "changed": "it changed on the till after this list was made",
-           "taken": "a till item has that number or name now", "there": "the till has that category now"}
+           "taken": "a till item has that number or name now", "there": "the till has that category now",
+           "renamed": "that category or label has another name on the till now, or is gone"}
 STOPPED = {"ended": "The till session ended or was stopped", "wrong": "One item did not read back as approved",
            "unclear": "I couldn't read one item back", "unread": "I couldn't read the till", "twice": "Two till items now have the same barcode, SKU or name",
            "pair": "The till now has two categories with one name",
@@ -110,7 +111,8 @@ def shown(field, value):
 class CachedTill:
     """The till as last read, for a rehearsal: the two reads a list makes, from the cache. It can't write (dryrun.DryRunWriteClient records)."""
 
-    def __init__(self, items):
+    def __init__(self, items, names=()):
+        self._groups = sorted(set(names) | {n for i in items for n in i.categories})   # the cache has no category ids
         self._raw = {i.id: {"id": i.id, "name": i.name, "sku": i.sku, "code": i.code, "price": i.price_cents, "priceType": i.price_type,
                             "hidden": i.hidden, "modifiedTime": i.modified_time, "categories": {"elements": [{"id": f"CACHED{k}", "name": n} for k, n in enumerate(i.categories)]}} for i in items}
 
@@ -118,7 +120,7 @@ class CachedTill:
         return list(self._raw.values())
 
     def list_categories(self):
-        return [{"id": "REHEARSAL", "name": n} for n in sorted({c["name"] for i in self._raw.values() for c in i["categories"]["elements"]})]
+        return [{"id": f"REHEARSAL{k}", "name": n} for k, n in enumerate(self._groups)]
 
     def get_item(self, item_id):
         if item_id not in self._raw:
@@ -380,6 +382,14 @@ def _twin(groups, rows):
     return next((_group(r) for r in rows if _pair(groups, r)), None)
 
 
+def _fits(client, row):
+    """The category or label a row puts an item in still has the name the owner approved: Clover links them by id."""
+    if row["field"] not in LINKED or len(_ids(row, "after")) <= len(_ids(row, "before")):
+        return True
+    names = dict(parse_categories(client.list_tags() if row["field"] == "tags" else client.list_categories()))
+    return ", ".join(sorted(names.get(i, "") for i in _ids(row, "after"))) == row["after"]
+
+
 def _moved(row, item):
     if item is None:
         return "gone"
@@ -472,7 +482,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 last = False
             elif row["field"] != "new":
                 seen = parse_item(client.get_item(row["id"]))
-                why = _moved(row, seen)
+                why = _moved(row, seen) or (None if _fits(client, row) else "renamed")
             if last and not why:
                 listed = parse_items(client.list_items())[0]
                 twin = _double(listed, ours)   # as above, of an item: first, whatever this read says about the current row

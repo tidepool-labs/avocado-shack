@@ -816,6 +816,26 @@ class Categories(Lists):
     def links(self):
         return [(r.url.partition("/FAKEMERCH0001")[2], *(json.loads(r.body)["elements"][0]["category"].values())) for r in self.till.seen if r.method != "GET"]
 
+    def test_a_category_renamed_after_the_question_gets_no_items(self):
+        """A list, a move and the undo of a move: the id would still work, but it is not the category the owner said yes to."""
+        for how in ("list", "move", "undo"):
+            for n in (0, 1, 2):
+                for gone in (False, True):
+                    with self.subTest(how=how, n=n, gone=gone):
+                        if how == "list":
+                            self.setUp()
+                            self.open()
+                            self.till.groups = [self.IN_PANTRY, self.CHEESE]
+                            code = batch.offer(self.engine, self.pantry("Plum jam", "Rye loaf"), sender="mike", chat="private")[0]
+                        else:
+                            code = self.moving(how == "undo")[0]
+                        held, to = self.held("Plum jam"), self.CHEESE if how == "move" else self.IN_PANTRY
+                        act = lambda: setattr(self.till, "groups", [*(g for g in (self.IN_PANTRY, self.CHEESE) if g != to), *([] if gone else [{**to, "name": "Gifts"}])])   # noqa: B023,E731
+                        self.after_look(self.ids["Plum jam"], n, act) if n else act()
+                        text = self.said(code)
+                        self.assertEqual((self.links(), self.outcome(code)[0], self.held("Plum jam")), ([], ["skipped", "skipped"], held))
+                        self.assertIn("has another name on the till now, or is gone: Plum jam", text)
+
     def test_a_move_goes_in_first_then_out_and_back(self):
         add, take = "/category_items", "/category_items?delete=true"
         for undo, sent, end, head in ((False, [(add, "FAKECAT00002"), (take, "FAKECAT00001")], ["Cheese"], "Move Plum jam on the till?"),
@@ -1417,6 +1437,19 @@ class ItemLabels(Lists):
             code = self.engine.undo(code, sender="mike", chat="private")[0]
         self.till.seen.clear()
         return code
+
+    def test_a_label_renamed_after_the_question_is_not_put_on(self):
+        for way in ("on", "undo off"):
+            for n in (0, 1, 2):   # before the yes; after the item was read in the first look; and in the last one
+                for gone in (False, True):
+                    with self.subTest(way=way, n=n, gone=gone):
+                        self.setUp()
+                        code = self.waiting(way)
+                        act = lambda: setattr(self.till, "tags", [self.SALE, self.TEA, *([] if gone else [{**self.LOCAL, "name": "Kitchen printer"}])])   # noqa: B023,E731
+                        self.after_look(self.jam["id"], n, act) if n else act()
+                        text = self.said(code)
+                        self.assertEqual((self.writes(), self.outcome(code)[0], self.on()), ([], ["skipped"], ["Sale"]))
+                        self.assertIn("has another name on the till now, or is gone: Plum jam.", text)
 
     def test_on_and_off_by_text_and_back(self):
         self.open()

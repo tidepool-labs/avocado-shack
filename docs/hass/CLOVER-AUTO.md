@@ -26,7 +26,7 @@ What always waits for a person: every write to Clover.
 | B. New items | a new item, **hidden**, with name, price and SKU. Its barcode follows in a kind A list made from the result, because a barcode never travels with a price, and its category in a kind G list | name and size from the label; **price typed by a person** | hide it again if it was shown (never delete) |
 | C. Hide | `hidden` only, and only from showing to hidden; showing an item stays its own yes | a person's list | show it again |
 | N. Names | `name` only; never a name another till item has | a person's list, or `rename X to Y on the till` | the old name |
-| G. Categories | an item's category, only when the till says in full that it has none (an answer without its categories is no proof; they are compared by id, not by name); the category must exist on the till | a person's list, or `put X in Y on the till` | take the item out of that one category again; the item and the category stay |
+| G. Categories | an item's category, only when the till says in full that it has none (an answer without its categories is no proof; they are compared by id, not by name); the category must exist on the till, and still have the name the owner approved when the item goes in (G, M and L: Clover links by id) | a person's list, or `put X in Y on the till` | take the item out of that one category again; the item and the category stay |
 | M. Move | one item from its one category to another, by text only: `put X in Y on the till` when it is in one already. Two steps, first in, then out; a stop in between leaves it in both. Gate 7 says when it can end in none | a person's words | the same two steps back, or only the first one's |
 | K. New categories | an empty category, by name; never a second one with a name the till has | a person's list | none: Hass never deletes a category. An empty one changes no item, and a person can delete it in Clover |
 | R. Category name | another name for one category, by text only: `rename category X to Y on the till`. Its items stay in it: Clover links them by id. Never a name another category has. Any change of a category between the two looks stops it, its order or deleted mark too; which items are in it is not read, a rename can't change that | a person's words | the old name back, when it still has ours |
@@ -75,7 +75,7 @@ Order of introduction: A, then B, then C. D and E stay one change per yes until 
 
 ## Undo
 
-`undo <batch code>` prepares the reverse batch from the journal: the values before, row by row. It is a batch like any other, with its own page and its own yes. A row that someone changed after the batch is left alone and listed. A new item is hidden, not removed. A first count on an item that had none cannot be undone; the page says so before the yes.
+`undo <batch code>` prepares the reverse batch from the journal: the values before, row by row. It is a batch like any other, with its own page and its own yes. A row that no longer holds the batch's value is left alone and listed; the undo shows the value now and after, so a value somebody typed again himself is seen before the yes. A new item is hidden, not removed. A first count on an item that had none cannot be undone; the page says so before the yes.
 
 ## What stays attended, always
 

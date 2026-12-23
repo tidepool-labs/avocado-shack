@@ -506,10 +506,11 @@ def batch_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic):
             known = {n for i in snapshot.items for n in i.categories}   # the cache has no category ids, and only the names in use
             named = {r["category"] for r in asked if kind == "G" and isinstance(r, dict) and isinstance(r.get("category"), str)}
             unseen = sorted(n for n in named if mapper.norm_name(n) not in {mapper.norm_name(k) for k in known})
-            made = batch.build(kind, asked, mapper.parse_items(batch.CachedTill(snapshot.items).list_items())[0], clover.max_price_cents, [("REHEARSAL", n) for n in sorted(known | set(unseen))])
+            till = batch.CachedTill(snapshot.items, unseen)
+            made = batch.build(kind, asked, mapper.parse_items(till.list_items())[0], clover.max_price_cents, mapper.parse_categories(till.list_categories()))
             with tempfile.TemporaryDirectory() as tmp:
                 engine = dryrun.DryRunEngine(tmp, replace(clover, daily_write_cap=max(clover.daily_write_cap, batch.MAX_ROWS)),
-                                             lambda token: dryrun.DryRunWriteClient(batch.CachedTill(snapshot.items)), read_loader=lambda path: None,
+                                             lambda token: dryrun.DryRunWriteClient(till), read_loader=lambda path: None,
                                              mike=("rehearsal", "rehearsal"))
                 code, _ = batch.offer(engine, made, sender="rehearsal", chat="rehearsal")
                 engine.handle("yes " + code, sender="rehearsal", chat="rehearsal")

@@ -1273,6 +1273,24 @@ class CategoryName(Lists):
         self.said(code)
         self.assertEqual((self.outcome(code), self.names()), ((["done"], None, "applied"), ["Pantry", "SNACKS"]))
 
+    def test_any_other_change_of_a_category_between_the_looks_sends_nothing(self):
+        """Not only its name: the order or the deleted mark, of this category or another. A rename, its undo, and a list of new ones."""
+        for how in ("rename", "undo", "new"):
+            for n in (0, 1):
+                for change in ({"sortOrder": 7}, {"deleted": True}):
+                    with self.subTest(how=how, n=n, change=change):
+                        self.setUp()
+                        if how == "new":
+                            self.open()
+                            code = batch.offer(self.engine, batch.build("K", [{"name": "Tea"}, {"name": "Eggs"}], self.items(), categories=[(c["id"], c["name"]) for c in self.till.groups]),
+                                               sender="mike", chat="private")[0]
+                            self.till.seen.clear()
+                        else:
+                            code = self.renaming(how == "undo")
+                        self.at_read(1, lambda: self.till.groups[n].update(change))   # noqa: B023
+                        self.said(code)
+                        self.assertEqual((self.outcome(code), self.writes()), ((["waiting"] * (2 if how == "new" else 1), "edited", "failed"), []))
+
     def test_somebody_else_at_either_look_sends_nothing(self):
         for undo in (False, True):
             new = "Snacks" if undo else "Chips"

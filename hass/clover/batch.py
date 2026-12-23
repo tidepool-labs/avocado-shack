@@ -392,6 +392,11 @@ def _double(listed, rows):
     return next((r["name"] for r in rows if _taken(r, listed)), None)
 
 
+def _whole(elements):
+    """Each category with everything the till says about it (order, deleted, ...), to see any change between two reads."""
+    return {(str(c.get("id")), json.dumps(c, sort_keys=True)) for c in elements}
+
+
 def _pair(groups, row):
     """The till has another category with this row's name."""
     return any(c[0] != row["id"] and norm_name(c[1]) == norm_name(_group(row)) for c in groups)
@@ -471,21 +476,26 @@ def _spend(engine, db, code, entry, admitted, client, practice):
     if not practice:
         db.execute("UPDATE changes SET status='intent',day=? WHERE code=?", (engine._day(), code))
     db.executemany("INSERT INTO batch_rows VALUES(?,?,'waiting',NULL)", [(code, n) for n in range(len(entry["rows"]))])
-    stop, spent, seen, groups, cats, twin, sent = None, False, None, (), None, None, []   # sent: the category rows that went out, with their ids
+    stop, spent, seen, groups, whole, cats, twin, sent = None, False, None, (), set(), None, None, []   # sent: the category rows that went out, with their ids
+
+    def read_groups():
+        nonlocal groups, whole
+        raw = list(client.list_categories())
+        groups, whole = parse_categories(raw), _whole(raw)
 
     def look(row, last=False):
         """Raise Moved unless this row may still be sent. The last look, right before the write, ends with the whole till: that one read shows
         the item itself, every name and number another item has by now, and the rows written before. For a new category it is all categories."""
-        nonlocal seen, listed, groups, cats, twin
+        nonlocal seen, listed, cats, twin
         seen = why = None
         try:
             if row["field"] in GROUPS:
-                groups = parse_categories(client.list_categories())
-                cats = set(groups) if cats is None else cats   # as this list found them, and what it made since
+                read_groups()
+                cats = set(whole) if cats is None else cats   # as this list found them, and what it made since
                 twin = _twin(groups, sent)   # a double of an earlier row that no read showed until now
                 name = dict(groups).get(row["id"]) if row["field"] == "renamed" else None
                 gone = row["field"] == "renamed" and name != row["before"] and ("changed" if name else "gone")
-                why = "pair" if twin else gone if gone else "there" if _pair(groups, row) else "edited" if set(groups) != cats else None
+                why = "pair" if twin else gone if gone else "there" if _pair(groups, row) else "edited" if whole != cats else None
                 last = False
             elif row["field"] != "new":
                 seen = parse_item(client.get_item(row["id"]))
@@ -550,7 +560,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
             for wait in READ_AGAIN:
                 time.sleep(wait)
                 if row["field"] in GROUPS:
-                    groups = parse_categories(client.list_categories())
+                    read_groups()
                     right, twin = (row["id"], _group(row)) in groups, twin or _twin(groups, sent)   # a later read may lag behind this one
                 else:
                     raw = client.get_item(row["id"])
@@ -562,7 +572,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
             mark(n, "done" if right else "wrong")
             other = False
             if row["field"] in GROUPS:
-                cats.add((row["id"], _group(row)))   # a rename is alone on its list, so nothing is compared with these after it
+                cats |= {c for c in whole if c[0] == row["id"]}   # a rename is alone on its list, so nothing is compared with these after it
             else:
                 known.setdefault(row["id"], [None]).append(item)
                 ours += [row] if right else []
@@ -578,12 +588,12 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 if row["field"] in GROUPS:
                     for wait in READ_AGAIN:   # a read can show ours and not yet the one somebody made in that same moment: one look proves nothing
                         time.sleep(wait)
-                        groups = parse_categories(client.list_categories())
+                        read_groups()
                         twin = twin or _twin(groups, sent)
                         if twin:
                             break
-                        stop = "edited" if more and set(groups) - cats else stop
-                    stop = "pair" if twin else "edited" if more and set(groups) != cats else stop
+                        stop = "edited" if more and whole - cats else stop
+                    stop = "pair" if twin else "edited" if more and whole != cats else stop
                 else:
                     for wait in READ_AGAIN if row["field"] in DOUBLES else (0,):   # only these can end up on two items
                         time.sleep(wait)

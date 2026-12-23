@@ -142,8 +142,8 @@ SHELF_CLOCK = "The last shelf check is dated in the future, so the date on this 
 MEET_NO = "Okay. Where should people meet? Tell me the spot, like a trailhead or a parking lot."  # HASS-CHAT-1
 # HASS-CHAT-1 (C): a proposal whose picture could not be drawn is never silent; the picture is tried once more a bit later
 PREVIEW_FAILED_HEAD = "I could not draw the picture right now; here is exactly what will change:"
-OWNER_CHECK_LINE = ("Picture: styled from your photo. I couldn't verify all the print. "
-                    "Please check the label against the package before you say yes.")  # AGE-2408 (G: A)
+OWNER_CHECK_LINE = ("Picture: styled from your photo. I couldn't verify all of it. "
+                    "Please check the label against the package, and that no part is missing, before you say yes.")  # AGE-2408 (G: A)
 # AGE-2149: edits of a listed product previewed as that product's own card (as product.add), never as the product grid.
 CARD_EDIT_OPS = frozenset({"product.set_photo", "product.edit", "product.set_availability", "product.clear_availability"})
 # P1F: a live approval preview that cannot go as its exact tracked card is never sent another way; the owner hears this.
@@ -548,6 +548,8 @@ def load_settings(sdir, photos=False) -> dict:
     owner_check = settings.get(photo_polish.OWNER_CHECK_SETTING, False)  # AGE-2408 (G: A): owner checks an unconfirmed label
     if type(owner_check) is not bool or owner_check and polish is not True:
         problems.append("photoOwnerCheck must be true or false, and true needs photo_polish")
+    cutout = settings.get("photoCutout")  # AGE-7666: cut the product out here instead of asking the image model; default off
+    if (wrong := photo_polish.cutout_problem(cutout, polish)): problems.append(wrong)
     intake = settings.get("itemIntake", False)  # HASS-INTAKE-2: the full intake interview for a new item; default off, like houseRender
     if type(intake) is not bool: problems.append("itemIntake must be true or false")
     npp = settings.get("npp", False)
@@ -565,6 +567,7 @@ def load_settings(sdir, photos=False) -> dict:
             "interpreterDailyCap": cap, "skillsMode": mode, "houseRender": house,  # SKILLS-FW-3
             **({"photo_polish": True} if polish is True else {}),  # HASS-IMAGE-1: only when on
             **({"photoOwnerCheck": True} if owner_check is True else {}),  # AGE-2408: only when on
+            **({"photoCutout": cutout} if cutout else {}),  # AGE-7666: only when set
             **({"hikeLookupContact": contact} if contact is not None else {}),  # HIKE-LOOKUP-2: only when set
             **({"itemIntake": True} if intake is True else {}),  # HASS-INTAKE-2: only when on
             **({"npp": True} if npp is True else {}),
@@ -610,7 +613,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         sdir = editor_mod.open_state(state_dir)
         self.settings, self.photos = load_settings(sdir, photos is not None), photos  # fetch(provider_id, n) -> [bytes]
         self.editor, self.interpreter, self.clock, self.labels, self._label_jobs = editor, interpreter, clock, labels, []
-        self._polish_jobs, self.polish_transport = [], None  # HASS-IMAGE-1: None = the real Hermes route (tests inject a stub)
+        cutout = self.settings.get("photoCutout")  # AGE-7666
+        self._polish_jobs, self.polish_transport = [], photo_polish.CutoutTransport(**cutout) if cutout else None  # HASS-IMAGE-1: None = the real Hermes route (tests inject a stub)
         self.sdir, self.previewer = sdir, previewer
         path = memory_mod.private_db(sdir, "conversation.sqlite3")
         self.db = sqlite3.connect(path, isolation_level=None)

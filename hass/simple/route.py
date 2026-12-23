@@ -1293,8 +1293,8 @@ def _till(conv, msg, now, plan, state):
     return {"write": "till-write-refused", "till": "till-draft"}.get(intent[0], "till-read")
 
 
-CHECK_LABEL = ("The new picture is styled from your photo. Please check the label on it matches your product before "
-               "you say yes.\n")
+CHECK_LABEL = ("The new picture is styled from your photo. Please check the label on it matches your product, "
+               "and that no part is missing, before you say yes.\n")
 
 
 def _check_note(conv, plan, draft):

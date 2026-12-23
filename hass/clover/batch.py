@@ -347,6 +347,7 @@ def offer(engine, batch, *, sender, chat):
     with engine.journal.locked() as db:
         sess = engine._gate(db, batch["undo_of"])
         _room(engine, db, batch)
+        _require_unanswered(db, batch)
         stored = json.dumps({**batch, "session": sess["id"]} if sess else batch, sort_keys=True)
         code = _code(stored)
         old = db.execute("SELECT draft, sender, chat, status FROM changes WHERE code=?", (code,)).fetchone()
@@ -512,6 +513,7 @@ def run(engine, db, code, stored, started=None, practice=False):
     entry = json.loads(stored)
     if _code(stored) != code:   # a row changed after the owner saw the list: his yes was not for this one
         raise d.DraftRefused("That is not a current till approval code.")
+    _require_unanswered(db, entry)   # a different preview code may have answered this row before the sender got the lock
     engine._gate(db, entry["undo_of"])
     _room(engine, db, entry)
     admitted = engine.session.admit(db, code, stored, started) if engine.session else None
@@ -726,6 +728,59 @@ def report(made, code):
     if made["stopped"] != "twice" and any(o["status"] == "done" and r["field"] in DOUBLES and r["after"] for r, o in zip(rows, made["outcome"])):
         lines.append("I saw no double, but Clover can show one late. If you gave an item the same name or number just now too, please look at the items in Clover.")
     return "\n".join(lines)
+
+
+PREPARED = "clover/prepared.json"   # {"lists": [{"kind", "rows"}]} in the order they are offered; written by `cli.py batch queue`
+
+
+class Answered(d.DraftRefused):
+    """This prepared change was sent, or got a no, in the meantime."""
+
+
+def _mark(kind, row):
+    """What a prepared change is known by, in its draft: the whole row. Another change of the same item is another one."""
+    return hashlib.sha256(json.dumps([kind, row], sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _answered(db):
+    """The marks of the prepared changes that were sent once, whatever came of it, or got a no: never offered again by itself, also not after an undo."""
+    got = set()
+    for code, stored, status in db.execute("SELECT code, draft, status FROM changes WHERE draft LIKE '%\"prepared\"%'").fetchall():
+        mark = json.loads(stored).get("prepared")
+        if mark and (status == "dropped" or db.execute("SELECT 1 FROM batch_rows WHERE code=? AND status IN ('sent','done','wrong')", (code,)).fetchone()):
+            got.add(mark)
+    return got
+
+
+def _require_unanswered(db, entry):
+    # Use the same journal lock for this check and for storing or spending the draft.
+    if (mark := entry.get("prepared")) and mark in _answered(db):
+        raise Answered("That prepared change has its answer already.")
+
+
+def next_prepared(engine, prepared, *, sender, chat):
+    """`next till change`: (code, text) of the first prepared change that still fits the till as it is now, as a list of one."""
+    with engine.journal.locked() as db:
+        answered = _answered(db)
+    client = engine._client()
+    items, categories = parse_items(client.list_items())[0], parse_categories(client.list_categories())
+    ready, unfit = [], 0
+    for kind, row in ((p["kind"], row) for p in prepared for row in p["rows"]):
+        if _mark(kind, row) in answered:
+            continue
+        try:
+            ready.append({**build(kind, [row], items, engine.config.max_price_cents, categories), "prepared": _mark(kind, row)})
+        except d.DraftRefused:   # done by hand, renamed, gone: a person looks at the prepared list, not at the till
+            unfit += 1
+    out = f"\n{unfit} prepared {'change does' if unfit == 1 else 'changes do'} not fit the till any more, so I leave {'it' if unfit == 1 else 'them'} out." if unfit else ""
+    while ready:
+        try:
+            code, text = offer(engine, ready.pop(0), sender=sender, chat=chat)
+        except Answered:   # while we were reading the till
+            continue
+        more = len(ready)
+        return code, text + (f"\n{more} more {'is' if more == 1 else 'are'} prepared. For the next one say: next till change." if more else "\nThis is the last prepared one.") + out
+    raise d.DraftRefused("There is no prepared till change left." + out)
 
 
 def rename(engine, query, name, *, sender, chat):

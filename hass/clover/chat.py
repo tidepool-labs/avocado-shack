@@ -44,6 +44,7 @@ TILL_WRITES = (("received", re.compile(r"(?:we )?received (?P<n>\d+(?:\.\d+)?) (
                ("take_off", re.compile(r"(?:take|remove) (?P<q>.+?) (?:off|from) the till", re.I)))
 COUNTS = re.compile(r"\s*counts? on the till\s*:(.+)", re.I | re.S)   # AGE-7674: many in one message, also one per line
 CODED, SITE_OPS = re.compile(r"(yes|no|undo) ([0-9a-f]{8})"), frozenset({"product.set_availability", "product.clear_availability"})
+NEXT = re.compile(r"(?:show me )?(?:the )?next till change")   # AGE-7674: the prepared changes, one yes each
 HOW = "I change the till only with a few fixed sentences, like " + voice.quote("set Sunshine olive oil to 7") + ". Say help to see them all."
 NOT_OWNER = "I only change the till for the owner, in his own chat. Nothing was changed."
 TILL_DOWN, SITE_UNKNOWN = "I can't reach the till, so nothing was changed.", "I couldn't check the website for that item, so nothing was prepared."
@@ -63,7 +64,7 @@ HELP = "Till (each needs your yes and its code): " + "; ".join(map(voice.quote, 
     "hide Sunshine olive oil on the till", "show Sunshine olive oil on the till", "rename Sunshine olive oil to Sunshine olive oil 500 ml on the till",
     "put Sunshine olive oil in Pantry on the till", "rename category Snacks to Chips and nuts on the till",
     "label Sunshine olive oil as Local on the till", "take the label Local off Sunshine olive oil on the till",
-    "count on the till: Sunshine olive oil 7",
+    "count on the till: Sunshine olive oil 7", "next till change",
     "take Sunshine olive oil off the till",
     "delete Sunshine olive oil from the till permanently", "undo <code>"))) + "." \
        + " Website links (owner only): " + "; ".join(map(voice.quote, ("link all <code>", "link Sunshine olive oil to <SKU>", "unlink Sunshine olive oil",
@@ -200,6 +201,8 @@ class TillDesk:
             return self._till_write(text)
         if self.engine is not None and (m := COUNTS.fullmatch(text or "")):
             return ("till", "counts", m[1].strip(), None)
+        if self.engine is not None and NEXT.fullmatch(t):
+            return ("till", "next", None, None)
         if m := CODED.fullmatch(t):
             with self.engine.journal.locked() as db:
                 return (m[1], m[2]) if db.execute("SELECT 1 FROM changes WHERE code=? AND sender=? AND chat=?", (m[2], sender, chat)).fetchone() else None
@@ -380,6 +383,8 @@ class TillDesk:
                 return self.engine.undo(intent[1], sender=sender, chat=chat, site=lambda iid: self._site(iid, worktree))[1]
             if intent[1] == "counts":
                 return batch.counts(self.engine, intent[2], now, sender=sender, chat=chat)[1]
+            if intent[1] == "next":
+                return batch.next_prepared(self.engine, self._prepared(), sender=sender, chat=chat)[1]
             if one := {"rename": batch.rename, "category_name": batch.rename_category, "label": batch.label, "unlabel": batch.unlabel, "category": batch.categorize}.get(intent[1]):
                 return one(self.engine, *intent[2:], sender=sender, chat=chat)[1]
             return self.engine.offer(self._draft(*intent[1:], worktree), sender=sender, chat=chat)[1]
@@ -387,6 +392,13 @@ class TillDesk:
             return str(exc)
         except Exception:  # noqa: BLE001 - the till could not be read or the token is not usable: nothing is drafted
             return TILL_DOWN
+
+    def _prepared(self):
+        """The prepared changes, or none when there is no private, whole file."""
+        try:
+            return json.loads(reports._read_regular(f"{self.state}/{batch.PREPARED}"))["lists"]
+        except (OSError, ValueError, KeyError, TypeError, cache.CacheUnsafe):
+            return []
 
     def _draft(self, kind, query, value, worktree):
         """The drafts.py draft for one fixed sentence, from the till as it is now (a live read, never the cache)."""

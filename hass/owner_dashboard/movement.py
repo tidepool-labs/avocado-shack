@@ -34,7 +34,7 @@ from . import coverage
 from .periods import PACIFIC, Range, local_instant, utc
 
 LABEL = "Observed stock decreases \u2014 includes stock edits; not sales"
-MAX_GAP = timedelta(minutes=35)      # about two ordinary sync intervals (contract owner-view)
+MAX_GAP = timedelta(minutes=125)     # about two ordinary sync intervals, hourly since AGE-7674 (contract owner-view)
 DEMAND_DAYS = 28
 EXCLUDED = ("no-count-now", "item-changed", "no-comparable-pair")
 NO_RUNWAY = ("counts-not-quoted", "no-count", "no-sales-source", "units-not-reconciled", "history-incomplete",

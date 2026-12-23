@@ -112,7 +112,9 @@ owner text, identifiers of owner chats, credentials, or subprocess output.
   is admitted until a dated build has landed.
 - `baseline`: build/check and show a manifest confirmation plus privacy pattern
   ids. `baseline --confirm HASH12` releases only that matching privacy-safe build.
-  No grandfathering is used for baseline publication.
+  No grandfathering is used for baseline publication. `new_layout: true` in the preview
+  means a card layout that nobody released yet would go out too; `--keep-layout` (on both
+  runs) leaves it out. The publish step builds only the bytes the code stands for.
 - `retry CHANGE_ID`: only a not-published release, only if the remote does not
   already contain it. Rebuild/check, check STOP again, and attempt a normal push.
 - `resolve CHANGE_ID --as live|reverted`: G's attended conclusion for unknown or

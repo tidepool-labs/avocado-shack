@@ -106,7 +106,7 @@ class CountsAndStatuses(unittest.TestCase):
 class AgeAndSource(unittest.TestCase):
     def test_age_labels_follow_the_till_reader_and_a_failure_never_advances_as_of(self):
         cases = {   # name: (pull at, failure, now, freshness, counts quoted)
-            "stale after 20 min": (NOW, None, NOW + timedelta(minutes=21), "stale", True),
+            "stale after 75 min": (NOW, None, NOW + timedelta(minutes=76), "stale", True),
             "failed refresh keeps the older pull": (NOW, ("unreachable", NOW + timedelta(minutes=30)),
                                                     NOW + timedelta(minutes=31), "unreachable", True),
             "over 24 h: not quoted": (NOW, None, NOW + timedelta(hours=24, seconds=1), "expired", False),

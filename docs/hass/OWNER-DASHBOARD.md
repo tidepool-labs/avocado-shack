@@ -100,7 +100,7 @@ figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate
 
 - **Observed stock decreases — includes stock edits; not sales.** Read only from the till cache's own per-read counts
   (same till only, reads no newer than the snapshot shown). Only positive drops between two consecutive reads that both
-  hold a good count, at most 35 minutes apart, and whose whole interval lies inside the period; a drop over a period
+  hold a good count, at most 125 minutes apart, and whose whole interval lies inside the period; a drop over a period
   boundary, a gap or a missing count is left out, and a restock is never a negative sale. Coverage lists the covered
   read intervals and the gaps; a gap is never zero.
 - The cache keeps no unit per read, so a pair counts only when the item's till record has not changed since the pair

@@ -140,7 +140,7 @@ class EnclosedLabelTests(unittest.TestCase):
         out = self.render(buf.getvalue())
         self.assertEqual(out["report"].get("source"), "alpha channel")
         self.assertNotIn("enclosed_background", out["report"])
-        self.assertEqual(out["check"], hs.check_image(out["jpeg"], self.spec))
+        self.assertEqual(out["check"], hs.check_image(out["jpeg"], self.spec, on_page=True))
 
 
 if __name__ == "__main__":

@@ -159,7 +159,7 @@ class ReportTests(CliCase):
     def test_render_labels_stale_outage_and_escapes_imported_names(self):
         sample = Snapshot((replace(self.snapshot.items[0], name="[click](https://bad)\n# heading", stock=Decimal(0)),), T0)
         doc = reports.low_stock(sample)
-        self.assertIn("Snapshot: stale", reports.render_md(doc, T0 + timedelta(hours=1)))
+        self.assertIn("Snapshot: stale", reports.render_md(doc, T0 + timedelta(hours=2)))
         self.assertIn("Snapshot: unreachable", reports.render_md(doc, T0, False))
         self.assertIn("Snapshot: too-old", reports.render_md(doc, T0 + timedelta(days=2)))
         text = reports.render_md(doc, T0)
@@ -226,7 +226,7 @@ class ReportChatTests(ConversationTestCase):
         self.assertEqual((self.drafts(), self.commits()), ([], 0))
 
     def test_chat_preserves_age_outage_identity_and_unavailable_content(self):
-        self.now += timedelta(hours=1)
+        self.now += timedelta(hours=2)
         self.say("till report", sender=self.G, chat=self.GCHAT)
         self.assertIn("as of", self.replies()[0])
         cache.record_failure(self.repo.state, "unreachable", self.now, identity=identity())

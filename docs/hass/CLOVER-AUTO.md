@@ -50,6 +50,7 @@ Order of introduction: A, then B, then C. D and E stay one change per yes until 
 4. A barcode is written only if no other till item has it. A barcode that is already on two till items is a question for a person.
 5. A new item is refused if the till has an item with the same barcode, or the same name, hidden ones included.
 6. The private state is backed up before the session, and the restore is proven first.
+7. One sender at a time: a batch is admitted once, under the same lock that covers its checks and its writes, so two workers can never send the same batch or give two items one barcode. Someone can still edit Clover by hand at the same moment. Clover offers no lock against that, so after each barcode or new item Hass reads the till again for a second item with the same barcode, and stops the batch if it finds one.
 
 ## Undo
 
@@ -69,8 +70,9 @@ Prices, first counts, anything with two candidates, showing an item at the regis
 
 1. Build kind A with the fixture till, including the stop, skip and undo cases.
 2. Rehearse on the installed version with writes off: the page, the yes, the report.
-3. First live batch: **five real items**, chosen by the owner, attended, read back in Clover. No test items and no made-up items.
-4. If all five are right, batches of up to 25. Then kind B, starting with five again.
+3. First live write: **the approved test item**, attended, with its read-back and its undo. This is the standing hold on Clover writes ("test item first") and the write go-live rule in CLOVER.md. Approving this page does not lift it. The owner has also said he would rather not test on made-up items; only he can decide to start with a real item instead, as a separate decision.
+4. Then a batch of **five real items**, chosen by the owner, attended, read back in Clover.
+5. If all five are right, batches of up to 25. Then kind B, starting with five again.
 
 ## How we know it works
 

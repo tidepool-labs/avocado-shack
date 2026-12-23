@@ -65,7 +65,7 @@ class Draft:
 
     def render(self, code):
         """The owner-facing text: the change, any warnings, and the one line that names the code."""
-        out = list(self.lines) + [f"Note: {w}" for w in self.warnings] + ([SAME_SECOND] if self.kind in _OWN else [])
+        out = list(self.lines) + [f"Note: {w}" for w in self.warnings] + ([same_second(self.kind)] if same_second(self.kind) else [])
         out.append(f"Reply yes {code} to do this, or no {code} to drop it. Nothing changes until you say yes.")
         return "\n".join(out)
 
@@ -79,8 +79,14 @@ def _base(item):
     return {"modifiedTime": item.modified_time, "stockModifiedTime": item.stock_modified}
 
 
-# The one round trip Clover leaves open (CLOVER.md, "Stale check at apply"): in the preview of every kind of _OWN and of its undo.
-SAME_SECOND = "If somebody changes the same thing on this item in Clover in the very second I write, theirs is replaced."
+def same_second(kind):
+    """The one round trip Clover leaves open (CLOVER.md, "Stale check at apply"), as the owner reads it in the preview of this kind and of its
+    undo; None for a kind it does not touch. Clover takes a count as a whole number of its own, never as "12 more", so a sale can get lost."""
+    if kind == "set_stock":
+        return "If one is sold, or its count is changed in Clover, in the very second I write, that is missing from the count."
+    return "If somebody changes the same thing on this item in Clover in the very second I write, theirs is replaced." if kind in _OWN or kind == "take_off" else None
+
+
 # What a change that leaves the count alone reads and writes. A sale moves only the stock's own time, so for these kinds it is no edit: a busy
 # item's price could otherwise never be approved, or undone, once one was sold. An edit in Clover moves the item's time.
 _OWN = {"set_price": lambda i: {"price": i.price_cents}, "set_sku": lambda i: {"sku": i.sku}, "set_hidden": lambda i: {"hidden": i.hidden},

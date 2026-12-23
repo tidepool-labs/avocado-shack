@@ -221,8 +221,8 @@ def settle(state):
 
 def review(state, snapshot, content, doc=None, undo=None, confirm=None):
     """Counts and a confirm code; with that code, write exactly this list, or take back the applied list with the code ``undo``. Reads
-    and writes under the lock. The code covers every row's before and after and all present links and reasons, so any change in between
-    asks for a new look. A row that already is as wanted is not ours and undo leaves it; so is a row somebody changed after us."""
+    and writes under the lock. The code covers every row's before and after, all present links and reasons and how many lists were applied
+    before, so any change in between asks for a new look and the same list applied again later gets a code, and an undo, of its own. A row that already is as wanted is not ours and undo leaves it; so is a row somebody changed after us."""
     with locked(state):
         now, receipts = _present(state), _receipts(state)
         if undo is None:
@@ -233,7 +233,7 @@ def review(state, snapshot, content, doc=None, undo=None, confirm=None):
             if undo not in receipts or any(r.get("undoes") == undo for r in receipts.values()):
                 raise ValueError("link review: nothing to undo")
             change = {k: {p: [after, before] for p, (before, after) in receipts[undo][k].items() if now[k].get(p) == after} for k in now}
-        code = hashlib.sha256(json.dumps([change, undo, now], sort_keys=True).encode()).hexdigest()[:12]
+        code = hashlib.sha256(json.dumps([change, undo, now, len(receipts)], sort_keys=True).encode()).hexdigest()[:12]
         count = {"links": len(change["links"]), "reasons": len(change["notes"]), "confirm": code}
         if not any(change.values()):
             return {"result": "nothing", **count}

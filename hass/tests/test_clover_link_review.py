@@ -94,6 +94,18 @@ class LinkReviewTests(Fixture, CliCase):
         self.undo(done)
         self.assertEqual(self.links(), {"avocado": {"cloverId": "FAKEITEM00001"}})
 
+    def test_the_same_list_applied_again_has_its_own_undo(self):
+        # Bug (second review of #857): apply, undo, apply again gave the first code back, and the second application could not be undone.
+        first = self.applied()
+        self.undo(first)
+        self.put("links.json", {})
+        second = self.applied()
+        self.assertNotEqual(first, second)
+        self.assertEqual((len(self.links()), len(self.notes())), (2, 2))
+        self.assertEqual(self.undo(first)["problem"], "link review: nothing to undo")
+        self.assertEqual(self.undo(second)["result"], "undone")
+        self.assertEqual((self.links(), self.notes()), ({}, {}))
+
     def racing(self, act):
         """Start ``act`` while another writer holds the lock and changes links.json; return what act answered once the lock is free."""
         got = []

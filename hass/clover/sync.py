@@ -56,9 +56,11 @@ def stock_by_item(stock_elements):
     return out
 
 
-def rows(item_elements, stock_elements):
+def rows(item_elements, stock_elements, partial=None):
     """(cache rows, skipped): one row per item id; a malformed element or a repeated id's dropped copy is counted, never fatal, never echoed.
-    A repeated id (a paged list can return an item twice when it is edited mid-pull) keeps the greater modifiedTime, a tie the first listed."""
+    A repeated id (a paged list can return an item twice when it is edited mid-pull) keeps the greater modifiedTime, a tie the first listed.
+    `partial`, a set, gets the ids whose kept copy came without its whole category list."""
+    partial = set() if partial is None else partial
     stocks = stock_by_item(stock_elements)
     out, skipped, seen = [], 0, {}
     for raw in item_elements:
@@ -82,17 +84,20 @@ def rows(item_elements, stock_elements):
         if item.id not in seen:
             seen[item.id] = (len(out), mod)
             out.append(row)
+            partial.update([item.id] if item.category_ids is None else [])
             continue
         skipped += 1   # the dropped copy is counted, never kept
         at, kept = seen[item.id]
         if mod is not None and (kept is None or mod > kept):   # None lowest; a tie keeps the first listed
             out[at] = row
+            (partial.add if item.category_ids is None else partial.discard)(item.id)
             seen[item.id] = (at, mod)
     return out, skipped
 
 
 def pull(client):
-    """Ask the till for every item and every stock record. Raises the client's CloverError on any failure (nothing is half-written)."""
+    """Ask the till for every item and every stock record. Raises the client's CloverError on any failure (nothing is half-written).
+    Returns (cache rows, skipped, how many items came without their whole category list)."""
     items = client.list_items()
-    stocks = client.list_stocks()
-    return rows(items, stocks)
+    stocks, partial = client.list_stocks(), set()
+    return *rows(items, stocks, partial), len(partial)

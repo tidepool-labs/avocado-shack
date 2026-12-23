@@ -266,6 +266,29 @@ class ReleaseCase(unittest.TestCase):
         self.assertEqual(self.push_calls, 0)
         self.assertNotIn(self.entry()['state'], p.journal.LANDED)
 
+    def test_a_changed_baseline_is_never_published_without_a_new_yes(self):
+        # Bug (review of #861): with no layout pending both rebuilds are the same, and that counted as confirmed. First try and retry.
+        extra = {'late.txt': b'new day'}
+        plain = lambda *a, checks=False, keep_layout=False: {**self.fixture_build(*a, checks), 'assets/products/photo-new.webp': b'picture'}  # noqa: E731
+        later = lambda *a, **kw: {**plain(*a, **kw), **extra}  # noqa: E731
+        self.live.build = plain
+        code = self.live.operate('baseline')['manifest']
+        builds = []
+
+        def moved(*a, **kw):
+            builds.append(a)
+            return (plain if len(builds) == 1 else later)(*a, **kw)
+        self.live.build = moved
+        self.live.operate('baseline', confirm=code)
+        entry = self.entry()
+        self.assertEqual((entry['state'], self.push_calls), ('not-published', 0))
+        self.live.operate('retry', entry['change_id'])
+        self.assertEqual((self.entry()['state'], self.push_calls), ('not-published', 0))
+        self.live.build = plain   # the confirmed bytes again: the same yes still holds
+        self.live.operate('retry', entry['change_id'])
+        self.assertIn(self.entry()['state'], p.journal.LANDED)
+        self.assertEqual(self.push_calls, 1)
+
     def test_stale_and_bad_hash_are_not_applied_duplicate_does_not_push(self):
         d = self.draft()
         result = self.live.apply(d['change_id'], 'wrong')

@@ -1046,15 +1046,14 @@ class LiveEditor(conversation.Editor):
         return sitegen.publish_files(content, folder, today=date.fromisoformat(today), preserve_counter=keep)
 
     def confirmed_baseline(self, j):
-        """The baseline build the operator confirmed. The confirm code decides about the pending card layout, so the publish step and a
-        retry need no extra record: with a layout pending, bytes that do not match the code are never published."""
+        """The baseline build the operator confirmed, or ValueError. The confirm code says which layout it was, so the publish step and a
+        retry need no extra record. Bytes with another code are never published, also when a later day or a changed input made them:
+        the release stops as not published, and after `unblock` a new baseline shows them for a new yes."""
         args = (j['writer_after'], j['today'], j['change_id'], 'baseline')
-        files = self.build(*args, checks=True)
-        if manifest_code(files) == j['code']: return files
-        kept = self.build(*args, keep_layout=True)
-        if kept == files: return files
-        if manifest_code(kept) != j['code']: raise ValueError('confirmed-build')
-        return kept
+        for how in ({'checks': True}, {'keep_layout': True}):  # one commit: its checks run once
+            files = self.build(*args, **how)
+            if manifest_code(files) == j['code']: return files
+        raise ValueError('confirmed-build')
 
     def baseline(self, books, cid):
         if books['last_build_today'] is None: raise ValueError('baseline-date')

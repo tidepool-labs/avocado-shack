@@ -477,7 +477,10 @@ class ProductionEngine(SenderCase):
                 self.assertEqual(till.items[self.ITEM]["itemStock"]["quantity"], before)
             finally:
                 admission.close_session(eng.journal, time.time)
-        self.assertEqual(self.starts(), [("PUT", "/item_stocks/" + self.ITEM)] * 2)
+        sent, preview, undone = self.starts()
+        self.assertEqual(sent, ("PUT", "/item_stocks/" + self.ITEM))
+        self.assertEqual((preview[0], preview[1].split("?", 1)[0]), ("GET", "/items/" + self.ITEM))
+        self.assertEqual(undone, sent)
 
 
 if __name__ == "__main__":

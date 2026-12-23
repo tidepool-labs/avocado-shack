@@ -115,7 +115,7 @@ class CloverClient:
     def __reduce__(self):
         raise TypeError("CloverClient cannot be serialised")
 
-    def guard_reads(self, before):
+    def _guard_reads(self, before):
         """Attach a pre-request check to a newly constructed preview client only."""
         self._before_read = before
         return self

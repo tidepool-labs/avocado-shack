@@ -142,9 +142,13 @@ class TestitemTests(NoNetwork):
     def test_c4_fake_till_rehearsal(self):
         # C4: accepting the syntax alone would miss a dropped category link or a count that never reaches the till.
         fake = FakeClover(merchant=MID, categories=(CATEGORY,))
+        read = Path(self.config.token_file)
+        read.touch(mode=0o600)
+        read.write_text(FAKE_TOKEN, encoding="utf-8")
         self.enterContext(mock.patch.dict("hass.clover.client.HOSTS", {"sandbox": "https://till.invalid"}))
         engine = ApplyEngine(self.root, self.config,
-                             lambda token: CloverWriteClient(MID, token, fake, min_interval=0, max_retries=0),
+                             lambda token, check=None: CloverWriteClient(MID, token, fake, min_interval=0,
+                                                                          max_retries=0, check=check),
                              mike=tuple(OWNER.values()), clock=NOW.timestamp)
         desk = TillDesk(self.root, self.settings, engine=engine)
         expected = (("Category: Fixture Pantry", "is in it, SKU"),

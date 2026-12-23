@@ -99,7 +99,7 @@ class ApplyEngine:
             except d.DraftRefused as exc:
                 raise SessionEnded(str(exc)) from None
 
-        return client.guard_reads(before) if self.session is not None else client
+        return client._guard_reads(before) if self.session is not None else client
 
     def _preview_start(self, sender, chat, *, undo=None):
         if (sender, chat) not in self.owners or ";+;" in chat:

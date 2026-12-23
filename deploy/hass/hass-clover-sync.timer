@@ -1,8 +1,8 @@
 [Unit]
-Description=Run the Hass Clover read-only till sync every 15 minutes (HASS-CLOVER-2; template, not installed by default)
+Description=Run the Hass Clover read-only till sync every hour (HASS-CLOVER-2; template, not installed by default)
 
 [Timer]
-OnCalendar=*:0/15
+OnCalendar=hourly
 RandomizedDelaySec=60
 AccuracySec=30s
 Persistent=true

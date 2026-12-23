@@ -28,7 +28,7 @@ check id and short detail only (no message text, sender or number). One JSON lin
 mac-forwarder-old (AGE-2252: product cards the Mac's puller, older than card receipts, can never take),
 mac-silent, release-open, release-books, live-unconfirmed, host-config, publishing-stopped / stopped-long; with a host.json `clover` block
 (HASS-CLOVER-2) also clover-token (one problem word for the token file, lstat only, never opened) and clover-sync (no good till pull for
-over 2 h). --alert-log FILE
+over 3 h). --alert-log FILE
 appends `<UTC> HASS-HEALTH <fp12> <check ids>` when notify and problems; healthy runs append `ok` so the reader can clear old alerts even if --seen was already healthy. --seen FILE (outside the repo and state dir, not a symlink) keeps the last
 fingerprint; notify only when it changed (else notify = not ok). No send; the only network use is --model's loopback
 GET. Exit 0 ok, 1 problems, 2 unsafe.
@@ -261,7 +261,7 @@ def _release_checks(hdir: Path, now: datetime, problems: list) -> None:  # state
     if open_states: problems.append(_problem("release-open", ",".join(sorted(open_states))))
     if n := sum(j["state"] in ("unconfirmed", "unknown") for j in entries): problems.append(_problem("live-unconfirmed", str(n)))
 
-CLOVER_STALE_HOURS = 2  # HASS-CLOVER-2: the 15-minute sync has not worked for this long
+CLOVER_STALE_HOURS = 3  # HASS-CLOVER-2: the hourly sync has not worked for this long (one missed pull is not a problem yet)
 
 
 def _clover_checks(cfg, now: datetime, problems: list) -> None:

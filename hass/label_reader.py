@@ -160,16 +160,17 @@ def question(found, makers=None, products=None) -> str:
 class LabelReader(LocalInterpreter):
     """read(image_bytes, categories) -> dict. Transport is (url, body_bytes, headers, timeout) -> (status, body_bytes),
     as for LocalInterpreter; base_url, model and timeout are validated the same way (no default model)."""
+    PROMPT, keep = PROMPT, staticmethod(keep)  # hass/intake_batch.py asks one more question
 
     def __init__(self, base_url, model, timeout=30, transport=None, api="ollama", fallback=None):
-        super().__init__(base_url, model, PROMPT, timeout=timeout, transport=transport, api=api)
+        super().__init__(base_url, model, self.PROMPT, timeout=timeout, transport=transport, api=api)
         if fallback is not None and not isinstance(fallback, LabelReader): raise ValueError("fallback must be a LabelReader")
         if fallback is not None and fallback.fallback is not None: raise ValueError("fallback must not have a fallback of its own")
         self.fallback = fallback  # HASS-INTERP-OPENAI-1: asked once, and only, when this reader failed
 
     def _label_request(self, image_bytes, categories=(), owner_text="") -> bytes:
         image = bytes(image_bytes)
-        prompt = PROMPT + json.dumps(list(categories), ensure_ascii=False)
+        prompt = self.PROMPT + json.dumps(list(categories), ensure_ascii=False)
         context = "Inspect this photo." + (" Owner context: " + owner_text if owner_text else "")
         if self.api != "ollama":  # HASS-INTERP-OPENAI-1: the photo as a data URI, same prompt, non-thinking JSON reply (HASS-CLOUD-CODEX-1: codex too)
             uri = f"data:{interpreter_local.image_type(image)};base64,{base64.b64encode(image).decode('ascii')}"
@@ -196,7 +197,7 @@ class LabelReader(LocalInterpreter):
         try:
             if not isinstance(image_bytes, (bytes, bytearray)) or not image_bytes: raise _Failed("shape")
             categories = list(categories or ())
-            return keep(self._call(self._label_request(image_bytes, categories, owner_text)), categories)
+            return self.keep(self._call(self._label_request(image_bytes, categories, owner_text)), categories)
         except _Failed as failure:
             self.last_error = failure.args[0]
             return {}

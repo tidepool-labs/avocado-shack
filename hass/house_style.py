@@ -317,13 +317,33 @@ def _within(value, stat, slack=0.0, scale=0.0):
     return value is not None and lo - pad <= value <= hi + pad
 
 
-def check_image(data: bytes, spec=None, *, enclosed_background=None) -> dict:
+PAGE = (247, 242, 231)  # #f7f2e7: what the live site shows behind every product picture. Any other colour reads as a pasted box
+
+
+def page_step(im) -> int:
+    """Largest difference (levels, 0..255) between the outer 2 percent of a picture and the page, at full size and at the widths the site
+    shows it (item page and grid on 430 and 390 px phones). It proves the rim only: uneven ground further in can still show as a box, so
+    it is for pictures whose ground we painted ourselves."""
+    Image, _ = _pil()
+    box_filter = getattr(Image, "Resampling", Image).BOX
+    im, worst = im.convert("RGB"), 0
+    for width in (im.width, 430, 390, 180):
+        seen = im if width == im.width else im.resize((width, max(1, round(im.height * width / im.width))), box_filter)
+        (w, h), b = seen.size, max(1, round(.02 * width))
+        for box in ((0, 0, w, b), (0, h - b, w, h), (0, 0, b, h), (w - b, 0, w, h)):
+            for (low, high), want in zip(seen.crop(box).getextrema(), PAGE):
+                worst = max(worst, abs(low - want), abs(high - want))
+    return worst
+
+
+def check_image(data: bytes, spec=None, *, enclosed_background=None, on_page=False) -> dict:
     """Score picture bytes (JPEG/PNG/WEBP) against the measured catalog look.
 
     ``enclosed_background`` is the renderer's own measure (share of its analysis frame) of the enclosed pockets of its
     cut-out it could not show to be product (a pocket is product only when printed and off the background plane).
     ``None`` (any picture we did not cut out ourselves) keeps the full check. When it is 0, every ivory-coloured patch
-    inside the product is a printed label, so only the patch count limit applies."""
+    inside the product is a printed label, so only the patch count limit applies.
+    ``on_page`` is for a picture whose ground we painted: its rim must be the page colour (JPEG rounding allowed)."""
     spec = spec or load_spec()
     m_spec = spec["pictures"]["catalog"]["metrics"]
     im, _ = open_image(data)
@@ -337,6 +357,9 @@ def check_image(data: bytes, spec=None, *, enclosed_background=None) -> dict:
     if not m["subject_found"]:
         return _result(checks + [_c("subject visible", False, "nothing differs from the background", 3, True)])
     bg = m["bg_rgb"]
+    if on_page:
+        step = page_step(im)
+        checks.append(_c("no visible box edge against the page", step <= 2, f"{step} levels", 4, True))
     checks += [
         _c("background colour (warm ivory)", all(m_spec[f"bg_{'rgb'[i]}"]["min"] - 6 <= bg[i] <= m_spec[f"bg_{'rgb'[i]}"]["max"] + 6 for i in range(3)), f"rgb{tuple(bg)}", 4, True),
         _c("background even", m["bg_spread"] <= m_spec["bg_spread"]["p95"] * 1.5 + 1, f"spread {m['bg_spread']}", 2),

@@ -18,7 +18,7 @@ def snap(minutes_old=5, extra=()):
 
 class FreshnessTests(unittest.TestCase):
     def test_states_and_labels(self):
-        for minutes, state, label in ((0, "fresh", ""), (20, "fresh", ""), (21, "stale", "(till count as of 3:09 pm)"), (360, "stale", "(till count as of 9:30 am)"),
+        for minutes, state, label in ((0, "fresh", ""), (75, "fresh", ""), (76, "stale", "(till count as of 2:14 pm)"), (360, "stale", "(till count as of 9:30 am)"),
                                       (23 * 60, "stale", "(till count as of Sun 4:30 pm)")):
             with self.subTest(minutes=minutes):
                 self.assertEqual(reads.freshness(snap(minutes), NOW), (state, label))
@@ -156,7 +156,7 @@ class LowStockTests(unittest.TestCase):
                     self.assertNotIn("more.", got)
 
     def test_labels_apply_to_lists_too(self):
-        self.assertTrue(reads.low_stock(snap(60), NOW, 5).endswith("(till count as of 2:30 pm)"))
+        self.assertTrue(reads.low_stock(snap(90), NOW, 5).endswith("(till count as of 2:00 pm)"))
         self.assertTrue(reads.low_stock(snap(60), NOW, 5, reachable=False).startswith("I can't reach the till"))
         self.assertIn("will not quote", reads.low_stock(snap(60 * 30), NOW, 5))
 

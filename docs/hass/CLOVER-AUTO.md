@@ -6,7 +6,7 @@ Status: kind A (barcode and SKU), new items (kind B), hiding (kind C) and names 
 
 Hass prepares, a person says yes, the till changes, Hass reads it back. Today that is one change per yes. For a folder of a few hundred photos that is too slow, so this adds one thing: **a batch**. A batch is a list of changes of one kind, shown in full on one private page, approved with one code, and undone with one code.
 
-What can run by itself, because it changes nothing on the till: reading Clover every 15 minutes, reading barcodes from photos, matching, preparing batches, checking results, and the report of what does not fit.
+What can run by itself, because it changes nothing on the till: reading Clover every hour, reading barcodes from photos, matching, preparing batches, checking results, and the report of what does not fit.
 
 What always waits for a person: every write to Clover.
 

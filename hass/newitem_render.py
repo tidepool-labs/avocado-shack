@@ -2,8 +2,8 @@
 
 ``render(data)`` takes JPEG/PNG bytes and returns the picture as it would sit on the site: upright (EXIF rotation applied
 to the pixels, a leaning product straightened), the product isolated from a plain background and set large and centred on
-the catalog's warm ivory with a soft contact shadow, 800x800, RGB, JPEG with no metadata at all (no EXIF, GPS, time,
-device or colour profile). Every number comes from ``hass/style/house-style.json`` (measured); only the shadow recipe,
+the exact colour of the site's page (``house_style.PAGE``) with a soft contact shadow, 800x800, RGB, JPEG with no metadata
+at all (no EXIF, GPS, time, device or colour profile). Every number comes from ``hass/style/house-style.json`` (measured); only the shadow recipe,
 tuned against the measured ``shadow_depth``, is typed in here.
 
 What it can and cannot do (nothing here uses a model):
@@ -261,6 +261,17 @@ def _lean(mask):
     return off if STRAIGHTEN[0] <= abs(off) <= STRAIGHTEN[1] else None
 
 
+def margin(side):
+    """L mask of a square picture: 0 in the outer 2 percent, 255 from 4.5 percent inwards, where the product may start. What it hides is
+    the page, so no shadow or fall-off reaches the picture's edge and shows there as a box."""
+    Image, _, ImageChops, *_ = _modules()
+    bare, full = round(.02 * side), round(.045 * side)
+    line = Image.new("L", (side, 1))
+    line.putdata([max(0, min(255, round(255 * (min(x, side - 1 - x) - bare) / (full - bare)))) for x in range(side)])
+    across = line.resize((side, side))
+    return ImageChops.darker(across, across.transpose(Image.Transpose.ROTATE_90))
+
+
 def _shadow_layer(canvas_size, box):
     """A blurred ellipse under the subject's foot, on an L layer: the catalog's soft contact shadow."""
     Image, _, _, ImageDraw, _, ImageFilter = _modules()
@@ -343,7 +354,7 @@ def render(data: bytes, spec=None) -> dict:
     Image, _, ImageChops, ImageDraw, ImageEnhance, ImageFilter = _modules()
     spec = spec or hs.load_spec()
     stats = spec["pictures"]["catalog"]["metrics"]
-    ivory = tuple(int(stats[f"bg_{c}"]["p50"]) for c in "rgb")
+    ivory = hs.PAGE  # not the catalog's median (254, 248, 236): that is lighter than the page and shows as a box
     lanczos = _resample(Image, "LANCZOS")
     img, alpha, turned = _upright(data)
     if _too_thin(img.size): raise Refused("too-narrow")  # also a supplied cut-out: the straightening maths needs width and height
@@ -396,7 +407,7 @@ def render(data: bytes, spec=None) -> dict:
         top = max(round(.03 * SIZE), min(top, SIZE - size[1] - round(.045 * SIZE)))
         canvas = Image.new("RGB", (SIZE, SIZE), ivory)
         placed = (left, top, left + size[0], top + size[1])
-        shade = _shadow_layer((SIZE, SIZE), placed).point(lambda v: round(v * SHADOW["alpha"]))
+        shade = ImageChops.multiply(_shadow_layer((SIZE, SIZE), placed), margin(SIZE)).point(lambda v: round(v * SHADOW["alpha"]))
         canvas = Image.composite(Image.new("RGB", (SIZE, SIZE), SHADOW["colour"]), canvas, shade)
         canvas.paste(subject, (left, top), cut)
         report["box"] = list(placed)
@@ -409,7 +420,7 @@ def render(data: bytes, spec=None) -> dict:
         if len(jpeg) <= stats["bytes"]["p95"] * 1.3: break
     # only our own cut-out knows which enclosed pockets were background in the photo; a supplied alpha or a fallback does not
     known = report.get("enclosed_background") if alpha is None and mask is not None else None
-    check = hs.check_image(jpeg, spec, enclosed_background=known)
+    check = hs.check_image(jpeg, spec, enclosed_background=known, on_page=True)
     if not check["pass"]: review.append("The picture does not pass the house-style check: " + ", ".join(check["hard_failures"] or ["score %d" % check["score"]]))
     report["review"] = review
     return {"jpeg": jpeg, "report": report, "check": check}

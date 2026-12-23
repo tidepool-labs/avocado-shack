@@ -204,7 +204,7 @@ class Freshness(unittest.TestCase):
         with till_state((NOW, every_status_rows())) as state:
             snap, ok = cache.read(state, IDENTITY)
             self.assertEqual(snap.fetched_at, NOW)
-            ages = {timedelta(minutes=10): "fresh", timedelta(minutes=21): "stale", timedelta(hours=25): "expired",
+            ages = {timedelta(minutes=10): "fresh", timedelta(minutes=76): "stale", timedelta(hours=25): "expired",
                     -timedelta(minutes=2): "fresh", -timedelta(hours=1): "unknown"}
             for age, word in ages.items():
                 with self.subTest(age=age):
@@ -225,7 +225,7 @@ class Freshness(unittest.TestCase):
         # from the future, it is withheld and not compared, however well covered.
         count, proven, part = Decimal("42"), [(z(2026, 11, 1), z(2026, 12, 3))], [(z(2026, 11, 1), z(2026, 12, 1))]
         prior = coverage.assess(proven, WEEK.prior, freshness="fresh", as_of=NOW)
-        ages = {timedelta(minutes=10): count, timedelta(minutes=21): count, timedelta(hours=24): count,
+        ages = {timedelta(minutes=10): count, timedelta(minutes=76): count, timedelta(hours=24): count,
                 timedelta(hours=24, microseconds=1): None, timedelta(hours=25): None, -timedelta(minutes=2): count,
                 -timedelta(hours=1): None}
         for failure, ok_label in ((None, "stale"), (("unreachable", NOW + timedelta(minutes=1)), "unreachable")):

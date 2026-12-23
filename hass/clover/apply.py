@@ -13,11 +13,16 @@ from hass.clover.journal import Journal
 from hass.clover.mapper import norm_name, parse_item, format_quantity
 
 REFUSED = "I can read the till but I can't change it yet."
+NOT_OWNER = "I only change the till for the owner, in his own chat. Nothing was changed."
 IMAGE = re.compile(r"[0-9a-f]{64}")
 
 
 def _read_only_check():
     raise SessionEnded("the shared key needs an attended TESTITEM admission")
+
+
+def _preview_only():
+    raise SessionEnded("a till preview cannot send a change")
 
 
 def _stored(draft, image_sha256=None, session=None):
@@ -77,17 +82,49 @@ class ApplyEngine:
             return self.factory(load_token(self.config.token_file), check=_read_only_check)
         return self.factory(load_write_token(self.config))
 
+    def _preview_client(self, preview_session, *, undo=None):
+        """Draft discovery needs live reads, not write authority, even if the configured read key is over-scoped."""
+        if self.session is not None and preview_session is None:
+            raise d.DraftRefused(admission.ENDED)
+        client = self.factory(load_token(self.config.token_file), check=_preview_only)
+
+        def before():
+            try:
+                with self.journal.locked() as db:
+                    sess = self._preview_gate(db, undo, preview_session)
+                    # Repeat lock-free markers after the slower settings and budget checks;
+                    # the operator does not wait for this journal lock to assert a veto.
+                    if sess is not None and not admission.preview_still_open(self.journal, sess, self.clock):
+                        raise d.DraftRefused(admission.ENDED)
+            except d.DraftRefused as exc:
+                raise SessionEnded(str(exc)) from None
+
+        return client._guard_reads(before) if self.session is not None else client
+
+    def _preview_start(self, sender, chat, *, undo=None):
+        if (sender, chat) not in self.owners or ";+;" in chat:
+            raise d.DraftRefused(NOT_OWNER)
+        with self.journal.locked() as db:
+            sess = self._gate(db, undo)
+        return sess["id"] if sess else None
+
+    def _preview_gate(self, db, undo, preview_session):
+        sess = self._gate(db, undo)
+        if preview_session is not None and (sess is None or sess["id"] != preview_session):
+            raise d.DraftRefused("That till session changed while I was reading. Please ask again in the open session.")
+        return sess
+
     def _day(self):
         return datetime.fromtimestamp(self.clock(), ZoneInfo("America/Los_Angeles")).date().isoformat()
 
-    def offer(self, draft, *, sender, chat, image_sha256=None):
+    def offer(self, draft, *, sender, chat, image_sha256=None, preview_session=None):
         if (sender, chat) not in self.owners or draft.site_ops:
             raise d.DraftRefused("Owner-only till draft; site bundles require the existing site apply path.")
-        return self._offer(draft, sender, chat, image_sha256)
+        return self._offer(draft, sender, chat, image_sha256, preview_session)
 
-    def _offer(self, draft, sender, chat, image_sha256):
+    def _offer(self, draft, sender, chat, image_sha256, preview_session=None):
         with self.journal.locked() as db:
-            sess = self._gate(db, draft.undo_of)
+            sess = self._preview_gate(db, draft.undo_of, preview_session)
             stored = _stored(draft, image_sha256, sess)
             if self.config.single_key_testitem:
                 admission.check_testitem(db, json.loads(stored))
@@ -386,15 +423,18 @@ class ApplyEngine:
         return len(rows)
 
     def undo(self, code, *, sender, chat):
-        if (sender, chat) not in self.owners:
+        if (sender, chat) not in self.owners or ";+;" in chat:
             raise d.DraftRefused("Owner only.")
         if (back := batch.undo(self, code, sender=sender, chat=chat)) is not None:
             return back
         with self.journal.locked() as db:
-            row = db.execute("SELECT result FROM changes WHERE code=? AND status='applied'", (code,)).fetchone()
+            row = db.execute("SELECT result FROM changes WHERE code=? AND status='applied' AND sender=? AND chat=?",
+                             (code, sender, chat)).fetchone()
             if not row:
                 raise d.DraftRefused("There is no till change here that I can undo.")
+            sess = self._gate(db, code)
             entry = json.loads(row[0])
-            current = None if entry["kind"] == "delete_item" else parse_item(self._client().get_item(entry["result_item_id"]))
-            draft = d.build_undo(entry, current, self.config)
-        return self.offer(draft, sender=sender, chat=chat)
+        preview_session = sess["id"] if sess else None
+        current = None if entry["kind"] == "delete_item" else parse_item(self._preview_client(preview_session, undo=code).get_item(entry["result_item_id"]))
+        draft = d.build_undo(entry, current, self.config)
+        return self.offer(draft, sender=sender, chat=chat, preview_session=preview_session)

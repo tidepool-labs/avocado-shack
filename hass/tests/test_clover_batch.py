@@ -11,11 +11,12 @@ from datetime import datetime, timezone
 from unittest import mock
 
 from hass import statebackup, voice
-from hass.clover import admission, batch, cache, chat, cli, drafts as d, dryrun
+from hass.clover import admission, batch, cache, chat, cli, credential, drafts as d, dryrun
 from hass.clover.chat import BundleEngine
-from hass.clover.client import CloverRefused, CloverWriteClient, Response, check_write
+from hass.clover.client import CloverRefused, CloverWriteClient, Response, SessionEnded, check_write
 from hass.clover.config import ConfigProblem, from_settings
 from hass.clover.mapper import barcode, parse_items
+from hass.clover.transport import UrllibTransport
 from hass.tests.test_clover_admission import Admitted, voiced
 from hass.tests.test_clover_cli import CliCase
 from hass.tests.test_clover_client import NoNetwork
@@ -91,6 +92,7 @@ class ListTill(NewItemTill):
 class Lists(Admitted):
     def setUp(self):
         super().setUp()
+        self.write_token("fake-read")
         waits = mock.patch.object(batch, "READ_AGAIN", (0, 0, 0))
         waits.start()
         self.addCleanup(waits.stop)
@@ -506,13 +508,150 @@ class NextTillChange(Lists):
     def queue(self, lists):
         (self.state / batch.PREPARED).write_text(json.dumps({"lists": lists}))
 
-    def next(self, sender="mike"):
+    def next(self, sender="mike", private_chat="private"):
         """(code or None, the answer) as the chat gives it."""
         desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
-        self.assertEqual(desk.first("Next till change.", sender, "private"), ("till", "next", None, None))
-        text = voice.plain(desk.answer(("till", "next", None, None), None, sender=sender, chat="private"))
+        intent = desk.first("Next till change.", sender, private_chat)
+        self.assertEqual(intent, ("till", "next", None, None))
+        text = voice.plain(desk.answer(intent, None, sender=sender, chat=private_chat))
         found = re.search(r"yes ([0-9a-f]{8})", text)
         return found and found[1], text
+
+    def test_preview_is_inert_outside_the_owner_window(self):
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        for state in ("stranger", "group", "closed", "expired"):
+            with self.subTest(state=state):
+                if state == "closed":
+                    self.assertEqual(admission.close_session(self.engine.journal, self.clock)["result"], "ok")
+                if state == "expired":
+                    self.open(minutes=1)
+                    self.clock.now += 61
+                owner = "other" if state == "stranger" else "mike"
+                private = "private;+;other" if state == "group" else "private"
+                self.till.seen.clear()
+                expected = "Only the owner" if state in ("stranger", "group") else "session is not open"
+                self.assertIn(expected, self.next(owner, private)[1])
+                counts = desk.first("count on the till: Fig bar 7", owner, private)
+                self.assertIn(expected, voice.plain(desk.answer(counts, Counts.AT, sender=owner, chat=private)))
+                self.assertEqual(self.till.seen, [])
+                self.assertEqual(self.rows(), {})
+
+    def test_preview_uses_only_read_authority(self):
+        with (mock.patch("hass.clover.apply.load_token", wraps=credential.load_token) as read,
+              mock.patch("hass.clover.apply.load_write_token", side_effect=AssertionError("preview tried the write loader")) as write):
+            code, text = self.next()
+        self.assertTrue(code, text)
+        read.assert_called_once_with(self.engine.config.token_file)
+        write.assert_not_called()
+        self.assertTrue(self.till.seen)
+        self.assertEqual(self.writes(), [])
+        session = self.engine._preview_start("mike", "private")
+        with self.assertRaisesRegex(SessionEnded, "a till preview cannot send"):
+            self.engine._preview_client(session).write("POST", f"/items/{self.ids['Fig bar']}", {"hidden": True})
+        self.assertEqual(self.writes(), [])
+
+    def test_sibling_drafts_and_undo_refuse_before_reading_when_closed(self):
+        applied, _ = self.next()
+        self.said(applied)
+        maker = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        owner = {"sender": "mike", "chat": "private"}
+        single = "change the price of Plum jam to 4.70"
+        preview = voice.plain(maker.answer(maker.parse(single), Counts.AT, **owner))
+        match = re.search(r"yes ([0-9a-f]{8})", preview)
+        if match is None:
+            self.fail(preview)
+        single_code = match[1]
+        self.assertEqual(self.yes(single_code), "applied")
+        self.assertEqual(admission.close_session(self.engine.journal, self.clock)["result"], "ok")
+        for query in (
+            "rename Plum jam to Damson jam on the till", "rename category Pantry to Bread on the till",
+            "label Plum jam as Local on the till", "take the label Local off Plum jam on the till",
+            "put Plum jam in Pantry on the till", single, f"undo {applied}", f"undo {single_code}",
+        ):
+            with self.subTest(query=query):
+                self.till.seen.clear()
+                intent = maker.first(query, **owner) or maker.parse(query)
+                self.assertIsNotNone(intent)
+                text = voice.plain(maker.answer(intent, Counts.AT, **owner))
+                self.assertEqual(len(self.till.seen), 0)
+                self.assertIn("session is not open", text)
+
+    def test_inflight_preview_does_not_cross_into_the_next_window(self):
+        real = self.engine._preview_client
+
+        def change_window(*a, **kw):
+            client = real(*a, **kw)
+            self.assertEqual(admission.close_session(self.engine.journal, self.clock)["result"], "ok")
+            self.clock.now += 1
+            self.open()
+            return client
+
+        with mock.patch.object(self.engine, "_preview_client", change_window):
+            code, answer = self.next()
+        self.assertIsNone(code)
+        self.assertIn("session changed while I was reading", answer)
+        self.assertEqual(self.till.seen, [])
+        self.assertEqual(self.rows(), {})
+        self.assertTrue(self.next()[0])
+
+    def test_preview_reads_recheck_at_each_request_boundary(self):
+        from urllib.parse import urlsplit
+
+        for command, edge in (("next", "close"), ("counts", "stop"), ("next", "categories"),
+                              ("next", "page"), ("counts", "page"), ("counts", "retry")):
+            with self.subTest(command=command, edge=edge):
+                self.setUp()
+                case = self
+                sent = []
+                original = self.engine.factory
+
+                class Transport:
+                    def __call__(self, request):
+                        return self.send_checked(request, lambda: None)
+
+                    def send_checked(self, request, before):
+                        # Simulate the connection being up; no request byte has left yet.
+                        if (not sent and edge in ("close", "stop")) or len(sent) == 1:
+                            if edge == "close":
+                                admission.close_session(case.engine.journal, case.clock)
+                            else:
+                                admission.assert_stop(case.engine.journal)
+                        before()
+                        sent.append(urlsplit(request.url).path.rsplit("/", 1)[1])
+                        if edge == "retry" and len(sent) == 1:
+                            return Response(503)
+                        if edge == "page" and len(sent) > 1:
+                            return Response(200, {}, b'{"elements":[]}')
+                        return case.till(request)
+
+                def factory(token, check=None):
+                    client = original(token, check=check)
+                    client._transport, client._sleep = Transport(), lambda _: None
+                    if edge == "page":
+                        client._page_size = 4  # ListTill returns all four on its first item page.
+                    return client
+
+                self.engine.factory = factory
+                desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+                intent = ("till", "next", None, None) if command == "next" else desk.first("count on the till: Fig bar 7", "mike", "private")
+                reply = voice.plain(desk.answer(intent, Counts.AT, sender="mike", chat="private"))
+                self.assertEqual(sent, [] if edge in ("close", "stop") else ["items"])
+                self.assertIn("session is not open", reply)
+                self.assertEqual(self.rows(), {})
+
+    def test_preview_stop_after_native_connect_hands_over_no_request(self):
+        conn = mock.Mock()
+        conn.connect.side_effect = lambda: admission.assert_stop(self.engine.journal)
+        transport = UrllibTransport()
+        self.engine = self.make(transport=transport)
+        with mock.patch.object(transport, "_connection", return_value=conn):
+            code, reply = self.next()
+        self.assertIsNone(code)
+        self.assertIn("session is not open", reply)
+        conn.connect.assert_called_once_with()
+        conn.request.assert_not_called()
+        conn.close.assert_called_once_with()
+        self.assertEqual(self.rows(), {})
 
     def test_one_after_the_other_in_order(self):
         for name, left in (("Fig bar", "2 more are prepared. For the next one say: next till change."), ("Plum jam", "1 more is prepared."), ("Rye loaf", "This is the last prepared one.")):
@@ -600,9 +739,9 @@ class NextTillChange(Lists):
         for how in ("no", "yes and undo"):
             with self.subTest(how=how):
                 self.setUp()
-                first, real, once = self.next()[0], self.engine._client, []
+                first, real, once = self.next()[0], self.engine._preview_client, []
 
-                def meanwhile():
+                def meanwhile(*a, **kw):
                     if not once:
                         once.append(1)
                         if how == "no":   # noqa: B023
@@ -611,8 +750,8 @@ class NextTillChange(Lists):
                             self.said(first)   # noqa: B023
                             self.said(self.engine.undo(first, sender="mike", chat="private")[0])   # noqa: B023
                         self.till.items[self.ids["Fig bar"]]["modifiedTime"] += 1000
-                    return real()   # noqa: B023
-                with mock.patch.object(self.engine, "_client", meanwhile):
+                    return real(*a, **kw)   # noqa: B023
+                with mock.patch.object(self.engine, "_preview_client", meanwhile):
                     text = self.next()[1]
                 self.assertIn("  1. Plum jam: ", text)
                 self.assertIn("1 more is prepared.", text)

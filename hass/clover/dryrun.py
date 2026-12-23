@@ -65,6 +65,9 @@ class DryRunEngine(chat.BundleEngine):
             raise drafts.DraftRefused(chat.WRITE_REPLY)
         return client
 
+    def _preview_client(self, preview_session, *, undo=None):
+        return self._client()
+
     def _gate(self, db, undo):
         # Same pause and Pacific-day budget as ApplyEngine._gate, without the
         # live credential condition. Rehearsal rows never receive a budget day.

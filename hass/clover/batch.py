@@ -338,14 +338,24 @@ def _code(stored):
     return hashlib.sha256(stored.encode()).hexdigest()[:8]
 
 
-def offer(engine, batch, *, sender, chat):
-    """Store the list for this owner's one yes: (code, the text that shows every row)."""
+def _offer_owner(engine, sender, chat):
     if (sender, chat) not in engine.owners or ";+;" in chat:
         raise d.DraftRefused("Only the owner, in his own private chat, can approve a list of till changes.")
     if engine.config.single_key_testitem:
         raise d.DraftRefused(admission.TESTITEM_ONLY)
+
+
+def _preview_start(engine, sender, chat, *, undo=None):
+    """Check the draft authority before loading the read credential or reading the till."""
+    _offer_owner(engine, sender, chat)
+    return engine._preview_start(sender, chat, undo=undo)
+
+
+def offer(engine, batch, *, sender, chat, preview_session=None):
+    """Store the list for this owner's one yes: (code, the text that shows every row)."""
+    _offer_owner(engine, sender, chat)
     with engine.journal.locked() as db:
-        sess = engine._gate(db, batch["undo_of"])
+        sess = engine._preview_gate(db, batch["undo_of"], preview_session)
         _room(engine, db, batch)
         _require_unanswered(db, batch)
         stored = json.dumps({**batch, "session": sess["id"]} if sess else batch, sort_keys=True)
@@ -760,9 +770,12 @@ def _require_unanswered(db, entry):
 
 def next_prepared(engine, prepared, *, sender, chat):
     """`next till change`: (code, text) of the first prepared change that still fits the till as it is now, as a list of one."""
+    preview_session = _preview_start(engine, sender, chat)
     with engine.journal.locked() as db:
         answered = _answered(db)
-    client = engine._client()
+    if not prepared:
+        raise d.DraftRefused("There is no prepared till change left.")
+    client = engine._preview_client(preview_session)
     items, categories = parse_items(client.list_items())[0], parse_categories(client.list_categories())
     ready, unfit = [], 0
     for kind, row in ((p["kind"], row) for p in prepared for row in p["rows"]):
@@ -775,7 +788,7 @@ def next_prepared(engine, prepared, *, sender, chat):
     out = f"\n{unfit} prepared {'change does' if unfit == 1 else 'changes do'} not fit the till any more, so I leave {'it' if unfit == 1 else 'them'} out." if unfit else ""
     while ready:
         try:
-            code, text = offer(engine, ready.pop(0), sender=sender, chat=chat)
+            code, text = offer(engine, ready.pop(0), sender=sender, chat=chat, preview_session=preview_session)
         except Answered:   # while we were reading the till
             continue
         more = len(ready)
@@ -785,14 +798,16 @@ def next_prepared(engine, prepared, *, sender, chat):
 
 def rename(engine, query, name, *, sender, chat):
     """`rename X to Y on the till`: (code, text) of a list of one, from the till as it is now."""
-    items = parse_items(engine._client().list_items())[0]
+    preview_session = _preview_start(engine, sender, chat)
+    items = parse_items(engine._preview_client(preview_session).list_items())[0]
     item = resolve_exact(query, items)
-    return offer(engine, build("N", [{"id": item.id, "name": item.name, "to": name}], items), sender=sender, chat=chat)
+    return offer(engine, build("N", [{"id": item.id, "name": item.name, "to": name}], items), sender=sender, chat=chat, preview_session=preview_session)
 
 
 def label(engine, query, name, *, sender, chat, on=True):
     """`label X as Y on the till`: (code, text) of a list of one, from the till as it is now. Only a label the till has; `on=False` takes it off."""
-    client = engine._client()
+    preview_session = _preview_start(engine, sender, chat)
+    client = engine._preview_client(preview_session)
     item, tags = resolve_exact(query, parse_items(client.list_items())[0]), parse_categories(client.list_tags())
     hits = [t for t in tags if norm_name(t[1]) == norm_name(name)]
     if len(hits) != 1:
@@ -807,7 +822,7 @@ def label(engine, query, name, *, sender, chat, on=True):
     after = had | {tag} if on else had - {tag}
     row = {"id": item.id, "name": item.name, "field": "tags", "before": _on(item, "tags"), "after": ", ".join(sorted(names[t] for t in after)), "base": item.modified_time,
            "tag": tag, "ids": {"before": sorted(had), "after": sorted(after)}}
-    return offer(engine, _entry("L", [row]), sender=sender, chat=chat)
+    return offer(engine, _entry("L", [row]), sender=sender, chat=chat, preview_session=preview_session)
 
 
 def unlabel(engine, query, name, *, sender, chat):
@@ -817,21 +832,23 @@ def unlabel(engine, query, name, *, sender, chat):
 
 def rename_category(engine, query, name, *, sender, chat):
     """`rename category X to Y on the till`: (code, text) of a list of one, from the categories as they are now."""
-    categories = parse_categories(engine._client().list_categories())
+    preview_session = _preview_start(engine, sender, chat)
+    categories = parse_categories(engine._preview_client(preview_session).list_categories())
     hits = [c for c in categories if norm_name(c[1]) == norm_name(query)]
     if len(hits) != 1:
         raise d.DraftRefused(f"The till has {'two categories' if hits else 'no category'} with that name. Nothing was changed.")
-    return offer(engine, _entry("R", [_renamed(hits[0], name, categories, engine.config.category_map)]), sender=sender, chat=chat)
+    return offer(engine, _entry("R", [_renamed(hits[0], name, categories, engine.config.category_map)]), sender=sender, chat=chat, preview_session=preview_session)
 
 
 def categorize(engine, query, category, *, sender, chat):
     """`put X in Y on the till`: (code, text) of a list of one, or of the two steps of a move when it is in another category."""
-    client = engine._client()
+    preview_session = _preview_start(engine, sender, chat)
+    client = engine._preview_client(preview_session)
     items = parse_items(client.list_items())[0]
     item, categories = resolve_exact(query, items), parse_categories(client.list_categories())
     made = _entry("M", _move(item, category, categories)) if item.categories else build(
         "G", [{"id": item.id, "name": item.name, "category": category}], items, categories=categories)
-    return offer(engine, made, sender=sender, chat=chat)
+    return offer(engine, made, sender=sender, chat=chat, preview_session=preview_session)
 
 
 def counts(engine, text, sent, *, sender, chat):
@@ -842,7 +859,8 @@ def counts(engine, text, sent, *, sender, chat):
     parts = list(filter(None, map(str.strip, re.split(r"[;\n]|(?<=\d),\s", text))))
     if len(parts) > 1 == engine.config.list_rows:   # how many he sent, usable or not; `offer` and the yes count again (_room)
         raise d.DraftRefused(f"Each count needs its own yes, so send them one at a time, like: count on the till: {voice.quote(parts[0])}. Nothing was changed.")
-    items, rows, out = parse_items(engine._client().list_items())[0], [], []
+    preview_session = _preview_start(engine, sender, chat)
+    items, rows, out = parse_items(engine._preview_client(preview_session).list_items())[0], [], []
     for part in parts:
         found = COUNTED.fullmatch(part)
         try:
@@ -860,7 +878,7 @@ def counts(engine, text, sent, *, sender, chat):
     left = "".join(f"\n  Not on the list. {why}" for why in out)
     if not rows:
         raise d.DraftRefused("I could not take any of those counts." + left)
-    code, shown = offer(engine, build("D", rows, items, max_stock=engine.config.max_stock), sender=sender, chat=chat)
+    code, shown = offer(engine, build("D", rows, items, max_stock=engine.config.max_stock), sender=sender, chat=chat, preview_session=preview_session)
     return code, "I take these as counted when you sent your message. If one was sold between your count and your message, count it again." + left + "\n" + shown
 
 
@@ -871,9 +889,10 @@ def undo(engine, code, *, sender, chat):
     made = result(engine, code) if mine else None
     if made is None:
         return None
-    client = engine._client()
+    preview_session = _preview_start(engine, sender, chat, undo=code)
+    client = engine._preview_client(preview_session, undo=code)
     back = _name_back(made, parse_categories(client.list_categories()), engine.config.category_map) if made["batch"] == "R" else build_undo(made, parse_items(client.list_items())[0])
-    return offer(engine, back, sender=sender, chat=chat)
+    return offer(engine, back, sender=sender, chat=chat, preview_session=preview_session)
 
 
 def _name_back(made, categories, category_map):

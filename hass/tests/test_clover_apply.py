@@ -62,13 +62,17 @@ class ApplyTests(NoNetwork):
         self.token = self.state / 'fake-write'
         self.token.write_text(FAKE_TOKEN)
         self.token.chmod(0o600)
+        read = self.state / 'fake-read'
+        read.write_text(FAKE_TOKEN)
+        read.chmod(0o600)
         self.cfg = from_settings({'environment': 'sandbox', 'merchantId': 'FAKEMERCH0001', 'tokenFile': str(self.state / 'fake-read'),
                                   'writeTokenFile': str(self.token), 'writes': True, 'liveApproved': True, 'categoryMap': {'pantry': 'Pantry'}})
         self.till = Till()
         self.engine = self.make()
 
     def make(self, **kw):
-        return ApplyEngine(self.state, self.cfg, lambda token: CloverWriteClient('FAKEMERCH0001', token, self.till, min_interval=0),
+        return ApplyEngine(self.state, self.cfg,
+                           lambda token, check=None: CloverWriteClient('FAKEMERCH0001', token, self.till, min_interval=0, check=check),
                            mike=('mike', 'private'), g=('g', 'g-private'), **kw)
 
     def item(self):

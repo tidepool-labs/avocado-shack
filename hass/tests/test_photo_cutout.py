@@ -2,8 +2,11 @@
 
 A small script stands in for skills/product-render: no outline model, no systemd, no Hermes. Needs Pillow.
 """
+import hashlib
+import importlib.util
 import io
 import json
+import re
 import sys
 import tempfile
 import threading
@@ -13,18 +16,21 @@ from pathlib import Path
 from unittest import mock
 
 from hass import conversation, media, photo_polish
+from hass.ops import photos
 from hass.tests.test_conversation import SETTINGS, ConversationTestCase as _Case
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageDraw
     from hass import house_style as hs
     from hass.tests.test_photo_polish import NO_LABEL, photo
     HAVE_PIL = True
 except ImportError:  # pragma: no cover
     HAVE_PIL = False
 
+HAVE_CV = all(importlib.util.find_spec(m) for m in ("numpy", "cv2"))
+
 RENDERER = '''
-import argparse, sys, time
+import argparse, json, sys, time
 from pathlib import Path
 from PIL import Image
 ap = argparse.ArgumentParser()
@@ -56,6 +62,8 @@ side = max(im.size)
 page = Image.new("RGBA", (side, side), (0, 0, 0, 0))
 page.paste(im, ((side - im.width) // 2, (side - im.height) // 2))
 page.resize((1080, 1080)).save(Path(a.out) / (Path(a.photo).stem + ".webp"), lossless=True)
+if say != "no note":
+    (Path(a.out) / (Path(a.photo).stem + ".json")).write_text(json.dumps({"background": "busy" if say == "busy" else "plain"}))
 '''
 
 
@@ -89,6 +97,47 @@ class Cutout(unittest.TestCase):
     def test_a_cutout_goes_through_the_same_gate_as_an_edit(self):
         self.assertIn(photo_polish.run(self.root, self.sha, transport=self.cutter("recolour")), ("colour", "match"))
         self.assertIsNone(photo_polish.polished(self.root, self.sha))
+
+    def test_a_cutout_from_a_busy_place_is_only_ever_shown_to_the_owner(self):
+        """Every check passes, also with a corner gone; the picture may reach a card that asks for a look, never the site by itself."""
+        for n, say in enumerate(("busy", "no note")):
+            with self.subTest(say):
+                self.assertEqual(photo_polish.run(self.root, self.sha, transport=self.cutter(say), attempt=n), "look")
+                got = photo_polish.decision(self.root, self.sha, attempt=n)
+                self.assertEqual((got["use"], photo_polish.retryable(got)), ("house", False))
+                self.assertIsNone(photo_polish.polished(self.root, self.sha, attempt=n))
+                self.assertIsNotNone(photo_polish.to_check(self.root, self.sha, attempt=n))
+        settings = {"mediaRoot": str(self.root), "houseRender": True, "photo_polish": True}
+        shown = photo_polish.to_check(self.root, self.sha)
+        for asks in (False, True):
+            chosen, _, _ = photos._installation_picture({**settings, "photoOwnerCheck": asks}, self.sha, style=True, owner_fallback=True)
+            self.assertEqual(getattr(chosen, "data", None) == shown, asks)
+
+    @unittest.skipUnless(HAVE_CV, "needs numpy and opencv, like the renderer")
+    def test_the_real_renderer_with_a_clean_bite_in_a_busy_photo(self):
+        """No stand-in: the shipped script on its shipped path. Only the outline is given (as a kept one), with a corner of the pack missing."""
+        im = Image.effect_noise((1000, 1000), 90).convert("RGB").resize((40, 40)).resize((1000, 1000), Image.Resampling.NEAREST)
+        ImageDraw.Draw(im).rectangle((300, 200, 700, 850), fill=(178, 52, 40))
+        src, whole, bitten = self.dir / "p.png", Image.new("L", im.size), Image.new("L", im.size)
+        im.save(src)
+        for mask in (whole, bitten):
+            ImageDraw.Draw(mask).rectangle((300, 200, 700, 850), fill=255)
+        ImageDraw.Draw(bitten).rectangle((600, 200, 700, 300), fill=0)
+        (self.dir / "model").write_text("not opened")
+        script = photo_polish.CutoutTransport.SCRIPT
+        kept = re.search(r'MODEL_SHA = "([0-9a-f]{12})', (script.parent / "matte.py").read_text())[1]
+        for name, mask in (("whole", whole), ("bitten", bitten)):
+            cache = self.dir / name
+            cache.mkdir()
+            mask.save(cache / f"{hashlib.sha256(src.read_bytes()).hexdigest()}-{kept}.png")
+            said = photo_polish.CutoutTransport(sys.executable, str(self.dir / "model"), str(cache), scope=())(src, self.dir / name / "out.img", 60)
+            self.assertEqual(said, {"ok": True, "code": "ok", "look": True}, name)
+
+    def test_the_renderer_is_where_the_setting_looks_for_it(self):
+        script = photo_polish.CutoutTransport.SCRIPT
+        text = script.read_text("utf-8")
+        for flag in ("--out", "--model", "--cache", '"background": "busy"'):
+            self.assertIn(flag, text)
 
     def test_every_failure_falls_back_and_only_a_held_photo_is_not_tried_again(self):
         for n, (say, code, again) in enumerate((("held", "held", False), ("crash", "no-cutout", True), ("broken", "no-cutout", True), ("slow", "timeout", True))):

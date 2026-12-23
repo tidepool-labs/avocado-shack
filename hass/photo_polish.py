@@ -51,7 +51,8 @@ MODEL = "openai-codex:gpt-image-2-high"  # THE model line: <Hermes image plugin>
 SETTING = "photo_polish"  # settings key; only the JSON value true turns the polish on (with houseRender true)
 TIMEOUT_S = 90  # the whole Hermes call; after this the fallback is used
 GATE_S = 60  # AGE-2408: time allowed for the fidelity gate after the answer (match + OCR: ~20 s on a real phone photo)
-OWNER_CHECK = ("text", "ocr")  # AGE-2408: gate codes where only the label words were unconfirmed (photoOwnerCheck)
+OWNER_CHECK = ("text", "ocr", "look")  # AGE-2408: gate codes where only the label words were unconfirmed (photoOwnerCheck);
+# AGE-7666 "look": every check passed, but the cut-out came from a busy place, where only a person can see that no part is missing
 OWNER_CHECK_SETTING = "photoOwnerCheck"  # settings key; JSON true (with photo_polish) lets the owner check such a picture
 FOLDER = "polish"
 MAX_OUTPUT_BYTES = 25 * 1024 * 1024  # the plugin's own input cap; a bigger answer is refused unread
@@ -125,6 +126,7 @@ def plain_reason(code):
             "size": "wrong image size", "type": "unreadable image", "text": "label changed",
             "ocr": "label could not be checked", "colour": "colour changed", "match": "product did not match",
             "style": "style check failed", "late": "not ready in time", "not-run": "not ready in time",
+            "look": "a person has to compare it with the package",
             "held": "needs a clearer photo with space around the product", "no-cutout": "image tool unavailable",
             "no-hermes": "image tool unavailable"}.get(code, "image tool unavailable")
 
@@ -189,6 +191,8 @@ class HermesTransport:
 class CutoutTransport:
     """The same seam without an image model: skills/product-render cuts the product out of Mike's photo and lays it on the page colour.
     No pixel of the pack is painted, so no word can change; ``gate`` still checks that. Setting ``photoCutout``.
+    In front of a shelf or a counter the outline can lose a corner that no check misses, so such a picture says ``look``: it is only ever
+    shown to the owner to compare, never settled as good.
 
     The outline model needs about 8 GB. As a plain child it would count to the worker, and systemd stops the whole worker when one of its
     processes runs out of memory. So it gets a scope of its own with a cap; without systemd-run it does not run at all."""
@@ -227,11 +231,15 @@ class CutoutTransport:
                 return {"ok": False, "code": "held"}
             if done.returncode or not cut.is_file():
                 return {"ok": False, "code": "no-cutout"}
+            try:
+                busy = json.loads(cut.with_suffix(".json").read_text("utf-8")).get("background") != "plain"
+            except (OSError, ValueError, AttributeError):
+                busy = True  # nothing says it was plain paper: a person looks
             Image, *_ = _pil()
             with Image.open(cut) as im:
                 im = im.convert("RGBA")
             Image.alpha_composite(Image.new("RGBA", im.size, (*hs.PAGE, 255)), im).convert("RGB").save(out, "PNG")
-        return {"ok": True, "code": "ok"}
+        return {"ok": True, "code": "ok", "look": busy}
 
     def generate(self, prompt, out, timeout=TIMEOUT_S):
         """An illustration for an item without any photo is not a cut-out; that stays with the image model."""
@@ -498,6 +506,8 @@ def _attempt(root, sha, transport, timeout):
         except OSError:
             return "empty", None, None, False
     result = gate(original, edited, **({"on_page": True} if getattr(transport, "on_page", False) is True else {}))
+    if result["ok"] and said.get("look"):
+        return "look", None, result["jpeg"], True
     if result["ok"]:
         return "ok", result["jpeg"], None, True
     return result["code"], None, result.get("check_jpeg") if result["code"] in OWNER_CHECK else None, True
@@ -505,7 +515,7 @@ def _attempt(root, sha, transport, timeout):
 
 def to_check(root, sha, *, attempt=None):
     """AGE-2408 (G decision A, setting ``photoOwnerCheck``): the styled picture the gate rejected ONLY because the label
-    words could not be confirmed (``OWNER_CHECK`` codes; product match and colour passed), or None. The card then shows
+    words could not be confirmed, or that passed but needs a person's look (``OWNER_CHECK`` codes; product match and colour passed), or None. The card then shows
     it and asks the owner to check the label; his exact yes publishes it. Nothing else ever uses this file."""
     attempt = latest(root, sha) if attempt is None else attempt
     got = decision(root, sha, attempt=attempt)

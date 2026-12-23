@@ -164,7 +164,8 @@ everything". This section wins where older text below says "inventory only".
 
 * **Read everything:** items, stock, orders and sales, payments, customers, employees and shifts, the shop's settings. Orders and payments are read with GET only.
 * **Change everything that is not money:** items and all their fields, categories, labels, variants, modifiers, the tax rate on an item, stock, the discount list,
-  customers, employees, the shop's settings. Every change keeps section 4: preview, the owner's yes (one per change or per list), one try, read-back, undo.
+  customers, employees, the shop's settings. Every change keeps section 4: preview, the owner's yes for that one change, one try, read-back, undo.
+  One yes for a whole list (CLOVER-AUTO.md) is not decided: Graham answers that on the go-live card, and until then every change has its own yes.
   Removing something stays "hide" or "switch off"; a permanent delete needs its own decision.
 * **Still out, until Graham decides separately: anything that moves money.** Taking, changing or refunding a payment, voids, stored cards, making, changing, discounting
   or deleting an order, payment types, gift cards, subscriptions. The boxes *Orders: Write*, *Payments: Write* and *Ecommerce* are never ticked.
@@ -218,7 +219,9 @@ the client's path allow-list), not by the token.
 
 On these two keys nothing else is ticked, so even a stolen one could not read sales or customers or take a payment. The two later keys are in "Scope since 2026-12-22"; Orders: Write, Payments: Write and Ecommerce are never ticked on any key.
 Because Write is one indivisible permission, the production rollout uses **two token files**: a *read* token (Inventory: Read only) first, and a second *write* token
-(Inventory: Read + Write) created only at the write go-live. Until the write file exists, Hass cannot change anything in the till however the code behaves.
+(Inventory: Read + Write) created only at the write go-live. The key is not the barrier today: the installed key can write (see the status above). What keeps Hass read-only is ours: `writes` and `liveApproved`
+are off in the settings, so the worker builds no write client; a till session has to be opened by the operator (FENCE is in place until then); and after
+the go-live yes the hidden test item comes first (CLOVER-TESTITEM.md), then each change with its own yes.
 Clover answers **401 for both a bad token and a missing permission** (its 401 page says so), so a permission mistake looks like "the till refused the key".
 
 **What Hass writes to Clover.** `name`, `price` (cents), `priceType: FIXED`, `sku`, `hidden`, the item-category link, and the stock `quantity`. Never `code` (the barcode:

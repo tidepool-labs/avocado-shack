@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from unittest import mock
 
 from hass import statebackup, voice
-from hass.clover import admission, batch, cache, chat, drafts as d, dryrun
+from hass.clover import admission, batch, cache, chat, cli, drafts as d, dryrun
 from hass.clover.chat import BundleEngine
 from hass.clover.client import CloverRefused, CloverWriteClient, Response, check_write
 from hass.clover.config import ConfigProblem, from_settings
@@ -418,6 +418,24 @@ class OneAtATime(Lists):
         back = self.engine.undo(done, sender="mike", chat="private")[0]
         self.said(back)
         self.assertEqual(self.outcome(back)[0], ["done", "done"])
+
+    def test_a_window_that_is_open_already_asks_for_the_limit_at_the_yes(self):
+        """The sender started with 25 and keeps running. The setting is lowered, or can't be read, between the question and the yes. A higher one waits for the next window."""
+        for now, status in ((lambda: 1, "draft"), (lambda: 1 / 0, "draft"), (lambda: 2, "applied"), (lambda: 25, "applied")):
+            with self.subTest(status=status):
+                self.setUp()
+                self.open()
+                code = self.offered("Plum jam", "Rye loaf")[0]
+                self.engine.rows_now = now
+                text = self.said(code)
+                self.assertEqual((self.rows()[code]["status"], len(self.writes())), (status, 0 if status == "draft" else 2))
+                self.assertEqual("Each till change needs its own yes" in text, status == "draft")
+        self.setUp()
+        self.engine = self.make(cfg=self.one())
+        self.engine.rows_now = lambda: 25
+        self.open()
+        with self.assertRaisesRegex(d.DraftRefused, "its own yes"):
+            self.offered("Fig bar", "Rye loaf")
 
     def test_a_move_is_one_change(self):
         self.till.groups = [{"id": "FAKECAT00001", "name": "Pantry"}, {"id": "FAKECAT00002", "name": "Cheese"}]
@@ -1689,6 +1707,30 @@ class Queue(CliCase):
         self.assertEqual(queue({"lists": [{"kind": "C", "rows": [hide]}]})[1]["rows"], 1)
         self.assertEqual([p.name for p in kept.parent.iterdir()], ["prepared.json"])
         self.assertEqual(statebackup._scan(self.state), ([], []))
+
+
+class TheSenderLooksAgain(CliCase):
+    def test_the_senders_engine_reads_host_json_at_each_yes(self):
+        """The engine the attended window really runs with (cli._run_sender), not one made for this test."""
+        made, real = [], cli.sender_engine
+
+        def child(journal, minutes, run, clock, **kw):
+            with mock.patch.object(cli, "sender_engine", lambda *a: made.append(real(*a)) or made[0]), mock.patch("hass.clover.sender.serve"), \
+                    mock.patch.object(dryrun, "make_client_factory"):
+                run(None)
+            return mock.Mock(run=lambda: {"result": "ok"})
+        doc = json.loads(self.host.read_text())
+        clover, state = cli._setup(str(self.host))[:2]
+        with mock.patch("hass.clover.sender.Supervisor", child):
+            cli._run_sender(mock.Mock(minutes=5, host=str(self.host)), clover, state, mock.Mock(), lambda: 0)
+        self.assertEqual(made[0].rows_now(), 1)
+        for rows in (25, 3):
+            doc["clover"]["listRows"] = rows
+            self.host.write_text(json.dumps(doc))
+            self.assertEqual(made[0].rows_now(), rows)
+        self.host.write_text("{")
+        with self.assertRaises(Exception):
+            made[0].rows_now()
 
 
 class Practice(Lists):

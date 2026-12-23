@@ -479,11 +479,10 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 why = _moved(row, seen)
             if last and not why:
                 listed = parse_items(client.list_items())[0]
+                twin = _double(listed, ours)   # as above, of an item: first, whatever this read says about the current row
                 if row["field"] != "new":
                     seen = next((i for i in listed if i.id == row["id"]), None)
-                    why = _moved(row, seen)
-            if row["field"] != "made" and not why:
-                twin = _double(listed, ours)   # as above, of an item
+                    why = "twice" if twin else _moved(row, seen)
             why = why or ("twice" if twin else "taken" if _taken(row, listed) else "edited" if _edited(listed, known) else None)
         except CloverNotFound:
             why = "gone"

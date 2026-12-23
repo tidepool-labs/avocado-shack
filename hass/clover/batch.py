@@ -236,11 +236,11 @@ def result(engine, code):
     with engine.journal.locked() as db:
         row = db.execute("SELECT draft, result, status FROM changes WHERE code=?", (code,)).fetchone()
         states = [{"status": s, "why": w} for s, w in db.execute("SELECT status, why FROM batch_rows WHERE code=? ORDER BY n", (code,))]
-    entry = json.loads(row["draft"]) if row else {}
+    entry = json.loads(row[0]) if row else {}
     if entry.get("kind") != KIND:
         return None
-    saved = json.loads(row["result"]) if row["result"] else None
-    return {**(saved or {**entry, "stopped": "ended" if states else None, "outcome": states}), "journal": row["status"]}
+    saved = json.loads(row[1]) if row[1] else None
+    return {**(saved or {**entry, "stopped": "ended" if states else None, "outcome": states}), "journal": row[2]}
 
 
 def report(made, code):

@@ -9,7 +9,7 @@ What Clover says, and what is done with it (docs.clover.com/dev/reference/orderg
   the line's share of all discounts; both are used only when they agree with the price and the weight, because the pages don't say whether
   they already contain the weight. Lines that don't count as revenue (gift cards) are left out.
 - A refund's `amount` includes tax and tip, so both come off. It belongs to its own time, not to the sale's. Clover
-  names the line but not how much of it came back, so the returned units are known only when the refund is exactly what that line cost.
+  names the line but never how much of it came back, so the returned units are always unknown (None), also when the money fits.
 - A sale's time is when the order was opened at the register (`clientCreatedTime`): the time it was paid is only on the payment.
 An amount that can't be proven is None: the dashboard then shows that total as not available, never as zero and never a little too low.
 A caller that keeps records replaces an order's records as a whole: a line taken off an order is simply gone from the next answer.
@@ -141,10 +141,9 @@ def _order(raw):
         goods = None if None in parts or not only_revenue or parts[0] < parts[1] + parts[2] else parts[0] - parts[1] - parts[2]
         named = [r.get("id") for r in _rows(refund, "lineItems")] if "lineItems" in refund else []
         line = lines.get(named[0]) if len(named) == 1 else None
-        whole = line and goods and line["merchandise_cents"] is not None and goods == line["merchandise_cents"] - line["discount_cents"]
         out.append({**common, "event": f"{order}:refund:{_need(refund, 'id', str)}", "at": _at(_need(refund, "clientCreatedTime", int)), "kind": "merchandise-refund",
                     "status": "void" if refund.get("voided") is True else status, "refund_cents": goods,
-                    **({"original": line["event"], "item": line["item"], "unit": line["unit"], "units": line["units"] if whole else None} if line else {})})
+                    **({"original": line["event"], "item": line["item"], "unit": line["unit"]} if line else {})})
     return out
 
 

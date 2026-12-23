@@ -87,6 +87,7 @@ Prices, first counts, anything with two candidates, showing an item at the regis
 ## What changed in CLOVER.md for kind A
 
 - **Barcodes.** Hass writes `code` in one case: an empty barcode field, filled with a barcode read from the shop's own photo.
+- **Off for now:** Graham chose a yes for every single change (2026-12-23). A list with more than `clover.listRows` changes (1 by default) is refused when it is offered and again at the yes.
 - **One yes, several rows.** The admission is bound to the whole list and spent row by row.
 - **The daily cap** counts rows. It stays 20 by default; the operator sets `dailyWriteCap` to 25 for a batch day.
 

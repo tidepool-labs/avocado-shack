@@ -5,6 +5,7 @@ Synthetic till, fake token files, sockets patched (the admission harness). Run: 
 import json
 from dataclasses import replace
 from datetime import datetime, timezone
+from unittest import mock
 
 from hass import voice
 from hass.clover import admission, batch, cache, chat, drafts as d, dryrun
@@ -32,7 +33,13 @@ class ListTill(NewItemTill):
         tail = req.url.split("?", 1)[0].rsplit("/items/", 1)
         if len(tail) == 2 and tail[1] not in self.items:
             return Response(404, {}, b"{}")
-        return super().__call__(req)
+        reply = super().__call__(req)
+        if req.method == "POST" and req.url.endswith("/items"):   # each new item its own id
+            made = self.items.pop("NEWITEM")
+            made["id"] = f"MADE{sum(i.startswith('MADE') for i in self.items) + 1:05d}"
+            self.items[made["id"]] = made
+            reply = Response(200, {}, json.dumps(made).encode())
+        return reply
 
 
 class Lists(Admitted):
@@ -340,7 +347,7 @@ class WhatMayBeOnAList(Lists):
         self.refused([{**jam, "price": 1}], "not one barcode or SKU change")
         self.refused([], "1 to 25 rows")
         self.refused([jam] * 26, "1 to 25 rows")
-        self.refused([jam], "only fill empty", kind="B")
+        self.refused([jam], "only fill empty", kind="X")
 
     def test_skus_on_one_list_never_repeat(self):
         self.till.items["BATCH00005"] = raw(5, "Olive oil from the big green hill 1")
@@ -392,7 +399,7 @@ class HideAndRename(Lists):
         self.open()
         code = self.offer_kind("N", self.row("Plum jam", to="Damson jam"), self.row("Rye loaf", to="Rye bread"))[0]
         self.till.items[self.ids["Fig bar"]]["name"] = "damson  JAM"
-        self.assertIn("Skipped, another till item has that number or name now: Plum jam.", self.said(code))
+        self.assertIn("Skipped, a till item has that number or name now: Plum jam.", self.said(code))
         self.assertEqual(self.outcome(code)[0], ["skipped", "done"])
 
     def test_a_name_or_hide_typed_between_the_look_and_the_write_is_kept(self):
@@ -427,6 +434,103 @@ class HideAndRename(Lists):
             with self.subTest(why=why), self.assertRaises(d.MapError) as got:
                 batch.build(kind, rows, self.items())
             self.assertIn(why, voiced(got.exception))
+
+
+class NewItems(Lists):
+    FIG = {"name": "Fig jam 8 oz", "price": "12.50", "category": "pantry", "code": "850019701012", "reads": ["850019701012"] * 2, "photo": PHOTO}
+    TEA = {"name": "Mint tea", "price": "4"}
+
+    def offer_new(self, *rows):
+        return batch.offer(self.engine, batch.build("B", list(rows), self.items()), sender="mike", chat="private")
+
+    def made(self):
+        return [i for k, i in self.till.items.items() if k.startswith(("MADE", "NEWITEM"))]
+
+    def test_added_hidden_with_the_typed_price_and_the_barcode_follows(self):
+        self.open()
+        code, text = self.offer_new(self.FIG, self.TEA)
+        self.assertIn("Make 2 new items on the till?", text)
+        self.assertIn("hidden, $12.50 each, SKU ", text)
+        self.assertIn("Please check every price.", text)
+        self.assertEqual(voice.guard(voice.till(text), long_ok=True)[1], [])
+        said = self.said(code)
+        self.assertIn("Done and read back: 2.", said)
+        self.assertIn("They are hidden at the register.", said)
+        self.assertEqual([(i["name"], i["price"], i["priceType"], i["hidden"], "code" in i) for i in self.made()],
+                         [("Fig jam 8 oz", 1250, "FIXED", True, False), ("Mint tea", 400, "FIXED", True, False)])
+        self.assertEqual(self.writes(), [("POST", "/items")] * 2)
+        rows = batch.barcodes(batch.result(self.engine, code), [self.FIG, self.TEA])
+        self.assertEqual([(r["id"], r["code"]) for r in rows], [("MADE00001", "850019701012")])
+        self.yes(batch.offer(self.engine, batch.build("A", rows, self.items()), sender="mike", chat="private")[0])
+        self.assertEqual(self.till.items["MADE00001"]["code"], "850019701012")
+
+    def test_undo_only_hides_what_was_shown_since(self):
+        self.open()
+        code = self.offer_new(self.FIG, self.TEA)[0]
+        self.yes(code)
+        with self.assertRaisesRegex(d.DraftRefused, "hidden already"):
+            self.engine.undo(code, sender="mike", chat="private")
+        self.till.items["MADE00002"]["hidden"] = False
+        back, text = self.engine.undo(code, sender="mike", chat="private")
+        self.assertIn("Undo 1 hide change on the till?", text)
+        self.assertEqual(self.yes(back), "applied")
+        self.assertEqual([i["hidden"] for i in self.made()], [True, True])
+
+    def test_what_is_refused(self):
+        self.till.items[self.ids["Rye loaf"]]["hidden"] = True
+        for rows, why in (([{"name": "Fig jam"}], "has no price yet"), ([{"name": "Fig jam", "price": ""}], "has no price yet"),
+                          ([{"name": "Fig jam", "price": 12.5}], "could not read that as a price"), ([{"name": "Fig jam", "price": "0"}], "more than $0.00"),
+                          ([{"name": "Fig jam", "price": "1250.00"}], "too high"), ([{"name": "rye  LOAF", "price": "5"}], "already on the till"),
+                          ([self.TEA, self.TEA], "twice on this list"), ([{**self.TEA, "id": "BATCH00001"}], "not one new item"),
+                          ([{**self.FIG, "reads": ["850019701012"]}], "not read twice"), ([{**self.FIG, "photo": None}], "photo of that barcode is missing"),
+                          ([{**self.FIG, "code": "702168472063", "reads": ["702168472063"] * 2}], "another till item already has"),
+                          ([self.FIG, {**self.FIG, "name": "Fig jam 16 oz"}], "another till item already has"), ([{**self.TEA, "category": "toys"}], "that category")):
+            with self.subTest(why=why), self.assertRaises(d.MapError) as got:
+                batch.build("B", rows, self.items())
+            self.assertIn(why, voiced(got.exception))
+
+    def test_added_by_hand_meanwhile_is_skipped(self):
+        self.open()
+        code = self.offer_new(self.FIG, self.TEA)[0]
+        self.till.items["BATCH00009"] = raw(9, "Fig jam", code="850019701012")   # Mike added it himself, under another name
+        self.assertIn("Skipped, a till item has that number or name now: Fig jam 8 oz.", self.said(code))
+        self.assertEqual((self.outcome(code)[0], len(self.writes())), (["skipped", "done"], 1))
+
+    def test_a_lost_answer_or_a_known_id_is_unclear_and_never_sent_again(self):
+        def lost(req):
+            reply = self.till(req)
+            if req.method == "POST":
+                raise OSError("answer lost")
+            return reply
+
+        def old_id(req):
+            reply = self.till(req)
+            return Response(200, {}, json.dumps({"id": "BATCH00001"}).encode()) if req.method == "POST" else reply
+        for transport in (lost, old_id):
+            with self.subTest(transport=transport.__name__):
+                self.setUp()
+                self.open()
+                self.engine = self.make(transport=transport)
+                code = self.offer_new(self.FIG, self.TEA)[0]
+                self.assertIn("Unclear, please check on the till: Fig jam 8 oz.", self.said(code))
+                self.assertEqual(self.outcome(code), (["sent", "waiting"], "unclear", "uncertain"))
+                self.assertEqual(len(self.writes()), 1)
+                with self.assertRaisesRegex(d.DraftRefused, "already on the till"):   # the same list again can't make a second one
+                    batch.build("B", [self.FIG], self.items())
+
+    def test_a_wrong_read_back_stops_the_list(self):
+        self.open()
+        code = self.offer_new(self.FIG, self.TEA)[0]
+        real = self.till
+
+        def shown(req):
+            reply = real(req)
+            for i in self.made():
+                i["hidden"] = False   # the till did not keep it hidden
+            return reply
+        self.engine = self.make(transport=shown)
+        self.said(code)
+        self.assertEqual(self.outcome(code), (["wrong", "waiting"], "wrong", "failed"))
 
 
 class Shapes(NoNetwork):
@@ -471,6 +575,20 @@ class Rehearsal(CliCase):
         self.assertEqual((code, got["rows"]), (0, 1))
         code, got, _ = self.run_cli("batch", "offer", "--file", str(source), "--out", str(out))
         self.assertEqual((code, got["result"]), (2, "refused"), got)   # no owner, no session, no key: nothing is offered
+        new = [{"name": "Fig jam 8 oz", "price": "12.50", "code": "850019701098", "reads": ["850019701098"] * 2, "photo": str(photo)}, {"name": "Mint tea", "price": "4"}]
+        source.write_text(json.dumps({"kind": "B", "rows": new}))
+        code, got, _ = self.run_cli("batch", "rehearse", "--file", str(source), "--out", str(out))
+        self.assertEqual((code, got["rows"], got["wouldSend"]), (0, 2, 2), got)
+        page = (out / got["page"]).read_text()
+        for text in ("not on the till", "hidden, $12.50 each, SKU AS-GEN-", "data:image/jpeg;base64,"):
+            self.assertIn(text, page)
+        with mock.patch.object(batch, "result", return_value={**batch.build("B", [{"name": "Fig jam 8 oz", "price": "12.50"}], ()), "journal": "applied", "stopped": None,
+                                                              "outcome": [{"status": "done", "why": None}]}) as made:
+            made.return_value["rows"][0].update(id="MADE00001", code="850019701098")
+            code, got, _ = self.run_cli("batch", "show", "--code", "ab12cd34", "--file", str(source), "--out", str(out))
+        self.assertEqual((code, got["barcodes"]), (0, "till-list-ab12cd34-barcodes.json"), got)
+        self.assertEqual(json.loads((out / got["barcodes"]).read_text()), {"kind": "A", "rows": [{"id": "MADE00001", **{k: v for k, v in new[0].items() if k != "price"}}]})
+        self.assertEqual((out / got["barcodes"]).stat().st_mode & 0o777, 0o600)
 
 
 class Practice(Lists):

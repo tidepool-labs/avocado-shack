@@ -776,7 +776,7 @@ class Categories(Lists):
                 was, new = ("Cheese", "Pantry") if undo else ("Pantry", "Cheese")
                 self.assertIn(f"  1. Plum jam: category {was} -> Cheese, Pantry", plain)
                 self.assertIn(f"  2. Plum jam: category Cheese, Pantry -> {new}", plain)
-                self.assertIn("if you change its categories at the same moment, yours stay too", plain)
+                self.assertIn("if you take it out of the new category in the very second I take it out of the old one, it is in none; one you add stays", plain)
                 self.assertIn("Done and read back: 2.", self.said(code))
                 self.assertEqual((self.links(), self.held("Plum jam")), (sent, end))
         with self.assertRaisesRegex(d.DraftRefused, "That was an undo"):
@@ -817,6 +817,44 @@ class Categories(Lists):
                     self.said(code)
                     self.assertEqual((self.outcome(code)[0], len(self.links())), (outcome, writes))
                     self.assertIn("Snacks", self.held("Plum jam"))
+
+    def test_somebody_takes_it_out_of_the_category_it_goes_to(self):
+        """At a look of the second step nothing more is sent and it stays in the old one. In its round trip it ends in none: said before, named after, and one yes puts it back."""
+        jam = "BATCH00001"
+        for undo in (False, True):
+            new, old = ("Pantry", "Cheese") if undo else ("Cheese", "Pantry")
+            for when, writes, outcome, held in ((4, 1, ["done", "waiting"], [old]), (5, 1, ["done", "skipped"], [old]), ("w", 2, ["done", "wrong"], [])):
+                with self.subTest(undo=undo, when=when):
+                    code, text = self.moving(undo)
+                    self.assertIn("it is in none", text)
+
+                    def take():
+                        left = [c for c in self.till.items[jam]["categories"]["elements"] if c["name"] != new]   # noqa: B023
+                        self.till.items[jam].update(categories={"elements": left}, modifiedTime=99)
+                    self.before_write(2, take) if when == "w" else self.after_look(jam, when - 1, take)
+                    text = self.said(code)
+                    self.assertEqual((self.outcome(code)[0], len(self.links()), self.held("Plum jam")), (outcome, writes, held))
+                    self.assertEqual("It may be in no category now." in text, when == "w")
+                    self.assertEqual(f"put Plum jam in {new} on the till" in voice.plain(text), when == "w")
+                    if when == "w":
+                        self.engine = self.make()
+                        self.said(batch.categorize(self.engine, "plum jam", new, sender="mike", chat="private")[0])
+                        self.assertEqual(self.held("Plum jam"), [new])
+
+    def test_a_list_from_before_moves_still_runs_and_goes_back(self):
+        """Rows stored by the version before this one have the category and no `ids`."""
+        self.open()
+        self.till.groups = [self.IN_PANTRY]
+        jam = self.ids["Plum jam"]
+        self.till.items[jam]["categories"] = {"elements": []}
+        made = batch.build("G", [{"id": jam, "name": "Plum jam", "category": "Pantry"}], self.items(), categories=[("FAKECAT00001", "Pantry")])
+        for row in made["rows"]:
+            del row["ids"]
+        code = batch.offer(self.engine, made, sender="mike", chat="private")[0]
+        self.assertIn("Done and read back: 1.", self.said(code))
+        self.assertEqual(self.held("Plum jam"), ["Pantry"])
+        self.assertIn("Done and read back: 1.", self.said(self.engine.undo(code, sender="mike", chat="private")[0]))
+        self.assertEqual((self.held("Plum jam"), len(self.links())), ([], 2))
 
     def test_a_move_that_is_refused(self):
         jam = self.ids["Plum jam"]

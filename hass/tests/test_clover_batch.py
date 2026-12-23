@@ -1233,6 +1233,38 @@ class Counts(Lists):
             return reply
         self.engine = self.make(transport=transport)
 
+    def test_counts_in_one_message(self):
+        self.open()
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        self.till.items[self.ids["Old tea"]].update(name="Old tea no. 5", itemStock={"quantity": 1, "modifiedTime": 4_000_000_000_000})   # sold after the message
+        for text in ("Counts on the till: plum jam 7; Rye loaf: 11; Old tea no. 5 3; Figs 2; Fig bar",
+                     "count on the till:\nplum jam 7\n\nRye loaf = 11\nOld tea no. 5 3\nFigs 2\nFig bar\n", "counts on the till: Plum jam 7, RYE loaf 11, Old tea no. 5 3, Figs 2, Fig bar"):
+            with self.subTest(text=text):
+                intent = desk.first(text, "mike", "private")
+                self.assertEqual(intent[:2], ("till", "counts"))
+                said = voice.plain(desk.answer(intent, self.AT, sender="mike", chat="private"))
+                for line in ("Make 2 counts on the till?", "  1. Plum jam: count -3 -> 7", "  2. Rye loaf: count 12 -> 11", "I take these as counted when you sent your message.",
+                             "Not on the list. Old tea no. 5 was sold, or counted again, after that shelf count.", "Not on the list. Figs: I can't find an item with exactly that name",
+                             "Not on the list. Fig bar: I need a name and then one number."):
+                    self.assertIn(line, said)
+        code = next(c for c, r in self.rows().items() if r["status"] == "draft")
+        self.assertIn("Done and read back: 2.", self.said(code))
+        self.assertEqual([self.stock(n) for n in ("Plum jam", "Rye loaf")], [7, 11])
+
+    def test_counts_that_are_refused(self):
+        self.open()
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        for text, sent, why in (("Plum jam 7", None, "I can't tell when you sent those counts"), ("Plum jam 7; plum jam 8", self.AT, "on this list twice"),
+                                ("Fig bar 2,5", self.AT, "could not take any of those counts"), ("Plum jam 1,200", self.AT, "could not take any of those counts"),
+                                ("Plum jam -7", self.AT, "a name and then one number"), ("Plum jam 7.5", self.AT, "whole items")):
+            with self.subTest(text=text):
+                said = voice.plain(desk.answer(desk.first("counts on the till: " + text, "mike", "private"), sent, sender="mike", chat="private"))
+                self.assertIn(why, said)
+                self.assertNotIn("Reply yes", said)
+        self.assertIn("Only the owner", desk.answer(("till", "counts", "Plum jam 7", None), self.AT, sender="other", chat="private"))
+        self.assertIsNone(desk.first("how are the counts on the till?", "mike", "private"))
+        self.assertEqual(self.writes(), [])
+
     def test_a_count_from_the_saved_till_keeps_its_clock(self):
         kept = parse_items(batch.CachedTill(self.items()).list_items())[0]
         self.assertEqual([(i.stock, i.stock_modified) for i in kept], [(i.stock, i.stock_modified) for i in self.items()])

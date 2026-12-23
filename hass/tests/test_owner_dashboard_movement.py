@@ -1,13 +1,13 @@
 """Owner dashboard stock movement and runway (AGE-596, Spec Kit hass-owner-dashboard V03-V04; tasks T012/T015).
 
-Contract: the observed-stock proxy counts only positive drops between consecutive good till reads at most 35 minutes
+Contract: the observed-stock proxy counts only positive drops between consecutive good till reads at most 125 minutes
 apart whose whole interval lies inside the period, per recorded unit, under the fixed label that says it includes stock
 edits and is not sales; a gap is a gap, never zero. Runway is an estimate only from reconciled sales units over all 28
 completed Pacific days before today in the item's own unit; otherwise there is none.
 
 Every expected value is written by hand from the invented reads in READS (PST = UTC-8, PDT = UTC-7), not computed by the
 code under test. Believable bugs caught: a drop that straddles midnight counted on either day; a period end treated as
-inclusive; a pair bridging a 45-minute gap or a missing count; a restock subtracted as a negative sale; pounds and
+inclusive; a pair bridging a 150-minute gap or a missing count; a restock subtracted as a negative sale; pounds and
 eaches added into one total; a pair from before an item edit (unit unknown) counted; an item with no comparable pair or
 no count shown as a zero decrease or dropped from the list; coverage or a unit total claiming an interval where a row's
 count was missing or its item changed; a read newer than the snapshot mixed in; an expired snapshot still quoted; the
@@ -40,14 +40,14 @@ DEC1 = z(2026, 12, 1, 18)
 ITEMS = {
     "MV-A": ("Move A", "", DEC1),
     "MV-B": ("Move B", "lb", DEC1),
-    "MV-C": ("Move C", "each", z(2026, 12, 2, 9, 20)),   # edited at the 09:20 read: earlier pairs have unknown units
+    "MV-C": ("Move C", "each", z(2026, 12, 2, 13, 20)),   # edited at the 13:20 read: earlier pairs have unknown units
     "MV-D": ("Move D", "", DEC1),
     "MV-E": ("Move E", "", DEC1),
     "MV-F": ("Move F", "", EPOCH),
-    "MV-H": ("Move H", "", DEC1),                         # deleted from the till after 08:20
+    "MV-H": ("Move H", "", DEC1),                         # deleted from the till after 09:50
 }
-T0, T1, T2, T3 = z(2026, 12, 2, 7, 50), z(2026, 12, 2, 8, 5), z(2026, 12, 2, 8, 20), z(2026, 12, 2, 8, 35)
-T4, T5, T6 = z(2026, 12, 2, 9, 20), z(2026, 12, 2, 9, 35), z(2026, 12, 2, 9, 50)   # T3 -> T4 is a 45 min gap
+T0, T1, T2, T3 = z(2026, 12, 2, 7, 50), z(2026, 12, 2, 8, 50), z(2026, 12, 2, 9, 50), z(2026, 12, 2, 10, 50)
+T4, T5, T6 = z(2026, 12, 2, 13, 20), z(2026, 12, 2, 14, 20), z(2026, 12, 2, 15, 20)   # T3 -> T4 is a 150 min gap
 # Pacific Dec 2 starts 08:00 UTC: T0 is 23:50 Dec 1. None = the till kept no count; absent = not in the till.
 READS = [
     (T0, {"MV-A": "20", "MV-B": "5.5", "MV-C": "10", "MV-D": "3", "MV-E": "6", "MV-F": "9", "MV-H": "5"}),
@@ -58,7 +58,7 @@ READS = [
     (T5, {"MV-A": "3", "MV-B": "8.5", "MV-C": "6", "MV-D": "1", "MV-E": "2", "MV-F": "7"}),
     (T6, {"MV-A": "3", "MV-B": "8.5", "MV-C": "6", "MV-D": None, "MV-E": "2", "MV-F": "7"}),
 ]
-PAGE = z(2026, 12, 2, 10)                       # 02:00 PST, 10 min after the last read
+PAGE = z(2026, 12, 2, 15, 30)                   # 07:30 PST, 10 min after the last read
 TODAY = Range(z(2026, 12, 2, 8), PAGE)
 
 # By hand, Pacific Dec 2 so far (pairs T1-T2, T2-T3, T4-T5, T5-T6; T0-T1 straddles midnight, T3-T4 is a gap):

@@ -22,7 +22,7 @@ from hass.host import HostConfigError, _private_json  # noqa: E402
 CHECKS = ("read_only_day", "write_token_file", "settings", "daily_cap", "testitem")
 INVENTORY = "testitem_inventory"
 INPUT_ERRORS = (cache.CacheUnsafe, OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError)
-GAP = timedelta(minutes=30)
+GAP = timedelta(minutes=90)   # the sync is hourly; two hours without a pull is a gap
 
 
 def _database(path):

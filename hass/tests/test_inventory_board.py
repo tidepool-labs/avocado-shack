@@ -1,0 +1,157 @@
+"""The private inventory board: stages worked out from the catalog, links, till cache and live checkout; faults with cause and fix.
+Fixtures only. Run: python3 -m unittest discover -s hass/tests -p 'test_inventory_board.py' -v
+"""
+import contextlib
+import hashlib
+import io
+import json
+import tempfile
+import threading
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace as Item
+from unittest import mock
+
+from PIL import Image
+
+from hass import inventory_board as board
+
+T = datetime(2026, 12, 22, 20, 0, tzinfo=timezone.utc)
+P = lambda pid, name="Fig jam", **more: {"id": pid, "name": name, "image": f"assets/{pid}.webp", "description": "d", "status": "active", **more}  # noqa: E731
+
+
+def till(**items):
+    return {k: Item(id=k, name=k, code=v.get("code", ""), hidden=v.get("hidden", False), price=1234, stock=77) for k, v in items.items()}
+
+
+class BoardTests(unittest.TestCase):
+    def one(self, link=None, note=None, items=None, live=True, look="floating", known=None, same=True):
+        p = P("p-001")
+        shown = {p["id"]: dict(p)} if live is True else live
+        table = board.rows({"products": [p, P("p-002", status="hidden")]}, {"p-001": {"cloverId": link}} if link else {}, {"p-001": note} if note else {},
+                           items or {}, shown, lambda _: look, {"p-001": known} if known else {}, lambda _: same)
+        self.assertEqual(len(table), 1)                                        # a hidden product is not on the board
+        return [s for s, _ in table[0][2]], table[0][3]
+
+    def test_all_good(self):
+        self.assertEqual(self.one(link="T1", items=till(T1={"code": "0123"})), (["ok"] * 5, []))
+
+    def test_every_fault_is_seen(self):
+        items = till(T1={"hidden": True}, T2={"code": "9"}, T3={"code": "9"})
+        for want, stage, kw in [("photo-missing", 0, {"look": None}), ("not-live", 3, {"live": {}}), ("till-gone", 4, {"link": "GONE"}),
+                                ("till-hidden", 4, {"link": "T1", "items": items}), ("title-label", 1, {"known": ["title-label"]})]:
+            with self.subTest(want):
+                states, faults = self.one(**{"link": "T2", "items": till(T2={}), **kw})
+                self.assertEqual((states[stage], faults), ("bad", [want]))
+        self.assertEqual(self.one(link="T2", items=items)[1], ["barcode-twice"])
+        self.assertEqual(self.one(link="T2", items=till(T2={}), live={"p-001": P("p-001", "Old name")})[1], ["live-old"])
+        self.assertEqual(self.one(link="T2", items=till(T2={}), same=False), (["ok", "ok", "ok", "wait", "ok"], ["live-old"]))   # same name, other picture
+        self.assertEqual(self.one(look="unchecked", link="T2", items=till(T2={}))[0][0], "wait")
+        self.assertEqual(self.one(look="old", link="T2", items=till(T2={}))[0][0], "wait")
+
+    def test_a_reason_counts_but_a_missing_one_is_a_fault(self):
+        self.assertEqual(self.one()[1], ["no-reason"])
+        self.assertEqual(self.one(note={"why": "not-on-till"}), (["ok", "ok", "ok", "ok", "wait"], []))
+        self.assertEqual(self.one(note={"why": "shared", "cloverId": "T1"}, items=till(T1={}))[0][4], "ok")
+        self.assertEqual(self.one(note={"why": "ask", "cloverId": "T1"}, items=till(T1={}))[0][2:], ["wait", "ok", "wait"])   # a guess is not a till state
+
+    def test_the_photo_intake_shows_how_far_it_is_and_when_it_stands(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            put = lambda **kw: (work / "progress.json").write_text(json.dumps({"photos": 300, "done": 120, "waiting": 0, "state": "reading", "at": T.isoformat(), **kw}))  # noqa: E731
+            self.assertEqual(board.intake(work, T), [])                                                              # no run, no section
+            put()
+            self.assertEqual(board.intake(work, T), [("wait", "120 of 300 photos looked at")])
+            put(at=(T - timedelta(minutes=31)).isoformat(), waiting=4)
+            self.assertEqual([s for s, _ in board.intake(work, T)], ["wait", "bad"])
+            self.assertIn("4 waiting", board.intake(work, T)[0][1])
+            put(done=300, state="finished", at=(T - timedelta(days=2)).isoformat())                                   # finished long ago is fine
+            (work / "report.json").write_text(json.dumps({"products": [{"verdict": "linked"}, {"verdict": "ask"}, {"verdict": "ask"}], "unusable": []}))
+            got = board.intake(work, T)
+            self.assertEqual([s for s, _ in got], ["ok", "ok"])
+            self.assertIn("3 products in the last report: 1 found on the till, 2 questions, 0 not", got[1][1])
+            self.assertIn("300 of 300 photos", board.page([], {}, T, T, got))
+            self.assertNotIn("New photos", board.page([], {}, T, T))
+            (work / "progress.json").write_text("{")
+            self.assertEqual(board.intake(work, T)[0][0], "bad")
+
+    def test_page_escapes_names_shows_missing_fixes_and_never_a_price_or_count(self):
+        table = board.rows({"products": [P("p-001", "<b>Jam & Co</b>")]}, {"p-001": {"cloverId": "T1"}}, {}, till(T1={}), {}, lambda _: "old", {}, lambda _: True)
+        text = board.page(table, {}, T, T)
+        self.assertIn("&lt;b&gt;Jam &amp; Co&lt;/b&gt;", text)
+        self.assertIn("no fix filed", text)
+        self.assertNotIn("1234", text)
+        self.assertNotIn("77", text)
+        fixed = board.page(table, {"not-live": {"cause": "release waits", "fix": "AGE-1", "test": "t"}}, T, T)
+        self.assertIn("release waits", fixed)
+        self.assertNotIn("no fix filed", fixed)
+
+    def test_every_item_names_its_own_faults(self):
+        many = [P(f"p-{i:03}") for i in range(1, 31)]
+        text = board.page(board.rows({"products": many}, {}, {}, {}, {}, lambda _: "old", {"p-030": ["title-label"]}, lambda _: True), {"title-label": {"title": "Title <says> more"}}, T, T)
+        parts = text.split("<article>")[1:]
+        self.assertEqual(len(parts), 30)
+        self.assertTrue(all(board.CLASSES["not-live"] in part and board.CLASSES["no-reason"] in part for part in parts))
+        self.assertEqual([part[4:7] for part in parts if "Title &lt;says&gt; more" in part], ["030"])
+
+    def test_a_slow_older_run_does_not_land_on_a_newer_page(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "problems.json").write_text("{}")
+            out, fact, first_in, go = Path(d) / "board.html", ["old"], threading.Event(), threading.Event()
+
+            def build(*_):
+                read = fact[0]
+                if not first_in.is_set():
+                    first_in.set()
+                    go.wait(10)
+                return read, []
+            run = lambda: board.main(["--host", "h", "--site", d, "--problems", f"{d}/problems.json", "--out", str(out)])  # noqa: E731
+            with mock.patch.object(board, "build", build), mock.patch("hass.clover.cli._setup", lambda _: (None, d)), mock.patch("hass.editor._load", lambda _: (0, 0, d)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                slow, quick = threading.Thread(target=run), threading.Thread(target=run)
+                slow.start()
+                self.assertTrue(first_in.wait(10))
+                fact[0] = "new"
+                quick.start()
+                quick.join(.3)
+                self.assertTrue(quick.is_alive())      # waits for the first one
+                go.set()
+                slow.join(10)
+                quick.join(10)
+            self.assertEqual(out.read_text(), "new")
+
+    def test_picture_kind_and_live_catalog(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            goods = Image.new("RGBA", (200, 200), (180, 40, 40, 255))
+            for name, ground in (("clear", (0, 0, 0, 0)), ("page", (*board.PAGE, 255)), ("white", (255, 255, 255, 255)), ("ivory", (254, 248, 236, 255))):
+                im = Image.new("RGBA", (400, 400), ground)
+                im.paste(goods, (100, 100))
+                im.save(d / f"{name}.webp", lossless=True)
+                im.convert("RGB").save(d / f"{name}.png")
+            framed = Image.new("RGB", (400, 400), board.PAGE)                       # a page-coloured frame round a photo with its own white ground
+            framed.paste(Image.new("RGB", (340, 340), (255, 255, 255)), (30, 30))
+            framed.paste(goods.convert("RGB"), (100, 100))
+            framed.save(d / "framed.png")
+            sha = lambda n: hashlib.sha256((d / n).read_bytes()).hexdigest()  # noqa: E731
+            names = ("clear.webp", "page.webp", "page.png", "framed.png", "white.webp", "white.png", "ivory.webp", "none.webp")
+            (d / "checked.json").write_text(json.dumps({"pictures": {n: sha(n) for n in ("clear.webp", "page.png", "white.png")}}))
+            checked = board.checked_pictures(d / "checked.json")
+            self.assertEqual({n: board.picture(d / n, checked) for n in names},
+                             {"clear.webp": "floating", "page.png": "floating",                  # see-through or painted, checked: both float
+                              "page.webp": "unchecked", "framed.png": "unchecked",               # a bare rim alone is no proof
+                              "white.webp": "old", "white.png": "old", "ivory.webp": "old", "none.webp": None})   # a box stays a box, listed or not
+            self.assertEqual(board.picture(d / "clear.webp"), "unchecked")                       # no record, no claim
+            self.assertEqual(board.checked_pictures(d / "none.json"), frozenset())
+            (d / "checked.json").write_text("{")
+            with self.assertRaises(ValueError):
+                board.checked_pictures(d / "checked.json")
+            (d / "twin.png").write_bytes((d / "page.png").read_bytes())
+            self.assertEqual([board.same_file(d / "page.png", d / n) for n in ("twin.png", "white.png", "none.png")], [True, False, False])
+            (d / "catalog-products.js").write_text("const catalog=" + json.dumps([P("p-001")]) + ";\nlet more = [1];")
+            self.assertEqual(list(board.live_catalog(d)), ["p-001"])
+
+
+if __name__ == "__main__":
+    unittest.main()

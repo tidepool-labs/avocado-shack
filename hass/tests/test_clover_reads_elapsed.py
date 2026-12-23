@@ -9,7 +9,7 @@ from hass.tests.test_clover_mapper import items
 
 PT = reads.PACIFIC
 FALL_THEN = datetime(2026, 11, 1, 1, 5, tzinfo=PT)                      # 01:05 PDT (fold=0)
-FALL_NOW = datetime(2026, 11, 1, 1, 15, fold=1, tzinfo=PT)              # 01:15 PST, 70 elapsed minutes later
+FALL_NOW = datetime(2026, 11, 1, 1, 25, fold=1, tzinfo=PT)              # 01:25 PST, 80 elapsed minutes later
 SPRING_THEN = datetime(2026, 3, 8, 1, 55, tzinfo=PT)                    # 01:55 PST
 SPRING_NOW = datetime(2026, 3, 8, 3, 5, tzinfo=PT)                      # 03:05 PDT, 10 elapsed minutes later
 
@@ -24,7 +24,7 @@ def state(then, now, **kw):
 
 class ElapsedAgeTests(unittest.TestCase):
     def test_fall_back_age_is_elapsed(self):
-        self.assertEqual((FALL_NOW.astimezone(timezone.utc) - FALL_THEN.astimezone(timezone.utc)), timedelta(minutes=70))
+        self.assertEqual((FALL_NOW.astimezone(timezone.utc) - FALL_THEN.astimezone(timezone.utc)), timedelta(minutes=80))
         self.assertEqual(state(FALL_THEN, FALL_NOW), "stale")
 
     def test_spring_forward_age_is_elapsed(self):

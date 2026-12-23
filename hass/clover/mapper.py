@@ -88,13 +88,22 @@ def clean_name(text):
     return t
 
 
+def barcode(text):
+    """A retail barcode as the till keeps it: 8, 12 or 13 digits with a right check digit, else "". A UPC read in its EAN-13 form loses
+    the extra leading zero."""
+    t = text.strip() if isinstance(text, str) else ""
+    if not re.fullmatch(r"[0-9]{8}|[0-9]{12,13}", t) or sum(int(c) * (3 if n % 2 else 1) for n, c in enumerate(reversed(t))) % 10:
+        return ""
+    return t[1:] if len(t) == 13 and t[0] == "0" else t
+
+
 # ---------------------------------------------------------------------------------------------------------- items
 @dataclass(frozen=True)
 class CloverItem:
     id: str
     name: str
     sku: str                    # "" when none
-    code: str                   # barcode (UPC/EAN); Hass reads it, never writes it
+    code: str                   # barcode (UPC/EAN); Hass fills an empty one from an approved list (batch.py), never replaces one
     price_cents: "int | None"   # None for a VARIABLE-price item
     price_type: str
     unit_name: str              # "" unless PER_UNIT

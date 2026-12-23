@@ -14,6 +14,7 @@ from unittest import mock
 
 from hass import health, host
 from hass.clover import cache, chat
+from hass.clover.client import CloverError, Response
 from hass.tests.test_clover_chat import seed
 from hass.tests.test_clover_cli import T0
 from hass.tests.test_clover_client import FAKE_TOKEN
@@ -103,6 +104,21 @@ class CloverHostTests(SecretCase):
         self.assertEqual(repr(built[1].till), "TillDesk(read-only)")
 
 
+    def test_the_one_item_read_is_one_get_with_the_read_key(self):
+        seen = []
+
+        class Till:
+            def __init__(self, timeout):
+                seen.append(timeout)
+
+            def __call__(self, request):
+                seen.append((request.method, request.url.split("/v3/")[1].split("?")[0]))
+                return Response(503, {}, b"")
+        with mock.patch("hass.clover.transport.UrllibTransport", Till), self.assertRaises(CloverError):
+            host._till_item(self.block())("FAKEITEM00001")
+        self.assertEqual(seen, [5, ("GET", f"merchants/{self.block()['merchantId']}/items/FAKEITEM00001")])   # a busy till is not asked twice
+
+
 class CloverHealthTests(SecretCase):
     def problems(self, cfg, now=T0):
         out = []
@@ -130,10 +146,10 @@ class CloverHealthTests(SecretCase):
         cfg = self.cfg()
         self.assertEqual(self.problems(cfg), [])                                      # no cache yet: the timer may not have run
         seed(cfg["state"], T0)
-        self.assertEqual(self.problems(cfg, T0 + timedelta(minutes=90)), [])
+        self.assertEqual(self.problems(cfg, T0 + timedelta(minutes=150)), [])
         cache.record_failure(cfg["state"], "refused-key", T0 + timedelta(minutes=100))
-        self.assertEqual(self.problems(cfg, T0 + timedelta(hours=3)),
-                         [{"check": "clover-sync", "detail": "no good pull for over 2 h (last: refused-key)"}])
+        self.assertEqual(self.problems(cfg, T0 + timedelta(hours=4)),
+                         [{"check": "clover-sync", "detail": "no good pull for over 3 h (last: refused-key)"}])
         os.chmod(cache.path_for(cfg["state"]), 0o644)
         self.assertEqual(self.problems(cfg), [{"check": "clover-sync", "detail": "cache not private or unreadable"}])
 

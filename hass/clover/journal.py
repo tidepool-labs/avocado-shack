@@ -36,7 +36,8 @@ class Journal:
             try:
                 db.executescript("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT);"
                                  "CREATE TABLE IF NOT EXISTS changes(code TEXT PRIMARY KEY, draft TEXT, sender TEXT, chat TEXT,"
-                                 "expires REAL, status TEXT, day TEXT, result TEXT);")
+                                 "expires REAL, status TEXT, day TEXT, result TEXT);"
+                                 "CREATE TABLE IF NOT EXISTS batch_rows(code TEXT, n INTEGER, status TEXT, why TEXT, PRIMARY KEY(code,n));")
                 db.execute("INSERT OR IGNORE INTO meta VALUES('identity',?)", (self.identity,))
                 if db.execute("SELECT v FROM meta WHERE k='identity'").fetchone()[0] != self.identity:
                     raise ValueError("journal identity")
@@ -69,6 +70,13 @@ class Journal:
                 yield db
             finally:
                 db.close()
+
+    @staticmethod
+    def used(db, day):
+        """Till changes that count for `day`: attempted ones, failed or unclear too, never an undo. A list (batch.py) counts its rows."""
+        mine = "day=? AND json_extract(draft,'$.undo_of') IS NULL AND json_extract(draft,'$.kind')"
+        return db.execute(f"SELECT (SELECT count(*) FROM changes WHERE {mine} IS NOT 'batch') + (SELECT count(*) FROM batch_rows WHERE status IN"
+                          f" ('sent','done','wrong') AND code IN (SELECT code FROM changes WHERE {mine}='batch'))", (day, day)).fetchone()[0]
 
     @staticmethod
     def settle(db, code, status, result=None):

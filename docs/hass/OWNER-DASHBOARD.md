@@ -56,6 +56,13 @@ Two pages, both behind the gate and both read only. Proof: V02 page journey in
   unreadable, Count withheld); a missing count is never 0. Bad or out-of-range values are a fixed 400.
 - The period selector is carried between pages but never changes the inventory. Expired (over 24 h) or unknown-age
   counts are withheld on both pages; another till's cache shows nothing at all.
+- **What sells** (`/sells`, AGE-7674): what left the till's own counts in the chosen period, most first, from `movement.py`. It
+  carries that module's label (count edits are in it, it is not sales), says that a sale rung up without picking the item is missing, and, per item, over how many hours of the period it could be counted.
+  Items with no drop seen are listed with those hours too, because a zero over part of the period says nothing about the rest; items that could
+  not be counted are listed with the reason. With no usable readings the page says it can't tell, never "nothing".
+- **One item** (`/item?key=`): price, count, SKU, barcode, category, visibility, last edit, and what went out today, this week and
+  this month. An unknown item is the fixed 400. A count below zero is explained: no starting count was ever typed in.
+- On a phone the item list shows name, count, status and price; the other columns are on the item's page.
 - Pages are `templates/overview.html` and `templates/inventory.html` filled with escaped text. The one stylesheet,
   `static/dashboard.css`, is inlined and allowed by its SHA-256 hash in the content policy (no `unsafe-inline`), so a
   page loads nothing from anywhere else. The only form is the inventory search: GET, to the same page.
@@ -100,7 +107,7 @@ figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate
 
 - **Observed stock decreases — includes stock edits; not sales.** Read only from the till cache's own per-read counts
   (same till only, reads no newer than the snapshot shown). Only positive drops between two consecutive reads that both
-  hold a good count, at most 35 minutes apart, and whose whole interval lies inside the period; a drop over a period
+  hold a good count, at most 125 minutes apart, and whose whole interval lies inside the period; a drop over a period
   boundary, a gap or a missing count is left out, and a restock is never a negative sale. Coverage lists the covered
   read intervals and the gaps; a gap is never zero.
 - The cache keeps no unit per read, so a pair counts only when the item's till record has not changed since the pair

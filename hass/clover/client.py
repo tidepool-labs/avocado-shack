@@ -16,6 +16,8 @@ import time
 from dataclasses import dataclass, field
 from urllib.parse import urlencode
 
+from hass.clover.mapper import barcode
+
 LOG = logging.getLogger("hass.clover")
 
 HOSTS = {"sandbox": "https://apisandbox.dev.clover.com", "production": "https://api.clover.com"}  # production = North America
@@ -103,7 +105,7 @@ class CloverClient:
         self._merchant, self._token, self._transport, self.environment = merchant_id, token, transport, environment
         self._page_size, self._max_retries, self._min_interval = page_size, max_retries, min_interval
         self._sleep, self._monotonic, self._last = sleep, monotonic, None
-        self._lock = threading.Lock()  # one request in flight: well inside Clover's 5-concurrent limit
+        self._lock = threading.RLock()  # one caller at a time (a write's own last look may read inside it): well inside Clover's 5-concurrent limit
 
     def __repr__(self):
         return f"CloverClient(environment={self.environment!r}, read-only)"
@@ -268,7 +270,8 @@ ITEM_WRITE_FIELDS = frozenset({"name", "price", "priceType", "unitName", "sku", 
 
 def check_write(method, path, payload):
     """Refuse (CloverRefused, nothing sent) any write outside Hass's few shapes:
-    POST /items or /items/{id} with only ITEM_WRITE_FIELDS; PUT /item_stocks/{id} with only `quantity`;
+    POST /items or /items/{id} with only ITEM_WRITE_FIELDS; POST /items/{id} with `code` ALONE, a retail barcode or "" (batch.py: a
+    barcode never travels with a price or any other field); PUT /item_stocks/{id} with only `quantity`;
     POST /category_items whose every link names BOTH a category id and an item id (Clover reads a link call with one side
     missing as "remove ALL links on the other side", and the `?delete=true` form is never built); and DELETE of exactly one
     item, /items/{id} with no body (the bulk `?itemIds=` form can't match the path)."""
@@ -279,7 +282,10 @@ def check_write(method, path, payload):
     if not isinstance(payload, dict) or not payload:
         raise CloverRefused("write body not allowed")
     if method == "POST" and re.fullmatch(rf"/items(?:/{ID})?", path):
-        if set(payload) - ITEM_WRITE_FIELDS:
+        if set(payload) == {"code"} and path != "/items":
+            if payload["code"] != "" and barcode(payload["code"]) != payload["code"]:
+                raise CloverRefused("not a barcode")
+        elif set(payload) - ITEM_WRITE_FIELDS:
             raise CloverRefused("write field not allowed")
     elif method == "PUT" and re.fullmatch(rf"/item_stocks/{ID}", path):
         if set(payload) != {"quantity"}:
@@ -307,9 +313,15 @@ class CloverWriteClient(CloverClient):
         super().__init__(*args, **kwargs)
         self._check = check
 
-    def write(self, method, path, payload):
-        """One attempt only: an ambiguous write must be recovered by read-back, never retried."""
+    def write(self, method, path, payload, last=None):
+        """One attempt only: an ambiguous write must be recovered by read-back, never retried. `last` (batch.py) looks at the item once
+        more after pacing and connection setup; it raises SessionEnded to send nothing. The admission's check stays the very last step."""
         check_write(method, path, payload)
+
+        def before():
+            last()
+            if self._check:
+                self._check()
         request = self.build("GET", "/items", {})
         if payload is not None:
             request.headers["Content-Type"] = "application/json"
@@ -317,7 +329,7 @@ class CloverWriteClient(CloverClient):
                           None if payload is None else json.dumps(payload, allow_nan=False).encode())
         with self._lock:
             self._pace()
-            failure, response = self._send(request, self._check)
+            failure, response = self._send(request, before if last else self._check)
         status = failure or response.status
         if failure is None and status in (200, 201, 204):
             return self._json(response) if response.body else {}

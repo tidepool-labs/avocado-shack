@@ -6,7 +6,7 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from hass.clover import admission, drafts as d
+from hass.clover import admission, batch, drafts as d
 from hass.clover.client import CloverError, CloverNotFound, SessionEnded
 from hass.clover.credential import load_token, load_write_token
 from hass.clover.journal import Journal
@@ -101,9 +101,8 @@ class ApplyEngine:
             sess = self.session.require_open(db) if self.session.holds() else self.session.visible(db)
         if db.execute("SELECT 1 FROM meta WHERE k='paused'").fetchone():
             raise d.DraftRefused("Till changes are paused.")
-        used = db.execute("SELECT count(*) FROM changes WHERE day=? AND json_extract(draft,'$.undo_of') IS NULL", (self._day(),)).fetchone()[0]
         if not undo:
-            d._gate(self.config, used)  # includes uncertain/failed attempts, conservatively
+            d._gate(self.config, self.journal.used(db, self._day()))  # includes uncertain/failed attempts, conservatively
         return sess
 
     def handle(self, text, *, sender, chat, edited=False, reaction=False, group=False, started=None):
@@ -121,6 +120,8 @@ class ApplyEngine:
             if not text.startswith("yes ") or row is None or row["status"] != "draft" or row["expires"] <= self.clock():
                 raise d.DraftRefused("That is not a current till approval code.")
             entry = json.loads(row["draft"])
+            if entry["kind"] == batch.KIND:
+                return batch.run(self, db, row["code"], row["draft"], started)
             self._gate(db, entry["undo_of"])
             admitted = self.session.admit(db, row["code"], row["draft"], started) if self.session else None
             client = admitted.client if admitted else self._client()
@@ -363,6 +364,8 @@ class ApplyEngine:
     def undo(self, code, *, sender, chat):
         if (sender, chat) not in self.owners:
             raise d.DraftRefused("Owner only.")
+        if (back := batch.undo(self, code, sender=sender, chat=chat)) is not None:
+            return back
         with self.journal.locked() as db:
             row = db.execute("SELECT result FROM changes WHERE code=? AND status='applied'", (code,)).fetchone()
             if not row:

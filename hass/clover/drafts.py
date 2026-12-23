@@ -79,12 +79,26 @@ def _base(item):
     return {"modifiedTime": item.modified_time, "stockModifiedTime": item.stock_modified}
 
 
+# What a change that leaves the count alone reads and writes. A sale moves only the stock's own time, so for these kinds it is no edit: a busy
+# item's price could otherwise never be approved, or undone, once one was sold. An edit in Clover moves the item's time.
+_OWN = {"set_price": lambda i: {"price": i.price_cents}, "set_sku": lambda i: {"sku": i.sku}, "set_hidden": lambda i: {"hidden": i.hidden},
+        "set_unit": lambda i: _unit_values(i)}
+
+
+def _touched(kind, base, item):
+    """The item was changed since `base` was read, as far as this kind of change cares."""
+    now = _base(item)
+    return base.get("modifiedTime") != now["modifiedTime"] if kind in _OWN else base != now
+
+
 def is_stale(draft, fresh_item):
-    """True when the till item changed after the draft was made (price, SKU, hidden or count): approval must not apply it.
+    """True when the till item changed after the draft was made (price, SKU, hidden; the count too, where the change is about it): approval must not apply it.
     A create has no item to compare; its guard is the live SKU check (`CloverClient.find_by_sku`) right before the call."""
     if draft.kind == "create_item":
         return False
-    if fresh_item is None or draft.base != _base(fresh_item):
+    if fresh_item is None or _touched(draft.kind, draft.base, fresh_item):
+        return True
+    if draft.kind in _OWN and _OWN[draft.kind](fresh_item) != draft.before:
         return True
     # A missing or unchanged modification time is not proof that a removal is still the one previewed.
     if draft.kind in ("delete_item", "take_off") and not fresh_item.removal_flags_known:
@@ -463,7 +477,7 @@ def build_undo(entry, current, config, *, site_product=None):
     """The draft that restores the values before `entry` (a journalled Draft.to_dict(), plus `result_item_id` for a create).
     `current` is the till item read right now. Undo is exempt from the daily cap and from the big-change second yes, because it only
     puts back what was there; it still needs its own yes. It refuses when the item changed after the draft: it never overwrites newer values."""
-    if entry.get("result_base") is not None and (current is None or _base(current) != entry["result_base"]):
+    if entry.get("result_base") is not None and (current is None or _touched(entry["kind"], entry["result_base"], current)):
         raise DraftRefused("The item was changed again; I will not undo over a newer value.")
     kind, cid = entry["kind"], entry["change_id"]
     if kind == "delete_item":   # AGE-2237: Clover has no restore; checked before any read (the item is gone)

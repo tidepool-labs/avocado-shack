@@ -154,6 +154,36 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
                 self.assertIn("I couldn't check how the till sells", self.replies()[0])
         self.assertEqual([r for r in self.till.seen if r.method != "GET"], [])
 
+    def test_a_sale_between_the_preview_the_yes_and_the_undo(self):
+        """A sale moves the stock's own time only. It stops a count, and nothing else; an edit in Clover stops them all."""
+        def sale(iid="FAKEITEM00002"):
+            stock = self.item(iid)["itemStock"]
+            stock.update(quantity=stock["quantity"] - 1, modifiedTime=stock["modifiedTime"] + 5)
+        for text, back in (("change price of Hass avocado to 2.00", lambda i: i["price"] == 150), ("hide Hass avocado on the till", lambda i: i["hidden"] is False),
+                           ("sell Hass avocado by the pound at 3.99", lambda i: (i["price"], i["priceType"]) == (150, "FIXED"))):
+            with self.subTest(text=text):
+                _, code = self.draft(text)
+                sale()
+                self.assertIn("Done, and I read the till back", self.yes(code)[0])
+                sale()
+                self.assertEqual(self.say(f"undo {code}"), "till-undo")
+                undo = re.search(r"Reply yes ([0-9a-f]{8})", self.replies()[0])[1]
+                sale()
+                left = self.item("FAKEITEM00002")["itemStock"]["quantity"]
+                self.assertIn("Done, and I read the till back", self.yes(undo)[0])
+                self.assertTrue(back(self.item("FAKEITEM00002")))
+                self.assertEqual(self.item("FAKEITEM00002")["itemStock"]["quantity"], left)   # his sales stay counted
+        writes = len([r for r in self.till.seen if r.method != "GET"])
+        self.item("FAKEITEM00002").update(available=True, autoManage=False)
+        for text, act in (("set Hass avocado to 7", sale), ("take Hass avocado off the till", sale),
+                          ("change price of Hass avocado to 2.00", lambda: self.item("FAKEITEM00002").update(modifiedTime=self.item("FAKEITEM00002")["modifiedTime"] + 1)),
+                          ("change price of Hass avocado to 2.00", lambda: self.item("FAKEITEM00002").update(price=175))):   # even with its time unmoved
+            with self.subTest(text=text):
+                _, code = self.draft(text)
+                act()
+                self.assertIn("The till changed", self.yes(code)[0])
+        self.assertEqual(len([r for r in self.till.seen if r.method != "GET"]), writes)
+
     def test_a_way_of_selling_that_did_not_stick_or_changed_since(self):
         _, code = self.draft("sell Heirloom tomatoes each at 2.00")
         real = self.till.__class__.__call__

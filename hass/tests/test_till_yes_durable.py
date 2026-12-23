@@ -47,7 +47,7 @@ class DurableYes(client_tests.NoNetwork, conv_tests.ConversationTestCase):
         engine = chat.BundleEngine(self.state, from_settings(self.block), lambda _: None,
                                    mike=(conv_tests.OWNER, conv_tests.CHAT))
         engine._client = lambda: client  # fake in-memory token only; no token file is read
-        engine._preview_client = lambda: client  # same fixture transport; never a real Clover client or token
+        engine._preview_client = lambda *a, **kw: client  # synthetic transport only
         if crash == "intent": client.get_item = lambda _: os._exit(73)
         desk = chat.TillDesk(str(self.state), self.block, engine=engine)
         if attach: conv.till = desk

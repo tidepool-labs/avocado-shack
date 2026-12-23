@@ -36,8 +36,8 @@ class UrllibTransport:
             raise ValueError("host not allowed")  # the client turns any transport exception into a fixed "could not be reached"
 
     def send_checked(self, request, before):
-        """A write of an admitted change: DNS, TCP and TLS first (connect), then `before()` - STOP, the admission and its
-        deadline - with no request byte handed over yet (it raises SessionEnded and the socket closes unused), then the one
+        """An admitted write or attended preview read: DNS, TCP and TLS first (connect), then `before()` to recheck the gate
+        with no request byte handed over yet (it raises SessionEnded and the socket closes unused), then the one
         request on that same connection. No proxy, no redirect (http.client follows none), certificate and host checked."""
         parts = urlsplit(request.url)
         self._allowed(parts)

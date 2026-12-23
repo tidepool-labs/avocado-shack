@@ -498,6 +498,11 @@ def _evident(journal, sess):
                 and _clear(journal, sess))
 
 
+def preview_still_open(journal, sess, clock):
+    """Last preview-read check after settings/budget: bound markers, then a fresh expiry sample."""
+    return _evident(journal, sess) and sess["opened"] <= clock() < sess["until"]
+
+
 def status(journal, clock):
     """Read-only for the runbook: session state, each marker separately (present / absent / unknown) and unspent count.
     `open`/`authority` are this process's own grant, so from another terminal they always read false/none; `chatOpen` is

@@ -18,7 +18,7 @@ from decimal import Decimal
 from hass import voice
 from hass.clover import batch, cache, drafts as d, links as linkmod, reads, reports
 from hass.clover.apply import NOT_OWNER, ApplyEngine
-from hass.clover.client import CloverNotFound
+from hass.clover.client import CloverNotFound, SessionEnded
 from hass.clover.config import from_settings
 from hass.clover.mapper import (CATEGORIES, MapError, NotExact, ambiguous_reply, cents_from_text, format_money, norm_name, parse_item, parse_items,
                                 parse_site_product, resolve_exact)
@@ -99,18 +99,22 @@ class BundleEngine(ApplyEngine):
                 raise d.DraftRefused("That code is not a till change I made, so there is nothing to undo.")
             sess = self._gate(db, code)
             e = json.loads(row[0])
-            current = None if e["kind"] == "delete_item" else parse_item(self._preview_client().get_item(e["result_item_id"]))
-            try:
-                draft = d.build_undo(e, current, self.config, site_product=site(e["result_item_id"]))
-            except d.DraftRefused as exc:
-                if e["kind"] == "set_stock" and e["before"].get("stock") is None and (made := db.execute(
+        preview_session = sess["id"] if sess else None
+        current = None if e["kind"] == "delete_item" else parse_item(self._preview_client(preview_session, undo=code).get_item(e["result_item_id"]))
+        try:
+            draft = d.build_undo(e, current, self.config, site_product=site(e["result_item_id"]))
+        except d.DraftRefused as exc:
+            if e["kind"] == "set_stock" and e["before"].get("stock") is None:
+                with self.journal.reading() as db:
+                    made = db.execute(
                         "SELECT code FROM changes WHERE status='applied' AND sender=? AND chat=? AND json_extract(result,'$.kind')='create_item'"
-                        " AND json_extract(result,'$.result_item_id')=?", (sender, chat, e["result_item_id"])).fetchone()):
+                        " AND json_extract(result,'$.result_item_id')=?", (sender, chat, e["result_item_id"])).fetchone()
+                if made:
                     raise d.DraftRefused(f"{exc} To take this new item off the register, say undo {made[0]}.") from None
-                if e["kind"] != "create_item":
-                    raise
-                draft = self._take_off(e, current)
-        return self.offer(draft, sender=sender, chat=chat, preview_session=sess["id"] if sess else None)
+            if e["kind"] != "create_item":
+                raise
+            draft = self._take_off(e, current)
+        return self.offer(draft, sender=sender, chat=chat, preview_session=preview_session)
 
     def _take_off(self, entry, current):
         """The one-step reverse of a new item whose count (or name) changed after it was created: hide exactly the item this create
@@ -393,9 +397,10 @@ class TillDesk:
             if one := {"rename": batch.rename, "category_name": batch.rename_category, "label": batch.label, "unlabel": batch.unlabel, "category": batch.categorize}.get(intent[1]):
                 return one(self.engine, *intent[2:], sender=sender, chat=chat)[1]
             preview_session = self.engine._preview_start(sender, chat)
-            return self.engine.offer(self._draft(self.engine, intent[1], intent[2], intent[3], worktree),
+            client = self.engine._preview_client(preview_session)
+            return self.engine.offer(self._draft(client, intent[1], intent[2], intent[3], worktree),
                                      sender=sender, chat=chat, preview_session=preview_session)[1]
-        except MapError as exc:   # DraftRefused, NotExact, a bad price and SITE_UNKNOWN are plain sentences for the owner
+        except (MapError, SessionEnded) as exc:   # these errors are plain sentences for the owner
             return str(exc)
         except Exception:  # noqa: BLE001 - the till could not be read or the token is not usable: nothing is drafted
             return TILL_DOWN
@@ -407,9 +412,9 @@ class TillDesk:
         except (OSError, ValueError, KeyError, TypeError, cache.CacheUnsafe):
             return []
 
-    def _draft(self, engine, kind, query, value, worktree):
+    def _draft(self, client, kind, query, value, worktree):
         """The drafts.py draft for one fixed sentence, from the till as it is now (a live read, never the cache)."""
-        client, cfg = engine._preview_client(), self.config
+        cfg = self.config
         if kind == "new_counted":
             fields = re.fullmatch(r"([^,]+),\s*\$?([0-9]+\.[0-9]{2}),\s*stock ([0-9]+)", query, re.I)
             if not fields:

@@ -82,9 +82,24 @@ class ApplyEngine:
             return self.factory(load_token(self.config.token_file), check=_read_only_check)
         return self.factory(load_write_token(self.config))
 
-    def _preview_client(self):
+    def _preview_client(self, preview_session, *, undo=None):
         """Draft discovery needs live reads, not write authority, even if the configured read key is over-scoped."""
-        return self.factory(load_token(self.config.token_file), check=_preview_only)
+        if self.session is not None and preview_session is None:
+            raise d.DraftRefused(admission.ENDED)
+        client = self.factory(load_token(self.config.token_file), check=_preview_only)
+
+        def before():
+            try:
+                with self.journal.locked() as db:
+                    sess = self._preview_gate(db, undo, preview_session)
+                    # Repeat lock-free markers after the slower settings and budget checks;
+                    # the operator does not wait for this journal lock to assert a veto.
+                    if sess is not None and not admission.preview_still_open(self.journal, sess, self.clock):
+                        raise d.DraftRefused(admission.ENDED)
+            except d.DraftRefused as exc:
+                raise SessionEnded(str(exc)) from None
+
+        return client.guard_reads(before) if self.session is not None else client
 
     def _preview_start(self, sender, chat, *, undo=None):
         if (sender, chat) not in self.owners or ";+;" in chat:
@@ -419,6 +434,7 @@ class ApplyEngine:
                 raise d.DraftRefused("There is no till change here that I can undo.")
             sess = self._gate(db, code)
             entry = json.loads(row[0])
-            current = None if entry["kind"] == "delete_item" else parse_item(self._preview_client().get_item(entry["result_item_id"]))
-            draft = d.build_undo(entry, current, self.config)
-        return self.offer(draft, sender=sender, chat=chat, preview_session=sess["id"] if sess else None)
+        preview_session = sess["id"] if sess else None
+        current = None if entry["kind"] == "delete_item" else parse_item(self._preview_client(preview_session, undo=code).get_item(entry["result_item_id"]))
+        draft = d.build_undo(entry, current, self.config)
+        return self.offer(draft, sender=sender, chat=chat, preview_session=preview_session)

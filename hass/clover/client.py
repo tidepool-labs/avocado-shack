@@ -106,6 +106,7 @@ class CloverClient:
         self._merchant, self._token, self._transport, self.environment = merchant_id, token, transport, environment
         self._page_size, self._max_retries, self._min_interval = page_size, max_retries, min_interval
         self._sleep, self._monotonic, self._last = sleep, monotonic, None
+        self._before_read = None
         self._lock = threading.RLock()  # one caller at a time (a write's own last look may read inside it): well inside Clover's 5-concurrent limit
 
     def __repr__(self):
@@ -113,6 +114,11 @@ class CloverClient:
 
     def __reduce__(self):
         raise TypeError("CloverClient cannot be serialised")
+
+    def guard_reads(self, before):
+        """Attach a pre-request check to a newly constructed preview client only."""
+        self._before_read = before
+        return self
 
     # ---- the read API -------------------------------------------------------------------------------------------------
     def get_merchant(self):
@@ -193,7 +199,7 @@ class CloverClient:
             attempt = 0
             while True:
                 self._pace()
-                failure, response = self._send(request)
+                failure, response = self._send(request, self._before_read)
                 status = failure or getattr(response, "status", None)
                 LOG.info("clover GET %s -> %s", path or "(merchant)", status)  # path template + status only; never a header, query or body
                 if failure is None and status == 200:
@@ -208,7 +214,7 @@ class CloverClient:
 
     def _send(self, request, before=None):
         """(failure, response): failure is a fixed word when the transport raised; its message is dropped (it may name a header).
-        `before` (writes of an admitted change) runs after connection setup and before any request byte: a transport with
+        `before` (admitted writes or attended preview reads) runs after connection setup and before any request byte: a transport with
         `send_checked` calls it itself; a fixture transport has no connection setup, so it runs right before the call."""
         checked = getattr(self._transport, "send_checked", None) if before else None
         try:

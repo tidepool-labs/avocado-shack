@@ -2,7 +2,7 @@
 kind B, new items, always added hidden, each with a price a person typed (their barcodes follow in a kind A list: a barcode never travels with a price);
 kind C, hide items (showing one stays its own yes); kind N, a new name (`rename X to Y on the till` is a list of one);
 kind G, a category for an item that has none (`put X in Y on the till` is a list of one). A list never moves an item out of a category it has;
-kind M, that move, for one item by text only: two rows, first into the new category, then out of the old one, so it is never in none;
+kind M, that move, for one item by text only: two rows, first into the new category, then out of the old one, so a stop in between leaves it in both;
 kind K, new empty categories for those lists;
 kind D, shelf counts a person made, each with the moment he counted: an item sold since then is not written, it has to be counted again.
 
@@ -60,7 +60,7 @@ RISK = {"A": "I could replace what you type without noticing", "C": "I would sto
         "B": "if you add the same item at the same moment, the till has it twice; I look for that for a few seconds, then stop and tell you which",
         "G": "if you put one of these in a category at the same moment, it is in both; I would stop and tell you which",
         "D": "if one of these is sold, or its count is changed in Clover, in the very second I write it, that is missing from the count",
-        "M": "if you change its categories at the same moment, yours stay too; I would stop and tell you",
+        "M": "if you take it out of the new category in the very second I take it out of the old one, it is in none; one you add stays. I would stop and tell you",
         "K": "if you make the same category at the same moment, the till has it twice; I look for that for a few seconds, then stop and tell you which"}   # in that one round trip
 
 
@@ -88,10 +88,15 @@ def _on(item, field):
     return ", ".join(item.categories) if field == "categories" else getattr(item, field)
 
 
+def _ids(row, side):
+    """The category ids of a row's `side`. A list stored before moves were built names only the one category it fills in."""
+    return tuple(row["ids"][side]) if "ids" in row else (row["category"],) if row[side] else ()
+
+
 def _is(item, row, side):
     """The till shows the row's `side` ("before" or "after"). Categories count by their ids as well: two can have one name, and links the
     till did not give in full (None) are never "no category"."""
-    if row["field"] == "categories" and item.category_ids != tuple(row["ids"][side]):
+    if row["field"] == "categories" and item.category_ids != _ids(row, side):
         return False
     return _on(item, row["field"]) == row[side]
 
@@ -617,6 +622,9 @@ def report(made, code):
         lines.append(f"Not sent: {names(('waiting', None))}.")
     if made["batch"] == "M" and done == 1 and ("waiting", None) in by and made["stopped"] in ("ended", "unread"):
         lines.append("It is in both categories now, so nothing is lost.")
+    if made["batch"] == "M" and made["outcome"] and made["outcome"][-1]["status"] in ("wrong", "sent"):   # the step out of the old one
+        again = f"put {rows[-1]['name']} in {rows[-1]['after']} on the till"
+        lines.append(f"It may be in no category now. Please look; to put it in one, say {voice.quote(again)}.")
     if done and made["batch"] == "B":
         lines.append(f"They are hidden at the register. If some are shown later, undo {code} hides them again; I never delete an item.")
     elif done and made["batch"] == "K":

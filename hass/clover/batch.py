@@ -315,7 +315,10 @@ def offer(engine, batch, *, sender, chat):
 
 
 def _room(engine, db, batch):
-    """The daily cap counts rows, not lists. An undo is exempt, as everywhere."""
+    """The daily cap counts rows, not lists. An undo is exempt, as everywhere. Checked when the list is offered and again at the yes."""
+    if len(batch["rows"]) > engine.config.list_rows and batch["batch"] != "M" and not batch["undo_of"]:   # a move is one change in two steps
+        many = f"One yes covers at most {engine.config.list_rows} changes" if engine.config.list_rows > 1 else "Each till change needs its own yes"
+        raise d.DraftRefused(f"{many}, and this list has {len(batch['rows'])}. Nothing was changed.")
     used, cap = engine.journal.used(db, engine._day()), engine.config.daily_write_cap
     if not batch["undo_of"] and used + len(batch["rows"]) > cap:
         raise d.DraftRefused(f"This list has {len(batch['rows'])} rows, and today I can still make {max(0, cap - used)} till changes. Nothing was changed.")

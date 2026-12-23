@@ -508,7 +508,7 @@ def batch_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic):
             unseen = sorted(n for n in named if mapper.norm_name(n) not in {mapper.norm_name(k) for k in known})
             made = batch.build(kind, asked, mapper.parse_items(batch.CachedTill(snapshot.items).list_items())[0], clover.max_price_cents, [("REHEARSAL", n) for n in sorted(known | set(unseen))])
             with tempfile.TemporaryDirectory() as tmp:
-                engine = dryrun.DryRunEngine(tmp, replace(clover, daily_write_cap=max(clover.daily_write_cap, batch.MAX_ROWS)),
+                engine = dryrun.DryRunEngine(tmp, replace(clover, daily_write_cap=max(clover.daily_write_cap, batch.MAX_ROWS), list_rows=batch.MAX_ROWS),
                                              lambda token: dryrun.DryRunWriteClient(batch.CachedTill(snapshot.items)), read_loader=lambda path: None,
                                              mike=("rehearsal", "rehearsal"))
                 code, _ = batch.offer(engine, made, sender="rehearsal", chat="rehearsal")

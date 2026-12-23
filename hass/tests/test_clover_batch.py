@@ -12,7 +12,7 @@ from hass import voice
 from hass.clover import admission, batch, cache, chat, drafts as d, dryrun
 from hass.clover.chat import BundleEngine
 from hass.clover.client import CloverRefused, CloverWriteClient, Response, check_write
-from hass.clover.config import from_settings
+from hass.clover.config import ConfigProblem, from_settings
 from hass.clover.mapper import barcode, parse_items
 from hass.tests.test_clover_admission import Admitted, voiced
 from hass.tests.test_clover_cli import CliCase
@@ -75,9 +75,12 @@ class Lists(Admitted):
         waits = mock.patch.object(batch, "READ_AGAIN", (0, 0, 0))
         waits.start()
         self.addCleanup(waits.stop)
+        self.settings["listRows"] = 25   # the lists themselves are tested here; what ONE allows in class OneAtATime
+        self.cfg = from_settings(self.settings)
         self.till = ListTill()
         self.till.items = {i["id"]: i for i in (raw(1, "Plum jam"), raw(2, "Rye loaf"), raw(3, "Fig bar"), raw(4, "Old tea", code="702168472063", sku="T-1"))}
         self.ids = {i["name"]: i["id"] for i in self.till.items.values()}
+        self.engine = self.make()
 
     def make(self, cfg=None, transport=None):   # the production chat class, as hass/host.py and the attended sender build it
         def factory(token, check=None):
@@ -382,6 +385,53 @@ class SkipAndStop(Lists):
         self.assertEqual(len(self.writes()), 2)
         _, text = self.engine.undo(code, sender="mike", chat="private")
         self.assertIn("Undo 1 barcode or SKU change on the till?", text)
+
+
+class OneAtATime(Lists):
+    """Graham's choice of 2026-12-23: a yes for every single change. Without the setting no list of two gets a yes."""
+
+    def one(self):
+        return from_settings({k: v for k, v in self.settings.items() if k != "listRows"})
+
+    def test_a_list_of_two_is_refused_and_one_change_goes_through(self):
+        self.engine = self.make(cfg=self.one())
+        self.open()
+        with self.assertRaisesRegex(d.DraftRefused, "Each till change needs its own yes, and this list has 2. Nothing was changed."):
+            self.offered("Plum jam", "Rye loaf")
+        self.assertEqual(self.rows(), {})
+        code = self.offered("Plum jam")[0]
+        self.said(code)
+        self.assertEqual(self.outcome(code), (["done"], None, "applied"))
+        back = self.engine.undo(code, sender="mike", chat="private")[0]
+        self.said(back)
+        self.assertEqual(self.outcome(back)[0], ["done"])
+
+    def test_a_list_from_before_the_setting_changed_gets_no_yes_but_can_go_back(self):
+        self.open()
+        done, waiting = self.offered("Plum jam", "Rye loaf")[0], self.offered("Fig bar", "Rye loaf")[0]
+        self.said(done)
+        wrote = len(self.writes())
+        self.engine = self.make(cfg=self.one())
+        self.assertIn("Each till change needs its own yes", self.said(waiting))
+        self.assertEqual(len(self.writes()), wrote)
+        back = self.engine.undo(done, sender="mike", chat="private")[0]
+        self.said(back)
+        self.assertEqual(self.outcome(back)[0], ["done", "done"])
+
+    def test_a_move_is_one_change(self):
+        self.till.groups = [{"id": "FAKECAT00001", "name": "Pantry"}, {"id": "FAKECAT00002", "name": "Cheese"}]
+        self.till.items[self.ids["Plum jam"]]["categories"] = {"elements": [self.till.groups[0]]}
+        self.engine = self.make(cfg=self.one())
+        self.open()
+        code = batch.categorize(self.engine, "plum jam", "cheese", sender="mike", chat="private")[0]
+        self.said(code)
+        self.assertEqual(self.outcome(code)[0], ["done", "done"])
+
+    def test_the_setting(self):
+        self.assertEqual((self.one().list_rows, self.cfg.list_rows), (1, 25))
+        for bad in (0, 26, True, "5", None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ConfigProblem, "listRows"):
+                from_settings({**self.settings, "listRows": bad})
 
 
 class WhatMayBeOnAList(Lists):

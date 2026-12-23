@@ -1,0 +1,79 @@
+# New items and changes into Clover, in batches (design, not built)
+
+Status: a proposal. Nothing here writes to Clover, and nothing may be built to run live until the owner approves this exact process. [CLOVER.md](CLOVER.md) stays the rule book; where this page asks for something it does not allow today, the section "What would have to change" says so.
+
+## The idea
+
+Hass prepares, a person says yes, the till changes, Hass reads it back. Today that is one change per yes. For a folder of a few hundred photos that is too slow, so this adds one thing: **a batch**. A batch is a list of changes of one kind, shown in full on one private page, approved with one code, and undone with one code.
+
+What can run by itself, because it changes nothing on the till: reading Clover every 15 minutes, reading barcodes from photos, matching, preparing batches, checking results, and the report of what does not fit.
+
+What always waits for a person: every write to Clover.
+
+## The path of one product
+
+1. **Photo in.** The barcode is read from the photo; the label gives brand, name and size.
+2. **Match.** Barcode first, against the till's barcode field. Then brand, name and size, which only ever *suggests*. The verdict is one of: `linked`, `ask` (two or more candidates, or the label and the till disagree), `not on the till`.
+3. **`linked`:** the website item is joined to the till item in the private link table. No till change.
+4. **`ask`:** goes on the choice page with the photo and every candidate. Nothing else happens until someone picks.
+5. **`not on the till`:** a row in the next "new items" batch, with no price. A person types the price.
+
+## The five kinds of batch
+
+| Kind | What it changes | Where the value comes from | Undo |
+|---|---|---|---|
+| A. Barcode and SKU | `code` where it is empty; `sku` where it is empty | barcode: read from the photo twice, with a valid check digit; SKU: Hass's own scheme | put back the empty value, only if nobody changed it since |
+| B. New items | a new item, **hidden**, with name, price, SKU, barcode and category | name and size from the label; **price typed by a person** | hide it again (never delete) |
+| C. Hide or show | `hidden` only | a person's list; Hass has no sales data to suggest from | the old value |
+| D. Counts | the stock count | a person's shelf count, never a guess from a photo | the old count, unless something was sold since |
+| E. Prices | `price` | **typed by a person**, never read from a photo or a website | the old price, unless it was changed since |
+
+Order of introduction: A, then B, then C. D and E stay one change per yes until the first three have run cleanly for a month.
+
+## Rules every batch follows
+
+- **One kind per batch, at most 25 rows.** Barcodes and prices never travel together.
+- **The page shows every row**: photo, name on the till, value now, value after. A row that is unsure is not on the page; it is on the choice page.
+- **The yes covers exactly that page.** The code is made from the full content. One changed row means a new page and a new code. A code works once and expires at the end of the session.
+- **Rows can be struck out before the yes.** The rest gets a new code.
+- **Each row is checked again just before it is sent.** If the till item changed since the page was made, that row is skipped and reported; the others go on.
+- **Each row is read back.** A row is done only when Clover shows exactly the approved value.
+- **The first wrong or unclear read-back stops the batch.** Nothing is resent. The report says which rows are done, which are not and which are unclear.
+- **The daily cap still counts rows**, not batches.
+- **Nothing is ever deleted.** Clover's delete is permanent; hiding is not.
+
+## Safety gates
+
+1. The write session is opened by the operator, for a set number of minutes, and closes by itself. The existing STOP and FENCE markers end it at once.
+2. The write key is a separate key from the read key, and only the sender loads it.
+3. Allowed fields per kind are fixed in code: a batch of kind A cannot carry a price.
+4. A barcode is written only if no other till item has it. A barcode that is already on two till items is a question for a person.
+5. A new item is refused if the till has an item with the same barcode, or the same name, hidden ones included.
+6. The private state is backed up before the session, and the restore is proven first.
+7. One sender at a time: a batch is admitted once, under the same lock that covers its checks and its writes, so two workers can never send the same batch or give two items one barcode. Someone can still edit Clover by hand at the same moment. Clover offers no lock against that, so after each barcode or new item Hass reads the till again for a second item with the same barcode, and stops the batch if it finds one.
+
+## Undo
+
+`undo <batch code>` prepares the reverse batch from the journal: the values before, row by row. It is a batch like any other, with its own page and its own yes. A row that someone changed after the batch is left alone and listed. A new item is hidden, not removed. A first count on an item that had none cannot be undone; the page says so before the yes.
+
+## What stays attended, always
+
+Prices, first counts, anything with two candidates, showing an item at the register for the first time, and any row that ended unclear.
+
+## What would have to change
+
+- **Barcodes.** CLOVER.md says Hass never writes `code`. Kind A needs that rule changed for one case: an empty barcode field, filled with a barcode read from the shop's own photo.
+- **One yes, several rows.** Today one yes admits one stored change. A batch needs an admission bound to the whole list, spent row by row.
+- **The daily cap** (20 rows by default) would need to be 25 on a batch day.
+
+## Order of work, once approved
+
+1. Build kind A with the fixture till, including the stop, skip and undo cases.
+2. Rehearse on the installed version with writes off: the page, the yes, the report.
+3. First live write: **the approved test item**, attended, with its read-back and its undo. This is the standing hold on Clover writes ("test item first") and the write go-live rule in CLOVER.md. Approving this page does not lift it. The owner has also said he would rather not test on made-up items; only he can decide to start with a real item instead, as a separate decision.
+4. Then a batch of **five real items**, chosen by the owner, attended, read back in Clover.
+5. If all five are right, batches of up to 25. Then kind B, starting with five again.
+
+## How we know it works
+
+The private tracker shows for every product: photo, listing, linked, live, and the till state. Every row that was skipped, refused or unclear is a line there with its cause, and a cause seen twice gets its own fix and test.

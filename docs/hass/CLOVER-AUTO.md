@@ -32,7 +32,8 @@ What always waits for a person: every write to Clover.
 | D. Counts | the stock count, and nothing on the website | a person's shelf count with the moment he counted, never a guess from a photo. An item sold or counted after that moment is refused on the list, and skipped and named if it happens before its row is sent | the old count, unless the count changed since; none for an item the till did not count before |
 | E. Prices | `price` | **typed by a person**, never read from a photo or a website | the old price, unless it was changed since |
 
-Order of introduction: A, then B, then C. D and E stay one change per yes until the first three have run cleanly for a month.
+Order of introduction: A, then B, then C. E stays one change per yes until the first three have run cleanly for a month. D may be a list from the start (captain's ruling of
+2026-12-23): a row sold since it was counted is refused or skipped, and an undo puts the old count back.
 
 ## Rules every batch follows
 

@@ -1,6 +1,6 @@
 # New items and changes into Clover, in batches
 
-Status: kind A (barcode and SKU) is built and off; the other kinds are a design. Nothing here writes to Clover until the owner approves this exact process and the write go-live in CLOVER.md is done. [CLOVER.md](CLOVER.md) stays the rule book; where this page asks for something it does not allow today, the section "What would have to change" says so.
+Status: kind A (barcode and SKU), new items (kind B), hiding (kind C) and names (kind N) are built and off; the other kinds are a design. Nothing here writes to Clover until the owner approves this exact process and the write go-live in CLOVER.md is done. [CLOVER.md](CLOVER.md) stays the rule book; where this page asks for something it does not allow today, the section "What would have to change" says so.
 
 ## The idea
 
@@ -23,8 +23,9 @@ What always waits for a person: every write to Clover.
 | Kind | What it changes | Where the value comes from | Undo |
 |---|---|---|---|
 | A. Barcode and SKU | `code` where it is empty; `sku` where it is empty | barcode: read from the photo twice, with a valid check digit; SKU: Hass's own scheme | put back the empty value, only if nobody changed it since |
-| B. New items | a new item, **hidden**, with name, price, SKU, barcode and category | name and size from the label; **price typed by a person** | hide it again (never delete) |
-| C. Hide or show | `hidden` only | a person's list; Hass has no sales data to suggest from | the old value |
+| B. New items | a new item, **hidden**, with name, price and SKU. Its barcode follows in a kind A list made from the result, because a barcode never travels with a price; categories are not built yet | name and size from the label; **price typed by a person** | hide it again if it was shown (never delete) |
+| C. Hide | `hidden` only, and only from showing to hidden; showing an item stays its own yes | a person's list | show it again |
+| N. Names | `name` only; never a name another till item has | a person's list, or `rename X to Y on the till` | the old name |
 | D. Counts | the stock count | a person's shelf count, never a guess from a photo | the old count, unless something was sold since |
 | E. Prices | `price` | **typed by a person**, never read from a photo or a website | the old price, unless it was changed since |
 
@@ -37,7 +38,7 @@ Order of introduction: A, then B, then C. D and E stay one change per yes until 
 - **The yes covers exactly that page.** The code is made from the full content. One changed row means a new page and a new code. A code works once and expires at the end of the session.
 - **Rows can be struck out before the yes.** The rest gets a new code.
 - **Each row is checked again just before it is sent.** If the till item changed since the page was made, that row is skipped and reported; the others go on.
-- **Each row is read back.** A row is done only when Clover shows exactly the approved value.
+- **Each row is read back.** A row is done only when Clover shows exactly the approved value. Clover's reads can lag a moment, so a read-back that does not match is read again after 1 and 3 seconds; the write is never repeated.
 - **The first wrong or unclear read-back stops the batch.** Nothing is resent. The report says which rows are done, which are not and which are unclear.
 - **The daily cap still counts rows**, not batches.
 - **Nothing is ever deleted.** Clover's delete is permanent; hiding is not.
@@ -50,7 +51,13 @@ Order of introduction: A, then B, then C. D and E stay one change per yes until 
 4. A barcode is written only if no other till item has it. A barcode that is already on two till items is a question for a person.
 5. A new item is refused if the till has an item with the same barcode, or the same name, hidden ones included.
 6. The private state is backed up before the session, and the restore is proven first.
-7. One sender at a time: a batch is admitted once, under the same lock that covers its checks and its writes, so two workers can never send the same batch or give two items one barcode. Someone can still edit Clover by hand at the same moment. Clover offers no lock and no conditional write against that, so: the approval text asks that nobody edits items until Hass answers; each item is read once more inside the send, after the connection is up, and is skipped if it changed; and after each row Hass reads the till again and stops the batch if a second item has the same barcode or SKU, or if anything else on this item or any other item was edited meanwhile (a sale does not count as an edit). **Accepted limit** (last paragraph of the spec, `specs/work-flow/work/HASS/inventory-pipeline-1222.md`): what stays open is the one round trip between the last look and the write. A value somebody types into the same empty barcode or SKU field of the same item in that moment is replaced without a warning, and an undo empties the field. The approval text says so, the go-live question to the owner says so, and `test_a_save_while_the_write_is_on_its_way` pins it.
+7. One sender at a time: a batch is admitted once, under the same lock that covers its checks and its writes, so two workers can never send the same batch or give two items one barcode. Someone can still edit Clover by hand at the same moment. Clover offers no lock and no conditional write against that, so: the approval text asks that nobody edits items until Hass answers; inside the send, after the connection is up, the item and then the whole till are read once more, so a name or number somebody else used by then is seen and the row is skipped, as is an item that changed; and after each row Hass reads the till again and stops the batch if a second item has the same barcode, SKU or name, or if anything else was edited meanwhile: on this item, on any other, or on a row this batch wrote before (a sale does not count as an edit). **Accepted limit** (last paragraph of the spec, `specs/work-flow/work/HASS/inventory-pipeline-1222.md`): what stays open is the one round trip between the last look and the write, forward and undo. Per kind:
+   - A, barcode or SKU: a value somebody types into the same empty field of the same item in that moment is replaced without a warning, and an undo empties the field.
+   - C, hide: nothing is lost; the other person asked for the same state.
+   - N, name: a name somebody saves on the same item in that moment is replaced without a warning.
+   - B, new item: if somebody adds the same one in that moment, the till has two. The check after the write stops the list and names it; ours is still hidden, and Hass deletes nothing.
+
+   The approval text and the page say so for their own kind, the go-live question to the owner says so, and `test_a_save_while_the_write_is_on_its_way` and `test_the_one_round_trip_per_kind` pin it.
 
 ## Undo
 
@@ -66,15 +73,16 @@ Prices, first counts, anything with two candidates, showing an item at the regis
 - **One yes, several rows.** The admission is bound to the whole list and spent row by row.
 - **The daily cap** counts rows. It stays 20 by default; the operator sets `dailyWriteCap` to 25 for a batch day.
 
-## Using kind A
+## Using the lists
 
 The input is a private JSON file (mode 600): `{"kind": "A", "rows": [...]}`. A row is `{"id", "name", "code", "reads": [two readings], "photo": path}` or
-`{"id", "name", "sku": true, "category"}`; `id` and `name` are the till's. One row that is not certain refuses the whole list.
+`{"id", "name", "sku": true, "category"}`; for kind C `{"id", "name", "hidden": true}`; for kind N `{"id", "name", "to"}`; for kind B `{"name", "price": "12.50", "category", "code", "reads", "photo"}` (a price can also be `"3.99 per lb"`), where the last four may be missing and a row without a price is refused. `id` and `name` are the till's. One row that is not certain refuses the whole list.
 
 ```text
 python3 -B hass/clover/cli.py batch rehearse --file rows.json --out DIR --host host.json   # cached till, no key, nothing sent
 python3 -B hass/clover/cli.py batch offer --file rows.json --out DIR --host host.json      # only in an open attended session
 python3 -B hass/clover/cli.py batch show --code CODE --out DIR --host host.json            # what happened to each row
+python3 -B hass/clover/cli.py batch show --code CODE --file rows.json --out DIR --host host.json   # after new items: also writes their barcode list
 ```
 
 `--strike 3,7` leaves rows out; the rest gets a new code. The owner answers `yes CODE` in his own chat, and `undo CODE` prepares the reverse list.

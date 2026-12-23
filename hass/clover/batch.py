@@ -1,4 +1,6 @@
-"""One yes for a list of till changes (docs/hass/CLOVER-AUTO.md). Built so far: kind A, a barcode or a SKU where the till has none.
+"""One yes for a list of till changes (docs/hass/CLOVER-AUTO.md). Built so far: kind A, a barcode or a SKU where the till has none;
+kind B, new items, always added hidden, each with a price a person typed (their barcodes follow in a kind A list: a barcode never travels with a price);
+kind C, hide items (showing one stays its own yes); kind N, a new name (`rename X to Y on the till` is a list of one).
 
 A batch is ONE row in the write journal (`changes`, kind "batch") and one row per change in `batch_rows`, so every existing gate holds
 as it is: owner and private chat, the attended session, STOP and FENCE before every write, pause, one admission per yes bound to the
@@ -6,8 +8,9 @@ sha256 of the whole list, backup. The code is made from the full list, so a chan
 per kind and again in client.check_write; a price can't be in a kind A list.
 
 Each row, under that one yes: read the item live; skip it when it changed since the page was made; write one field once; read it back.
-Clover has no conditional write, so the item is read once more inside the send, after the wait and the connection setup: what is left open
-is one round trip. A sale does not move an item's modifiedTime, an edit does: when any other item was edited meanwhile, the list stops.
+Clover has no conditional write, so the item and then the whole till are read once more inside the send, after the wait and the connection
+setup: what is left open is one round trip (RISK says per kind what can happen in it). When anything on the till was edited meanwhile, also
+a row this list wrote before, the list stops; a sale is not an edit.
 The first row that does not read back right, or can't be read, stops the list. Nothing is ever sent twice: a row goes
 waiting -> sent -> done | wrong, and a row left at `sent` (a crash, STOP) is unclear until a person has looked.
 `undo` makes the reverse list from the rows that are done; a value somebody changed since stays and is named.
@@ -15,27 +18,37 @@ waiting -> sent -> done | wrong, and a row left at `sent` (a crash, STOP) is unc
 import hashlib
 import html
 import json
+import re
+import time
 from dataclasses import replace
 
 from hass import voice
 from hass.clover import admission, drafts as d, sku as skumod
 from hass.clover.client import CloverNotFound, SessionEnded
-from hass.clover.mapper import CATEGORIES, barcode, norm_name, parse_item, parse_items
+from hass.clover.mapper import (CATEGORIES, MAX_PRICE_CENTS, MapError, barcode, cents_from_text, clean_name, create_payload, format_money, norm_name,
+                                parse_item, parse_items, resolve_exact)
 
 KIND = "batch"
 MAX_ROWS = 25
-FIELDS = {"A": ("code", "sku")}
-WORDS = {"code": "barcode", "sku": "SKU"}
-ASKED = {"code": {"id", "name", "code", "reads", "photo"}, "sku": {"id", "name", "sku", "category"}}
+READ_AGAIN = (0, 1, 3)   # seconds before each try of a read-back: Clover's reads can lag a moment behind a write. Only reads are repeated.
+BY_WEIGHT = re.compile(r"(.+?)\s*(?:/|per|a)\s*(?:lb|pound)\.?", re.I)
+FIELDS = {"A": ("code", "sku"), "B": ("new",), "C": ("hidden",), "N": ("name",)}
+LABELS = {"A": "barcode or SKU change", "B": "new item", "C": "hide change", "N": "name change"}
+WORDS = {"code": "barcode", "sku": "SKU", "hidden": "at the register", "name": "name", "new": "new item"}
+ASKED = {"code": {"id", "name", "code", "reads", "photo"}, "sku": {"id", "name", "sku", "category"},
+         "hidden": {"id", "name", "hidden"}, "name": {"id", "name", "to"}, "new": {"name", "price", "category", "code", "reads", "photo"}}
 SKIPPED = {"gone": "it is not on the till any more", "changed": "it changed on the till after this list was made",
-           "taken": "another till item has that number now"}
+           "taken": "a till item has that number or name now"}
 STOPPED = {"ended": "The till session ended or was stopped", "wrong": "One item did not read back as approved",
-           "unclear": "I couldn't read one item back", "unread": "I couldn't read the till", "twice": "Two till items now have the same barcode or SKU",
+           "unclear": "I couldn't read one item back", "unread": "I couldn't read the till", "twice": "Two till items now have the same barcode, SKU or name",
            "edited": "Somebody changed an item in Clover while I was working"}
+
+RISK = {"A": "I could replace what you type without noticing", "C": "I would stop there", "N": "I could replace a name you save at the same moment without noticing",
+        "B": "if you add the same item at the same moment, the till has it twice; I would stop and tell you which"}   # in that one round trip
 
 
 class Moved(SessionEnded):
-    """This row must not be sent: SKIPPED's word for it, or "unread". Raised only before any byte of its write."""
+    """This row must not be sent: a word of SKIPPED (this row only) or of STOPPED (the whole list). Raised only before any byte of its write."""
 
 
 def _same(a, b):
@@ -45,6 +58,17 @@ def _same(a, b):
 
 def _holds(items, item_id, value):
     return any(i.id != item_id and (_same(i.sku, value) or _same(i.code, value)) for i in items)
+
+
+def _named(items, item_id, name):
+    return any(i.id != item_id and norm_name(i.name) == norm_name(name) for i in items)
+
+
+def shown(field, value):
+    """A value as a person reads it."""
+    if field == "new":
+        return f"hidden, {format_money(value['price'])} {'per ' + value['unitName'] if 'unitName' in value else 'each'}, SKU {value['sku']}" if value else "not on the till"
+    return ("hidden" if value else "showing") if field == "hidden" else value
 
 
 class CachedTill:
@@ -63,39 +87,94 @@ class CachedTill:
         return self._raw[item_id]
 
 
+def _call(row):
+    """The one till call of a row."""
+    return ("POST", "/items", row["after"]) if row["field"] == "new" else ("POST", f"/items/{row['id']}", {row["field"]: row["after"]})
+
+
 def _entry(kind, rows, undo_of=None, left=()):
     many = "" if len(rows) == 1 else "s"
-    out = {"kind": KIND, "batch": kind, "item_id": None, "label": f"{len(rows)} barcode or SKU change{many}", "before": {}, "after": {},
+    out = {"kind": KIND, "batch": kind, "item_id": None, "label": f"{len(rows)} {LABELS[kind]}{many}", "before": {}, "after": {},
            "base": {}, "site_ops": [], "undo_of": undo_of, "rows": rows, "left": list(left),
-           "requests": [{"method": "POST", "path": f"/items/{r['id']}", "json": {r["field"]: r["after"]}} for r in rows]}
+           "requests": [dict(zip(("method", "path", "json"), _call(r))) for r in rows]}
     return {**out, "change_id": "clb-" + hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()[:12]}
 
 
-def build(kind, asked, items):
-    """The list from `asked` ({"id", "name", "code", "reads": [two or more], "photo": sha256} or {"id", "name", "sku": true, "category"?})
-    and the till's items as just read. One row that is not certain refuses the whole list: it belongs on the choice page."""
+def _barcode(n, name, a):
+    """The barcode of row `n`: read twice, with a right check digit, from a photo that is on the page."""
+    value, reads = barcode(a["code"]), a.get("reads")
+    if not value or not isinstance(reads, list) or len(reads) < 2 or any(barcode(r) != value for r in reads):
+        raise d.DraftRefused(f"Row {n}: the barcode of {voice.quote(name)} was not read twice with a right check digit.")
+    if not isinstance(a.get("photo"), str) or len(a["photo"]) != 64 or set(a["photo"]) - set("0123456789abcdef"):
+        raise d.DraftRefused(f"Row {n}: the photo of that barcode is missing.")
+    return value
+
+
+def _new(n, a, now, max_price_cents):
+    """Row `n` as a new hidden item. A name the till has, hidden or not, is never added a second time."""
+    if not isinstance(a, dict) or "name" not in a or set(a) - ASKED["new"]:
+        raise d.DraftRefused(f"Row {n} is not one new item.")
+    name = clean_name(a["name"])
+    if a.get("price") in (None, ""):
+        raise d.DraftRefused(f"Row {n}: {voice.quote(name)} has no price yet. A person types it.")
+    if a.get("category") not in (None, *CATEGORIES):
+        raise d.DraftRefused(f"Row {n}: I don't know that category.")
+    if _named(now, None, name):
+        raise d.DraftRefused(f"Row {n}: {voice.quote(name)} is already on the till, or twice on this list.")
+    typed = a["price"].strip() if isinstance(a["price"], str) else ""
+    pound = BY_WEIGHT.fullmatch(typed)
+    try:
+        body = create_payload(name, cents_from_text(pound[1] if pound else re.sub(r"\s*each$", "", typed, flags=re.I), max_price_cents),
+                              skumod.generate_sku(name, a.get("category"), now), hidden=True)
+    except MapError as exc:
+        raise d.DraftRefused(f"Row {n}: {exc}") from None
+    if pound:
+        body.update(priceType="PER_UNIT", unitName="lb")   # as the till keeps its other goods by weight
+    row = {"id": None, "name": name, "field": "new", "before": "", "after": body, "base": 0, **({"photo": a["photo"]} if a.get("photo") else {})}
+    if "code" in a:
+        row.update(code=_barcode(n, name, a))
+        if _holds(now, None, row["code"]):
+            raise d.DraftRefused(f"Row {n}: another till item already has the barcode of {voice.quote(name)}. A person has to pick.")
+    return row
+
+
+def build(kind, asked, items, max_price_cents=MAX_PRICE_CENTS):
+    """The list from `asked` (A: {"id", "name", "code", "reads": [two or more], "photo": sha256} or {"id", "name", "sku": true, "category"?};
+    B: {"name", "price": "12.50" or "3.99 per lb" as a person typed it, "category"?, "code"?, "reads"?, "photo"?}; C: {"id", "name", "hidden": true};
+    N: {"id", "name", "to"}) and the till's items as just read. One row that is not certain refuses the whole list: it belongs on the choice page."""
     if kind not in FIELDS:
-        raise d.DraftRefused("I can only fill empty barcodes and SKUs with a list.")
+        raise d.DraftRefused("With a list I can only fill empty barcodes and SKUs, add hidden items, hide items, or change names.")
     if not isinstance(asked, list) or not 1 <= len(asked) <= MAX_ROWS:
         raise d.DraftRefused(f"A list has 1 to {MAX_ROWS} rows.")
     now, rows = {i.id: i for i in items}, []
     for n, a in enumerate(asked, 1):
-        field = "code" if isinstance(a, dict) and "code" in a else "sku"
-        if not isinstance(a, dict) or set(a) - ASKED[field] or (field == "sku" and a.get("sku") is not True):
-            raise d.DraftRefused(f"Row {n} is not one barcode or one SKU.")
+        if kind == "B":
+            rows.append(_new(n, a, list(now.values()), max_price_cents))
+            now[f"NEW{n}"] = parse_item({"id": f"NEW{n}", **rows[-1]["after"], "code": rows[-1].get("code", "")})   # the next row must not repeat it
+            continue
+        field = next((f for f in FIELDS[kind] if isinstance(a, dict) and ("to" if f == "name" else f) in a), None)
+        if field is None or set(a) - ASKED[field] or a.get(field) is not True and field in ("sku", "hidden"):
+            raise d.DraftRefused(f"Row {n} is not one {LABELS[kind]}.")
         item = now.get(a.get("id"))
         if item is None or norm_name(item.name) != norm_name(a.get("name")):
             raise d.DraftRefused(f"Row {n}: the till has no such item now.")
-        if getattr(item, field) or any((r["id"], r["field"]) == (item.id, field) for r in rows):
-            raise d.DraftRefused(f"Row {n}: {voice.quote(item.name)} already has a {WORDS[field]}, and I never replace one.")
+        if any(r["id"] == item.id and r["field"] == field for r in rows) or kind == "A" and getattr(item, field):
+            raise d.DraftRefused(f"Row {n}: {voice.quote(item.name)} already has a {WORDS[field]}, and I never replace one." if kind == "A" else
+                                 f"Row {n}: {voice.quote(item.name)} is on this list twice.")
         proof = {}
-        if field == "code":
-            value, reads = barcode(a["code"]), a.get("reads")
-            if not value or not isinstance(reads, list) or len(reads) < 2 or any(barcode(r) != value for r in reads):
-                raise d.DraftRefused(f"Row {n}: the barcode of {voice.quote(item.name)} was not read twice with a right check digit.")
-            if not isinstance(a.get("photo"), str) or len(a["photo"]) != 64 or set(a["photo"]) - set("0123456789abcdef"):
-                raise d.DraftRefused(f"Row {n}: the photo of that barcode is missing.")
-            proof = {"photo": a["photo"], "reads": len(reads)}
+        if field == "hidden":
+            if item.hidden:
+                raise d.DraftRefused(f"Row {n}: {voice.quote(item.name)} is already hidden.")
+            value = True
+        elif field == "name":
+            value = clean_name(a["to"])
+            if value == item.name:
+                raise d.DraftRefused(f"Row {n}: {voice.quote(item.name)} already has that name.")
+            if _named(now.values(), item.id, value):
+                raise d.DraftRefused(f"Row {n}: another till item is already called {voice.quote(value)}. Two with one name can't be told apart.")
+        elif field == "code":
+            value = _barcode(n, item.name, a)
+            proof = {"photo": a["photo"], "reads": len(a["reads"])}
             if _holds(now.values(), item.id, value):
                 raise d.DraftRefused(f"Row {n}: another till item already has the barcode of {voice.quote(item.name)}. A person has to pick.")
         else:
@@ -105,7 +184,7 @@ def build(kind, asked, items):
                 value = skumod.generate_sku(item.name, a.get("category"), [i for i in now.values() if i.id != item.id])
             except skumod.DuplicateItem:
                 raise d.DraftRefused(f"Row {n}: two till items are called {voice.quote(item.name)}. Rename one of them first.") from None
-        rows.append({"id": item.id, "name": item.name, "field": field, "before": "", "after": value, "base": item.modified_time, **proof})
+        rows.append({"id": item.id, "name": item.name, "field": field, "before": getattr(item, field), "after": value, "base": item.modified_time, **proof})
         now[item.id] = replace(item, **{field: value})   # the next row must not take the same number
     return _entry(kind, rows)
 
@@ -141,29 +220,75 @@ def _room(engine, db, batch):
         raise d.DraftRefused(f"This list has {len(batch['rows'])} rows, and today I can still make {max(0, cap - used)} till changes. Nothing was changed.")
 
 
+def _notes(batch):
+    """What an owner must know before his yes, the same in the chat and on the page. Nobody can lock Clover, so the last one says what the one
+    open round trip can do."""
+    new = ["Please check every price. The items are added hidden: nobody sees them at the register until you say show and the name, on the till.",
+           "Tax is your till's usual setting. Barcodes come after, in a list of their own."] if batch["batch"] == "B" else []
+    return [*new, "Nothing else on the till changes. I check each one again before I send it, and read it back.",
+            f"Please don't edit items in Clover until I answer: {RISK[batch['batch']]}."]
+
+
 def render(batch, code):
     lines = [f"Undo {batch['label']} on the till?" if batch["undo_of"] else f"Make {batch['label']} on the till?"]
-    lines += [f"  {n}. {voice.quote(r['name'])}: {WORDS[r['field']]} {voice.quote(r['before'] or 'none')} -> {voice.quote(r['after'] or 'none')}"
+    lines += [f"  {n}. {voice.quote(r['name'])}: {WORDS[r['field']]} {voice.quote(shown(r['field'], r['before']) or 'none')} -> "
+              f"{voice.quote(shown(r['field'], r['after']) or 'none')}"
               for n, r in enumerate(batch["rows"], 1)]
     lines += [f"  Left alone, changed since: {voice.quote(name)}" for name in batch["left"]]
-    return "\n".join([*lines, "Nothing else on these items changes. I check each one again before I send it, and read it back.",
-                      "Please don't edit items in Clover until I answer: I could replace what you type without noticing.",
+    return "\n".join([*lines, *_notes(batch),
                       f"Reply yes {code} to do this, or no {code} to drop it. Nothing changes until you say yes."])
 
 
-def _moved(row, item, listed):
+def _taken(row, listed):
+    """Another till item has this row's new number or name."""
+    if row["field"] == "hidden" or not row["after"]:
+        return False
+    if row["field"] == "new":
+        return _named(listed, row["id"], row["name"]) or _holds(listed, row["id"], row["after"]["sku"]) or _holds(listed, row["id"], row.get("code"))
+    return (_named if row["field"] == "name" else _holds)(listed, row["id"], row["after"])
+
+
+def _moved(row, item):
+    if item is None:
+        return "gone"
     if (item.id, norm_name(item.name), item.modified_time, getattr(item, row["field"])) != (row["id"], norm_name(row["name"]), row["base"], row["before"]):
         return "changed"
-    return "taken" if row["after"] and _holds(listed, row["id"], row["after"]) else None
+    return None
 
 
-def _rest(item, row):
-    """Everything an edit can change on this item except the row's own field, its time, and the count (a sale moves that)."""
-    return replace(item, **{row["field"]: None}, modified_time=None, stock=None)
+def _receipt(reply, listed):
+    """The new item's id from Clover's own answer, and only when no item had it before. No answer, no id: that row stays unclear."""
+    new_id = reply.get("id") if isinstance(reply, dict) else None
+    if not isinstance(new_id, str) or not new_id or any(i.id == new_id for i in listed):
+        raise ValueError("no receipt")
+    return new_id
 
 
-def _edits(items, row):
-    return {(i.id, i.modified_time) for i in items if i.id != row["id"]}
+def _shows(item, row):
+    """The till shows what was approved."""
+    if row["field"] != "new":
+        return getattr(item, row["field"]) == row["after"]
+    return {"name": item.name, "price": item.price_cents, "priceType": item.price_type, "sku": item.sku, "hidden": item.hidden,
+            **({"unitName": item.unit_name} if item.unit_name else {})} == row["after"]
+
+
+def _plain(item, **without):
+    """Everything an edit can change on this item, without its time and what a sale moves: the count, and `available` where Clover sets that."""
+    return replace(item, modified_time=None, stock=None, stock_modified=None, removal_flags_known=False, available=item.available or item.auto_manage, **without)
+
+
+def _edited(items, known):
+    """Somebody else changed, added or removed something. `known` keeps for each item every state that is no edit: as first listed, and for a
+    row of ours also as read back (None: not on the till). A list that lags may still show an earlier one of them, with its own time; a new
+    time alone is no edit on a row of ours, but an old value with a new time is somebody putting it back."""
+    now = {i.id: i for i in items}
+
+    def expected(item, states):
+        if item is None:
+            return None in states
+        return any(s and (_plain(s), s.modified_time) == (_plain(item), item.modified_time) for s in states) or (
+            len(states) > 1 and states[-1] is not None and _plain(states[-1]) == _plain(item))
+    return not all(expected(now.get(i), known.get(i, ())) for i in now.keys() | known.keys())
 
 
 def run(engine, db, code, stored, started=None, practice=False):
@@ -193,11 +318,21 @@ def _spend(engine, db, code, entry, admitted, client, practice):
     db.executemany("INSERT INTO batch_rows VALUES(?,?,'waiting',NULL)", [(code, n) for n in range(len(entry["rows"]))])
     stop, spent, seen = None, False, None
 
-    def look(row):
-        nonlocal seen
+    def look(row, last=False):
+        """Raise Moved unless this row may still be sent. The last look, right before the write, ends with the whole till: that one read shows
+        the item itself, every name and number another item has by now, and the rows written before."""
+        nonlocal seen, listed
+        seen = why = None
         try:
-            seen = parse_item(client.get_item(row["id"]))
-            why = _moved(row, seen, listed)
+            if row["field"] != "new":
+                seen = parse_item(client.get_item(row["id"]))
+                why = _moved(row, seen)
+            if last and not why:
+                listed = parse_items(client.list_items())[0]
+                if row["field"] != "new":
+                    seen = next((i for i in listed if i.id == row["id"]), None)
+                    why = _moved(row, seen)
+            why = why or ("taken" if _taken(row, listed) else "edited" if _edited(listed, known) else None)
         except CloverNotFound:
             why = "gone"
         except Exception:  # noqa: BLE001 - not readable now
@@ -209,21 +344,25 @@ def _spend(engine, db, code, entry, admitted, client, practice):
         listed = parse_items(client.list_items())[0]
     except Exception:  # noqa: BLE001 - the till can't be read: nothing was sent
         listed, stop = [], "unread"
+    known = {i.id: [i] for i in listed}
     for n, row in enumerate(entry["rows"]):
         if stop:
             break
+        reply = None
         try:
             look(row)   # before the yes is spent
             if admitted and not spent:
                 admitted.spend()
                 spent = True
             mark(n, "sent")   # durable before the first byte: a crash from here on leaves the row unclear, never resent
-            client.write("POST", f"/items/{row['id']}", {row["field"]: row["after"]}, last=lambda: look(row))   # noqa: B023 - called at once
+            reply = client.write(*_call(row), last=lambda: look(row, last=True))   # noqa: B023 - called at once
         except Moved as moved:
-            if str(moved) == "unread":
+            if str(moved) in STOPPED:
                 mark(n, "waiting")
-                stop = "unread"
+                stop = str(moved)
                 break
+            if row["id"]:
+                known.setdefault(row["id"], []).append(seen)   # named in the report; only a further change is news
             mark(n, "skipped", str(moved))
             continue
         except (SessionEnded, d.DraftRefused):   # raised only before any byte of this write
@@ -237,20 +376,27 @@ def _spend(engine, db, code, entry, admitted, client, practice):
             mark(n, "practiced")
             continue
         try:
-            item = parse_item(client.get_item(row["id"]))
-            right = item.id == row["id"] and getattr(item, row["field"]) == row["after"]
+            if row["field"] == "new":
+                row = entry["rows"][n] = {**row, "id": _receipt(reply, listed)}
+            for wait in READ_AGAIN:
+                time.sleep(wait)
+                raw = client.get_item(row["id"])
+                item = parse_item(raw)   # a missing `hidden` reads as showing there: that is no proof
+                right = item.id == row["id"] and _shows(item, row) and (row["field"] != "hidden" or type(raw.get("hidden")) is bool)
+                if right:
+                    break
             mark(n, "done" if right else "wrong")
-            other = _rest(item, row) != _rest(seen, row)   # somebody saved this very item while our write was on its way
+            known.setdefault(row["id"], [None]).append(item)
+            own = {row["field"]: None}
+            other = row["field"] != "new" and _plain(item, **own) != _plain(seen, **own)   # somebody saved this very item while our write was on its way
             stop = "wrong" if not right else "edited" if other else None
         except Exception:  # noqa: BLE001
             stop = "unclear"
             break
         if right and not stop:
             try:
-                was, listed = listed, parse_items(client.list_items())[0]   # somebody can work in Clover at the same time; there is no lock for that
-                stop = "twice" if row["after"] and _holds(listed, row["id"], row["after"]) else None
-                if not stop and n + 1 < len(entry["rows"]) and _edits(was, row) != _edits(listed, row):
-                    stop = "edited"
+                listed = parse_items(client.list_items())[0]   # somebody can work in Clover at the same time; there is no lock for that
+                stop = "twice" if _taken(row, listed) else "edited" if n + 1 < len(entry["rows"]) and _edited(listed, known) else None
             except Exception:  # noqa: BLE001 - this row is done; the next one can't be checked
                 stop = "unread"
     if admitted and not spent:
@@ -280,8 +426,8 @@ def report(made, code):
     for r, o in zip(made["rows"], made["outcome"]):
         by.setdefault((o["status"], o["why"]), []).append(voice.quote(r["name"]))
 
-    def names(key):
-        got = by[key]
+    def names(key, last=False):
+        got = by[key][-1:] if last else by[key]
         return ", ".join(got[:5]) + (f" and {len(got) - 5} more" if len(got) > 5 else "")
 
     done, practiced = len(by.get(("done", None), ())), len(by.get(("practiced", None), ()))
@@ -290,15 +436,26 @@ def report(made, code):
     lines += [f"Skipped, {SKIPPED[why]}: {names((s, why))}." for s, why in by if s == "skipped"]
     if made["stopped"]:
         lines.append(f"{STOPPED[made['stopped']]}, so I stopped there.")
+    if made["stopped"] == "twice":   # found right after its own write, so it is the last one done
+        lines.append(f"Please look at {names(('done', None), last=True)} on the till: there are two now.")
     if ("wrong", None) in by:
         lines.append(f"Does not show the approved value: {names(('wrong', None))}.")
     if ("sent", None) in by:
         lines.append(f"Unclear, please check on the till: {names(('sent', None))}. I won't send it again.")
     if ("waiting", None) in by:
         lines.append(f"Not sent: {names(('waiting', None))}.")
-    if done and not made["undo_of"]:
+    if done and made["batch"] == "B":
+        lines.append(f"They are hidden at the register. If some are shown later, undo {code} hides them again; I never delete an item.")
+    elif done and not made["undo_of"]:
         lines.append(f"To put the done rows back, say undo {code}.")
     return "\n".join(lines)
+
+
+def rename(engine, query, name, *, sender, chat):
+    """`rename X to Y on the till`: (code, text) of a list of one, from the till as it is now."""
+    items = parse_items(engine._client().list_items())[0]
+    item = resolve_exact(query, items)
+    return offer(engine, build("N", [{"id": item.id, "name": item.name, "to": name}], items), sender=sender, chat=chat)
 
 
 def undo(engine, code, *, sender, chat):
@@ -312,19 +469,33 @@ def undo(engine, code, *, sender, chat):
 def build_undo(made, items):
     """The reverse list for the rows that are done and still hold our value; the others are left alone and named."""
     if made["undo_of"]:
-        raise d.DraftRefused("That was an undo. Make a new list to fill those fields again.")
+        raise d.DraftRefused("That was an undo. Make a new list to do it again.")
     now, rows, left = {i.id: i for i in items}, [], []
     for r, o in zip(made["rows"], made["outcome"]):
         if o["status"] != "done":
+            continue
+        if r["field"] == "new":   # found by the SKU Hass gave it (a list cut off by a crash kept no id); only an item shown since is hidden again
+            hits = [i for i in items if i.sku == r["after"]["sku"]]
+            if len(hits) != 1 or hits[0].name != r["name"]:
+                left.append(r["name"])
+            elif not hits[0].hidden:
+                rows.append({"id": hits[0].id, "name": r["name"], "field": "hidden", "before": False, "after": True, "base": hits[0].modified_time})
             continue
         item = now.get(r["id"])
         if item is None or getattr(item, r["field"]) != r["after"]:
             left.append(r["name"])
         else:
-            rows.append({"id": item.id, "name": item.name, "field": r["field"], "before": r["after"], "after": "", "base": item.modified_time})
+            rows.append({"id": item.id, "name": item.name, "field": r["field"], "before": r["after"], "after": r["before"], "base": item.modified_time})
     if not rows:
-        raise d.DraftRefused("There is nothing in that list I can undo.")
-    return _entry(made["batch"], rows, undo_of=made["change_id"], left=left)
+        raise d.DraftRefused("Those items are hidden already, and I never delete one, so there is nothing to undo." if made["batch"] == "B" and not left else
+                             "There is nothing in that list I can undo.")
+    return _entry("C" if made["batch"] == "B" else made["batch"], rows, undo_of=made["change_id"], left=left)
+
+
+def barcodes(made, asked):
+    """The kind A rows for the new items that are done, from the list they were made with (`asked`): the same readings and photo, now with an id."""
+    done = {r["name"]: r["id"] for r, o in zip(made["rows"], made["outcome"]) if r["field"] == "new" and o["status"] == "done" and r["id"] and r.get("code")}
+    return [{"id": done[clean_name(a["name"])], "name": clean_name(a["name"]), **{k: a[k] for k in ("code", "reads", "photo")}} for a in asked if clean_name(a["name"]) in done]
 
 
 def page(batch, code=None, outcome=(), note="", photos=None):
@@ -335,16 +506,18 @@ def page(batch, code=None, outcome=(), note="", photos=None):
         o = outcome[n] if n < len(outcome) else None
         src = (photos or {}).get(r.get("photo"))
         cells = [str(n + 1), f'<img src="{html.escape(src)}" alt="">' if src else "", html.escape(r["name"]), WORDS[r["field"]],
-                 html.escape(r["before"] or "empty"), html.escape(r["after"] or "empty")]
+                 html.escape(shown(r["field"], r["before"]) or "empty"), html.escape(shown(r["field"], r["after"]) or "empty")]
         if o:
             cells.append(html.escape("skipped: " + SKIPPED[o["why"]] if o["status"] == "skipped" else said[o["status"]]))
         body.append("<tr>" + "".join(f"<td>{c}</td>" for c in cells) + "</tr>")
     head = "".join(f"<th>{h}</th>" for h in ("", "Photo", "Name on the till", "Field", "Now", "After") + (("Result",) if outcome else ()))
     left = "".join(f"<li>{html.escape(name)}</li>" for name in batch["left"])
+    asking = not outcome or any(o["status"] == "practiced" for o in outcome)   # not on a page of results
+    notes = "".join(f"<p><b>{html.escape(line)}</b></p>" for line in _notes(batch)) if asking else ""
     ask = f"<p>To approve exactly this page, text Hass: <b>yes {code}</b>. To drop it: <b>no {code}</b>.</p>" if code and not outcome else ""
     return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             '<meta name="robots" content="noindex"><title>Till list</title><style>body{margin:0 auto;max-width:900px;padding:14px;font:16px/1.4 '
             'system-ui,sans-serif;background:#f7f2e7;color:#143c2d}table{border-collapse:collapse;width:100%}td,th{border-top:1px solid #d9d0bd;'
             'padding:8px 6px;text-align:left;vertical-align:top;overflow-wrap:anywhere}img{width:90px}</style>'
-            f"<h1>{html.escape(batch['label'])}{' (undo)' if batch['undo_of'] else ''}</h1><p>{html.escape(note)}</p>{ask}"
+            f"<h1>{html.escape(batch['label'])}{' (undo)' if batch['undo_of'] else ''}</h1><p>{html.escape(note)}</p>{notes}{ask}"
             f"<table><tr>{head}</tr>{''.join(body)}</table>{'<p>Left alone, changed since:</p><ul>' + left + '</ul>' if left else ''}</html>\n")

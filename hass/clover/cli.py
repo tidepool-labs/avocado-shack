@@ -473,7 +473,8 @@ def _batch_queue(args, state, batch):
         lists = [{"kind": p["kind"], "rows": p["rows"]} for p in json.loads(reports._read_regular(Path(args.file)))["lists"]]
         for part in lists:   # a barcode needs its photo next to it, and a new item its price: those are asked in another way
             if part["kind"] not in ("A", "C", "N", "G", "K") or not all(
-                    isinstance(r, dict) and "photo" not in r and isinstance(r.get("name"), str) and (part["kind"] == "K" or isinstance(r.get("id"), str)) and batch._what(part["kind"], r)[0] for r in part["rows"]):
+                    isinstance(r, dict) and not {"photo", "code", "reads"} & set(r) and isinstance(r.get("name"), str) and (part["kind"] == "K" or isinstance(r.get("id"), str) and
+                    any(batch.GIVEN.get(f, f) in r for f in batch.FIELDS[part["kind"]])) for r in part["rows"]):
                 raise ValueError("row")
     except (OSError, ValueError, TypeError, KeyError, cache.CacheUnsafe):
         raise Stop({"result": "refused", "problem": "file"}) from None

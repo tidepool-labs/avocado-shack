@@ -517,6 +517,45 @@ class NextTillChange(Lists):
         self.said(self.engine.undo(code, sender="mike", chat="private")[0])
         self.assertIn("Rye loaf", self.next()[1])
 
+    def test_another_change_of_the_same_item_is_another_change(self):
+        """A no to one name says nothing about another name, and what he did himself, or took back, says nothing about a prepared change."""
+        plum = {"id": self.ids["Plum jam"], "name": "Plum jam"}
+        self.queue([{"kind": "N", "rows": [{**plum, "to": "Damson jam"}]}])
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        desk.answer(("no", self.next()[0]), None, sender="mike", chat="private")
+        mine = batch.rename(self.engine, "plum jam", "Sloe jam", sender="mike", chat="private")[0]
+        self.said(mine)
+        self.said(self.engine.undo(mine, sender="mike", chat="private")[0])
+        desk.answer(("no", batch.rename(self.engine, "plum jam", "Quince jam", sender="mike", chat="private")[0]), None, sender="mike", chat="private")
+        self.queue([{"kind": "N", "rows": [{**plum, "to": "Damson jam"}, {**plum, "to": "Quince jam"}]}])
+        code, text = self.next()
+        self.assertIn("Plum jam: name Plum jam -> Quince jam", text)
+        self.assertIn("This is the last prepared one.", text)
+        self.said(code)
+        self.assertEqual(self.outcome(code)[0], ["done"])
+
+    def test_an_answer_while_the_till_is_read_counts(self):
+        """Two requests at once. While the second reads the till, he says no, or yes and then undo, to the first; the item changed too, so the second makes another code."""
+        for how in ("no", "yes and undo"):
+            with self.subTest(how=how):
+                self.setUp()
+                first, real, once = self.next()[0], self.engine._client, []
+
+                def meanwhile():
+                    if not once:
+                        once.append(1)
+                        if how == "no":   # noqa: B023
+                            chat.TillDesk(self.state, self.settings, engine=self.engine).answer(("no", first), None, sender="mike", chat="private")   # noqa: B023
+                        else:
+                            self.said(first)   # noqa: B023
+                            self.said(self.engine.undo(first, sender="mike", chat="private")[0])   # noqa: B023
+                        self.till.items[self.ids["Fig bar"]]["modifiedTime"] += 1000
+                    return real()   # noqa: B023
+                with mock.patch.object(self.engine, "_client", meanwhile):
+                    text = self.next()[1]
+                self.assertIn("  1. Plum jam: ", text)
+                self.assertIn("1 more is prepared.", text)
+
     def test_what_no_longer_fits_is_counted_and_left_out(self):
         self.till.items[self.ids["Fig bar"]]["hidden"] = True   # Mike hid it himself
         self.till.items[self.ids["Plum jam"]]["name"] = "Plum jam 8 oz"
@@ -2075,6 +2114,8 @@ class Queue(CliCase):
         kept = self.state / batch.PREPARED
         self.assertEqual((json.loads(kept.read_text()), kept.stat().st_mode & 0o777), (first, 0o600))
         for bad in ("{", {"lists": 1}, {"rows": []}, {"lists": [{"kind": "B", "rows": [{"name": "Fig jam", "price": "4"}]}]}, {"lists": [{"kind": "N", "rows": [{**named, "id": 7}]}]},
+                    {"lists": [{"kind": "A", "rows": [{"id": "BATCH00001", "name": "Plum jam", "code": "850019701012", "reads": ["850019701012"] * 2}]}]},
+                    {"lists": [{"kind": "A", "rows": [{"id": "BATCH00001", "name": "Plum jam", "sku": True, "code": "850019701012"}]}]},
                     {"lists": [{"kind": "C", "rows": [named]}]}, {"lists": [{"kind": "C", "rows": ["Plum jam"]}]},
                     {"lists": [{"kind": "A", "rows": [{"id": "BATCH00001", "name": "Plum jam", "code": "850019701012", "reads": ["850019701012"] * 2, "photo": "x.jpg"}]}]}):
             with self.subTest(bad=bad):

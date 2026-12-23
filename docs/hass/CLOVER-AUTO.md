@@ -89,7 +89,7 @@ Prices, first counts, anything with two candidates, showing an item at the regis
 - **Barcodes.** Hass writes `code` in one case: an empty barcode field, filled with a barcode read from the shop's own photo.
 - **Off for now:** Graham chose a yes for every single change (2026-12-23). A list with more than `clover.listRows` changes (1 by default) is refused when it is offered and again at the yes.
   The prepared rows go one by one instead: `cli.py batch queue --file lists.json --out DIR --host host.json` stores them, and the owner says `next till change`. Each is built again from the till as it is
-  now and has its own yes. What was sent, or got a no, is never offered again; what no longer fits the till is counted and left out. Barcodes (they need the photo) and new items (a person types the price) can't be queued.
+  now and has its own yes. A prepared change that was sent, or got a no, is never offered again, another change of the same item is; what no longer fits the till is counted and left out. Barcodes (they need the photo) and new items (a person types the price) can't be queued.
 - **One yes, several rows.** The admission is bound to the whole list and spent row by row.
 - **The daily cap** counts rows. It stays 20 by default; the operator sets `dailyWriteCap` to 25 for a batch day.
 

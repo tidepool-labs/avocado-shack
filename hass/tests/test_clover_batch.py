@@ -255,7 +255,7 @@ class WhatMayBeOnAList(Lists):
         self.refused([{**jam, "id": "BATCH00004", "name": "Old tea"}], "already has a barcode")
         self.refused([jam, jam], "already has a barcode")
         self.refused([{**jam, "code": "702168472063", "reads": ["0702168472063"] * 2}], "another till item already has")
-        self.refused([{**jam, "price": 1}], "not one barcode or one SKU")
+        self.refused([{**jam, "price": 1}], "not one barcode or SKU change")
         self.refused([], "1 to 25 rows")
         self.refused([jam] * 26, "1 to 25 rows")
         self.refused([jam], "only fill empty", kind="B")
@@ -267,6 +267,66 @@ class WhatMayBeOnAList(Lists):
         self.assertEqual([r["after"][-2:] for r in batch.build("A", rows, self.items())["rows"]], ["01", "02"])
         self.till.items["BATCH00006"]["name"] = self.till.items["BATCH00005"]["name"]
         self.refused([rows[0]], "two till items are called")
+
+
+class HideAndRename(Lists):
+    def row(self, name, **ask):
+        return {"id": self.ids[name], "name": name, **ask}
+
+    def offer_kind(self, kind, *rows):
+        return batch.offer(self.engine, batch.build(kind, list(rows), self.items()), sender="mike", chat="private")
+
+    def test_hide_a_list_and_put_it_back(self):
+        self.open()
+        code, text = self.offer_kind("C", self.row("Plum jam", hidden=True), self.row("Rye loaf", hidden=True))
+        self.assertIn("Make 2 hide changes on the till?", text)
+        self.assertIn(f"{voice.quote('Plum jam')}: at the register {voice.quote('showing')} -> {voice.quote('hidden')}", text)
+        self.assertEqual(voice.guard(voice.till(text), long_ok=True)[1], [])
+        self.assertIn("Done and read back: 2.", self.said(code))
+        self.assertEqual([json.loads(r.body) for r in self.till.seen if r.method != "GET"], [{"hidden": True}] * 2)
+        self.assertEqual([i["hidden"] for i in self.till.items.values()], [True, True, False, False])
+        self.till.items[self.ids["Rye loaf"]]["hidden"] = False   # Mike showed one again himself
+        back, text = self.engine.undo(code, sender="mike", chat="private")
+        self.assertIn("Left alone, changed since: " + voice.quote("Rye loaf"), text)
+        self.assertEqual(self.yes(back), "applied")
+        self.assertEqual([i["hidden"] for i in self.till.items.values()], [False] * 4)
+
+    def test_rename_by_text_and_undo(self):
+        self.open()
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        intent = desk.first("Rename plum jam to Plum Jam 8 oz on the till.", "mike", "private")
+        self.assertEqual(intent, ("till", "rename", "plum jam", "Plum Jam 8 oz"))
+        text = desk.answer(intent, None, sender="mike", chat="private")
+        self.assertIn("Plum Jam 8 oz", text)
+        code = next(c for c, r in self.rows().items() if r["status"] == "draft")
+        self.assertIn("Done and read back: 1.", self.said(code))
+        self.assertEqual(self.till.items[self.ids["Plum jam"]], {**raw(1, "Plum Jam 8 oz"), "modifiedTime": self.till.items[self.ids["Plum jam"]]["modifiedTime"]})
+        self.assertEqual(self.yes(self.engine.undo(code, sender="mike", chat="private")[0]), "applied")
+        self.assertEqual(self.till.items[self.ids["Plum jam"]]["name"], "Plum jam")
+        self.assertIn("exactly that name", desk.answer(("till", "rename", "plum", "Jam"), None, sender="mike", chat="private"))
+        self.assertIn("Only the owner", desk.answer(intent, None, sender="other", chat="private").replace("Plum", "") if self.engine.owners else "")
+
+    def test_a_name_taken_meanwhile_is_skipped(self):
+        self.open()
+        code = self.offer_kind("N", self.row("Plum jam", to="Damson jam"), self.row("Rye loaf", to="Rye bread"))[0]
+        self.till.items[self.ids["Fig bar"]]["name"] = "damson  JAM"
+        self.assertIn("Skipped, another till item has that number or name now: Plum jam.", self.said(code))
+        self.assertEqual(self.outcome(code)[0], ["skipped", "done"])
+
+    def test_what_is_refused(self):
+        self.till.items[self.ids["Fig bar"]]["hidden"] = True
+        for kind, rows, why in (("C", [self.row("Plum jam", hidden=False)], "not one hide change"),   # showing stays its own yes
+                                ("C", [self.row("Fig bar", hidden=True)], "already hidden"),
+                                ("C", [self.row("Plum jam", hidden=True)] * 2, "on this list twice"),
+                                ("C", [self.row("Plum jam", to="Jam")], "not one hide change"),
+                                ("N", [self.row("Plum jam", to="Plum jam")], "already has that name"),
+                                ("N", [self.row("Plum jam", to=" rye LOAF")], "already called"),
+                                ("N", [self.row("Plum jam", to="<b>")], "markup"), ("N", [self.row("Plum jam", to="")], "1 to"),
+                                ("N", [self.row("Plum jam", to="Jam", hidden=True)], "not one name change"),
+                                ("A", [self.row("Plum jam", hidden=True)], "not one barcode or SKU change")):
+            with self.subTest(why=why), self.assertRaises(d.MapError) as got:
+                batch.build(kind, rows, self.items())
+            self.assertIn(why, voiced(got.exception))
 
 
 class Shapes(NoNetwork):

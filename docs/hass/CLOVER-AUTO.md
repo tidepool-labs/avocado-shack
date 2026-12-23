@@ -1,6 +1,6 @@
 # New items and changes into Clover, in batches
 
-Status: kind A (barcode and SKU) is built and off; the other kinds are a design. Nothing here writes to Clover until the owner approves this exact process and the write go-live in CLOVER.md is done. [CLOVER.md](CLOVER.md) stays the rule book; where this page asks for something it does not allow today, the section "What would have to change" says so.
+Status: kind A (barcode and SKU), hiding (kind C) and names (kind N) are built and off; the other kinds are a design. Nothing here writes to Clover until the owner approves this exact process and the write go-live in CLOVER.md is done. [CLOVER.md](CLOVER.md) stays the rule book; where this page asks for something it does not allow today, the section "What would have to change" says so.
 
 ## The idea
 
@@ -24,7 +24,8 @@ What always waits for a person: every write to Clover.
 |---|---|---|---|
 | A. Barcode and SKU | `code` where it is empty; `sku` where it is empty | barcode: read from the photo twice, with a valid check digit; SKU: Hass's own scheme | put back the empty value, only if nobody changed it since |
 | B. New items | a new item, **hidden**, with name, price, SKU, barcode and category | name and size from the label; **price typed by a person** | hide it again (never delete) |
-| C. Hide or show | `hidden` only | a person's list; Hass has no sales data to suggest from | the old value |
+| C. Hide | `hidden` only, and only from showing to hidden; showing an item stays its own yes | a person's list | show it again |
+| N. Names | `name` only; never a name another till item has | a person's list, or `rename X to Y on the till` | the old name |
 | D. Counts | the stock count | a person's shelf count, never a guess from a photo | the old count, unless something was sold since |
 | E. Prices | `price` | **typed by a person**, never read from a photo or a website | the old price, unless it was changed since |
 
@@ -66,10 +67,10 @@ Prices, first counts, anything with two candidates, showing an item at the regis
 - **One yes, several rows.** The admission is bound to the whole list and spent row by row.
 - **The daily cap** counts rows. It stays 20 by default; the operator sets `dailyWriteCap` to 25 for a batch day.
 
-## Using kind A
+## Using the lists
 
 The input is a private JSON file (mode 600): `{"kind": "A", "rows": [...]}`. A row is `{"id", "name", "code", "reads": [two readings], "photo": path}` or
-`{"id", "name", "sku": true, "category"}`; `id` and `name` are the till's. One row that is not certain refuses the whole list.
+`{"id", "name", "sku": true, "category"}`; for kind C `{"id", "name", "hidden": true}`; for kind N `{"id", "name", "to"}`. `id` and `name` are the till's. One row that is not certain refuses the whole list.
 
 ```text
 python3 -B hass/clover/cli.py batch rehearse --file rows.json --out DIR --host host.json   # cached till, no key, nothing sent

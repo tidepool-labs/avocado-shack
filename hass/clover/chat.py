@@ -29,6 +29,7 @@ TILL_WRITES = (("received", re.compile(r"(?:we )?received (?P<n>\d+(?:\.\d+)?) (
                ("sold_out", re.compile(r"(?P<q>.+?) (?:is |are )?(?:now )?sold out", re.I)),
                ("new", re.compile(r"new (?:(?P<v>hidden) )?(?:till )?item ?: ?(?P<q>.+)", re.I)),
                ("hide", re.compile(r"(?P<v>hide|show) (?P<q>.+?) on the till", re.I)),
+               ("rename", re.compile(r"(?:rename|change the name of) (?P<q>.+?) to (?P<n>.+) on the till", re.I)),   # AGE-7674: a list of one
                # AGE-2237: take off = hidden + not for sale (undo puts it back); delete = gone for good, only with "permanently"
                ("delete", re.compile(r"(?:delete|remove) (?P<q>.+?) (?:from|off) the till (?:permanently|for good|forever)", re.I)),
                ("delete", re.compile(r"permanently (?:delete|remove) (?P<q>.+?) (?:from|off) the till", re.I)),
@@ -49,7 +50,8 @@ HELP = "Till (each needs your yes and its code): " + "; ".join(map(voice.quote, 
     "received 12 Sunshine olive oil", "set Sunshine olive oil to 7", "Sunshine olive oil is sold out", "new item: Sunshine olive oil, 12.50, pantry",
     "new hidden item: Sunshine olive oil, 12.50, pantry", "change price of Sunshine olive oil to 14.00",
     "new counted till item: Sunshine olive oil, 12.50, stock 7",
-    "hide Sunshine olive oil on the till", "show Sunshine olive oil on the till", "take Sunshine olive oil off the till",
+    "hide Sunshine olive oil on the till", "show Sunshine olive oil on the till", "rename Sunshine olive oil to Sunshine olive oil 500 ml on the till",
+    "take Sunshine olive oil off the till",
     "delete Sunshine olive oil from the till permanently", "undo <code>"))) + "." \
        + " Website links (owner only): " + "; ".join(map(voice.quote, ("link all <code>", "link Sunshine olive oil to <SKU>", "unlink Sunshine olive oil",
                                                                        "stock yes <code>", "stock no <code>"))) + "."
@@ -178,9 +180,9 @@ class TillDesk:
         return "TillDesk(read-only)"
 
     def first(self, text, sender, chat):
-        """Till words before the commands: (yes|no|undo, code) of this sender's till change here, or `show <item> on the till`."""
+        """Till words before the commands: (yes|no|undo, code) of this sender's till change here, or `show <item> on the till` or a till rename."""
         t = _clean(text) if self.engine is not None else ""
-        if t.startswith("show ") and t.endswith(" on the till"):
+        if t.startswith(("show ", "rename ", "change the name of ")) and t.endswith(" on the till"):
             return self._till_write(text)
         if m := CODED.fullmatch(t):
             with self.engine.journal.locked() as db:
@@ -339,6 +341,8 @@ class TillDesk:
         try:
             if intent[0] == "undo":
                 return self.engine.undo(intent[1], sender=sender, chat=chat, site=lambda iid: self._site(iid, worktree))[1]
+            if intent[1] == "rename":
+                return batch.rename(self.engine, *intent[2:], sender=sender, chat=chat)[1]
             return self.engine.offer(self._draft(*intent[1:], worktree), sender=sender, chat=chat)[1]
         except MapError as exc:   # DraftRefused, NotExact, a bad price and SITE_UNKNOWN are plain sentences for the owner
             return str(exc)

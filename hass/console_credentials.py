@@ -68,7 +68,8 @@ class Credentials(Store):
         return "Credentials()"
 
     def set_password(self, session, password, now):
-        """The password of whoever is signed in with `session`; False when nobody is. His other devices and open codes end, this one stays."""
+        """The password of whoever is signed in with `session`; False when nobody is. His other devices and open codes end and
+        no device is remembered, this one stays signed in."""
         check_new(password)
         salt = os.urandom(16)
         kept = _slow(password, salt)
@@ -81,6 +82,7 @@ class Credentials(Store):
                 return False
             db.execute("INSERT OR REPLACE INTO passwords VALUES(?,?,?,?)", (row[0], salt, kept, at))
             db.execute("DELETE FROM sessions WHERE who=? AND hash<>?", (row[0], _hash(session)))
+            db.execute("DELETE FROM devices WHERE who=?", row)
             self._turn(db, row[0])
             db.execute("UPDATE links SET used=1 WHERE who=?", row)
         return True
@@ -100,17 +102,21 @@ class Credentials(Store):
         right = hmac.compare_digest(_slow(given, row[0] if row else b"nobody's salt..."), row[1] if row else bytes(32))
         if not right or mine is None:
             return Try(locked=locked)
-        pending, code = secrets.token_urlsafe(32), f"{secrets.randbelow(10**6):06d}"
         with self._change() as db:
             if db.execute("SELECT n FROM turns WHERE who=?", (who,)).fetchone() != turn:
                 return Try(locked=locked)
             db.execute("DELETE FROM wrong WHERE id=?", (mine,))
             db.execute("DELETE FROM locks WHERE who=? AND by=?", (who, mine))   # right after all; a lock another try set since stays
-            db.execute("DELETE FROM codes WHERE made<=?", (at - 3600,))
-            if db.execute("SELECT count(*) FROM codes WHERE who=?", (who,)).fetchone()[0] >= CODES_AN_HOUR:
-                return Try()
-            db.execute("UPDATE codes SET used=1 WHERE who=?", (who,))   # only his newest code works
-            db.execute("INSERT INTO codes(hash,who,code,made) VALUES(?,?,?,?)", (_hash(pending), who, self._code(pending, code), at))
+            return self._send_code(db, who, at)
+
+    def _send_code(self, db, who, at):
+        """The Try with a new code for his phone; an empty one when it got CODES_AN_HOUR already."""
+        pending, code = secrets.token_urlsafe(32), f"{secrets.randbelow(10**6):06d}"
+        db.execute("DELETE FROM codes WHERE made<=?", (at - 3600,))
+        if db.execute("SELECT count(*) FROM codes WHERE who=?", (who,)).fetchone()[0] >= CODES_AN_HOUR:
+            return Try()
+        db.execute("UPDATE codes SET used=1 WHERE who=?", (who,))   # only his newest code works
+        db.execute("INSERT INTO codes(hash,who,code,made) VALUES(?,?,?,?)", (_hash(pending), who, self._code(pending, code), at))
         return Try(pending, code)
 
     def confirm(self, pending, code, now):

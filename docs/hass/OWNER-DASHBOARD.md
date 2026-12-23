@@ -61,6 +61,11 @@ Hass texts him (5 minutes, 3 tries, at most 5 codes an hour). Setting a new one 
 minutes, ten in a day (signing in in between does not reset that) until he uses a new link; phones that are signed in stay signed in, so a stranger can't shut him out. At least 12 characters; common ones are
 refused. The file keeps scrypt hashes only. A refusal never says why. Passkeys (Face ID), the pages and the texts are next, each in its own review.
 
+Second part, also used by nothing yet: `hass/console_passkeys.py`, passkeys (Face ID, fingerprint). A phone the link signed in makes one; the secret half stays in the phone, the store has the
+public half. On a device we remember (5 per owner, a year) the passkey alone signs in; on any other one the six digits are needed too. "Sign out everywhere" and a new password forget the devices,
+so the next sign-in asks for the digits again. The passkeys themselves stay until their owner removes them (10 per owner). A locked password does not lock them. A passkey works only for the
+website's own address, so moving the site to another address means new passkeys. Signatures are checked with the host's Ubuntu package `python3-cryptography`.
+
 ## Pages (T009)
 
 Two pages, both behind the gate and both read only. Proof: V02 page journey in

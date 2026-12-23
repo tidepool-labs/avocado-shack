@@ -547,7 +547,7 @@ class SomebodyElse(Lists):
                     text = self.said(code)
                     self.assertEqual(self.outcome(code), (outcome, "twice", "failed") if outcome else (["done", "done"], None, "applied"))
                     self.assertEqual(f"Please look at {name} on the till: there are two now." in text, bool(outcome))
-                    self.assertEqual("I saw no double, but Clover can show one late." in text, kind == "B" and not outcome)
+                    self.assertEqual("I saw no double, but Clover can show one late." in text, not outcome)
 
     def test_the_preview_says_what_can_happen(self):
         for kind, words in (("A", "I could replace what you type without noticing"), ("N", "I could replace a name you save at the same moment without noticing"),

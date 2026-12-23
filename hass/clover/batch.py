@@ -37,6 +37,7 @@ READ_AGAIN = (0, 1, 3)   # seconds before each try of a read-back: Clover's read
 BY_WEIGHT = re.compile(r"(.+?)\s*(?:/|per|a)\s*(?:lb|pound)\.?", re.I)
 FIELDS = {"A": ("code", "sku"), "B": ("new",), "C": ("hidden",), "N": ("name",), "G": ("categories",), "M": ("categories",), "K": ("made",)}
 LABELS = {"A": "barcode or SKU change", "B": "new item", "C": "hide change", "N": "name change", "G": "category change", "M": "move step", "K": "new category"}
+DOUBLES = ("new", "name", "sku", "code")   # what can end up on two items
 MAKES = ("new", "made")   # rows that add something: there is no id and no value before
 GIVEN = {"name": "to", "categories": "category"}   # the word a row of the input uses, where it is not the field
 WORDS = {"code": "barcode", "sku": "SKU", "hidden": "at the register", "name": "name", "new": "new item", "categories": "category", "made": "new category"}
@@ -515,7 +516,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                             break
                     stop = "pair" if twin else "edited" if more and set(groups) != cats else None
                 else:
-                    for wait in READ_AGAIN if row["field"] in ("new", "name", "sku", "code") else (0,):   # only these can end up on two items
+                    for wait in READ_AGAIN if row["field"] in DOUBLES else (0,):   # only these can end up on two items
                         time.sleep(wait)
                         listed = parse_items(client.list_items())[0]
                         twin = _double(listed, ours)
@@ -573,14 +574,14 @@ def report(made, code):
         lines.append("It is in both categories now, so nothing is lost.")
     if done and made["batch"] == "B":
         lines.append(f"They are hidden at the register. If some are shown later, undo {code} hides them again; I never delete an item.")
-        if made["stopped"] != "twice":
-            lines.append("I saw no double, but Clover can show one late. If you added one of these just now too, please look at the items in Clover.")
     elif done and made["batch"] == "K":
         lines.append("They are empty until items go in. I never delete a category; you can do that in Clover.")
         if made["stopped"] != "pair":
             lines.append("I saw no double, but Clover can show one late. If you made a category just now too, please look at the list in Clover.")
     elif done and not made["undo_of"]:
         lines.append(f"To put the done rows back, say undo {code}.")
+    if made["stopped"] != "twice" and any(o["status"] == "done" and r["field"] in DOUBLES and r["after"] for r, o in zip(rows, made["outcome"])):
+        lines.append("I saw no double, but Clover can show one late. If you gave an item the same name or number just now too, please look at the items in Clover.")
     return "\n".join(lines)
 
 

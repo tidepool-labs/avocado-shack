@@ -114,9 +114,8 @@ class OneYes(Lists):
             batch.offer(self.engine, batch.build("A", self.ask("Fig bar"), self.items()), sender="other", chat="private")
         with self.engine.journal.locked() as db:   # a row changed behind the code
             db.execute("UPDATE changes SET draft=replace(draft,'850019701012','850019701029') WHERE code=?", (code,))
-            row = db.execute("SELECT draft FROM changes WHERE code=?", (code,)).fetchone()
-            with self.assertRaises(d.DraftRefused):
-                admission.SessionGate(self.engine.journal, self.cfg, self.engine.factory, self.clock).admit(db, code, row["draft"].replace("BATCH", "OTHER"), 0.0)
+        with self.assertRaisesRegex(d.DraftRefused, "not a current till approval code"):
+            self.yes(code)
         self.assertEqual(self.writes(), [])
         admission.close_session(self.engine.journal, self.clock)
         self.open()

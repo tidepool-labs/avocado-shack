@@ -103,6 +103,10 @@ def build(kind, asked, items):
     return _entry(kind, rows)
 
 
+def _code(stored):
+    return hashlib.sha256(stored.encode()).hexdigest()[:8]
+
+
 def offer(engine, batch, *, sender, chat):
     """Store the list for this owner's one yes: (code, the text that shows every row)."""
     if (sender, chat) not in engine.owners or ";+;" in chat:
@@ -113,7 +117,7 @@ def offer(engine, batch, *, sender, chat):
         sess = engine._gate(db, batch["undo_of"])
         _room(engine, db, batch)
         stored = json.dumps({**batch, "session": sess["id"]} if sess else batch, sort_keys=True)
-        code = hashlib.sha256(stored.encode()).hexdigest()[:8]
+        code = _code(stored)
         old = db.execute("SELECT draft, sender, chat, status FROM changes WHERE code=?", (code,)).fetchone()
         if old is None:
             db.execute("INSERT INTO changes VALUES(?,?,?,?,?,'draft',NULL,NULL)",
@@ -149,6 +153,8 @@ def run(engine, db, code, stored, started=None, practice=False):
     """Under the engine's journal lock, after its owner, code and expiry checks: spend the one yes row by row. Returns the journal status:
     applied (went through to the end; skipped rows are named), failed (stopped, everything is known) or uncertain (a row is unclear)."""
     entry = json.loads(stored)
+    if _code(stored) != code:   # a row changed after the owner saw the list: his yes was not for this one
+        raise d.DraftRefused("That is not a current till approval code.")
     engine._gate(db, entry["undo_of"])
     _room(engine, db, entry)
     admitted = engine.session.admit(db, code, stored, started) if engine.session else None

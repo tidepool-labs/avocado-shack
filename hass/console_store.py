@@ -58,6 +58,8 @@ def _safe(path):
 
 
 class Store:
+    SCHEMA = SCHEMA   # console_credentials.py adds its own tables to the same file
+
     def __init__(self, state):
         self._path = path_for(state)
 
@@ -73,7 +75,7 @@ class Store:
             if not _safe(self._path):
                 raise StoreUnsafe("unsafe")
         with closing(sqlite3.connect(self._path, isolation_level=None, timeout=10)) as db:
-            db.executescript(SCHEMA)
+            db.executescript(self.SCHEMA)
             db.execute("BEGIN IMMEDIATE")
             try:
                 yield db
@@ -100,17 +102,28 @@ class Store:
         """(session secret, seconds it lasts) for a link that is unused and in time, else None. The link is spent in the same step."""
         if not isinstance(secret, str) or not SECRET.fullmatch(secret) or not _safe(self._path):
             return None
-        at, lasts = int(now.timestamp()), SESSION_DAYS * 86_400
-        session = secrets.token_urlsafe(32)
+        at = int(now.timestamp())
         with self._change() as db:
             row = db.execute("SELECT who FROM links WHERE hash=? AND used=0 AND made<=? AND made>?", (_hash(secret), at, at - LINK_MINUTES * 60)).fetchone()
             if row is None:
                 return None
             db.execute("UPDATE links SET used=1 WHERE hash=?", (_hash(secret),))
-            db.execute("DELETE FROM sessions WHERE until<=?", (at,))
-            db.execute("INSERT INTO sessions VALUES(?,?,?,?)", (_hash(session), row[0], at, at + lasts))
-            db.execute("DELETE FROM sessions WHERE who=? AND hash NOT IN (SELECT hash FROM sessions WHERE who=? ORDER BY made DESC, rowid DESC LIMIT ?)", (row[0], row[0], PHONES))
+            self._invited(db, row[0])
+            return self._sign_in(db, row[0], at)
+
+    @staticmethod
+    def _sign_in(db, who, at):
+        session, lasts = secrets.token_urlsafe(32), SESSION_DAYS * 86_400
+        db.execute("DELETE FROM sessions WHERE until<=?", (at,))
+        db.execute("INSERT INTO sessions VALUES(?,?,?,?)", (_hash(session), who, at, at + lasts))
+        db.execute("DELETE FROM sessions WHERE who=? AND hash NOT IN (SELECT hash FROM sessions WHERE who=? ORDER BY made DESC, rowid DESC LIMIT ?)", (who, who, PHONES))
         return session, lasts
+
+    def _invited(self, db, who):
+        """A link of `who` was just used; in the same transaction."""
+
+    def _signed_out(self, db, who):
+        """`who` signs out everywhere; in the same transaction."""
 
     def session(self, secret, now):
         """(who, until) of a signed-in phone, else None. Reads only."""
@@ -126,4 +139,5 @@ class Store:
             return 0
         with self._change() as db:
             db.execute("UPDATE links SET used=1 WHERE who=?", (who,))
+            self._signed_out(db, who)
             return db.execute("DELETE FROM sessions WHERE who=?", (who,)).rowcount

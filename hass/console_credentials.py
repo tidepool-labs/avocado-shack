@@ -1,0 +1,163 @@
+"""AGE-8149: an owner's own password for the console, the code that goes with it, and the lock after wrong tries. Built, off: nothing uses it yet.
+
+An invite (console_store.Store: a link that works once) signs a phone in. There its owner sets a password. On another device he gives that
+password AND the six digits Hass texts him; only both together make a session. A new invite takes every lock away again.
+
+The same private file as the sessions (`<state>/console/signin.sqlite3`). It keeps a slow salted hash (scrypt) of each password, and hashes of
+the codes; never a password or a code. No error, repr or return value holds a password. What a visitor may be told is one thing for every
+refusal: unknown person, no password, wrong, locked and too many codes all come back as the same empty Try, after the same slow work.
+"""
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import unicodedata
+from dataclasses import dataclass, field
+
+from hass.console_store import SCHEMA, SECRET, Store, _hash, _safe
+
+SHORTEST, LONGEST = 12, 200
+CODE_MINUTES, CODE_TRIES = 5, 3
+CODES_AN_HOUR = 5                       # per person: how often his phone can be made to buzz
+WRONG, WITHIN, LOCK = 5, 900, 900       # so many wrong tries in WITHIN seconds lock his password for LOCK seconds
+WRONG_A_DAY, DAY = 10, 86_400           # and so many in a day until he gets a new invite
+FOR_GOOD = 2**62
+COST = {"n": 2**15, "r": 8, "p": 1, "maxmem": 2**26, "dklen": 32}   # about 32 MB and a tenth of a second for each guess
+COMMON = {"password", "passwort", "qwertyuiop", "qwertyuiopasdf", "iloveyou", "letmeinplease", "welcome", "administrator", "changeme", "avocado",
+          "avocadoshack", "theavocadoshack", "sunshine", "abcdefghijkl", "abcdefghijklmnop"}
+
+
+class Weak(ValueError):
+    """The text is one word: short, long or common."""
+
+
+@dataclass(frozen=True)
+class Try:
+    """`pending` goes to the visitor's browser and `code` to the owner's phone; both None: refused, and nobody is told why.
+    `locked` is for the owner's phone only: this very try locked his password."""
+    pending: str | None = field(default=None, repr=False)
+    code: str | None = field(default=None, repr=False)
+    locked: bool = False
+
+
+def _plain(password):
+    return unicodedata.normalize("NFKC", password)   # one keyboard's é is another one's e + accent
+
+
+def check_new(password):
+    """Raise Weak unless this may become a password. Length is what counts; no rule about capitals or signs."""
+    text = _plain(password) if isinstance(password, str) else ""
+    if len(text) < SHORTEST:
+        raise Weak("short")
+    if len(text) > LONGEST:
+        raise Weak("long")
+    core = re.sub(r"[\W_]", "", text.casefold())
+    if len(set(core)) < 5 or core.strip("0123456789") in COMMON or core.isdigit():   # digits only: a phone number, a date, 1234...
+        raise Weak("common")
+
+
+def _slow(password, salt):
+    return hashlib.scrypt(_plain(password).encode("utf-8", "surrogatepass"), salt=salt, **COST)
+
+
+class Credentials(Store):
+    SCHEMA = SCHEMA + """
+CREATE TABLE IF NOT EXISTS passwords(who TEXT PRIMARY KEY, salt BLOB NOT NULL, hash BLOB NOT NULL, made INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS wrong(id INTEGER PRIMARY KEY, who TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS locks(who TEXT PRIMARY KEY, until INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS codes(hash TEXT PRIMARY KEY, who TEXT NOT NULL, code TEXT NOT NULL, made INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0);
+"""
+
+    def __repr__(self):
+        return "Credentials()"
+
+    def set_password(self, session, password, now):
+        """The password of whoever is signed in with `session`; False when nobody is. His other devices and open codes end, this one stays."""
+        check_new(password)
+        salt = os.urandom(16)
+        kept = _slow(password, salt)
+        if not isinstance(session, str) or not SECRET.fullmatch(session) or not _safe(self._path):
+            return False
+        at = int(now.timestamp())
+        with self._change() as db:
+            row = db.execute("SELECT who FROM sessions WHERE hash=? AND until>?", (_hash(session), at)).fetchone()
+            if row is None:
+                return False
+            db.execute("INSERT OR REPLACE INTO passwords VALUES(?,?,?,?)", (row[0], salt, kept, at))
+            db.execute("DELETE FROM sessions WHERE who=? AND hash<>?", (row[0], _hash(session)))
+            db.execute("UPDATE codes SET used=1 WHERE who=?", row)
+            db.execute("UPDATE links SET used=1 WHERE who=?", row)
+        return True
+
+    def password(self, who, password, now):
+        """The Try for a password somebody typed. The try is written down as wrong BEFORE the slow check and taken back when it was right,
+        so many guesses at the same moment count like guesses one after the other."""
+        given = password if isinstance(password, str) and len(password) <= LONGEST else ""
+        at, row, mine, locked = int(now.timestamp()), None, None, False
+        if isinstance(who, str) and who and _safe(self._path):
+            with self._change() as db:
+                row = db.execute("SELECT salt, hash FROM passwords WHERE who=?", (who,)).fetchone()
+                if row and not self._locked(db, who, at):
+                    mine, locked = self._wrong(db, who, at)
+        right = hmac.compare_digest(_slow(given, row[0] if row else b"nobody's salt..."), row[1] if row else bytes(32))
+        if not right or mine is None:
+            return Try(locked=locked)
+        pending, code = secrets.token_urlsafe(32), f"{secrets.randbelow(10**6):06d}"
+        with self._change() as db:
+            if db.execute("SELECT hash FROM passwords WHERE who=?", (who,)).fetchone() != (row[1],):   # changed while we were checking the old one
+                return Try(locked=locked)
+            db.execute("DELETE FROM wrong WHERE id=?", (mine,))
+            if locked:   # it was right after all
+                db.execute("DELETE FROM locks WHERE who=?", (who,))
+            db.execute("DELETE FROM codes WHERE made<=?", (at - 3600,))
+            if db.execute("SELECT count(*) FROM codes WHERE who=?", (who,)).fetchone()[0] >= CODES_AN_HOUR:
+                return Try()
+            db.execute("UPDATE codes SET used=1 WHERE who=?", (who,))   # only his newest code works
+            db.execute("INSERT INTO codes(hash,who,code,made) VALUES(?,?,?,?)", (_hash(pending), who, self._code(pending, code), at))
+        return Try(pending, code)
+
+    def confirm(self, pending, code, now):
+        """((session secret, seconds it lasts) or None, whether this try locked his password). Three tries a code; each wrong one also counts as a wrong password."""
+        if not isinstance(pending, str) or not SECRET.fullmatch(pending) or not _safe(self._path):
+            return None, False
+        at = int(now.timestamp())
+        with self._change() as db:
+            row = db.execute("SELECT who, code FROM codes WHERE hash=? AND used=0 AND tries<? AND made<=? AND made>?",
+                             (_hash(pending), CODE_TRIES, at, at - CODE_MINUTES * 60)).fetchone()
+            if row is None:
+                return None, False
+            if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code) or not hmac.compare_digest(row[1], self._code(pending, code)):
+                db.execute("UPDATE codes SET tries=tries+1 WHERE hash=?", (_hash(pending),))
+                return None, self._wrong(db, row[0], at)[1]
+            db.execute("UPDATE codes SET used=1 WHERE hash=?", (_hash(pending),))
+            db.execute("DELETE FROM wrong WHERE who=?", row[:1])
+            return self._sign_in(db, row[0], at), False
+
+    @staticmethod
+    def _code(pending, code):
+        """Six digits alone are quickly guessed from a hash; the browser's own secret, which is not in the file, is part of it."""
+        return hashlib.sha256(f"{pending}:{code}".encode("ascii")).hexdigest()
+
+    @staticmethod
+    def _locked(db, who, at):
+        return db.execute("SELECT 1 FROM locks WHERE who=? AND until>?", (who, at)).fetchone() is not None
+
+    @staticmethod
+    def _wrong(db, who, at):
+        """(the row of this wrong try, whether it locks his password)."""
+        mine = db.execute("INSERT INTO wrong(who,at) VALUES(?,?)", (who, at)).lastrowid
+        db.execute("DELETE FROM wrong WHERE at<=?", (at - DAY,))
+        day, lately = db.execute("SELECT count(*), coalesce(sum(at>?),0) FROM wrong WHERE who=?", (at - WITHIN, who)).fetchone()
+        until = FOR_GOOD if day >= WRONG_A_DAY else at + LOCK if lately >= WRONG else None
+        if until is not None:
+            db.execute("INSERT INTO locks VALUES(?,?) ON CONFLICT(who) DO UPDATE SET until=max(until,excluded.until)", (who, until))
+        return mine, until is not None
+
+    def _invited(self, db, who):
+        """A new invite was used: he has his phone, so what a stranger's guesses locked is open again."""
+        db.execute("DELETE FROM wrong WHERE who=?", (who,))
+        db.execute("DELETE FROM locks WHERE who=?", (who,))
+
+    def _signed_out(self, db, who):
+        db.execute("UPDATE codes SET used=1 WHERE who=?", (who,))

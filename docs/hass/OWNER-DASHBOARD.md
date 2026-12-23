@@ -53,7 +53,13 @@ mounts them, nothing makes a link yet, and no owner is enrolled. Turning it on, 
 - The phone keeps a random secret in a cookie for this one host: https only, not readable by scripts, not sent along when another site posts here.
   The store has only SHA-256 hashes of links and sessions, in `<state>/console/` (0700/0600, not in the nightly backup).
 - Every request asks the store and then the owner gate, so signing out, revoking an owner or switching the dashboard off works at once.
-- There is no password. Who holds an owner's unlocked phone can read the console, as he can approve changes by text today.
+- Who holds an owner's unlocked, signed-in phone can read the console, as he can approve changes by text today.
+
+Graham decided on 2026-12-23 that the console becomes a page of the website with sign-in credentials for Mike and him. First part, built and used by nothing yet:
+`hass/console_credentials.py`, a password of the owner's own. He sets it on a phone the link signed in. On another device he gives the password and then six digits that
+Hass texts him (5 minutes, 3 tries, at most 5 codes an hour). Setting a new one signs his other devices out. Five wrong tries in 15 minutes lock his password for 15
+minutes, ten in a day until he uses a new link; phones that are signed in stay signed in, so a stranger can't shut him out. At least 12 characters; common ones are
+refused. The file keeps scrypt hashes only. A refusal never says why. Passkeys (Face ID), the pages and the texts are next, each in its own review.
 
 ## Pages (T009)
 

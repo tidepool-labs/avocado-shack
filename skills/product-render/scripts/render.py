@@ -219,31 +219,11 @@ def sharpen(col, al, st):
     return np.clip(col + p["amount"] * hi * (al > .98)[..., None], 0, 255)
 
 
-# ------------------------------------------------------------------ shadow: one soft light from above, the same for all
-def shadow(al, st):
-    p, s = st["shadow"], st["size"]
-    ins = al > .5
-    low = np.where(ins.any(0), s - 1 - np.argmax(ins[::-1], 0), -1)
-    foot = low.max()
-    line, pool = np.zeros((s, s), np.float32), np.zeros((s, s), np.float32)
-    for x in np.nonzero(low >= 0)[0]:
-        f = max(0.0, 1 - (foot - low[x]) / p["reach"]) ** p["falloff"]
-        line[max(0, low[x] - 5):low[x] + 4, x] = f
-        pool[max(0, low[x] - 16):low[x] + 12, x] = f
-    a = p["line"] * cv2.GaussianBlur(line, (0, 0), sigmaX=p["line_blur"][0], sigmaY=p["line_blur"][1])
-    a += p["pool"] * cv2.GaussianBlur(pool, (0, 0), sigmaX=p["pool_blur"][0], sigmaY=p["pool_blur"][1])
-    e = np.minimum(np.arange(s), s - 1 - np.arange(s)).astype(np.float32) / s
-    t = np.clip((e - st["bare_frame"] - .004) / p["fade"], 0, 1)
-    t = t * t * (3 - 2 * t)
-    return np.clip(a, 0, .6) * np.outer(t, t)
-
-
-def layers(col, al, sh, st):
-    tone = np.array(st["shadow"]["rgb"], np.float32)
-    a = al + sh * (1 - al)
-    c = (col * al[..., None] + tone * (sh * (1 - al))[..., None]) / np.maximum(a, 1e-4)[..., None]
-    c = np.where((a < 1e-3)[..., None], tone, c)
-    return Image.fromarray(np.clip(np.dstack([c, a * 255]) + .5, 0, 255).astype(np.uint8), "RGBA")
+def layers(col, al):
+    """Colour and outline as one picture. Bare pixels get a warm dark colour nobody sees; it keeps a shrunk edge from turning grey."""
+    c = (col * al[..., None]) / np.maximum(al, 1e-4)[..., None]
+    c = np.where((al < 1e-3)[..., None], np.array([62, 46, 30], np.float32), c)
+    return Image.fromarray(np.clip(np.dstack([c, al * 255]) + .5, 0, 255).astype(np.uint8), "RGBA")
 
 
 def render(data, st, model, cache=None):
@@ -267,7 +247,7 @@ def render(data, st, model, cache=None):
         bg, gain, _ = paper(rgb, mask, st)
         flat = np.clip(rgb * (np.array(st["page_rgb"], np.float32) / bg), 0, 255)
     col, al, mat, raw = place(flat, tidy(mask), st)
-    picture = layers(sharpen(col, al, st), al, shadow(al, st), st)
+    picture = layers(sharpen(col, al, st), al)
     buf = io.BytesIO()
     picture.save(buf, "WEBP", quality=st["webp_quality"], alpha_quality=100, method=6)
     webp = buf.getvalue()

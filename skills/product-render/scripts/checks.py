@@ -75,8 +75,7 @@ def edge_step(raw, piece, near):
 
 
 def shadow_under(seen, source, product):
-    """How much the style darkened the ground just under the product's lowest edge, in levels 0..255. The photo's own old
-    shadow does not count, so a missing shadow cannot hide behind it."""
+    """How much darker than the photo the ground just under the product's lowest edge is, in levels 0..255. The standard adds nothing."""
     s = seen.shape[0]
     ins = product > .5
     low = np.where(ins.any(0), s - 1 - np.argmax(ins[::-1], 0), -1)

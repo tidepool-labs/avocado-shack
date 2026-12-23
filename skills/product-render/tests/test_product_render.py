@@ -106,9 +106,12 @@ class ProductRender(unittest.TestCase):
         self.assertIn("the picture's edge shows against the page colour", self.verdict(changed(self.webp, tint)))
 
     def test_an_added_shadow_is_caught(self):
-        dark = json.loads(json.dumps(ST))
-        dark["shadow"].update(line=.62, pool=.3)
-        self.assertIn("something dark was added under the product", run(self.data, dark)[1]["fails"])
+        def band(im):
+            foot = Image.new("RGBA", im.size, (0, 0, 0, 0))
+            low = np.nonzero(np.asarray(im)[..., 3] > 200)[0].max()
+            ImageDraw.Draw(foot).rectangle((330, int(low), 750, int(low) + 14), fill=(62, 46, 30, 140))
+            im.paste(Image.alpha_composite(foot, im))
+        self.assertIn("something dark was added under the product", self.verdict(changed(self.webp, band)))
 
     def test_goods_the_outline_missed_are_kept(self):
         webp, note, _ = run(photo(orange=True))
@@ -130,7 +133,7 @@ class ProductRender(unittest.TestCase):
         wall = cv2.resize(rng.integers(40, 250, (40, 40, 3), np.uint8), (1000, 1000), interpolation=cv2.INTER_LINEAR)
         b = io.BytesIO()
         Image.fromarray(np.where(goods[..., None], im, wall).astype(np.uint8)).save(b, "PNG")
-        webp, note, rest = run(b.getvalue(), {**ST, "shadow": {**ST["shadow"], "line": 0.0, "pool": 0.0}})
+        webp, note, rest = run(b.getvalue())
         self.assertEqual(note["background"], "busy")
         seen = np.abs(checks.on_page(webp, ST["page_rgb"]) - PAGE).max(2)
         far = cv2.dilate((rest[1] > .5).astype(np.uint8), np.ones((9, 9), np.uint8)) == 0

@@ -8,7 +8,7 @@ One photo in, one picture out: the product alone on the site's page colour, no p
 
 **The photo must be a real one.** This tool only promises that the picture's label is the same as in the photo it was given. The site's old product pictures (`photo-product-NNN`) were made by an image model and some of their labels are wrong: 070 says Boca Roots, the real tray says Jayleaf. For a labelled pack, use a real photo from the shop, or compare every readable word with one before release. `labels.csv` holds what was compared.
 
-STATUS: the shadow values in `style.json` are a placeholder until the independent review of round 2 picks the standard (AGE-7674). Do not release pictures made with version `floating-1`.
+The standard is version `floating-2`, chosen in five blind review rounds (AGE-7674). [PRODUCT-RENDER-STYLE.md](PRODUCT-RENDER-STYLE.md) says what each value is for.
 
 ## Run
 
@@ -64,6 +64,7 @@ The skill measures how plain the background is (`plain` in the `.json`; studio p
 
 ## Tests
 
-    python3 -B -m unittest discover -s skills/product-render/tests
+    python3 -B -m unittest discover -s skills/product-render/tests     # pictures; needs numpy and opencv, not run in CI
+    python3 -B -m unittest tests/test_product_render_release.py          # the release gate; runs in CI
 
 Each test makes one fault (changed print, changed colour, visible box, added shadow, missing part, busy background, goods cut off by the photo) and expects the matching check to find it.

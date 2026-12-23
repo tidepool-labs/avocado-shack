@@ -7,9 +7,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parents[1]
+HERE = Path(__file__).resolve().parents[1] / "skills/product-render"
 sys.path.insert(0, str(HERE / "scripts"))
-import release  # noqa: E402
+import release  # noqa: E402  skills/product-render/scripts/release.py; here because CI runs tests/, and the picture tests need opencv
 
 VERSION = "v"
 

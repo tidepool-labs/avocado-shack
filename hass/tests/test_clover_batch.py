@@ -24,7 +24,8 @@ CODES = {"Plum jam": "850019701012", "Rye loaf": "036000291452", "Fig bar": "400
 
 
 def raw(n, name, **over):
-    return {"id": f"BATCH{n:05d}", "name": name, "price": 500, "priceType": "FIXED", "hidden": False, "modifiedTime": 10 + n, **over}
+    return {"id": f"BATCH{n:05d}", "name": name, "price": 500, "priceType": "FIXED", "hidden": False, "modifiedTime": 10 + n,
+            "categories": {"elements": []}, **over}
 
 
 class ListTill(NewItemTill):
@@ -693,6 +694,81 @@ class Categories(Lists):
                 self.assertEqual("Does not show the approved value: Plum jam." in self.said(code), look == "write")
                 self.assertEqual((self.outcome(code)[0][0], self.outcome(code)[1]), (status, stop))
                 self.assertIn("Snacks", self.held("Plum jam"))   # theirs stays in every case
+
+    PARTIAL = (None, {"elements": None}, {"elements": [{"id": "FAKECAT00002"}]}, {"elements": [{"name": "Snacks"}]})
+
+    def test_categories_the_till_did_not_give_in_full_are_not_none(self):
+        """Left out or half an answer, at every read of the forward list and of its undo: nothing is sent, or the result is not called done."""
+        jam = self.ids["Plum jam"]
+
+        def cut(partial, reads):   # Clover's answers about this item come without whole categories, from its read number `reads` on
+            real, seen = self.till, []
+
+            def transport(req):
+                reply = real(req)
+                if req.method != "GET" or "/items" not in req.url or "/category_items" in req.url:
+                    return reply
+                body = json.loads(reply.body)
+                rows = [i for i in body.get("elements", [body]) if i.get("id") == jam]
+                if rows:
+                    seen.append(1)
+                    if len(seen) >= reads:
+                        rows[0].pop("categories") if partial is None else rows[0].update(categories=partial)
+                return Response(200, {}, json.dumps(body).encode())
+            self.engine = self.make(transport=transport)
+        for partial in self.PARTIAL:
+            for undo in (False, True):
+                # the whole till at the start, the first look, the last look at the item and at the whole till, the read-back
+                for reads, status in ((1, "skipped"), (2, "skipped"), (3, "skipped"), (4, "skipped"), (5, "wrong")):
+                    with self.subTest(partial=partial, undo=undo, reads=reads):
+                        self.setUp()
+                        self.open()
+                        code = batch.offer(self.engine, self.pantry("Plum jam", "Rye loaf"), sender="mike", chat="private")[0]
+                        if undo:
+                            self.said(code)
+                            code = self.engine.undo(code, sender="mike", chat="private")[0]
+                        self.till.seen.clear()
+                        cut(partial, reads)
+                        self.said(code)
+                        self.assertEqual(self.outcome(code)[0][0], status)
+                        self.assertEqual(len([r for r in self.till.seen if r.method != "GET" and jam.encode() in r.body]), 0 if status == "skipped" else 1)
+            with self.subTest(partial=partial, at="the list and its undo"):
+                self.setUp()
+                self.open()
+                self.till.items[jam]["categories"] = partial
+                with self.assertRaisesRegex(d.DraftRefused, "did not say in full|already has a category"):
+                    self.pantry("Plum jam")
+                self.till.items[jam]["categories"] = {"elements": []}
+                code = batch.offer(self.engine, self.pantry("Plum jam"), sender="mike", chat="private")[0]
+                self.said(code)
+                self.till.items[jam]["categories"] = partial
+                with self.assertRaisesRegex(d.DraftRefused, "nothing in that list I can undo|nothing to undo"):
+                    self.engine.undo(code, sender="mike", chat="private")
+
+    def test_two_categories_with_one_name_are_two(self):
+        twin = {"id": "FAKECAT00009", "name": "Pantry"}
+        jam = self.ids["Plum jam"]
+        add = lambda: self.till.items[jam].update(categories={"elements": [*self.till.items[jam]["categories"]["elements"], twin]}, modifiedTime=99)   # noqa: E731
+        self.open()
+        code = batch.offer(self.engine, self.pantry("Plum jam", "Rye loaf"), sender="mike", chat="private")[0]
+        self.before_write(1, add)   # somebody puts it in the other "Pantry" while ours is on its way
+        self.assertIn("Does not show the approved value: Plum jam.", self.said(code))
+        self.assertEqual(self.outcome(code), (["wrong", "waiting"], "wrong", "failed"))
+        for when in ("before the undo is asked", "before its last look", "while it is on its way"):
+            with self.subTest(when=when):
+                self.setUp()
+                self.open()
+                code = batch.offer(self.engine, self.pantry("Plum jam", "Rye loaf"), sender="mike", chat="private")[0]
+                self.said(code)
+                if when == "before the undo is asked":
+                    add()
+                    self.assertIn("Left alone, changed since: " + voice.quote("Plum jam"), self.engine.undo(code, sender="mike", chat="private")[1])
+                    continue
+                back = self.engine.undo(code, sender="mike", chat="private")[0]
+                self.after_look(jam, 1, add) if when == "before its last look" else self.before_write(1, add)
+                self.said(back)
+                self.assertEqual(self.outcome(back)[0][0], "skipped" if when == "before its last look" else "wrong")
+                self.assertIn(twin, self.till.items[jam]["categories"]["elements"])   # theirs stays
 
     def test_what_is_refused(self):
         self.till.items[self.ids["Rye loaf"]]["categories"] = {"elements": [{"id": "FAKECAT00001", "name": "Pantry"}]}

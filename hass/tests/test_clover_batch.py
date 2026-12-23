@@ -1534,7 +1534,7 @@ class Counts(Lists):
         def again():
             self.sells("Plum jam")
             self.sells("Plum jam", by=-1)
-        for what in ("later", "before the read-back", "no time", "no number", "another item", "lost"):
+        for what in ("later", "before the read-back", "no time", "no number", "another item", "no item", "no item id", "lost"):
             with self.subTest(what=what):
                 self.setUp()
                 self.open()
@@ -1552,7 +1552,8 @@ class Counts(Lists):
                     elif what == "lost":   # noqa: B023
                         raise OSError("lost")
                     elif what != "later":   # noqa: B023
-                        said.update(item={"id": self.ids["Rye loaf"]}) if what == "another item" else said.pop({"no time": "modifiedTime", "no number": "quantity"}[what])   # noqa: B023
+                        said.update(item={"another item": {"id": self.ids["Rye loaf"]}, "no item id": {}}[what]) if what in ("another item", "no item id") else said.pop(   # noqa: B023
+                            {"no time": "modifiedTime", "no number": "quantity", "no item": "item"}[what])   # noqa: B023
                     return Response(200, {}, json.dumps(said).encode())
                 self.engine = self.make(transport=transport)
                 self.said(code)

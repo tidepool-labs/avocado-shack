@@ -437,7 +437,7 @@ def _receipt(reply, known):
 def _clock(reply, row):
     """When Clover saved our count, from its own answer to our write. A read after it can show the time of somebody's later count: no proof, so None."""
     try:
-        ours = reply.get("item", {}).get("id", row["id"]) == row["id"] and Decimal(str(reply["quantity"])) == Decimal(row["after"])
+        ours = reply["item"]["id"] == row["id"] and Decimal(str(reply["quantity"])) == Decimal(row["after"])
         return reply["modifiedTime"] if ours and type(reply["modifiedTime"]) is int else None
     except (ArithmeticError, AttributeError, KeyError, TypeError):
         return None

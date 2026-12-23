@@ -24,7 +24,7 @@ from hass.clover.mapper import (CATEGORIES, MapError, clean_name, create_payload
 from hass.clover.mapper import parse_selling_price
 
 DATA_CLASS = "finance-local"   # prices and counts: local code only; no cloud model ever sees a draft or a Clover answer
-KINDS = ("create_item", "set_price", "set_stock", "set_sku", "set_hidden", "take_off", "delete_item")
+KINDS = ("create_item", "set_price", "set_stock", "set_sku", "set_hidden", "take_off", "delete_item", "set_unit")
 SITE_WORDS = {"yes": "Available today", "limited": "Limited", "no": "Sold out"}
 
 
@@ -240,6 +240,42 @@ def build_set_price(item, new_cents, config, *, writes_today=0):
                  warnings=tuple(warnings))
 
 
+def _unit_values(item):
+    return {"price": item.price_cents, "priceType": item.price_type, "unitName": item.unit_name}
+
+
+def sold_as(v):
+    """How the register sells it, in plain words, from the journal's values (_unit_values)."""
+    if v["priceType"] == "VARIABLE" or v["price"] is None:
+        return "at a price typed at the register"
+    return format_money(v["price"]) + (f" per {voice.quote(v['unitName'] or 'unit')}" if v["priceType"] == "PER_UNIT" else " each")
+
+
+def _unit_draft(item, after, headline, *, warnings=(), undo_of=None):
+    """One call with the whole way of selling: a price without its unit, or the other way round, would ring up wrong in between. A price typed
+    at the register has no price to send, and a unit goes along only with a price by weight."""
+    body = {k: v for k, v in after.items() if not (k == "price" and v is None or k == "unitName" and not (v and after["priceType"] == "PER_UNIT"))}
+    before = _unit_values(item)
+    return Draft("set_unit", item.id, item.name, (headline, f"  Now: {sold_as(before)}", f"  After: {sold_as(after)}"), before, after,
+                 ({"method": "POST", "path": f"/items/{item.id}", "json": body},), _base(item), warnings=tuple(warnings), undo_of=undo_of)
+
+
+def build_set_unit(item, new_cents, unit, config, *, writes_today=0):
+    """'sell X by the pound at 3.99' (`unit` "lb") or 'sell X each at 3.99' (None). Already sold that way: only the price changes."""
+    after = {"price": new_cents, "priceType": "PER_UNIT" if unit else "FIXED", "unitName": unit or ""}
+    if (item.price_type, item.unit_name) == (after["priceType"], after["unitName"]):
+        return build_set_price(item, new_cents, config, writes_today=writes_today)
+    _gate(config, writes_today)
+    if type(new_cents) is not int or not 0 < new_cents <= config.max_price_cents:
+        raise DraftRefused(f"A price has to be between $0.01 and {format_money(config.max_price_cents)}.")
+    warnings = []
+    if item.stock is not None:
+        warnings.append(f"the count stays {format_quantity(item.stock)}, and from then on it means {'pounds' if unit else 'single items'}")
+    if item.hidden:
+        warnings.append("this item is hidden on the till")
+    return _unit_draft(item, after, f"Change how {_label(item)} is sold?", warnings=warnings)
+
+
 CLEAR = "clear"   # _site_restore's answer for "the product had no word before": the undo takes the word off (product.clear_availability)
 UNKNOWN_SITE = ("I can't tell what the website said before that change, so I can't undo it safely. Nothing was changed. "
                 "Tell me the count you want, and the website word if it needs one.")
@@ -453,6 +489,10 @@ def build_undo(entry, current, config, *, site_product=None):
         if current.price_cents != entry["after"]["price"]:
             raise moved
         return _undo_price(current, entry["before"]["price"], cid)
+    if kind == "set_unit":
+        if _unit_values(current) != entry["after"]:
+            raise moved
+        return _unit_draft(current, entry["before"], f"Undo: sell {_label(current)} as before?", undo_of=cid)
     if kind == "set_stock":
         if current.stock is None or format_quantity(current.stock) != entry["after"]["stock"]:
             raise moved

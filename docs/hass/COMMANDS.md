@@ -85,6 +85,7 @@ Only when the till is connected for changes (a Clover write setup; without one H
 - `Sunshine olive oil is sold out` — Draft: `Mark ... as sold out? Count: 12 -> 0`, only when the name is exactly a till item (otherwise it is the website's own stock words, as before).
 - `new item: Sunshine olive oil, 12.50, pantry` — Draft to add a till item with a new SKU (the category is optional). Nothing goes on the website.
 - `change price of Sunshine olive oil to 14.00` — Draft: `Price: $12.50 -> $14.00 each (+12.0%)`. One yes, even for a big change. Never on the website.
+- `sell Navel oranges by the pound at 3.99`, `sell Navel oranges each at 1.25` — Draft: `Change how ... is sold? Now: $1.50 each, After: $3.99 per lb`. The price and the way it is sold change together, and `undo` puts both back. Already sold that way: only the price changes.
 - `hide Sunshine olive oil on the till`, `show Sunshine olive oil on the till` — Draft to hide or show the item on the till. Nothing is ever deleted.
 - `yes <code>` / `no <code>` — `yes` makes the change, reads the item back from the till and replies `Done, and I read the till back: ...`; `no` drops it.
 - `undo <code>` — Drafts the change back (its own yes); it refuses when the item changed again since.

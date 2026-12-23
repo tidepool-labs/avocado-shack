@@ -107,6 +107,72 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
                 self.assertEqual(self.journal()[-1]["status"], "applied")
         self.assertEqual((self.calls, self.drafts(), self.runner.called), ([], [], False))   # no interpreter, runner or site draft
 
+    def sold(self, iid):
+        return tuple(self.item(iid).get(k) for k in ("price", "priceType", "unitName"))
+
+    def test_sell_by_the_pound_or_each_and_back(self):
+        """Price and unit go together in one call with nothing else in it, and the undo puts both back (also a price typed at the register)."""
+        for iid, text, now, after, body, back in (
+                ("FAKEITEM00002", "Sell Hass avocado by the pound at 3.99.", "$1.50 each", "$3.99 per lb", {"price": 399, "priceType": "PER_UNIT", "unitName": "lb"},
+                 {"price": 150, "priceType": "FIXED"}),
+                ("FAKEITEM00005", "sell Heirloom tomatoes each for $2", "$3.99 per lb", "$2.00 each", {"price": 200, "priceType": "FIXED"},
+                 {"price": 399, "priceType": "PER_UNIT", "unitName": "lb"}),
+                ("FAKEITEM00006", "sell Market special (ring up price) by the lb at 5.00", "at a price typed at the register", "$5.00 per lb",
+                 {"price": 500, "priceType": "PER_UNIT", "unitName": "lb"}, {"priceType": "VARIABLE"})):
+            with self.subTest(text=text):
+                was = dict(self.item(iid))
+                reply, code = self.draft(text)
+                self.assertIn(f"  Now: {now}", reply.replace("“", "").replace("”", "").splitlines())
+                self.assertIn(f"  After: {after}", reply.replace("“", "").replace("”", "").splitlines())
+                self.assertEqual("it means pounds" in reply or "it means single items" in reply, "itemStock" in was)
+                self.assertIn(f"is now sold at {after}", self.yes(code)[0].replace("“", "").replace("”", ""))
+                self.assertEqual({k: self.item(iid).get(k) for k in body}, body)
+                self.assertEqual(self.say(f"undo {code}"), "till-undo")
+                undo = re.search(r"Reply yes ([0-9a-f]{8})", self.replies()[0])[1]
+                self.assertIn("is now sold", self.yes(undo)[0])
+                self.assertEqual(self.item(iid)["priceType"], was["priceType"])
+                if was["priceType"] != "VARIABLE":
+                    self.assertEqual(self.item(iid)["price"], was["price"])
+                self.assertEqual([json.loads(r.body) for r in self.till.seen if r.method != "GET"][-2:], [body, back])
+                self.assertEqual({k: v for k, v in self.item(iid).items() if k not in ("price", "priceType", "unitName", "modifiedTime")},
+                                 {k: v for k, v in was.items() if k not in ("price", "priceType", "unitName", "modifiedTime")})
+        self.assertEqual((self.calls, self.drafts(), self.runner.called), ([], [], False))
+
+    def test_the_way_of_selling_is_never_guessed(self):
+        reply, _ = self.draft("sell Heirloom tomatoes by the pound at 4.50")   # by the pound already: only the price
+        self.assertIn("Change the price of", reply)
+        for text, why in (("sell Hass avocado by the pound", "What price? Say it like this"), ("sell Hass avocado each at 1.50", "Nothing to change"),
+                          ("sell Hass avocado by the pound at 0", "more than $0.00"), ("sell Hass avocado by the pound at 9999", "too high"),
+                          ("sell avocado by the pound at 3.99", "exactly that name")):
+            with self.subTest(text=text):
+                self.say(text)
+                self.assertIn(why, self.replies()[0])
+        for odd in (None, "BY_WEIGHT"):   # what it is now can't be read: nothing to put back later, so nothing is prepared
+            with self.subTest(odd=odd):
+                self.item("FAKEITEM00002")["priceType"] = odd
+                self.say("sell Hass avocado by the pound at 3.99")
+                self.assertIn("I couldn't check how the till sells", self.replies()[0])
+        self.assertEqual([r for r in self.till.seen if r.method != "GET"], [])
+
+    def test_a_way_of_selling_that_did_not_stick_or_changed_since(self):
+        _, code = self.draft("sell Heirloom tomatoes each at 2.00")
+        real = self.till.__class__.__call__
+
+        def silent(till, req):   # the till answers without its own word for it: the mapper would read that as sold each
+            reply = real(till, req)
+            if req.method == "POST":
+                self.item("FAKEITEM00005").pop("priceType")
+            return reply
+        with mock.patch.object(self.till.__class__, "__call__", silent):
+            self.assertIn("did not show the change", self.yes(code)[0])
+        self.item("FAKEITEM00002").update(priceType="FIXED")
+        _, code = self.draft("sell Hass avocado by the pound at 3.99")
+        self.yes(code)
+        self.item("FAKEITEM00002").update(unitName="oz")   # somebody changed it in Clover, time unmoved
+        self.say(f"undo {code}")
+        self.assertIn("was changed again after that", self.replies()[0])
+        self.assertEqual(self.sold("FAKEITEM00002"), (399, "PER_UNIT", "oz"))
+
     def test_counted_create_is_till_only_and_its_own_undo_hides_the_returned_item(self):
         # Plain creates omit the opening count. This card must not authorize a site change.
         self.till = NewItemTill()

@@ -224,7 +224,7 @@ are off in the settings, so the worker builds no write client; a till session ha
 the go-live yes the hidden test item comes first (CLOVER-TESTITEM.md), then each change with its own yes.
 Clover answers **401 for both a bad token and a missing permission** (its 401 page says so), so a permission mistake looks like "the till refused the key".
 
-**What Hass writes to Clover.** `name`, `price` (cents), `priceType: FIXED`, `sku`, `hidden`, the item-category link, and the stock `quantity`. `code` (the barcode) in one
+**What Hass writes to Clover.** `name`, `price` (cents), `priceType` (`FIXED`; `PER_UNIT` with `unitName: lb`; `VARIABLE` only to undo), `sku`, `hidden`, the item-category link, and the stock `quantity`. `code` (the barcode) in one
 case only: an empty barcode field, filled with a barcode read from the shop's own photo ([CLOVER-AUTO.md](CLOVER-AUTO.md), kind A; it travels alone, never with a
 price, and Hass never replaces one). Never tax (the till's default applies and the draft says so), `cost`, `available` or `autoManage` (Clover manages those; Hass leaves them).
 
@@ -356,6 +356,7 @@ Clover commands are exact patterns; anything else still goes to the interpreter 
 | `set Sunshine olive oil to 7` / `... to 0` / `Sunshine olive oil is sold out` | write (set count) | `Set the count of ...? Count: 12 -> 7` or `Mark ... as sold out? Count: 12 -> 0` | at 0: marks it **Sold out** (if the site does not already say so); from 0 up, back to Available; otherwise no site change |
 | `new item: Sunshine olive oil, 12.50, pantry` | write (create + category link) | the "Did you mean to add ..." draft in section 3 | no (a new till item is not on the site until Mike says "put it on the site") |
 | `new hidden item: Sunshine olive oil, 12.50, pantry` | write (create hidden + category link) | same approval, with the draft explicitly saying the item starts hidden. Use its SKU to count it while hidden. Undo while still hidden changes nothing and keeps its count. | no |
+| `sell Navel oranges by the pound at 3.99` / `... each at 1.25` | write (way of selling) | `Change how ... is sold? Now: $1.50 each, After: $3.99 per lb`; price and unit in one call, undo puts both back | **never** |
 | `change price of Sunshine olive oil to 14.00` | write (set price) | `Change the price of ...? Price: $12.50 -> $14.00 each (+12.0%)`; one yes even for a big move | **never** (the site shows no price) |
 | `give X a SKU`, `hide X on the till`, `show X on the till` | write | the plain draft for that change | no |
 | `take X off the till` / `remove X from the till` | write (hidden + not for sale + autoManage off) | `Take X off the till?` with the register and for-sale state now and after, and the Show online reminder; `undo <code>` puts it back exactly | no |

@@ -309,17 +309,32 @@ class SellsAndItemPages(unittest.TestCase):
 
     def test_what_went_out_most_first_and_nothing_just_missing(self):
         with till_state(*self.pulls()) as state:
-            for key in ("today", "all"):
+            for key, over in (("today", "2 of 12 h"), ("all", "2 of 2 h")):   # 90 minutes, rounded, since midnight or the first read
                 with self.subTest(period=key):
                     body = get(state, "/sells", (("period", key),)).body.decode()
                     rows = [[text(c) for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", r)] for r in re.findall(r"<tr><td.*?</tr>", body)]
-                    self.assertEqual(rows, [["1", "Jam & <b>co</b>", "6", "2 h"], ["2", "Ham", "2.25 lb", "2 h"]])   # 90 minutes, rounded
-                    self.assertIn("<summary>Nothing went out: 1</summary><ul><li>Tea</li></ul>", body)
+                    self.assertEqual(rows, [["1", "Jam & <b>co</b>", "6", over], ["2", "Ham", "2.25 lb", over]])
+                    self.assertIn(f"<summary>No drop seen: 1</summary><ul><li>Tea: counted over {over}</li></ul>", body)
                     self.assertIn("<summary>Not counted: 2</summary><ul><li>Gift card: the till keeps no count</li>"
                                   "<li>New cheese: the item was edited on the till in this period</li></ul>", body)
                     self.assertIn("includes stock edits; not sales", body)
                     self.assertNotIn("<b>", body)
             self.assertIs(get(state, "/sells", (("sort", "count"),)), views.BAD_REQUEST)
+
+    def test_no_usable_reading_or_a_short_one_is_never_nothing(self):
+        """Not seen is not zero: one read alone, reads too far apart, and a zero that stands on a small part of the day."""
+        first, *_, last = self.pulls()
+        for pulls in ([last], [(NOW - timedelta(hours=9), first[1]), last]):
+            with self.subTest(pulls=len(pulls)), till_state(*pulls) as state:
+                body = get(state, "/sells").body.decode()
+                self.assertIn("Nothing could be counted in this period, so this page can't say what went out.", body)
+                self.assertNotIn("No drop seen", body)
+                self.assertIn("<li>Tea: no two readings close enough together</li>", body)
+        tea = [item("FX-TEA", "Tea", "3", modified=self.OLD)]
+        with till_state((NOW - timedelta(minutes=20), tea), (NOW, tea)) as state:
+            body = get(state, "/sells").body.decode()
+        self.assertIn("No count went down in the hours that could be counted.", body)
+        self.assertIn("<li>Tea: counted over under 1 of 12 h</li>", body)
 
     def test_no_reads_or_old_counts_say_so(self):
         with till_state(*self.pulls()) as state:
@@ -334,10 +349,10 @@ class SellsAndItemPages(unittest.TestCase):
                 r"<dt>(.*?)</dt><dd>(.*?)</dd>", get(state, "/item", (("key", key), ("period", "week"))).body.decode()))
             self.assertEqual(facts("FX-JAM"), {
                 "Price": "$12.50", "Count": "5 Low", "On the till": "Shown", "SKU": "J-1", "Barcode": "000000000017", "Category": "Pantry",
-                "Last edited on the till": "2026-11-02 12:00 Pacific", "Went out, today": "6 counted over 2 h", "Went out, this week": "6 counted over 2 h",
-                "Went out, this month": "6 counted over 2 h"})
+                "Last edited on the till": "2026-11-02 12:00 Pacific", "Went out, today": "6 counted over 2 of 12 h", "Went out, this week": "6 counted over 2 of 60 h",
+                "Went out, this month": "6 counted over 2 of 36 h"})
             ham, new = facts("FX-HAM"), facts("FX-NEW")
-            self.assertEqual((ham["Price"], ham["Count"], ham["SKU"], ham["Went out, today"]), ("$19.99 / lb", "-3.25 lb Out", "none", "2.25 lb counted over 2 h"))
+            self.assertEqual((ham["Price"], ham["Count"], ham["SKU"], ham["Went out, today"]), ("$19.99 / lb", "-3.25 lb Out", "none", "2.25 lb counted over 2 of 12 h"))
             self.assertEqual(new["Went out, today"], "not counted")
             self.assertIn("A count below zero is not the shelf count", get(state, "/item", (("key", "FX-HAM"),)).body.decode())
             self.assertNotIn("below zero", get(state, "/item", (("key", "FX-JAM"),)).body.decode())

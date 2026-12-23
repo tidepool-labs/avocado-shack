@@ -402,8 +402,10 @@ def _inventory_list(grant, params, sources, now):
     return _page("Inventory", page_html)
 
 
-def _hours(cov):
-    return round(sum((s.end - s.start).total_seconds() for s in cov.spans) / 3600)
+def _counted(cov):
+    """How much of the period a number stands on: \"45 of 46 h\". A zero over part of the period says nothing about the rest."""
+    seen, missed = (sum((s.end - s.start).total_seconds() for s in part) / 3600 for part in (cov.spans, cov.gaps))
+    return f"{round(seen) or 'under 1'} of {round(seen + missed) or 'under 1'} h"
 
 
 _LEFT_OUT = {"no-count-now": "the till keeps no count", "item-changed": "the item was edited on the till in this period",
@@ -411,10 +413,10 @@ _LEFT_OUT = {"no-count-now": "the till keeps no count", "item-changed": "the ite
 
 
 def _names(title, pairs):
-    """A closed list of (item name, reason or None): every item that is not in the table, so none just disappears."""
+    """A closed list of (item name, what is known): every item that is not in the table, so none just disappears."""
     if not pairs:
         return ""
-    rows = "".join(f"<li>{escape(name)}{': ' + escape(why) if why else ''}</li>" for name, why in pairs)
+    rows = "".join(f"<li>{escape(name)}: {escape(why)}</li>" for name, why in pairs)
     return f"<details><summary>{escape(title)}: {len(pairs)}</summary><ul>{rows}</ul></details>"
 
 
@@ -430,12 +432,13 @@ def _sells(grant, params, sources, now):
         items = {i.key: i for i in view.items}
         gone = sorted((r for r in moves.rows if r.decrease > 0), key=lambda r: (-r.decrease, norm_name(r.name), r.key))
         rows = "\n".join(f'<tr><td class="num">{n}</td><th scope="row">{_item_link(items[r.key], key)}</th>'
-                         f'<td class="num">{_number(r.decrease)}{" " + escape(r.unit) if r.unit else ""}</td><td class="num">{_hours(r.coverage)} h</td></tr>'
+                         f'<td class="num">{_number(r.decrease)}{" " + escape(r.unit) if r.unit else ""}</td><td class="num">{_counted(r.coverage)}</td></tr>'
                          for n, r in enumerate(gone, 1))
         head = "".join(f'<th scope="col">{c}</th>' for c in ("", "Item", "Went out", "Counted over"))
         table = (f'<table class="sells"><caption>{len(gone)} items</caption><thead><tr>{head}</tr></thead>\n<tbody>\n{rows}\n</tbody></table>'
-                 if gone else "<p>No count went down in this period.</p>")
-        body = "\n".join(p for p in (table, _names("Nothing went out", [(r.name, None) for r in moves.rows if r.decrease == 0]),
+                 if gone else "<p>No count went down in the hours that could be counted. The list below says how many that were.</p>" if moves.rows else
+                 "<p>Nothing could be counted in this period, so this page can't say what went out.</p>")
+        body = "\n".join(p for p in (table, _names("No drop seen", [(r.name, "counted over " + _counted(r.coverage)) for r in moves.rows if r.decrease == 0]),
                                      _names("Not counted", [(name, _LEFT_OUT[why]) for _, name, why in moves.excluded])) if p)
     return _page("What sells", _TEMPLATES["sells"].substitute(_nav("/sells", key, now), status=escape(_status(view)),
                                                               label=escape(movement.LABEL), body=body))
@@ -458,7 +461,7 @@ def _item_page(grant, params, sources, now):
     for k, moved in zip(recent, sources["till"].moves(replace(view, items=(item,)), now, *recent)):
         rows = moved.rows
         facts.append((f"Went out, {_LABEL[k].lower()}", f"{_number(rows[0].decrease)}{' ' + escape(rows[0].unit) if rows[0].unit else ''} "
-                      f'<span class="muted">counted over {_hours(rows[0].coverage)} h</span>' if rows else '<span class="muted">not counted</span>'))
+                      f'<span class="muted">counted over {_counted(rows[0].coverage)}</span>' if rows else '<span class="muted">not counted</span>'))
     below = f'<p class="note">{escape(_BELOW_ZERO)}</p>' if item.on_hand is not None and item.on_hand < 0 else ""
     body = _TEMPLATES["item"].substitute(_nav("/item", key, now, [("key", item.key)]), name=escape(item.name), status=escape(_status(view)),
                                          facts="".join(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in facts),

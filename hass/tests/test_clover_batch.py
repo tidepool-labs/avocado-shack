@@ -92,12 +92,13 @@ class Lists(Admitted):
         self.engine = self.make(transport=transport)
 
     def after_look(self, item_id, n, act):
-        """`act` runs right after the n-th read of this item: another person typing in Clover between Hass's look and its write."""
+        """`act` runs right after the n-th read of this item (None: of the whole list): another person typing in Clover between Hass's look and its write."""
         real, seen = self.till, []
 
         def transport(req):
             reply = real(req)
-            if req.method == "GET" and f"/items/{item_id}" in req.url:
+            path = req.url.split("?", 1)[0]
+            if req.method == "GET" and (path.endswith("/items") if item_id is None else path.endswith(f"/items/{item_id}")):
                 seen.append(1)
                 if len(seen) == n:
                     act()
@@ -384,6 +385,119 @@ class WhatMayBeOnAList(Lists):
         self.assertEqual([r["after"][-2:] for r in batch.build("A", rows, self.items())["rows"]], ["01", "02"])
         self.till.items["BATCH00006"]["name"] = self.till.items["BATCH00005"]["name"]
         self.refused([rows[0]], "two till items are called")
+
+
+class SomebodyElse(Lists):
+    """Another person works in Clover during a list (PR 872): what every kind notices, forward and undo, and the one round trip nobody can close."""
+    JAM, TEA = "BATCH00001", "BATCH00004"
+
+    def lists(self):
+        """Two rows of every kind; the last one is a list that puts Plum jam's name back."""
+        jam, rye = ({"id": self.ids[n], "name": n} for n in ("Plum jam", "Rye loaf"))
+        return {"A": self.ask("Plum jam", "Rye loaf"), "N": [{**jam, "to": "Damson jam"}, {**rye, "to": "Rye bread"}],
+                "C": [{**jam, "hidden": True}, {**rye, "hidden": True}], "B": [{"name": "Mint tea", "price": "4"}, {"name": "Fig jam", "price": "5"}]}
+
+    def ready(self, kind, undo=False):
+        self.setUp()
+        self.open()
+        code = batch.offer(self.engine, batch.build(kind, self.lists()[kind], self.items()), sender="mike", chat="private")[0]
+        if undo:
+            self.yes(code)
+            code = self.engine.undo(code, sender="mike", chat="private")[0]
+        return code, len(self.writes())
+
+    def test_a_name_or_number_taken_after_the_list_was_read_is_never_sent(self):
+        """After the first read of the whole till, after the row's first look and after its last look at the item: the read right before the write sees it."""
+        for kind, undo, theirs in (("A", False, {"code": CODES["Plum jam"]}), ("N", False, {"name": "damson JAM"}), ("N", True, {"name": "Plum jam"}),
+                                   ("B", False, {"name": "Mint tea"})):
+            for item_id, n in ((None, 1), (self.JAM, 1), (self.JAM, 2)):
+                if kind == "B" and item_id:
+                    continue   # a new item has no look of its own
+                with self.subTest(kind=kind, undo=undo, after=(item_id, n)):
+                    code, before = self.ready(kind, undo)
+                    self.after_look(item_id, n, lambda: self.till.items[self.TEA].update(theirs, modifiedTime=99))   # noqa: B023
+                    text = self.said(code)
+                    self.assertEqual(self.outcome(code), (["skipped", "waiting"], "edited", "failed"))
+                    self.assertIn("Skipped, a till item has that number or name now", text)
+                    self.assertIn("Somebody changed an item in Clover while I was working, so I stopped there.", text)
+                    self.assertEqual(len(self.writes()), before)
+
+    def test_an_edit_on_a_row_written_before_stops_the_list(self):
+        for kind, undo in (("A", False), ("A", True), ("N", False), ("N", True), ("C", False), ("C", True), ("B", False)):
+            for what in ("another field", "our value put back"):
+                with self.subTest(kind=kind, undo=undo, what=what):
+                    code, before = self.ready(kind, undo)
+                    first = "MADE00001" if kind == "B" else self.JAM
+                    old = dict(self.till.items.get(first, {"hidden": False}))
+                    save = {"price": 650} if what == "another field" else {k: old.get(k, "") for k in ("code", "name", "hidden") if kind != "B" or k == "hidden"}
+                    real, posts = self.till, []
+
+                    def transport(req):
+                        if req.method == "GET" and posts and not self.writes()[before + 1:] and req.url.split("?", 1)[0].endswith(f"/items/{first}"):   # noqa: B023
+                            reply = real(req)                       # noqa: B023 - its read-back was right; then the person saves it
+                            real.items[first].update(save, modifiedTime=99)   # noqa: B023
+                            return reply
+                        if req.method != "GET":
+                            posts.append(1)                         # noqa: B023
+                        return real(req)                            # noqa: B023
+                    self.engine = self.make(transport=transport)
+                    text = self.said(code)
+                    # the read right after the first row shows it: the second row is never sent
+                    self.assertEqual(self.outcome(code), (["done", "waiting"], "edited", "failed"))
+                    self.assertIn("Somebody changed an item in Clover while I was working, so I stopped there.", text)
+                    self.assertEqual(len(self.writes()), before + 1)
+                    self.assertEqual({k: self.till.items[first][k] for k in save}, save)
+
+    def test_an_edit_on_an_earlier_row_during_a_later_one_stops_before_the_next(self):
+        """The first row was read back and listed as ours; the save comes while the second is looked at, or is on its way."""
+        for during, outcome, sent in (("look", ["done", "waiting", "waiting"], 1), ("write", ["done", "done", "waiting"], 2)):
+            with self.subTest(during=during):
+                self.setUp()
+                self.open()
+                code = self.offered()[0]
+                save = lambda: self.till.items[self.JAM].update(price=650, modifiedTime=99)   # noqa: E731
+                self.after_look(self.ids["Rye loaf"], 1, save) if during == "look" else self.before_write(2, save)
+                self.assertIn("Somebody changed an item in Clover while I was working", self.said(code))
+                self.assertEqual(self.outcome(code), (outcome, "edited", "failed"))
+                self.assertEqual(len(self.writes()), sent)
+
+    def test_a_late_time_or_a_sale_is_no_edit(self):
+        def sold():
+            self.till.items[self.JAM].update(modifiedTime=99, itemStock={"quantity": 0, "modifiedTime": 8}, available=False)
+        for hook in (lambda: self.before_write(1, sold), lambda: self.after_look(self.ids["Rye loaf"], 1, sold)):   # during its own write; after it
+            self.setUp()
+            self.till.items[self.JAM].update(itemStock={"quantity": 5, "modifiedTime": 7}, autoManage=True, available=True)
+            self.open()
+            code = self.offered()[0]
+            hook()
+            self.assertEqual((self.yes(code), self.outcome(code)[0]), ("applied", ["done"] * 3))
+
+    def test_the_one_round_trip_per_kind(self):
+        """Accepted limit (CLOVER-AUTO.md, gate 7), pinned: a hide loses nothing; a name saved on the same item is replaced; the same new item is there twice, is
+        named, and ours is still hidden. Anything else saved on the item is caught."""
+        for kind, undo, theirs, stop, kept in (("C", False, {"hidden": True}, None, True), ("C", True, {"hidden": False}, None, False),
+                                               ("N", False, {"name": "Mike's jam"}, None, "Damson jam"), ("N", True, {"name": "Mike's jam"}, None, "Plum jam"),
+                                               ("C", False, {"price": 650}, "edited", True), ("N", False, {"price": 650}, "edited", "Damson jam"),
+                                               ("N", True, {"hidden": True}, "edited", "Plum jam")):
+            with self.subTest(kind=kind, undo=undo, theirs=theirs):
+                code, _ = self.ready(kind, undo)
+                self.before_write(1, lambda: self.till.items[self.JAM].update(theirs))   # noqa: B023
+                self.yes(code)
+                self.assertEqual(self.outcome(code)[:2], (["done", "waiting"], stop) if stop else (["done", "done"], None))
+                self.assertEqual(self.till.items[self.JAM]["hidden" if kind == "C" else "name"], kept)
+        code, _ = self.ready("B")
+        self.before_write(1, lambda: self.till.items.update(BATCH00009=raw(9, "mint TEA")))
+        text = self.said(code)
+        self.assertEqual(self.outcome(code), (["done", "waiting"], "twice", "failed"))
+        self.assertIn("Please look at Mint tea on the till: there are two now.", text)
+        self.assertEqual([i["hidden"] for i in self.till.items.values() if i["name"].casefold() == "mint tea"], [False, True])
+
+    def test_the_preview_says_what_can_happen(self):
+        for kind, words in (("A", "I could replace what you type without noticing"), ("N", "I could replace a name you save at the same moment without noticing"),
+                            ("C", "until I answer: I would stop there"), ("B", "the till has it twice; I would stop and tell you which")):
+            text = batch.render(batch.build(kind, self.lists()[kind], self.items()), "ab12cd34")
+            self.assertIn(words, text)
+            self.assertEqual(voice.guard(voice.till(text), long_ok=True)[1], [], text)
 
 
 class HideAndRename(Lists):

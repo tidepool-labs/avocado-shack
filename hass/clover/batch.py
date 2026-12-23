@@ -642,7 +642,7 @@ PREPARED = "clover/prepared.json"   # {"lists": [{"kind", "rows"}]} in the order
 
 def _what(kind, row):
     """(field, item id or name) of a prepared row, as its row in the journal has it."""
-    return next(f for f in FIELDS[kind] if f == "made" or GIVEN.get(f, f) in row), row.get("id") or clean_name(row["name"])
+    return next((f for f in FIELDS[kind] if f == "made" or GIVEN.get(f, f) in row), None), row.get("id") or clean_name(row["name"])
 
 
 def _answered(engine):

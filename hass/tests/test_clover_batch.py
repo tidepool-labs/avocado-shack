@@ -565,6 +565,31 @@ class SomebodyElse(Lists):
                     self.assertEqual(f"Please look at {name} on the till: there are two now." in text, bool(outcome))
                     self.assertEqual("I saw no double, but Clover can show one late." in text, not outcome)
 
+    def test_an_edit_does_not_end_the_looks_for_a_double(self):
+        """Somebody edits something else in the moment of our write too: this very item, or another one. The double shows only at the second or third look."""
+        for whose in ("BATCH00001", "BATCH00003"):
+            for hidden, outcome in ((1, (["done", "waiting"], "twice", "failed")), (2, (["done", "waiting"], "twice", "failed")), (99, (["done", "waiting"], "edited", "failed"))):
+                with self.subTest(whose=whose, hidden=hidden):
+                    code, _ = self.ready("N")
+                    real, looks, before = self.till, [], dict(self.till.items[self.TEA])
+
+                    def transport(req):
+                        if req.method == "POST":
+                            real.items[self.TEA]["name"] = "damson JAM"   # noqa: B023
+                            real.items[whose].update(price=777)   # noqa: B023
+                            real.items[whose]["modifiedTime"] += 1   # noqa: B023
+                            looks.append(0)   # noqa: B023
+                        reply = real(req)   # noqa: B023
+                        if looks and req.method == "GET" and req.url.split("?", 1)[0].endswith("/items"):   # noqa: B023
+                            looks.append(1)   # noqa: B023
+                            if sum(looks) <= hidden:   # noqa: B023
+                                return Response(200, {}, json.dumps({"elements": [before if k == self.TEA else i for k, i in real.items.items()]}).encode())   # noqa: B023
+                        return reply
+                    self.engine = self.make(transport=transport)
+                    text = self.said(code)
+                    self.assertEqual((self.outcome(code), sum(looks)), (outcome, min(hidden + 1, 3)))
+                    self.assertEqual("Please look at Plum jam on the till: there are two now." in text, hidden != 99)
+
     def test_the_preview_says_what_can_happen(self):
         for kind, words in (("A", "I could replace what you type without noticing"), ("N", "I could replace a name you save at the same moment without noticing"),
                             ("C", "until I answer: I would stop there"), ("B", "the till has it twice; I look for that for a few seconds, then stop and tell you which"),
@@ -1057,6 +1082,27 @@ class NewCategories(Lists):
                 self.assertEqual(self.outcome(code), outcome)
                 self.assertEqual("Please look at Cheese on the till: there are two now." in text, hidden != 99)
                 self.assertEqual("I saw no double, but Clover can show one late." in text, hidden == 99)
+
+    def test_another_new_category_does_not_end_the_looks_for_a_double(self):
+        """Somebody makes Tea and CHEESE while our Cheese is on its way; Tea shows at once, CHEESE from the third look on."""
+        self.open()
+        real, reads = self.till, []
+
+        def transport(req):
+            if req.method == "POST" and not reads:
+                real.groups += [{"id": "FAKECAT00002", "name": "CHEESE"}, {"id": "FAKECAT00003", "name": "Tea"}]
+                reads.append(0)
+            reply = real(req)
+            if req.method == "GET" and req.url.split("?", 1)[0].endswith("/categories") and reads:
+                reads.append(1)
+                if sum(reads) <= 3:   # the read-back and two looks
+                    return Response(200, {}, json.dumps({"elements": [g for g in real.groups if g["name"] != "CHEESE"]}).encode())
+            return reply
+        self.till.groups = [{"id": "FAKECAT00001", "name": "Pantry"}]
+        self.engine = self.make(transport=transport)
+        code = self.offered("Cheese", "Eggs")[0]
+        self.assertIn("Please look at Cheese on the till: there are two now.", self.said(code))
+        self.assertEqual(self.outcome(code), (["done", "waiting"], "pair", "failed"))
 
     def test_a_double_that_only_one_read_shows(self):
         """Reads can also go back: whichever one shows it, the read-back or a look, stops the list."""

@@ -1,0 +1,142 @@
+"""Floating pictures for the products a photo intake found: tries the product's own photos in order, takes the first that meets the standard.
+
+    python3 -B skills/product-render/scripts/from_intake.py --report WORK/report.json --inbox PHOTOS --out DIR --page pictures.html
+
+``report.json`` comes from hass/intake_batch.py. Only a product with a draft gets a picture: one that is on the website already, or is still a
+question, waits. The front photo comes first, then the others. A product none of whose photos is good enough is listed with the reason for
+each one, so somebody can take a better photo. Nothing is published, linked or changed: the output is a private folder and a private page.
+
+A picture made earlier is kept as long as the photo and the style are the same, so a second run only does what is new.
+Exit 0: every draft has a picture. Exit 1: some have none (the page says why). Exit 2: wrong use or a missing tool.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import html
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import matte  # noqa: E402
+import render  # noqa: E402
+from PIL import Image  # noqa: E402
+
+CSS = ("body{font:16px/1.45 system-ui;margin:1rem auto;max-width:60rem;padding:0 1rem;background:%s;color:#222}article{margin:1.2rem 0;border-top:1px solid #d9d0bd;"
+       "padding-top:.6rem}img{width:240px;height:240px;object-fit:contain;margin-right:1rem}h3{margin:.2rem 0}small{color:#555}")
+
+
+def write(path, data):
+    """The whole file or nothing, readable by this user only."""
+    fd, tmp = tempfile.mkstemp(dir=Path(path).parent, prefix=".pictures-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def name_of(product):
+    """A file name that stays the same for one product: its words, and a few letters from its first photo."""
+    words = re.sub(r"[^a-z0-9]+", "-", " ".join(str(product["draft"].get(k) or "") for k in ("maker", "name", "size")).lower()).strip("-")[:60]
+    return f"{words or 'product'}-{hashlib.sha256(product['photos'][0].encode()).hexdigest()[:6]}"
+
+
+def picture(product, inbox, out, st, model, cache):
+    """{"name", "photo", "tried": {photo: why}}; "photo" is None when no photo of this product meets the standard."""
+    name, tried = name_of(product), {}
+    first = product["draft"]["photo"]
+    for photo in [first, *(p for p in product["photos"] if p != first)]:
+        path = (Path(inbox) / photo).resolve()
+        if not path.is_relative_to(Path(inbox).resolve()) or not path.is_file():
+            tried[photo] = "the photo is not there any more"
+            continue
+        data = path.read_bytes()
+        note_at, webp_at = out / f"{name}.json", out / f"{name}.webp"
+        if note_at.exists() and webp_at.exists():
+            old = json.loads(note_at.read_text("utf-8"))
+            if old.get("photo_sha256") == render.sha(data) and old.get("style") == st["version"] and old.get("picture_sha256") == render.sha(webp_at.read_bytes()):
+                return {"name": name, "photo": photo, "tried": tried}
+        try:
+            webp, note = render.render(data, st, model, cache)
+        except (render.Held, OSError) as e:
+            tried[photo] = str(e)
+            continue
+        if note["fails"]:
+            tried[photo] = "; ".join(note["fails"])
+            continue
+        write(webp_at, webp)
+        write(note_at, (json.dumps({"photo": photo, "result": "pass", **note}, indent=1, sort_keys=True) + "\n").encode())
+        return {"name": name, "photo": photo, "tried": tried}
+    for old in (out / f"{name}.webp", out / f"{name}.json"):
+        old.unlink(missing_ok=True)      # made from a photo that is gone or no longer good enough
+    return {"name": name, "photo": None, "tried": tried}
+
+
+def thumb(data, page):
+    im = Image.open(io.BytesIO(data)).convert("RGBA")
+    im = Image.alpha_composite(Image.new("RGBA", im.size, (*page, 255)), im).convert("RGB")
+    im.thumbnail((480, 480))
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=88)
+    return "data:image/jpeg;base64," + base64.b64encode(b.getvalue()).decode("ascii")
+
+
+def page_text(done, out, st):
+    esc, parts = html.escape, []
+    good = sum(d["photo"] is not None for _, d in done)
+    for product, d in done:
+        draft = product["draft"]
+        img = f'<img alt="" src="{thumb((out / (d["name"] + ".webp")).read_bytes(), st["page_rgb"])}">' if d["photo"] else ""
+        facts = [x for x in (draft.get("maker"), draft.get("size"), product["verdict"]) if x]
+        todo = ([] if draft.get("maker_known") else ["The maker is new: read about them before the listing goes on."]) + ([f"Check these claims on the label: {', '.join(draft['check'])}."] if draft.get("check") else [])
+        why = [f"{p}: {w}" for p, w in d["tried"].items()]
+        parts.append(f"<article>{img}<h3>{esc(draft['name'])}</h3><p>{esc(' | '.join(facts))}</p>" + "".join(f"<p>{esc(t)}</p>" for t in todo)
+                     + (f"<p>Picture from {esc(d['photo'])}.</p>" if d["photo"] else "<p><b>No picture yet: a better photo is needed.</b></p>")
+                     + "".join(f"<p><small>{esc(w)}</small></p>" for w in why) + "</article>")
+    return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">'
+            f"<title>Pictures for the new products</title><style>{CSS % st['page']}</style><h1>Pictures for the new products</h1>"
+            f"<p>{len(done)} drafts, {good} with a picture. Nothing here is on the website.</p>{''.join(parts)}</html>\n")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for name in ("--report", "--inbox", "--out", "--page"):
+        ap.add_argument(name, required=True)
+    ap.add_argument("--style", default=str(render.STYLE))
+    ap.add_argument("--model", default=os.environ.get("PRODUCT_RENDER_MODEL", str(matte.MODEL)))
+    ap.add_argument("--cache", default=os.environ.get("PRODUCT_RENDER_CACHE", str(matte.CACHE)))
+    args = ap.parse_args(argv)
+    if not Path(args.model).is_file():
+        print(f"outline model missing: {args.model} (see SKILL.md, set-up)", file=sys.stderr)
+        return 2
+    try:
+        import pillow_heif
+        pillow_heif.register_heif_opener()      # iPhone photos
+    except ImportError:
+        pass
+    render.cv2.setNumThreads(1)
+    st, out = render.load_style(args.style), Path(args.out)
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    drafts = [p for p in json.loads(Path(args.report).read_text("utf-8"))["products"] if p.get("draft")]
+    done = []
+    for product in drafts:
+        done.append((product, picture(product, args.inbox, out, st, args.model, args.cache)))
+        print(f"{'pass' if done[-1][1]['photo'] else 'none'} {done[-1][1]['name']}", flush=True)
+        write(args.page, page_text(done, out, st).encode())
+    if not drafts:
+        write(args.page, page_text([], out, st).encode())
+    return 1 if any(d["photo"] is None for _, d in done) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

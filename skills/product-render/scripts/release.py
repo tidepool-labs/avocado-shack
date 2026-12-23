@@ -74,7 +74,8 @@ def sort_out(pictures, record, version):
 
 @contextmanager
 def only_writer(folder):
-    """The one release that may write to this folder now. The lock is on the folder itself, so no extra file ends up among the pictures."""
+    """The one release for this folder, from reading the pictures to the last write, so an older check never lands on a newer picture.
+    The lock is on the folder itself, so no extra file ends up among the pictures."""
     fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -105,6 +106,18 @@ def main(argv=None):
     ap.add_argument("--record", default=str(HERE / "labels.csv"))
     ap.add_argument("--style", default=str(HERE / "style.json"))
     args = ap.parse_args(argv)
+    if not args.into:
+        return release(args)
+    Path(args.into).mkdir(parents=True, exist_ok=True)
+    try:
+        with only_writer(args.into):
+            return release(args)
+    except BlockingIOError:
+        print(f"another release is working on {args.into}; nothing was copied", file=sys.stderr)
+        return 2
+
+
+def release(args):
     try:
         record = read_record(args.record)
     except (OSError, ValueError) as e:
@@ -113,15 +126,9 @@ def main(argv=None):
     ready, held = sort_out(args.pictures, record, json.loads(Path(args.style).read_text("utf-8"))["version"])
     for item, reason in held.items():
         print(f"held  {item}: {reason}")
-    if args.into and ready:
-        Path(args.into).mkdir(parents=True, exist_ok=True)
-        try:
-            with only_writer(args.into):
-                for name, data in ready.items():
-                    put(args.into, name, data)
-        except BlockingIOError:
-            print(f"another release is writing to {args.into}; nothing was copied", file=sys.stderr)
-            return 2
+    if args.into:
+        for name, data in ready.items():
+            put(args.into, name, data)
     print(f"ready {len(ready)}, held {len(held)}" + (f", copied to {args.into}" if args.into and ready else ""))
     return 0 if ready else 1
 

@@ -42,6 +42,20 @@ def photo(orange=False):
     return b.getvalue()
 
 
+def shelf_pair(changed=False):
+    """(picture, photo, goods) in grey: the same weakly printed pack, on the page in one and before a dark shelf in the other."""
+    rng = np.random.default_rng(7)
+    inside = np.zeros((600, 600), bool)
+    inside[100:500, 200:400] = True
+    pack = 170 + 14 * np.sign(cv2.GaussianBlur(rng.normal(0, 1, (600, 600)).astype(np.float32), (0, 0), 3))
+    other = 170 + 14 * np.sign(cv2.GaussianBlur(rng.normal(0, 1, (600, 600)).astype(np.float32), (0, 0), 3))
+    shelf = np.where(np.arange(600)[None] % 90 < 45, 30, 90).astype(np.float32) * np.ones((600, 1), np.float32)
+    shown = pack.copy()
+    if changed:      # other print in a strip right at the outline
+        shown[150:450, 202:230] = other[150:450, 202:230]
+    return np.where(inside, shown, 240).astype(np.float32), np.where(inside, pack, shelf).astype(np.float32), inside
+
+
 def outline(im, *_):
     m = Image.new("L", im.size, 0)
     ImageDraw.Draw(m).rectangle(BOX, fill=255)
@@ -78,6 +92,10 @@ class ProductRender(unittest.TestCase):
 
     def verdict(self, webp):
         return checks.fails(checks.measure(webp, *self.rest), ST)
+
+    def test_a_shelf_behind_the_goods_is_not_changed_print_but_other_print_at_the_outline_is(self):
+        self.assertGreater(checks.detail(*shelf_pair()), .99)
+        self.assertLess(checks.detail(*shelf_pair(changed=True)), ST["limits"]["label_detail"])
 
     def test_good_photo_passes_and_leaves_the_frame_bare(self):
         self.assertEqual(self.note["fails"], [])

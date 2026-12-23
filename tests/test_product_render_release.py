@@ -4,6 +4,7 @@ import hashlib
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -99,6 +100,33 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual((self.dir / "out/good.webp").read_bytes(), b"live now")
         self.assertEqual(release.main(args), 0)
         self.assertEqual({p.name: p.read_bytes() for p in (self.dir / "out").iterdir()}, {"good.webp": b"good"})   # and nothing left behind
+
+    def test_a_release_that_checked_older_pictures_cannot_land_on_a_newer_one(self):
+        args = ["--pictures", str(self.dir / "p"), "--into", str(self.dir / "out"), "--style", str(self.dir / "style.json"),
+                "--record", str(self.record(("good", "", "no label", "a" * 64, "")))]
+        self.picture("good")
+        checked, go, codes, real = threading.Event(), threading.Event(), [], release.sort_out
+
+        def slow(*a):
+            got = real(*a)
+            checked.set()
+            go.wait(10)
+            return got
+
+        with mock.patch.object(release, "sort_out", slow):
+            older = threading.Thread(target=lambda: codes.append(release.main(args)))
+            older.start()
+            self.assertTrue(checked.wait(10))                      # it has read the old picture and has not written yet
+        newer = b"newer"
+        (self.dir / "p/good.webp").write_bytes(newer)
+        note = json.loads((self.dir / "p/good.json").read_text())
+        (self.dir / "p/good.json").write_text(json.dumps({**note, "picture_sha256": hashlib.sha256(newer).hexdigest()}))
+        self.assertEqual(release.main(args), 2)                    # the newer one does not start in between
+        self.assertEqual(list((self.dir / "out").iterdir()), [])
+        go.set()
+        older.join(10)
+        self.assertEqual((codes, release.main(args)), ([0], 0))
+        self.assertEqual((self.dir / "out/good.webp").read_bytes(), newer)
 
     def test_the_shipped_record_is_readable_and_knows_the_wrong_ones(self):
         rows = release.read_record(HERE / "labels.csv")

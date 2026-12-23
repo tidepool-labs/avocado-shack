@@ -23,8 +23,9 @@ def lab(rgb):
 def detail(a, b, inside, win=21):
     """How alike the fine detail (print, edges) is, window by window: the lowest percentile where the photo has any detail."""
     k = (win, win)
-    ha, hb = a - cv2.GaussianBlur(a, (0, 0), 12), b - cv2.GaussianBlur(b, (0, 0), 12)
     w = inside.astype(np.float32)
+    near = np.maximum(cv2.GaussianBlur(w, (0, 0), 12), 1e-3)
+    ha, hb = (x - cv2.GaussianBlur(x * w, (0, 0), 12) / near for x in (a, b))      # of the goods only: behind them is a shelf in one and the page in the other
     n = np.maximum(cv2.blur(w, k), 1e-3)
 
     def mean(x):

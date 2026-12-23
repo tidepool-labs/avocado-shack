@@ -819,7 +819,7 @@ class Categories(Lists):
     def test_a_category_renamed_after_the_question_gets_no_items(self):
         """A list, a move and the undo of a move: the id would still work, but it is not the category the owner said yes to."""
         for how in ("list", "move", "undo"):
-            for n in (0, 1, 2):
+            for n in (0, 1, 2, "till"):   # "till": after the last look read the whole till
                 for gone in (False, True):
                     with self.subTest(how=how, n=n, gone=gone):
                         if how == "list":
@@ -831,10 +831,26 @@ class Categories(Lists):
                             code = self.moving(how == "undo")[0]
                         held, to = self.held("Plum jam"), self.CHEESE if how == "move" else self.IN_PANTRY
                         act = lambda: setattr(self.till, "groups", [*(g for g in (self.IN_PANTRY, self.CHEESE) if g != to), *([] if gone else [{**to, "name": "Gifts"}])])   # noqa: B023,E731
-                        self.after_look(self.ids["Plum jam"], n, act) if n else act()
+                        self.after_look(None, 2, act) if n == "till" else self.after_look(self.ids["Plum jam"], n, act) if n else act()
                         text = self.said(code)
                         self.assertEqual((self.links(), self.outcome(code)[0], self.held("Plum jam")), ([], ["skipped", "skipped"], held))
                         self.assertIn("has another name on the till now, or is gone: Plum jam", text)
+
+    def test_an_edit_while_the_name_of_the_category_is_read_loses_nothing(self):
+        """The name is the last read, so the item has that one small read more before the write. Our link goes in, the edit stays, the list stops and says so."""
+        jam = self.till.items[self.ids["Plum jam"]]
+        for what, change, status, stop in (("price", {"price": 777}, "done", "edited"), ("category", {"categories": {"elements": [self.CHEESE]}}, "wrong", "wrong")):
+            with self.subTest(what=what):
+                self.setUp()
+                self.open()
+                self.till.groups = [self.IN_PANTRY, self.CHEESE]
+                jam = self.till.items[self.ids["Plum jam"]]
+                code = batch.offer(self.engine, self.pantry("Plum jam", "Rye loaf"), sender="mike", chat="private")[0]
+                self.after_look(None, 2, lambda: jam.update(change, modifiedTime=99))   # noqa: B023
+                self.said(code)
+                self.assertEqual(self.outcome(code)[:2], ([status, "waiting"], stop))
+                self.assertIn("Pantry", self.held("Plum jam"))
+                self.assertEqual("Cheese" in self.held("Plum jam") if what == "category" else jam["price"] == 777, True)
 
     def test_a_move_goes_in_first_then_out_and_back(self):
         add, take = "/category_items", "/category_items?delete=true"
@@ -947,7 +963,8 @@ class Categories(Lists):
             self.engine.undo(code, sender="mike", chat="private")
         self.assertEqual(len(self.links()), 2)
 
-    PARTIAL = (None, {"elements": None}, {"elements": [{"id": "FAKECAT00002"}]}, {"elements": [{"name": "Snacks"}]})
+    PARTIAL = (None, {"elements": None}, {"elements": [{"id": "FAKECAT00002"}]}, {"elements": [{"name": "Snacks"}]}, {"elements": [], "next": "?offset=1"},
+               {"elements": [], "count": 1}, {"elements": [{"id": f"FAKECAT{n:05d}", "name": f"C{n}"} for n in range(100)]})
 
     def test_categories_the_till_did_not_give_in_full_are_not_none(self):
         """Left out or half an answer, at every read of the forward list and of its undo: nothing is sent, or the result is not called done."""
@@ -1440,13 +1457,13 @@ class ItemLabels(Lists):
 
     def test_a_label_renamed_after_the_question_is_not_put_on(self):
         for way in ("on", "undo off"):
-            for n in (0, 1, 2):   # before the yes; after the item was read in the first look; and in the last one
+            for n in (0, 1, 2, "till"):   # before the yes; after the item was read in the first look; in the last one; and after the whole till was read there
                 for gone in (False, True):
                     with self.subTest(way=way, n=n, gone=gone):
                         self.setUp()
                         code = self.waiting(way)
                         act = lambda: setattr(self.till, "tags", [self.SALE, self.TEA, *([] if gone else [{**self.LOCAL, "name": "Kitchen printer"}])])   # noqa: B023,E731
-                        self.after_look(self.jam["id"], n, act) if n else act()
+                        self.after_look(None, 2, act) if n == "till" else self.after_look(self.jam["id"], n, act) if n else act()
                         text = self.said(code)
                         self.assertEqual((self.writes(), self.outcome(code)[0], self.on()), ([], ["skipped"], ["Sale"]))
                         self.assertIn("has another name on the till now, or is gone: Plum jam.", text)
@@ -1498,7 +1515,8 @@ class ItemLabels(Lists):
                         self.assertIn("Does not show the approved value: Plum jam.", text)
 
     def test_labels_the_till_did_not_give_in_full_are_not_none(self):
-        for odd in ("left out", None, {}, {"elements": None}, {"elements": [{"id": "FAKETAG00002"}]}, {"elements": [{"name": "Sale"}]}):
+        for odd in ("left out", None, {}, {"elements": None}, {"elements": [{"id": "FAKETAG00002"}]}, {"elements": [{"name": "Sale"}]},
+                    {"elements": [self.SALE], "next": "?offset=1"}, {"elements": [self.SALE], "count": 2}, {"elements": [{"id": f"FAKETAG{n:05d}", "name": f"L{n}"} for n in range(100)]}):
             with self.subTest(odd=odd):
                 self.setUp()
                 self.open()

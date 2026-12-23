@@ -10,6 +10,10 @@
   status  the cache facts (as of, item count, last result, failures) and the till they belong to (environment, merchantId); no
           network, no token. A cache of another till, or with no identity, prints result "identity" (HASS-CLOVER-1-FIX-2).
 
+  sales sync [--since YYYY-MM-DD] | sales status   (hass/clover/sales_store.py) reads the orders changed since the last run into the private
+          sales store, with its own key (clover.salesTokenFile; without it: "not-configured", nothing is read), then up to eight older weeks
+          back to --since (kept once given). Prints the range the store covers, never a count or an amount. No timer runs it.
+
   link suggest  (HASS-LINK, docs/hass/CLOVER.md section 2) saves exact-name link matches as one draft for the owner's `link all <code>`;
           cache and local products only. Prints counts and the code, never a name.
   report stock|mismatch|pos [--out DIR] (or report --all) writes private local Markdown files from the cache only. `pos` (HASS-POS-1,
@@ -48,6 +52,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 if __package__ in (None, ""):
     sys.path[0] = str(Path(__file__).resolve().parents[2])   # run as a file: the repo root, never this folder (its module names are short)
@@ -115,11 +120,11 @@ def _token(clover):
         raise Stop({"result": "token", "problem": exc.reason, "tokenFileOk": False}) from None
 
 
-def _client(clover, token, transport, sleep, monotonic):
+def _client(clover, token, transport, sleep, monotonic, kind=cl.CloverClient):
     if transport is None:
         from hass.clover.transport import UrllibTransport
         transport = UrllibTransport()
-    return cl.CloverClient(clover.merchant_id, token, transport, clover.environment, sleep=sleep, monotonic=monotonic)
+    return kind(clover.merchant_id, token, transport, clover.environment, sleep=sleep, monotonic=monotonic)
 
 
 def check(args, transport=None, sleep=time.sleep, monotonic=time.monotonic):
@@ -198,6 +203,38 @@ def status(args):
         return {"result": facts["refused"], "environment": clover.environment, "merchantId": clover.merchant_id,
                 "cacheEnvironment": facts["environment"], "cacheMerchantId": facts["merchantId"]}, 0
     return ({"result": "ok", **facts} if facts else {"result": "no-cache"}), 0
+
+
+def sales_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic, clock=_now):
+    from hass.clover import sales, sales_store
+    clover, state = _setup(args.host)
+    if not clover.sales_token_file:
+        raise Stop({"result": "not-configured"})
+    identity = cache.identity_of(clover)
+    try:
+        if args.action == "status":
+            stored = sales_store.load(state, identity)
+            return ({"result": "no-sales"} if stored is None else {"result": "ok", "from": cache._iso(stored.span[0]), "asOf": cache._iso(stored.as_of)}), 0
+        try:
+            since = datetime.strptime(args.since, "%Y-%m-%d").replace(tzinfo=ZoneInfo("America/Los_Angeles")) if args.since else None
+        except ValueError:
+            raise Stop({"result": "sales", "problem": "since"}) from None
+        if since and not datetime(2010, 1, 1, tzinfo=timezone.utc) < since < clock():   # Clover's first year
+            raise Stop({"result": "sales", "problem": "since"})
+        try:
+            token = credential.load_token(clover.sales_token_file)
+        except credential.CredentialError as exc:
+            raise Stop({"result": "token", "problem": exc.reason, "tokenFileOk": False}) from None
+        (low, high), done = sales_store.sync(state, identity, _client(clover, token, transport, sleep, monotonic, sales.SalesClient), clock, since)
+        return {"result": "ok", "from": cache._iso(low), "asOf": cache._iso(high), "older": "done" if done else "more"}, 0
+    except sales_store.StoreRefused as exc:
+        raise Stop({"result": "sales", "problem": str(exc)}) from None
+    except cache.CacheUnsafe:
+        raise Stop({"result": "sales", "problem": "unsafe"}) from None
+    except sales.Unreadable as exc:   # the name of the field that was not understood, never its value
+        return {"result": "bad-data", "field": str(exc)}, 1
+    except cl.CloverError as exc:
+        return {"result": next(w for kind, w in FAILURES if isinstance(exc, kind)), "status": _status_class(exc)}, 1
 
 
 def report(args, clock=_now):
@@ -553,6 +590,10 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
     p.add_argument("--all", action="store_true")
     p.add_argument("--host", required=True)
     p.add_argument("--out")
+    p = sub.add_parser("sales")
+    p.add_argument("action", choices=("sync", "status"))
+    p.add_argument("--since")
+    p.add_argument("--host", required=True)
     p = sub.add_parser("link")
     p.add_argument("action", choices=("suggest", "review"))
     p.add_argument("--file")
@@ -588,6 +629,8 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
             out, code = sync(args, transport, sleep, monotonic, clock)
         elif args.cmd == "report":
             out, code = report(args, clock)
+        elif args.cmd == "sales":
+            out, code = sales_cmd(args, transport, sleep, monotonic, clock)
         elif args.cmd == "link":
             out, code = link_review(args) if args.action == "review" else link_suggest(args)
         elif args.cmd == "batch":

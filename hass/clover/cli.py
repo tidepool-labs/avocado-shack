@@ -15,6 +15,10 @@
   report stock|mismatch|pos [--out DIR] (or report --all) writes private local Markdown files from the cache only. `pos` (HASS-POS-1,
           docs/hass/POS.md) also writes pos-totals.json: totals only, no name, price or SKU.
           No token or network. Stdout remains one redacted JSON status line; details stay in local files.
+  batch rehearse|offer --file F --out DIR [--strike 3,7] | batch show --code CODE --out DIR   (docs/hass/CLOVER-AUTO.md, hass/clover/batch.py)
+          rehearse: the page, the yes and the report from the cached till, in a throwaway journal: no token, no network, nothing to approve.
+          offer: in an open attended session, checks the list against the till as it is now (read key), stores it for the owner's one yes
+          and writes its page. show: the page with what happened to each row. Each prints counts and the code, never a name or a number.
   item --code CODE | --id ID --sku SKU  [--hidden yes|no] [--count N]  ONE fresh read-only GET of exactly that item (with its count) -
           no cache, no sync, no hook, nothing written. --code takes the id + SKU from the journal receipt of an APPLIED create (this
           session's own item). result "pass" only when the id answers with that SKU and every asked fact holds; prints booleans
@@ -48,6 +52,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path[0] = str(Path(__file__).resolve().parents[2])   # run as a file: the repo root, never this folder (its module names are short)
 
+from hass import voice  # noqa: E402
 from hass.clover import cache, client as cl, credential, mapper, sync as syncmod  # noqa: E402
 from hass.clover.config import ConfigProblem, from_settings  # noqa: E402
 
@@ -387,6 +392,94 @@ def link_suggest(args):
             "asOf": cache._iso(snapshot.fetched_at)}, 0
 
 
+def _batch_input(args):
+    """(kind, rows with each photo as its sha256, {sha256: data URI for the page}) from the private --file {"kind", "rows"}."""
+    import base64
+    import hashlib
+    from hass.clover import reports
+    try:
+        doc = json.loads(reports._read_regular(Path(args.file)))
+        strike = {int(n) for n in args.strike.split(",")} if args.strike else set()
+        rows, photos = [dict(r) for n, r in enumerate(doc["rows"], 1) if n not in strike], {}
+        for row in rows:
+            if "photo" in row:
+                data = Path(row["photo"]).read_bytes()
+                row["photo"] = hashlib.sha256(data).hexdigest()
+                photos[row["photo"]] = f"data:image/{'png' if data[:4] == bytes.fromhex('89504e47') else 'jpeg'};base64,{base64.b64encode(data).decode()}"
+        return doc["kind"], rows, photos
+    except (OSError, ValueError, TypeError, KeyError, cache.CacheUnsafe):
+        raise Stop({"result": "refused", "problem": "file"}) from None
+
+
+def _batch_page(args, name, text):
+    out = Path(args.out).resolve()
+    if not out.is_dir() or out == REPO_ROOT or REPO_ROOT in out.parents:
+        raise Stop({"result": "refused", "problem": "out"})
+    part = out / f".{name}.part"
+    with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as fh:
+        fh.write(text)
+    os.replace(part, out / name)
+    return name
+
+
+def batch_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic):
+    """The operator's side of a list; only the owner's `yes CODE` in his chat, through the attended sender, can change the till."""
+    import tempfile
+    from dataclasses import replace
+    from hass import conversation, host
+    from hass.clover import admission, batch, drafts, dryrun
+    from hass.clover.chat import BundleEngine
+    clover, state = _setup(args.host)
+    if args.action == "show":
+        made = batch.result(BundleEngine(state, clover, None, mike=("", "")), args.code or "")
+        if made is None:
+            raise Stop({"result": "refused", "problem": "no-such-list"})
+        tally = {}
+        for o in made["outcome"]:
+            tally[o["status"]] = tally.get(o["status"], 0) + 1
+        page = _batch_page(args, f"till-list-{args.code}.html", batch.page(made, args.code, made["outcome"], "What happened, row by row."))
+        return {"result": "ok", "journal": made["journal"], "stopped": made.get("stopped"), "rows": tally, "page": page}, 0
+    kind, asked, photos = _batch_input(args)
+    try:
+        if args.action == "rehearse":
+            snapshot, _ = cache.read(state, cache.identity_of(clover))
+            if snapshot is None:
+                raise Stop({"result": "no-cache"})
+            made = batch.build(kind, asked, snapshot.items)
+            with tempfile.TemporaryDirectory() as tmp:
+                engine = dryrun.DryRunEngine(tmp, replace(clover, daily_write_cap=max(clover.daily_write_cap, batch.MAX_ROWS)),
+                                             lambda token: dryrun.DryRunWriteClient(batch.CachedTill(snapshot.items)), read_loader=lambda path: None,
+                                             mike=("rehearsal", "rehearsal"))
+                code, _ = batch.offer(engine, made, sender="rehearsal", chat="rehearsal")
+                engine.handle("yes " + code, sender="rehearsal", chat="rehearsal")
+                ran = batch.result(engine, code)
+            as_of = cache._iso(snapshot.fetched_at)
+            page = _batch_page(args, f"till-list-rehearsal-{code}.html", batch.page(
+                made, None, ran["outcome"], f"Rehearsal with the till as read at {as_of}. Nothing was sent, and this page can't be approved.", photos))
+            return {"result": "rehearsed", "rows": len(made["rows"]), "wouldSend": sum(o["status"] == "practiced" for o in ran["outcome"]),
+                    "dailyCap": clover.daily_write_cap, "asOf": as_of, "page": page}, 0
+        try:
+            people = conversation.load_settings(str(state))
+        except conversation.ConfigError:
+            raise Stop({"result": "refused", "problem": "owner"}) from None
+        keys = people["gKeys"] if args.owner == "g" and people.get("gOwner") is True else () if args.owner == "g" else \
+            people.get("chatKeys", {}).get(people["ownerChat"], people["ownerKeys"])
+        if len(keys) != 1:
+            raise Stop({"result": "refused", "problem": "owner"})   # a yes counts only from the exact address the list was made for
+        owner = min(keys), people["gChat"] if args.owner == "g" else people["ownerChat"]
+        engine = BundleEngine(state, clover, None, mike=owner, attended=True)
+        engine.journal.control_paths = admission.control_paths(host.load_host(args.host).get("release"))
+        items = mapper.parse_items(_client(clover, _token(clover), transport, sleep, monotonic).list_items())[0]
+        made = batch.build(kind, asked, items)
+        code, _ = batch.offer(engine, made, sender=owner[0], chat=owner[1])
+    except cl.CloverError as exc:
+        return {"result": "failed", "read": _status_class(exc)}, 1
+    except drafts.DraftRefused as exc:
+        raise Stop({"result": "refused", "problem": voice.plain(str(exc))}) from None
+    page = _batch_page(args, f"till-list-{code}.html", batch.page(made, code, (), "Check every row before you say yes.", photos))
+    return {"result": "offered", "code": code, "rows": len(made["rows"]), "page": page}, 0
+
+
 def session_cmd(args, clock=time.time):
     """CL2a-1/CL2a-2: the attended till session (hass/clover/admission.py, hass/clover/sender.py). run: the foreground
     supervisor and its one sender (the only way a session opens). stop / close: the running supervisor kills its sender
@@ -466,6 +559,14 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
     p.add_argument("--confirm")
     p.add_argument("--undo")
     p.add_argument("--host", required=True)
+    p = sub.add_parser("batch")
+    p.add_argument("action", choices=("rehearse", "offer", "show"))
+    p.add_argument("--file", default="")
+    p.add_argument("--strike")
+    p.add_argument("--code")
+    p.add_argument("--owner", choices=("mike", "g"), default="mike")
+    p.add_argument("--out", required=True)
+    p.add_argument("--host", required=True)
     p = sub.add_parser("item")
     p.add_argument("--code")
     p.add_argument("--id")
@@ -489,6 +590,8 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
             out, code = report(args, clock)
         elif args.cmd == "link":
             out, code = link_review(args) if args.action == "review" else link_suggest(args)
+        elif args.cmd == "batch":
+            out, code = batch_cmd(args, transport, sleep, monotonic)
         elif args.cmd == "item":
             out, code = item(args, transport, sleep, monotonic, clock)
         elif args.cmd == "session":

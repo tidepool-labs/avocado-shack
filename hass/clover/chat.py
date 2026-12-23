@@ -15,7 +15,7 @@ from dataclasses import replace
 from decimal import Decimal
 
 from hass import voice
-from hass.clover import cache, drafts as d, links as linkmod, reads, reports
+from hass.clover import batch, cache, drafts as d, links as linkmod, reads, reports
 from hass.clover.apply import ApplyEngine
 from hass.clover.config import from_settings
 from hass.clover.mapper import (CATEGORIES, MapError, NotExact, ambiguous_reply, cents_from_text, format_money, norm_name, parse_item, parse_items,
@@ -73,6 +73,8 @@ class BundleEngine(ApplyEngine):
     _matches = staticmethod(lambda entry, raw: ApplyEngine._matches({**entry, "after": {k: v for k, v in entry["after"].items() if k != "site"}}, raw))
 
     def undo(self, code, *, sender, chat, site=lambda item_id: None):
+        if (back := batch.undo(self, code, sender=sender, chat=chat)) is not None:   # a list: the reverse list, its own code and yes
+            return back
         with self.journal.locked() as db:   # CLOVER-3's undo, given the linked website product so its word goes back too
             row = db.execute("SELECT result FROM changes WHERE code=? AND status='applied' AND sender=? AND chat=?", (code, sender, chat)).fetchone()
             if not row:
@@ -444,6 +446,8 @@ class TillDesk:
             return voice.till(str(exc)), ()
         except Exception:  # noqa: BLE001 - no token, no till: nothing was sent
             return TILL_DOWN, ()
+        if (made := batch.result(self.engine, code)) is not None:   # a list says row by row what happened
+            return voice.till(batch.report(made, code)), ()
         if status == "dry-run":   # the rehearsal journal row (draft + recorded calls) is the receipt; no website word, nothing to undo
             with self.engine.journal.locked() as db: row = db.execute("SELECT draft, result FROM changes WHERE code=?", (code,)).fetchone()  # noqa: E701
             n = len(json.loads(row["result"]))

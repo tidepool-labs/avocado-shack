@@ -16,6 +16,8 @@ import time
 from dataclasses import dataclass, field
 from urllib.parse import urlencode
 
+from hass.clover.mapper import barcode
+
 LOG = logging.getLogger("hass.clover")
 
 HOSTS = {"sandbox": "https://apisandbox.dev.clover.com", "production": "https://api.clover.com"}  # production = North America
@@ -268,7 +270,8 @@ ITEM_WRITE_FIELDS = frozenset({"name", "price", "priceType", "unitName", "sku", 
 
 def check_write(method, path, payload):
     """Refuse (CloverRefused, nothing sent) any write outside Hass's few shapes:
-    POST /items or /items/{id} with only ITEM_WRITE_FIELDS; PUT /item_stocks/{id} with only `quantity`;
+    POST /items or /items/{id} with only ITEM_WRITE_FIELDS; POST /items/{id} with `code` ALONE, a retail barcode or "" (batch.py: a
+    barcode never travels with a price or any other field); PUT /item_stocks/{id} with only `quantity`;
     POST /category_items whose every link names BOTH a category id and an item id (Clover reads a link call with one side
     missing as "remove ALL links on the other side", and the `?delete=true` form is never built); and DELETE of exactly one
     item, /items/{id} with no body (the bulk `?itemIds=` form can't match the path)."""
@@ -279,7 +282,10 @@ def check_write(method, path, payload):
     if not isinstance(payload, dict) or not payload:
         raise CloverRefused("write body not allowed")
     if method == "POST" and re.fullmatch(rf"/items(?:/{ID})?", path):
-        if set(payload) - ITEM_WRITE_FIELDS:
+        if set(payload) == {"code"} and path != "/items":
+            if payload["code"] != "" and barcode(payload["code"]) != payload["code"]:
+                raise CloverRefused("not a barcode")
+        elif set(payload) - ITEM_WRITE_FIELDS:
             raise CloverRefused("write field not allowed")
     elif method == "PUT" and re.fullmatch(rf"/item_stocks/{ID}", path):
         if set(payload) != {"quantity"}:

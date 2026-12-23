@@ -1,7 +1,7 @@
 """Rehearse an approved Clover change with real reads and a local request receipt."""
 import json
 
-from hass.clover import chat, credential, drafts
+from hass.clover import batch, chat, credential, drafts
 from hass.clover.client import CloverClient, CloverRefused, CloverWriteClient, check_write
 from hass.clover.mapper import parse_item
 from hass.clover.transport import UrllibTransport
@@ -69,9 +69,7 @@ class DryRunEngine(chat.BundleEngine):
         if db.execute("SELECT 1 FROM meta WHERE k='paused'").fetchone():
             raise drafts.DraftRefused("Till changes are paused.")
         if not undo:
-            used = db.execute("SELECT count(*) FROM changes WHERE day=? AND json_extract(draft,'$.undo_of') IS NULL",
-                              (self._day(),)).fetchone()[0]
-            drafts._gate(self.config, used)
+            drafts._gate(self.config, self.journal.used(db, self._day()))
 
     def handle(self, text, *, sender, chat, edited=False, reaction=False, group=False):
         group = group or ";+;" in chat
@@ -88,6 +86,8 @@ class DryRunEngine(chat.BundleEngine):
             if not text.startswith("yes ") or row is None or row["status"] != "draft" or row["expires"] <= self.clock():
                 raise drafts.DraftRefused("That is not a current till approval code.")
             entry = json.loads(row["draft"])
+            if entry["kind"] == batch.KIND:
+                return batch.run(self, db, code, row["draft"], practice=True)
             draft = drafts.Draft(**{field: entry[field] for field in drafts.Draft.__dataclass_fields__})
             self._gate(db, draft.undo_of)
             client = self._client()

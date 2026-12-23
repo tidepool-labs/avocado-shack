@@ -33,7 +33,7 @@ ASKED = {"code": {"id", "name", "code", "reads", "photo"}, "sku": {"id", "name",
 SKIPPED = {"gone": "it is not on the till any more", "changed": "it changed on the till after this list was made",
            "taken": "another till item has that number or name now"}
 STOPPED = {"ended": "The till session ended or was stopped", "wrong": "One item did not read back as approved",
-           "unclear": "I couldn't read one item back", "unread": "I couldn't read the till", "twice": "Two till items now have the same barcode or SKU",
+           "unclear": "I couldn't read one item back", "unread": "I couldn't read the till", "twice": "Two till items now have the same barcode, SKU or name",
            "edited": "Somebody changed an item in Clover while I was working"}
 
 
@@ -175,12 +175,17 @@ def render(batch, code):
                       f"Reply yes {code} to do this, or no {code} to drop it. Nothing changes until you say yes."])
 
 
+def _taken(row, listed):
+    """Another till item has this row's new number or name."""
+    if row["field"] == "hidden" or not row["after"]:
+        return False
+    return (_named if row["field"] == "name" else _holds)(listed, row["id"], row["after"])
+
+
 def _moved(row, item, listed):
     if (item.id, norm_name(item.name), item.modified_time, getattr(item, row["field"])) != (row["id"], norm_name(row["name"]), row["base"], row["before"]):
         return "changed"
-    if row["field"] == "name":
-        return "taken" if _named(listed, row["id"], row["after"]) else None
-    return "taken" if row["field"] != "hidden" and row["after"] and _holds(listed, row["id"], row["after"]) else None
+    return "taken" if _taken(row, listed) else None
 
 
 def _edits(items, row):
@@ -266,7 +271,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
         if right:
             try:
                 was, listed = listed, parse_items(client.list_items())[0]   # somebody can work in Clover at the same time; there is no lock for that
-                stop = "twice" if row["after"] and _holds(listed, row["id"], row["after"]) else None
+                stop = "twice" if _taken(row, listed) else None
                 if not stop and n + 1 < len(entry["rows"]) and _edits(was, row) != _edits(listed, row):
                     stop = "edited"
             except Exception:  # noqa: BLE001 - this row is done; the next one can't be checked

@@ -81,6 +81,19 @@ class Lists(Admitted):
             return real(req)
         self.engine = self.make(transport=transport)
 
+    def after_look(self, item_id, n, act):
+        """`act` runs right after the n-th read of this item: another person typing in Clover between Hass's look and its write."""
+        real, seen = self.till, []
+
+        def transport(req):
+            reply = real(req)
+            if req.method == "GET" and f"/items/{item_id}" in req.url:
+                seen.append(1)
+                if len(seen) == n:
+                    act()
+            return reply
+        self.engine = self.make(transport=transport)
+
 
 class OneYes(Lists):
     def test_every_row_is_sent_once_read_back_and_undone_by_one_code(self):
@@ -217,19 +230,6 @@ class SkipAndStop(Lists):
                 self.assertEqual(self.outcome(code), (["done", "waiting", "waiting"], "ended", "failed"))
                 self.assertEqual(len(self.writes()), 1)
 
-    def after_look(self, item_id, n, act):
-        """`act` runs right after the n-th read of this item: another person typing in Clover between Hass's look and its write."""
-        real, seen = self.till, []
-
-        def transport(req):
-            reply = real(req)
-            if req.method == "GET" and f"/items/{item_id}" in req.url:
-                seen.append(1)
-                if len(seen) == n:
-                    act()
-            return reply
-        self.engine = self.make(transport=transport)
-
     def test_a_value_typed_between_the_look_and_the_write_is_kept(self):
         jam = self.ids["Plum jam"]
         sku = [{"id": jam, "name": "Plum jam", "sku": True}, {"id": self.ids["Rye loaf"], "name": "Rye loaf", "sku": True}]
@@ -278,13 +278,13 @@ class SkipAndStop(Lists):
         made = batch.build("A", rows, self.items())
         code = batch.offer(self.engine, made, sender="mike", chat="private")[0]
         self.before_write(1, lambda: self.till.items["BATCH00004"].update(sku=made["rows"][0]["after"]))
-        self.assertIn("Two till items now have the same barcode or SKU, so I stopped there.", self.said(code))
+        self.assertIn("Two till items now have the same barcode, SKU or name, so I stopped there.", self.said(code))
 
     def test_a_second_item_with_the_barcode_stops_the_list(self):
         self.open()
         code = self.offered()[0]
         self.before_write(1, lambda: self.till.items["BATCH00004"].update(code=CODES["Plum jam"]))   # typed in Clover at the same moment
-        self.assertIn("Two till items now have the same barcode or SKU, so I stopped there.", self.said(code))
+        self.assertIn("Two till items now have the same barcode, SKU or name, so I stopped there.", self.said(code))
         self.assertEqual(self.outcome(code)[0], ["done", "waiting", "waiting"])
 
     def test_a_crash_mid_list_is_unclear_never_replayed_and_the_done_rows_can_be_undone(self):
@@ -367,7 +367,7 @@ class HideAndRename(Lists):
         self.assertEqual(self.yes(self.engine.undo(code, sender="mike", chat="private")[0]), "applied")
         self.assertEqual(self.till.items[self.ids["Plum jam"]]["name"], "Plum jam")
         self.assertIn("exactly that name", desk.answer(("till", "rename", "plum", "Jam"), None, sender="mike", chat="private"))
-        self.assertIn("Only the owner", desk.answer(intent, None, sender="other", chat="private").replace("Plum", "") if self.engine.owners else "")
+        self.assertIn("Only the owner", desk.answer(intent, None, sender="other", chat="private"))
 
     def test_a_name_taken_meanwhile_is_skipped(self):
         self.open()
@@ -375,6 +375,24 @@ class HideAndRename(Lists):
         self.till.items[self.ids["Fig bar"]]["name"] = "damson  JAM"
         self.assertIn("Skipped, another till item has that number or name now: Plum jam.", self.said(code))
         self.assertEqual(self.outcome(code)[0], ["skipped", "done"])
+
+    def test_a_name_or_hide_typed_between_the_look_and_the_write_is_kept(self):
+        jam = self.ids["Plum jam"]
+        for kind, row, theirs in (("N", {"to": "Damson jam"}, {"name": "Mike's jam"}), ("C", {"hidden": True}, {"hidden": True})):
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.open()
+                code = self.offer_kind(kind, self.row("Plum jam", **row))[0]
+                self.after_look(jam, 1, lambda: self.till.items[jam].update(theirs, modifiedTime=99))   # noqa: B023
+                self.yes(code)
+                self.assertEqual((self.outcome(code)[0], self.writes()), (["skipped"], []))
+                self.assertEqual({k: self.till.items[jam][k] for k in theirs}, theirs)
+
+    def test_a_second_item_with_the_name_stops_the_list(self):
+        self.open()
+        code = self.offer_kind("N", self.row("Plum jam", to="Damson jam"), self.row("Rye loaf", to="Rye bread"))[0]
+        self.before_write(1, lambda: self.till.items[self.ids["Fig bar"]].update(name="Damson jam"))
+        self.assertIn("Two till items now have the same barcode, SKU or name, so I stopped there.", self.said(code))
 
     def test_what_is_refused(self):
         self.till.items[self.ids["Fig bar"]]["hidden"] = True

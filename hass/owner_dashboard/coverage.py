@@ -142,7 +142,7 @@ def compare(current, prior, current_coverage, prior_coverage):
 
 
 def inventory_freshness(as_of, now, reachable):
-    """Till-count freshness with the till reader's own rules (hass.clover.reads: fresh to 20 min, not quoted after 24 h):
+    """Till-count freshness with the till reader's own rules (hass.clover.reads: fresh to 75 min, not quoted after 24 h):
     fresh, stale, unreachable (last attempt failed) or expired; unknown with no successful read or a stamp in the
     future beyond ordinary clock skew (fail closed: never quoted as current)."""
     now = utc(now)

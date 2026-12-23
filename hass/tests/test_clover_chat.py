@@ -1,8 +1,9 @@
 """HASS-CLOVER-2: the owner's till questions in the chat (hass/clover/chat.py and its hook in hass/conversation.py), answered from the
-private cache only, with the voice rules: fresh, 'as of' after 20 minutes, "I can't reach the till right now", nothing after 24 hours,
+private cache only, with the voice rules: fresh, 'as of' after 75 minutes, "I can't reach the till right now", nothing after 24 hours,
 and no writes ("I can read the till but I can't change it yet"). No network; the cache is filled from recorded fixtures.
 Run: python3 -B -m unittest hass.tests.test_clover_chat
 """
+import json
 import os
 import shutil
 import sqlite3
@@ -15,6 +16,7 @@ from unittest import mock
 
 from hass import conversation, voice
 from hass.clover import cache, chat, sync
+from hass.clover.client import CloverAuthError, CloverNotFound
 from hass.tests.test_clover_cli import T0
 from hass.tests.test_clover_client import fixture
 from hass.tests.test_conversation import CHAT, OWNER, STRANGER, ConversationTestCase
@@ -50,6 +52,50 @@ class DeskCase(unittest.TestCase):
         intent = self.desk.parse(text)
         self.assertIsNotNone(intent, text)
         return strict(self.desk.answer(intent, now))
+
+
+class OneItemNow(DeskCase):
+    """AGE-7674: the sync is hourly, so a question about ONE item reads that item again; everything else stays on the saved copy."""
+
+    def setUp(self):
+        super().setUp()
+        seed(self.state)
+        self.raw = next(json.loads(json.dumps(i)) for i in fixture("items.json")["elements"] if i["name"] == "Hass avocado")
+        self.raw["itemStock"] = {"quantity": 7}
+        self.asked, self.fail = [], None
+
+        def live(item_id):
+            self.asked.append(item_id)
+            if self.fail:
+                raise self.fail
+            return self.raw
+        self.desk = chat.TillDesk(str(self.state), BLOCK, live=live)
+
+    def test_one_item_is_read_again_after_5_minutes(self):
+        self.assertEqual(self.ask("how many hass avocado do we have", T0 + timedelta(minutes=5)), "Hass avocado: 40 in the till.")
+        self.assertEqual(self.asked, [])
+        for minutes in (6, 300, 60 * 30):   # also when the hourly sync has been failing for longer than a day
+            self.assertEqual(self.ask("how many hass avocado do we have", T0 + timedelta(minutes=minutes)), "Hass avocado: 7 in the till.")
+        self.assertEqual(self.asked, [self.raw["id"]] * 3)
+        self.raw["itemStock"] = {"quantity": 0}
+        self.assertEqual(self.ask("is hass avocado sold out", T0 + timedelta(minutes=6)), "Yes, Hass avocado is sold out in the till.")
+
+    def test_no_answer_says_so_and_dates_the_saved_count(self):
+        for fail in (OSError("down"), CloverAuthError("no", 401), ValueError("unreadable")):
+            self.fail = fail
+            self.assertEqual(self.ask("how many hass avocado do we have", T0 + timedelta(minutes=6)),
+                             "I can't reach the till right now. The last count I have is from 12:00 pm, so treat it as old. Hass avocado: 40 in the till.")
+        self.fail = None
+        self.raw["id"] = "FAKEOTHER0001"   # another item's answer is never quoted
+        self.assertNotIn("7 in the till", self.ask("how many hass avocado do we have", T0 + timedelta(minutes=6)))
+
+    def test_an_item_deleted_since_the_sync_is_not_quoted(self):
+        self.fail = CloverNotFound("gone", 404)
+        self.assertNotIn("40", self.ask("how many hass avocado do we have", T0 + timedelta(minutes=6)))
+
+    def test_lists_stay_on_the_saved_copy(self):
+        self.ask("low stock", T0 + timedelta(minutes=30))
+        self.assertEqual(self.asked, [])
 
 
 class ParseTests(DeskCase):
@@ -152,10 +198,10 @@ class AnswerTests(DeskCase):
             with self.subTest(bad=bad):
                 self.assertIsNone(sync._stock_text(Decimal(bad)))
 
-    def test_older_than_20_minutes_says_as_of(self):
+    def test_older_than_75_minutes_says_as_of(self):
         seed(self.state)
-        self.assertEqual(self.ask("how many hass avocado do we have", T0 + timedelta(minutes=19)), "Hass avocado: 40 in the till.")
-        self.assertEqual(self.ask("how many hass avocado do we have", T0 + timedelta(minutes=25)),
+        self.assertEqual(self.ask("how many hass avocado do we have", T0 + timedelta(minutes=74)), "Hass avocado: 40 in the till.")
+        self.assertEqual(self.ask("how many hass avocado do we have", T0 + timedelta(minutes=76)),
                          "Hass avocado: 40 in the till. (till count as of 12:00 pm)")
 
     def test_till_down_says_so_and_nothing_after_24_hours(self):

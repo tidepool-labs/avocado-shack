@@ -555,10 +555,22 @@ def make_worker(cfg, store, *, editor=None, build=None, clock=_now, stage=stagel
             engine.owners.update((key, chat_id) for key in mike_keys)
             if owner.get("gOwner") is True:  # validated gIsOwner in conversation settings
                 engine.owners.update((key, owner["gChat"]) for key in owner["gKeys"])
-        conv.till = TillDesk(cfg["state"], settings, engine=engine)
+        conv.till = TillDesk(cfg["state"], settings, engine=engine, live=_till_item(settings))
     rx = receiver.Receiver(state=inbox_mod.Inbox(cfg["state"], clock=clock), settings=conv,
                            apply=cfg["approvals"] in ("private", "live"))
     return Worker(conv, rx, store, worktree, build, clock, Path(cfg["state"]).resolve() / "screenshots" if cfg["pictures"] else None, stage)
+
+
+def _till_item(settings):
+    """One GET of one till item with the read key, for a question about that item (AGE-7674). The key is loaded for that read only; one
+    try and a short wait, because the owner is waiting and the saved copy can answer."""
+    def read(item_id):
+        from hass.clover import client, credential, transport
+        from hass.clover.config import from_settings
+        clover = from_settings(settings)
+        return client.CloverClient(clover.merchant_id, credential.load_token(clover.token_file), transport.UrllibTransport(timeout=5),
+                                   clover.environment, max_retries=0).get_item(item_id)
+    return read
 
 
 # -- commands ------------------------------------------------------------------------------------------------------

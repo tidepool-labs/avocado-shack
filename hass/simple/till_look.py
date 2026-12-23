@@ -1,4 +1,5 @@
-"""AGE-2149: the simple path's till lookup, read only, from the till desk's saved copy (never a live call, never a write).
+"""AGE-2149: the simple path's till lookup, read only, from the till desk's saved copy; when ONE item answers, the desk reads that
+item again first (chat.TillDesk.one_now). Never a write.
 
 G's 12-08 handset test: "How many in stock?" about a listed pasta got "I can't find anything like that in the till."
 twice, because the till desk only matches a name exactly or one holding EVERY word asked, and the till names that item
@@ -12,7 +13,7 @@ import re
 
 from hass import voice
 from hass.clover import chat as till_chat, reads
-from hass.clover.mapper import format_quantity, norm_name
+from hass.clover.mapper import format_money, format_quantity, norm_name
 
 STOP = frozenset("the and for with our some any box bag jar pack can bottle item items".split())
 MAX_SHOWN = 3
@@ -49,8 +50,15 @@ def count(item, short=False) -> str:
     return f"{format_quantity(item.stock)} in the till"
 
 
-def _line(item, short=False) -> str:
-    return f"{voice.quote(item.name)}: {count(item, short)}" + (" (hidden on the till)" if item.hidden else "")
+def price(item) -> str:
+    if item.price_cents is None:
+        return "no fixed price, it is typed at the register"
+    return f"{format_money(item.price_cents)} " + (f"per {item.unit_name}" if item.unit_name else "each") + " on the till"
+
+
+def _line(item, short=False, say=count) -> str:
+    said = price(item) if say is price else count(item, short)
+    return f"{voice.quote(item.name)}: {said}" + (" (hidden on the till)" if item.hidden else "")
 
 
 NEXT = "If that's not it, tell me the name the till uses and I'll look again."
@@ -64,20 +72,23 @@ def answer(desk, question, item, also, now) -> str:
     snapshot, reachable = desk._snapshot()
     if snapshot is None:
         return till_chat.NEVER_READ if reachable else till_chat.DOWN_NO_DATA
+    searched, say = item or also[0], price if question == "price" else count
+    found = (reads.exact(item, snapshot) if item else []) or matches([item, *also], snapshot.items)
+    if len(found) == 1:
+        snapshot, reachable = desk.one_now(found[0], snapshot, reachable, now)
+        found = [i for i in snapshot.items if i.id == found[0].id]
     state, label = reads.freshness(snapshot, now, reachable)
     if state == "too-old":
         return label
-    searched = item or also[0]
-    found = (reads.exact(item, snapshot) if item else []) or matches([item, *also], snapshot.items)
     if not found:
         body = (f"I looked in the till (Clover) for {voice.quote(searched)} and found nothing with those words. "
                 "If the till calls it something else, tell me that name and I'll look again.")
     elif len(found) == 1 and norm_name(found[0].name) == norm_name(searched):
-        body = _line(found[0]) + "."
+        body = _line(found[0], say=say) + "."
     elif len(found) == 1:
-        body = f"I looked in the till (Clover) for {voice.quote(searched)}. The closest is {_line(found[0])}. {NEXT}"
+        body = f"I looked in the till (Clover) for {voice.quote(searched)}. The closest is {_line(found[0], say=say)}. {NEXT}"
     else:
         more = f" And {len(found) - MAX_SHOWN} more." if len(found) > MAX_SHOWN else ""
         body = (f"I looked in the till (Clover) for {voice.quote(searched)}. Closest: "
-                + "; ".join(_line(i, short=True) for i in found[:MAX_SHOWN]) + "." + more + " " + NEXT)
+                + "; ".join(_line(i, short=True, say=say) for i in found[:MAX_SHOWN]) + "." + more + " " + NEXT)
     return reads._wrap(state, label, body)

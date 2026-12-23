@@ -202,7 +202,7 @@ When the complete problem set is empty, each health run appends a `HASS-HEALTH <
 - **Next step:** `python3 -B hass/host.py check --host HOST_JSON` shows the same word. Fix the file's or folder's mode or owner only. **Stop and ask:** never open, copy or print the token; G replaces it.
 
 ### `clover-sync`
-- **Means:** the private till cache has had no good pull for over 2 hours (`last:` names the last result word: `unreachable`, `refused-key`, `rate-limited`, `token`, `clover-error`), or the cache is not private.
+- **Means:** the private till cache has had no good pull for over 3 hours (`last:` names the last result word: `unreachable`, `refused-key`, `rate-limited`, `token`, `clover-error`), or the cache is not private.
 - **Next step:** `python3 -B hass/clover/cli.py status --host HOST_JSON`, then `systemctl --user status hass-clover-sync.timer`. `refused-key` means Clover refused the key: tell G, do not retry. The chat already tells Mike it can't reach the till.
 
 ### `host-config`

@@ -820,6 +820,14 @@ class Simple(unittest.TestCase):
         self.assertTrue(second[0].startswith(route.SAID_AGAIN), second)
         self.assertEqual(chat.drafts(), [])
 
+    def test_a_till_price_question_about_one_item_reads_that_item_now(self):
+        chat, _ = self.chat(act(playbook="till_read", question="price", item="Shop towels"))
+        self.till(chat, ("Shop towels", "12"), ("Trial tea", "3"))
+        chat.now += timedelta(minutes=30)
+        chat.conv.till._live = lambda item_id: {"id": item_id, "name": "Shop towels", "price": 450, "priceType": "FIXED", "itemStock": {"quantity": 11}}
+        disposition, said = self.say(chat, "what do shop towels ring up at?")
+        self.assertEqual((disposition, said), ("till-read", ["Shop towels: $4.50 each on the till."]))
+
     def test_a_till_item_that_is_not_there_says_what_was_searched_and_the_next_step(self):
         chat, _ = self.chat(act(playbook="till_read", question="how_many", item="Radiatori pasta"))
         self.till(chat, ("Shop towels", "12"))

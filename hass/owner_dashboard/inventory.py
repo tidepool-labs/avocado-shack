@@ -7,7 +7,7 @@ taken, how many rows it stored) must agree, or the read is retried once and then
 till is refused outright: its rows are never shown, not even as names.
 
 Inventory is a current snapshot, not a period: the date selector never changes it. Counts follow the till reader's own
-age rules (coverage.inventory_freshness): current to 20 min, labelled older after that, the failure named when the last
+age rules (coverage.inventory_freshness): current to 75 min, labelled older after that, the failure named when the last
 attempt failed, and NOT QUOTED when too old (over 24 h) or of unknown age. Then the catalog still lists (its till is
 verified) but every count, status and alert is withheld: every item is "not-quoted", even one whose count was missing
 (an old missing count is not presented as a current one), and the no-count group is empty.

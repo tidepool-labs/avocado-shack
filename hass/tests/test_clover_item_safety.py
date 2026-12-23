@@ -67,7 +67,8 @@ class WriteShapes(NoNetwork):
                ("POST", "/category_items?delete=true&x=1", {"elements": [{"category": {"id": "C"}, "item": {"id": "I"}}]}),
                ("POST", "/items/ABC123?delete=true", {"hidden": True}),
                ("POST", "/categories", {"name": "Jam", "items": [{"id": "I"}]}), ("POST", "/categories", {"name": " "}), ("POST", "/categories", {"name": 7}),
-               ("POST", "/categories/C1", {"name": "Jam"}),
+               *(("POST", "/categories/C1", {"name": "Jam", **more}) for more in ({"items": []}, {"deleted": True}, {"sortOrder": 1}, {"id": "C2"})),   # only its name
+               ("POST", "/categories/C1", {"deleted": True}), ("PUT", "/categories/C1", {"name": "Jam"}),
                ("DELETE", "/items", None), ("DELETE", "/items?itemIds=A,B", None), ("DELETE", "/items/A,B", None),
                ("DELETE", "/items/ABC123", {}), ("DELETE", "/item_stocks/ABC123", None), ("DELETE", "/categories/C1", None))
         for method, path, body in bad:

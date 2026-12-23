@@ -248,6 +248,30 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
                 with self.cut_in(iid, edit, look=1):
                     self.assertIn("The till changed", self.yes(code)[0])
 
+    def test_a_sale_while_a_count_is_written(self):
+        """Up to the last look a sale stops the count. In the one round trip after it the sale is missing from it, and the preview says so."""
+        iid = "FAKEITEM00002"
+        for text, line, wrote in (("received 12 Hass avocado", "  Count: 40 -> 52", 52), ("set Hass avocado to 7", "  Count: 40 -> 7", 7)):
+            for undo in (False, True):
+                for look in (1, 2):
+                    with self.subTest(text=text, undo=undo, look=look):
+                        self.new_day()
+                        self.item(iid)["itemStock"].update(quantity=40, modifiedTime=1)
+                        reply, code = self.draft(text)
+                        self.assertIn(line, reply.splitlines())
+                        self.assertIn("in the very second I write, that is missing from the count", reply)
+                        if undo:
+                            self.yes(code)
+                            self.say(f"undo {code}")
+                            reply = self.replies()[0]
+                            self.assertIn("in the very second I write, that is missing from the count", reply)
+                            code = re.search(r"Reply yes ([0-9a-f]{8})", reply)[1]
+                        stock = self.item(iid)["itemStock"]
+                        sold = {"itemStock": {**stock, "quantity": stock["quantity"] - 1, "modifiedTime": stock["modifiedTime"] + 5}}
+                        with self.cut_in(iid, sold, look=look):
+                            self.assertIn("The till changed" if look == 1 else "Done, and I read the till back", self.yes(code)[0])
+                        self.assertEqual(self.item(iid)["itemStock"]["quantity"], sold["itemStock"]["quantity"] if look == 1 else 40 if undo else wrote)
+
     def test_an_edit_in_the_round_trip_after_the_last_look_is_replaced(self):
         """The accepted limit, forward and undo: the yes writes what its preview named, over the same field somebody saved in that moment; the read-back
         shows our value, the preview said so before the yes, and a field we do not write keeps their edit."""

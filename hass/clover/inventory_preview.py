@@ -5,7 +5,7 @@ matches, the link and the approval code go in; text comes out. Nothing here read
 builds no request, so it cannot change anything. Prices and counts are finance-local: they are only ever taken from the draft.
 
 `render` shows every value the one yes will write, in a fixed order: a headline, the till field lines (item, SKU, price, category, count
-before and after, register visibility), the website line, the link line, then one last line that names the code. Only whitelisted field
+before and after, register visibility), the website line, the link line, for a count what a sale in that very second does, then one last line that names the code. Only whitelisted field
 lines of the draft are copied, so a cost, a tax value or a barcode can never reach Mike. The text is fail-closed: when it would show a
 barcode-like or token-like string, or the word yes anywhere before the last line (an item literally named "Yes mug"), it raises
 ValueError instead of sending a preview it cannot stand behind. The chat route (HCI-13) decides what Mike hears then.
@@ -20,7 +20,7 @@ Names are Mike's own words and are wrapped with `voice.quote`; SKUs, the arrow i
 import re
 
 from hass import voice
-from hass.clover.drafts import SITE_WORDS, Draft
+from hass.clover.drafts import SITE_WORDS, Draft, same_second
 from hass.clover.mapper import MapError, format_money, norm_name, parse_selling_price
 
 MAX_LINES = 12
@@ -140,6 +140,7 @@ def render(till_draft, site_record, link, code) -> str:
     head, fields, sku = _fields(till_draft, name)
     site = _site(site_record)
     body = [head, *fields, _website(till_draft, site, name), _link(link, sku, name)]
+    body += [note] if (note := same_second(till_draft.kind)) else []
     shown = [voice.plain(line) for line in body]
     if any(_YES.search(line) for line in shown):
         raise ValueError("a name says yes, which would read as an answer")

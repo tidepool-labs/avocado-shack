@@ -67,6 +67,7 @@ The skill measures how plain the background is (`plain` in the `.json`: studio p
 
 - "runs out of the photo" or "the outline is not sure": take the photo again, with space all round and nothing right behind or beside the pack. Do not repair it with an image model: that is how the old pictures got wrong words.
 - "fine print differs from the photo": the print of the goods alone is compared, what stands behind them does not count. Look at the words in both; do not raise the limit.
+- A pass in front of a shelf or a kitchen is not proof that the whole pack is there: only an unsure outline is caught (`outline_width`), a clean bite is not. Compare photo and picture each time.
 - "a part of the product was cut away": compare photo and picture. Do not raise the limit to get one photo through.
 - "the photo is only N px": ask for a larger photo. Never enlarge it first.
 

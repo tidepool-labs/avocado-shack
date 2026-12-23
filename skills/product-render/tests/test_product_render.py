@@ -93,6 +93,16 @@ class ProductRender(unittest.TestCase):
     def verdict(self, webp):
         return checks.fails(checks.measure(webp, *self.rest), ST)
 
+    def test_an_outline_the_model_guessed_on_one_side_is_held(self):
+        """A cracker box lost its lower right corner in front of a shelf: 3.8 px soft. Six good packs had 1.9 at most."""
+        box = np.zeros((600, 600), np.float32)
+        box[100:500, 150:450] = 1
+        firm = cv2.GaussianBlur(box, (0, 0), 1)
+        guessed = np.where(np.arange(600)[None] > 380, cv2.GaussianBlur(box, (0, 0), 9), firm)
+        self.assertLess(checks.outline(firm)[0], ST["limits"]["outline_width"])
+        self.assertGreater(checks.outline(guessed)[0], ST["limits"]["outline_width"])
+        self.assertLess(ST["limits"]["outline_width"], 3.8)
+
     def test_a_shelf_behind_the_goods_is_not_changed_print_but_other_print_at_the_outline_is(self):
         self.assertGreater(checks.detail(*shelf_pair()), .99)
         self.assertLess(checks.detail(*shelf_pair(changed=True)), ST["limits"]["label_detail"])

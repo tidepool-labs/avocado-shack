@@ -553,7 +553,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
         except Exception:  # noqa: BLE001
             stop = "pair" if twin else "unclear"
             break
-        if right and not stop:
+        if right and (not stop or stop == "edited" and row["field"] in DOUBLES):   # an edit stops the list, but not the looks for a double of this row
             try:
                 more = n + 1 < len(entry["rows"])   # somebody can work in Clover at the same time; there is no lock for that
                 if row["field"] == "made":
@@ -561,19 +561,21 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                         time.sleep(wait)
                         groups = parse_categories(client.list_categories())
                         twin = twin or _twin(groups, entry["rows"])
-                        if twin or more and set(groups) - cats:
+                        if twin:
                             break
-                    stop = "pair" if twin else "edited" if more and set(groups) != cats else None
+                        stop = "edited" if more and set(groups) - cats else stop
+                    stop = "pair" if twin else "edited" if more and set(groups) != cats else stop
                 else:
                     for wait in READ_AGAIN if row["field"] in DOUBLES else (0,):   # only these can end up on two items
                         time.sleep(wait)
                         listed = parse_items(client.list_items())[0]
                         twin = _double(listed, ours)
-                        stop = "twice" if twin else "edited" if more and _edited(listed, known) else None
-                        if stop:
+                        if twin:
                             break
+                        stop = "edited" if more and _edited(listed, known) else stop
+                    stop = "twice" if twin else stop
             except Exception:  # noqa: BLE001 - this row is done; the next one can't be checked
-                stop = "unread"
+                stop = stop or "unread"
     if admitted and not spent:
         admitted.void()
     states = [tuple(r) for r in db.execute("SELECT status, why FROM batch_rows WHERE code=? ORDER BY n", (code,))]

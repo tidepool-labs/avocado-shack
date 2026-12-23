@@ -55,7 +55,7 @@ PRIVATE_HEADERS = (
      f"default-src 'none'; style-src {STYLE_HASH}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
 )
 METHODS = ("GET", "HEAD")
-OUTCOMES = ("shown", "denied", "method", "not-found", "bad-request", "error")   # categorical; the only thing to log
+OUTCOMES = ("shown", "denied", "method", "not-found", "bad-request", "error", "signed-in")   # categorical; the only thing to log
 
 
 @dataclass(frozen=True)

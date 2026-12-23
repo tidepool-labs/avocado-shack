@@ -161,6 +161,72 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
                                  {k: v for k, v in was.items() if k not in ("price", "priceType", "unitName", "modifiedTime")})
         self.assertEqual((self.calls, self.drafts(), self.runner.called), ([], [], False))
 
+    def test_a_cost_the_till_does_not_say_is_never_a_zero(self):
+        """Left out, empty or odd: no draft; and at either look of a yes, forward and undo, nothing is written over it. A real 0 is "not filled in"."""
+        iid, text, odd = "FAKEITEM00005", "Heirloom tomatoes costs us 2.10", (None, "180", -5, 1.5, True, {})
+        for cost in ("left out", *odd):
+            with self.subTest(cost=cost):
+                self.item(iid)["cost"] = cost
+                if cost == "left out":
+                    del self.item(iid)["cost"]
+                self.assertEqual(self.say(text), "till-draft")
+                reply = self.replies()[0]
+                self.assertIn("didn't tell me what", reply)
+                self.assertNotIn("Reply yes", reply)
+        for start in (0, 180):
+            for undo in (False, True):
+                for cost in odd:
+                    with self.subTest(start=start, undo=undo, cost=cost):
+                        self.new_day()
+                        self.item(iid)["cost"] = start
+                        _, code = self.draft(text)
+                        if undo:
+                            self.yes(code)
+                            self.say(f"undo {code}")
+                            code = re.search(r"Reply yes ([0-9a-f]{8})", self.replies()[0])[1]
+                        writes = len([r for r in self.till.seen if r.method != "GET"])
+                        with self.cut_in(iid, {"cost": cost}, look=1):   # after the first look, so the last one sees it
+                            self.assertIn("The till changed", self.yes(code)[0])
+                        self.assertEqual((len([r for r in self.till.seen if r.method != "GET"]), self.item(iid)["cost"]), (writes, cost))
+        self.new_day()
+        self.item(iid)["cost"] = 180
+        _, code = self.draft(text)
+        del self.item(iid)["cost"]   # gone before the first look
+        self.assertIn("The till changed", self.yes(code)[0])
+
+    def test_what_an_item_costs_him_and_back(self):
+        self.item("FAKEITEM00005")["cost"] = 0   # as Clover keeps it when nobody filled it in
+        for text, line, undo_line, sent in (("Hass avocado costs us 0.75.", "$0.60 each -> $0.75 each", "$0.75 each -> $0.60 each", (75, 60)),
+                                            ("Heirloom tomatoes costs us $2.10 per lb", "not filled in -> $2.10 per lb", "$2.10 per lb -> not filled in", (210, 0))):
+            with self.subTest(text=text):
+                reply, code = self.draft(text)
+                self.assertIn(f"  Your cost: {line}", reply.replace("“", "").replace("”", "").splitlines())
+                self.assertIn("never goes on the website", reply)
+                self.assertIn("in the very second I write, theirs is replaced.", reply)
+                self.assertIn(f"now costs you ${sent[0] / 100:.2f}", self.yes(code)[0])
+                self.assertEqual(self.say(f"undo {code}"), "till-undo")
+                back = self.replies()[0]
+                self.assertIn(f"  Your cost: {undo_line}", back.replace("“", "").replace("”", "").splitlines())
+                self.assertIn("Done, and I read the till back", self.yes(re.search(r"Reply yes ([0-9a-f]{8})", back)[1])[0])
+                self.assertEqual([json.loads(r.body) for r in self.till.seen if r.method != "GET"][-2:], [{"cost": c} for c in sent])
+        self.assertEqual((self.item("FAKEITEM00002")["price"], self.item("FAKEITEM00005")["price"]), (150, 399))
+        self.assertIn("you would earn nothing on it", self.draft("Hass avocado costs us 1.50")[0])
+        for text, why in (("Hass avocado costs us 0.60", "Nothing to change"), ("Hass avocado costs us 0", "more than $0.00")):
+            self.say(text)
+            self.assertIn(why, self.replies()[0])
+        self.assertIsNone(self.desk.parse("the new sign costs us 40"))   # not a till item: other talk goes on as before
+        self.assertEqual((self.calls, self.runner.called), ([], False))
+        _, code = self.draft("Hass avocado costs us 0.90")
+        real = self.till.__class__.__call__
+
+        def silent(till, req):   # the till answers without a cost: no proof
+            reply = real(till, req)
+            if req.method == "POST":
+                self.item("FAKEITEM00002").pop("cost")
+            return reply
+        with mock.patch.object(self.till.__class__, "__call__", silent):
+            self.assertIn("did not show the change", self.yes(code)[0])
+
     def test_the_way_of_selling_is_never_guessed(self):
         reply, code = self.draft("sell Heirloom tomatoes by the pound at 4.50")   # by the pound already: only the price
         self.assertIn("Change the price of", reply)
@@ -231,7 +297,7 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
         """Up to the last look, right before the write, every edit wins and nothing is sent. In the one round trip after it the edit is replaced:
         Clover has no conditional write, and the preview says so."""
         iid = "FAKEITEM00005"
-        start = {"price": 399, "priceType": "PER_UNIT", "unitName": "lb", "hidden": False}
+        start = {"price": 399, "priceType": "PER_UNIT", "unitName": "lb", "hidden": False, "cost": 0}
         edits = ({"price": 555}, {"unitName": "oz"}, {"unitName": ""}, {"priceType": None}, {"priceType": "BY_WEIGHT"}, {"priceType": "VARIABLE"})
         asks = ("sell Heirloom tomatoes each at 2.00", "sell Heirloom tomatoes by the pound at 4.50")
         for text in asks:
@@ -257,7 +323,8 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
                         self.assertEqual({k: self.item(iid)[k] for k in edit}, edit)
                         self.assertEqual(self.journal()[-1]["status"], "failed")
         self.item(iid).update(start)
-        for text, edit in (("change price of Heirloom tomatoes to 5.00", {"price": 555}), ("hide Heirloom tomatoes on the till", {"hidden": True})):
+        for text, edit in (("change price of Heirloom tomatoes to 5.00", {"price": 555}), ("hide Heirloom tomatoes on the till", {"hidden": True}),
+                           ("Heirloom tomatoes costs us 2.10", {"cost": 180})):
             with self.subTest(text=text):   # the same last look, and the same sentence, for every change of one item and its undo
                 self.item(iid).update(start)
                 self.new_day()
@@ -299,11 +366,12 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
         """The accepted limit, forward and undo: the yes writes what its preview named, over the same field somebody saved in that moment; the read-back
         shows our value, the preview said so before the yes, and a field we do not write keeps their edit."""
         iid = "FAKEITEM00005"
-        start = {"price": 399, "priceType": "PER_UNIT", "unitName": "lb", "hidden": False, "sku": "OLD-1", "name": self.item(iid)["name"]}
+        start = {"price": 399, "priceType": "PER_UNIT", "unitName": "lb", "hidden": False, "sku": "OLD-1", "cost": 0, "name": self.item(iid)["name"]}
         each, pound = {"price": 200, "priceType": "FIXED"}, {"price": 450, "priceType": "PER_UNIT", "unitName": "lb"}
         for text, ours, edits in (("sell Heirloom tomatoes each at 2.00", each, ({"price": 555}, {"priceType": "VARIABLE"}, {"price": 555, "priceType": "PER_UNIT", "unitName": "oz"})),
                                   ("sell Heirloom tomatoes by the pound at 4.50", pound, ({"price": 555}, {"price": 555, "priceType": "FIXED"})),   # the same unit: a plain price
                                   ("change price of Heirloom tomatoes to 5.00", {"price": 500}, ({"price": 555},)),
+                                  ("Heirloom tomatoes costs us 2.10", {"cost": 210}, ({"cost": 180},)),
                                   ("hide Heirloom tomatoes on the till", {"hidden": True}, ({"hidden": True}, {"hidden": False}))):
             for undo in (False, True):
                 for edit in edits:

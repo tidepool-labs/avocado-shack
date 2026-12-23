@@ -254,8 +254,19 @@ def build_set_price(item, new_cents, config, *, writes_today=0):
                  warnings=tuple(warnings))
 
 
+SAME_SECOND = "  If somebody changes this price in Clover in the very second I write, theirs is replaced."
+
+
 def _unit_values(item):
-    return {"price": item.price_cents, "priceType": item.price_type, "unitName": item.unit_name}
+    """How the till sells it. A price type or unit the till did not name is None: it equals no value we ever sent or showed."""
+    return {"price": item.price_cents, "priceType": item.price_type if item.selling_known else None, "unitName": item.unit_name}
+
+
+def _unit_request(item, after):
+    """One call with the whole way of selling: a price without its unit, or the other way round, would ring up wrong in between. A price typed
+    at the register has no price to send, and a unit goes along only with a price by weight."""
+    body = {k: v for k, v in after.items() if not (k == "price" and v is None or k == "unitName" and after["priceType"] != "PER_UNIT")}
+    return ({"method": "POST", "path": f"/items/{item.id}", "json": body},)
 
 
 def sold_as(v):
@@ -266,19 +277,20 @@ def sold_as(v):
 
 
 def _unit_draft(item, after, headline, *, warnings=(), undo_of=None):
-    """One call with the whole way of selling: a price without its unit, or the other way round, would ring up wrong in between. A price typed
-    at the register has no price to send, and a unit goes along only with a price by weight."""
-    body = {k: v for k, v in after.items() if not (k == "price" and v is None or k == "unitName" and not (v and after["priceType"] == "PER_UNIT"))}
     before = _unit_values(item)
-    return Draft("set_unit", item.id, item.name, (headline, f"  Now: {sold_as(before)}", f"  After: {sold_as(after)}"), before, after,
-                 ({"method": "POST", "path": f"/items/{item.id}", "json": body},), _base(item), warnings=tuple(warnings), undo_of=undo_of)
+    return Draft("set_unit", item.id, item.name, (headline, f"  Now: {sold_as(before)}", f"  After: {sold_as(after)}", SAME_SECOND), before, after,
+                 _unit_request(item, after), _base(item), warnings=tuple(warnings), undo_of=undo_of)
 
 
 def build_set_unit(item, new_cents, unit, config, *, writes_today=0):
-    """'sell X by the pound at 3.99' (`unit` "lb") or 'sell X each at 3.99' (None). Already sold that way: only the price changes."""
+    """'sell X by the pound at 3.99' (`unit` "lb") or 'sell X each at 3.99' (None). Already sold that way: only the price changes,
+    and it still goes out with its unit, so a unit changed in between can't make it a price for something else."""
+    if not item.selling_known:   # nothing to put back later
+        raise DraftRefused(f"I couldn't check how the till sells {voice.quote(item.name)} now, so nothing was prepared. Please look at it in Clover.")
     after = {"price": new_cents, "priceType": "PER_UNIT" if unit else "FIXED", "unitName": unit or ""}
     if (item.price_type, item.unit_name) == (after["priceType"], after["unitName"]):
-        return build_set_price(item, new_cents, config, writes_today=writes_today)
+        price = build_set_price(item, new_cents, config, writes_today=writes_today)
+        return replace(price, kind="set_unit", lines=(*price.lines, SAME_SECOND), before=_unit_values(item), after=after, requests=_unit_request(item, after))
     _gate(config, writes_today)
     if type(new_cents) is not int or not 0 < new_cents <= config.max_price_cents:
         raise DraftRefused(f"A price has to be between $0.01 and {format_money(config.max_price_cents)}.")

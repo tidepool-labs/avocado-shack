@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from hass import cloud_codex, conversation, editor
-from hass.clover import chat
+from hass.clover import chat, client as cl
 from hass.clover.client import CloverWriteClient
 from hass.clover.config import from_settings
 from hass.content_model import shop_today
@@ -139,17 +139,20 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
         self.assertEqual((self.calls, self.drafts(), self.runner.called), ([], [], False))
 
     def test_the_way_of_selling_is_never_guessed(self):
-        reply, _ = self.draft("sell Heirloom tomatoes by the pound at 4.50")   # by the pound already: only the price
+        reply, code = self.draft("sell Heirloom tomatoes by the pound at 4.50")   # by the pound already: only the price
         self.assertIn("Change the price of", reply)
+        self.yes(code)
+        self.assertEqual(json.loads(self.till.seen[-2].body), {"price": 450, "priceType": "PER_UNIT", "unitName": "lb"})   # the unit goes along
+        self.till.seen.clear()
         for text, why in (("sell Hass avocado by the pound", "What price? Say it like this"), ("sell Hass avocado each at 1.50", "Nothing to change"),
                           ("sell Hass avocado by the pound at 0", "more than $0.00"), ("sell Hass avocado by the pound at 9999", "too high"),
                           ("sell avocado by the pound at 3.99", "exactly that name")):
             with self.subTest(text=text):
                 self.say(text)
                 self.assertIn(why, self.replies()[0])
-        for odd in (None, "BY_WEIGHT"):   # what it is now can't be read: nothing to put back later, so nothing is prepared
-            with self.subTest(odd=odd):
-                self.item("FAKEITEM00002")["priceType"] = odd
+        for odd in ({"priceType": None}, {"priceType": "BY_WEIGHT"}, {"priceType": "PER_UNIT"}, {"priceType": "PER_UNIT", "unitName": ""}):
+            with self.subTest(odd=odd):   # what it is now can't be read: nothing to put back later, so nothing is prepared
+                self.item("FAKEITEM00002").update(odd)
                 self.say("sell Hass avocado by the pound at 3.99")
                 self.assertIn("I couldn't check how the till sells", self.replies()[0])
         self.assertEqual([r for r in self.till.seen if r.method != "GET"], [])
@@ -183,6 +186,79 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
                 act()
                 self.assertIn("The till changed", self.yes(code)[0])
         self.assertEqual(len([r for r in self.till.seen if r.method != "GET"]), writes)
+
+    def new_day(self):
+        with self.desk.engine.journal.locked() as db:   # the daily limit counts failed tries too
+            db.execute("UPDATE changes SET day='2026-01-01' WHERE day IS NOT NULL")
+
+    def cut_in(self, iid, edit, *, look):
+        """Somebody edits the item in Clover (its time unmoved) right after Hass's read number `look` of it: 1 = the check at the yes, 2 = the last look."""
+        real, reads = self.till.__class__.__call__, []
+
+        def call(till, req):
+            reply = real(till, req)
+            if req.method == "GET" and f"/items/{iid}" in req.url:
+                reads.append(1)
+                if len(reads) == look:
+                    self.item(iid).update(edit)
+            return reply
+        return mock.patch.object(self.till.__class__, "__call__", call)
+
+    def test_an_edit_in_clover_while_the_yes_runs(self):
+        """Up to the last look, right before the write, every edit wins and nothing is sent. In the one round trip after it the edit is replaced:
+        Clover has no conditional write, and the preview says so."""
+        iid = "FAKEITEM00005"
+        start = {"price": 399, "priceType": "PER_UNIT", "unitName": "lb", "hidden": False}
+        edits = ({"price": 555}, {"unitName": "oz"}, {"unitName": ""}, {"priceType": None}, {"priceType": "BY_WEIGHT"}, {"priceType": "VARIABLE"})
+        asks = ("sell Heirloom tomatoes each at 2.00", "sell Heirloom tomatoes by the pound at 4.50")
+        for text in asks:
+            for undo in (False, True):
+                for edit in edits:
+                    with self.subTest(text=text, undo=undo, edit=edit):
+                        self.item(iid).update(start)
+                        self.new_day()
+                        reply, code = self.draft(text)
+                        self.assertIn("in the very second I write, theirs is replaced", reply)
+                        if undo:
+                            self.yes(code)
+                            self.say(f"undo {code}")
+                            reply = self.replies()[0]
+                            self.assertIn("in the very second I write, theirs is replaced", reply)
+                            code = re.search(r"Reply yes ([0-9a-f]{8})", reply)[1]
+                            if self.item(iid)["priceType"] == "FIXED" and "unitName" in edit:
+                                continue   # a unit left on an item sold each means nothing
+                        writes = len([r for r in self.till.seen if r.method != "GET"])
+                        with self.cut_in(iid, edit, look=1):
+                            self.assertIn("The till changed", self.yes(code)[0])
+                        self.assertEqual(len([r for r in self.till.seen if r.method != "GET"]), writes)
+                        self.assertEqual({k: self.item(iid)[k] for k in edit}, edit)
+                        self.assertEqual(self.journal()[-1]["status"], "failed")
+            self.item(iid).update(start)
+            self.new_day()
+            _, code = self.draft(text)
+            with self.cut_in(iid, {"price": 555}, look=2):
+                self.assertIn("Done, and I read the till back", self.yes(code)[0])   # the accepted limit
+        self.item(iid).update(start)
+        for text, edit in (("change price of Heirloom tomatoes to 5.00", {"price": 555}), ("hide Heirloom tomatoes on the till", {"hidden": True})):
+            with self.subTest(text=text):   # the same last look for every change of one item
+                _, code = self.draft(text)
+                with self.cut_in(iid, edit, look=1):
+                    self.assertIn("The till changed", self.yes(code)[0])
+
+    def test_no_answer_at_the_last_look_sends_nothing(self):
+        _, code = self.draft("sell Hass avocado by the pound at 3.99")
+        real, reads = self.till.__class__.__call__, []
+
+        def call(till, req):
+            if req.method == "GET" and "/items/FAKEITEM00002" in req.url:
+                reads.append(1)
+                if len(reads) == 2:
+                    return cl.Response(404, {}, b"")
+            return real(till, req)
+        with mock.patch.object(self.till.__class__, "__call__", call):
+            self.assertIn("nothing was sent", self.yes(code)[0])
+        self.assertEqual([r for r in self.till.seen if r.method != "GET"], [])
+        self.assertEqual(self.journal()[-1]["status"], "failed")
 
     def test_a_way_of_selling_that_did_not_stick_or_changed_since(self):
         _, code = self.draft("sell Heirloom tomatoes each at 2.00")

@@ -20,7 +20,7 @@ from hass.clover import batch, cache, drafts as d, links as linkmod, reads, repo
 from hass.clover.apply import ApplyEngine
 from hass.clover.client import CloverNotFound
 from hass.clover.config import from_settings
-from hass.clover.mapper import (CATEGORIES, PRICE_TYPES, MapError, NotExact, ambiguous_reply, cents_from_text, format_money, norm_name, parse_item, parse_items,
+from hass.clover.mapper import (CATEGORIES, MapError, NotExact, ambiguous_reply, cents_from_text, format_money, norm_name, parse_item, parse_items,
                                 parse_site_product, resolve_exact)
 
 WRITE_REPLY = "I can read the till but I can't change it yet."
@@ -408,10 +408,9 @@ class TillDesk:
             amount, _, how = value.partition(" ")
             if not amount:
                 raise MapError(f"What price? Say it like this: sell {voice.quote(item.name)} {'by the pound' if how == 'per lb' else 'each'} at 3.99.")
-            raw = client.get_item(item.id)   # the undo needs what it is now: the mapper's default for a missing word is no proof of it
-            got = parse_item(raw)
-            if raw.get("priceType") not in PRICE_TYPES or (got.id, got.name) != (item.id, item.name):
-                raise MapError(f"I couldn't check how the till sells {voice.quote(item.name)} now, so nothing was prepared. Please ask again.")
+            got = parse_item(client.get_item(item.id))   # the undo needs what it is now, from the item itself
+            if (got.id, got.name) != (item.id, item.name):
+                raise NotExact("The till changed. Please ask again so I can check the right item.")
             return d.build_set_unit(got, cents_from_text(amount, cfg.max_price_cents), "lb" if how == "per lb" else None, cfg)
         if kind in ("price", "hide"):
             return d.build_set_price(item, cents_from_text(value, cfg.max_price_cents), cfg) if kind == "price" else d.build_set_hidden(item, value == "hide", cfg)

@@ -3,11 +3,14 @@ Run: python3 -B -m unittest hass.tests.test_clover_sales
 
 The expected totals are written by hand. Believable bugs caught: a refund counted with its tax; a refund booked to the sale's day; a weighed
 line counted at the price of one pound; a gift card counted as sales; an open or test order counted; a customer, card or employee field let
-through; a range Clover would cut short; a page that shifted while it was read; a money path or a write reachable with the sales key.
+through; a range Clover would cut short; an order missed because a register changed another one between two pages; a part of a line that came
+back counted as the whole line; a missing weight taken for one piece; a money path or a write reachable with the sales key.
 """
+import json
 import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from urllib.parse import parse_qs, urlsplit
 
 from hass.clover import client as cl
 from hass.clover import sales
@@ -61,8 +64,26 @@ def totals(orders, window):
     return {c: sales_source._measure(projection, c, window, "fresh")[0] for c in sales_source.COMPONENTS}
 
 
-def query(offset=0, by="clientCreatedTime", limit=100):
-    return f"{BASE}/orders?expand=lineItems,refunds&limit={limit}&filter={by}>={START}&filter={by}%3C{END}&offset={offset}"
+def query(by="clientCreatedTime"):
+    return f"{BASE}/orders?expand=lineItems,refunds&limit=100&filter={by}>={START}&filter={by}%3C{END}"
+
+
+class Register:
+    """Clover's order list as it is at each request: filtered by the asked range, cut at `limit`. `between` runs after every answer."""
+
+    def __init__(self, orders, between=lambda register: None):
+        self.orders, self.between, self.seen = orders, between, []
+
+    def __call__(self, request):
+        asked = parse_qs(urlsplit(request.url).query)
+        by, low = asked["filter"][0].split(">=")
+        high = asked["filter"][1].split("<")[1]
+        rows = [o for o in self.orders if int(low) <= o[by] < int(high)]
+        first = int(asked.get("offset", ["0"])[0])
+        body = json.dumps({"elements": rows[first:first + int(asked["limit"][0])]}).encode()
+        self.seen.append((int(low), int(high), len(rows)))
+        self.between(self)
+        return cl.Response(200, {}, body)
 
 
 def client(recorded, **kw):
@@ -101,6 +122,20 @@ class RecordTests(unittest.TestCase):
         voided = order("O1", at, line("L", 500), refunds=[refund("R", at, 500, voided=True)])
         self.assertEqual(totals([voided], DEC2)["refunds"], 0)
 
+    def test_a_part_of_a_line_that_came_back_is_not_the_whole_line(self):
+        at, named = ms(2026, 12, 2, 18), {"lineItems": {"elements": [{"id": "L"}]}}
+        pound = line("L", 400, 600, unitQty=1500, unitName="lb")
+        for sold, amounts, units in ((pound, (200,), None), (pound, (200, 200), None), (line("L", 500), (100,), None), (line("L", 500, 500, 450), (500,), None),
+                                     (pound, (600,), (("lb", Decimal("1.5")),)), (line("L", 500, 500, 450), (450,), (("each", Decimal(1)),))):
+            with self.subTest(sold=sold["price"], amounts=amounts):
+                got = totals([order("O1", at, sold, state="PARTIALLY_REFUNDED", refunds=[refund(f"R{n}", at, a, **named) for n, a in enumerate(amounts)])], DEC2)
+                self.assertEqual((got["returned_units"], got["refunds"]), (units, sum(amounts)))
+
+    def test_a_missing_weight_is_not_one_piece(self):
+        for qty in ({}, {"unitQty": None}, {"unitQty": 0}):
+            got = totals([order("O1", ms(2026, 12, 2, 18), line("L", 399, 399, unitName="lb", **qty))], DEC2)
+            self.assertEqual((got["units"], got["merchandise"], got["orders"]), (None, None, 1))
+
     def test_an_order_it_does_not_understand_refuses_them_all(self):
         at = ms(2026, 12, 2, 18)
         good = order("O1", at, line("L1", 500))
@@ -114,15 +149,38 @@ class RecordTests(unittest.TestCase):
 
 
 class ClientTests(NoNetwork):
-    def test_it_reads_a_range_page_by_page(self):
-        orders = shop()
-        reader, transport = client({query(0, limit=3): (200, {}, {"elements": orders[:3]}), query(3, limit=3): (200, {}, {"elements": orders[3:]})}, page_size=3)
+    def test_a_range_that_fills_a_page_is_halved(self):
+        register = Register(shop())
+        reader = sales.SalesClient(MID, Token(FAKE_TOKEN), register, min_interval=0, sleep=lambda s: None, page_size=3)
         self.assertEqual([o["id"] for o in reader.orders(START, END)], ["O1", "O2", "O3", "O4", "O5"])
+        kept = sorted(s[:2] for s in register.seen if s[2] < 3)      # the parts that were used cover the range without a gap or an overlap
+        self.assertEqual((kept[0][0], kept[-1][1]), (START, END))
+        self.assertTrue(all(a[1] == b[0] for a, b in zip(kept, kept[1:])))
+        register.orders = [order(f"O{n}", START, line("L", 1)) for n in range(3)]
+        with self.assertRaises(sales.Unreadable):   # all in one millisecond: more than a page can't be told from a page
+            reader.orders(START, END)
+
+    def test_an_order_changed_while_a_range_is_read_hides_no_other(self):
+        for by in sales.TIMES:
+            orders = [order(f"O{n}", START + n * 3_600_000, line("L", 100)) for n in range(9)]
+
+            def leaves(register):   # after the first answer an early order is changed (its time moves past the range) or removed
+                if len(register.seen) == 1:
+                    register.orders[0]["modifiedTime"] = END + 5
+                    if by == "clientCreatedTime":
+                        del register.orders[0]
+            reader = sales.SalesClient(MID, Token(FAKE_TOKEN), Register(orders, leaves), min_interval=0, sleep=lambda s: None, page_size=4)
+            with self.subTest(by=by):
+                self.assertEqual({o["id"] for o in reader.orders(START, END, by)}, {f"O{n}" for n in range(1, 9)})
+
+    def test_it_asks_for_lines_and_refunds_with_get(self):
+        reader, transport = client({query(): (200, {}, {"elements": shop()})})
+        self.assertEqual(len(reader.orders(START, END)), 5)
         self.assertEqual({r.method for r in transport.seen}, {"GET"})
         for private in ("customers", "employee", "payment", "card"):
             self.assertNotIn(private, " ".join(r.url for r in transport.seen))
 
-    def test_a_shifted_page_or_an_ignored_range_is_not_a_complete_range(self):
+    def test_a_double_order_or_an_ignored_range_is_not_a_complete_range(self):
         orders = shop()
         for answer in ([orders[0], orders[0]], [order("O9", END, line("L", 1))], [order("O9", START - 1, line("L", 1))]):
             with self.assertRaises(sales.Unreadable):

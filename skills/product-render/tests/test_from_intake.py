@@ -93,6 +93,14 @@ class FromIntake(unittest.TestCase):
         self.photos(a="good a")
         self.assertNotIn("look whether a part", self.run_all(product("a.jpg"))[1])
 
+    def test_a_file_name_says_the_maker_once_and_stays_the_same(self):
+        one = product("a.jpg", name="Gorilla Wood Glue")
+        one["draft"]["maker"] = "Gorilla"
+        self.assertRegex(fi.name_of(one), r"^gorilla-wood-glue-10-oz-[0-9a-f]{6}$")
+        self.assertEqual(fi.name_of(one), fi.name_of(json.loads(json.dumps(one))))
+        self.assertRegex(fi.name_of(product("a.jpg", name="Fig jam")), r"^smith-co-fig-jam-10-oz-")
+        self.assertNotEqual(fi.name_of(product("a.jpg")), fi.name_of(product("b.jpg")))      # two products with the same words keep two files
+
     def test_only_drafts_get_a_picture_and_a_name_cannot_leave_the_folder(self):
         (self.dir / "secret.jpg").write_bytes(b"good secret")
         self.photos(a="good a")

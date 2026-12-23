@@ -52,7 +52,8 @@ def write(path, data):
 
 def name_of(product):
     """A file name that stays the same for one product: its words, and a few letters from its first photo."""
-    words = re.sub(r"[^a-z0-9]+", "-", " ".join(str(product["draft"].get(k) or "") for k in ("maker", "name", "size")).lower()).strip("-")[:60]
+    maker, name, size = (str(product["draft"].get(k) or "").strip().lower() for k in ("maker", "name", "size"))
+    words = re.sub(r"[^a-z0-9]+", "-", " ".join(w for w in ("" if name.startswith(maker) else maker, name, size) if w)).strip("-")[:60].strip("-")
     return f"{words or 'product'}-{hashlib.sha256(product['photos'][0].encode()).hexdigest()[:6]}"
 
 

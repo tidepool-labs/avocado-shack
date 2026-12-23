@@ -174,6 +174,20 @@ class SyncTests(CliCase):
                 answers[ITEMS] = (200, {}, {"elements": [item if block is None else {**item, "categories": block}]})
                 self.assertEqual(self.run_cli("sync", transport=ReplayTransport(answers))[1]["categoriesUnknown"], unknown)
 
+    def test_an_item_sent_twice_counts_once_as_the_copy_that_is_kept(self):
+        whole, none = {"categories": {"elements": []}}, {}
+        for first, second, unknown in ((none, none, 1), (whole, whole, 0), (none, whole, 0), (whole, none, 1)):
+            for older_first in (True, False):   # the newer copy is kept, wherever it is on the list
+                with self.subTest(first=first, second=second, older_first=older_first):
+                    answers = good()
+                    item = {k: v for k, v in answers[ITEMS][2]["elements"][0].items() if k != "categories"}
+                    copies = [{**item, **first, "modifiedTime": 5}, {**item, **second, "modifiedTime": 6}]
+                    answers[ITEMS] = (200, {}, {"elements": copies if older_first else copies[::-1]})
+                    got = self.run_cli("sync", transport=ReplayTransport(answers))[1]
+                    self.assertEqual((got["items"], got["skipped"], got["categoriesUnknown"]), (1, 1, unknown))
+        answers[ITEMS] = (200, {}, {"elements": [{**item, "modifiedTime": 5}, {**item, **whole, "modifiedTime": 5}]})   # a tie: the first listed
+        self.assertEqual(self.run_cli("sync", transport=ReplayTransport(answers))[1]["categoriesUnknown"], 1)
+
     def test_sync_fills_the_private_cache_from_items_and_item_stocks(self):
         transport = ReplayTransport(good())
         code, doc, text = self.run_cli("sync", transport=transport)

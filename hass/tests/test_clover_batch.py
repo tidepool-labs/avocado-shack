@@ -843,6 +843,32 @@ class Categories(Lists):
                         self.assertEqual((self.links(), self.outcome(code)[0], self.held("Plum jam")), ([], ["skipped", "skipped"], held))
                         self.assertIn("has another name on the till now, or is gone: Plum jam", text)
 
+    def test_names_that_come_in_pages_prove_nothing(self):
+        """A thousand categories need a second read, and the first page can be old by then: renamed in between, or not, nothing goes out. Lists, moves, undos and labels."""
+        many = [{"id": f"MANY{n:08d}", "name": f"Shelf {n}"} for n in range(998)]
+        for how in ("list", "move", "undo", "label"):
+            for count, sent in ((998, False), (997, True)):   # with the two that are there: exactly a full page, and one less
+                with self.subTest(how=how, count=count):
+                    if how == "label":
+                        self.setUp()
+                        self.open()
+                        self.till.tags = [self.IN_PANTRY, self.CHEESE]
+                        self.till.items[self.ids["Plum jam"]]["tags"] = {"elements": []}
+                        code = batch.label(self.engine, "plum jam", "cheese", sender="mike", chat="private")[0]
+                        self.till.tags = [*self.till.tags, *many[:count]]
+                    else:
+                        if how == "list":
+                            self.setUp()
+                            self.open()
+                            self.till.groups = [self.IN_PANTRY, self.CHEESE]
+                            code = batch.offer(self.engine, self.pantry("Plum jam"), sender="mike", chat="private")[0]
+                        else:
+                            code = self.moving(how == "undo")[0]
+                        self.till.groups = [*self.till.groups, *many[:count]]
+                    self.till.seen.clear()
+                    self.said(code)
+                    self.assertEqual((any(r.method != "GET" for r in self.till.seen), self.outcome(code)[1]), (sent, None if sent else "unread"))
+
     def test_an_edit_while_the_name_of_the_category_is_read_loses_nothing(self):
         """The name is the last read, so the item has that one small read more before the write. Our link goes in, the edit stays, the list stops and says so."""
         jam = self.till.items[self.ids["Plum jam"]]

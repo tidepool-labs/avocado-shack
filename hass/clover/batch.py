@@ -32,7 +32,7 @@ from types import SimpleNamespace
 
 from hass import voice
 from hass.clover import admission, drafts as d, sku as skumod
-from hass.clover.client import LABEL, UNLABEL, UNLINK, CloverNotFound, SessionEnded
+from hass.clover.client import LABEL, PAGE_SIZE, UNLABEL, UNLINK, CloverNotFound, SessionEnded
 from hass.clover.mapper import (CATEGORIES, MAX_PRICE_CENTS, MapError, barcode, cents_from_text, clean_name, create_payload, format_money, format_quantity, norm_name,
                                 parse_categories, parse_item, parse_items, resolve_exact)
 
@@ -424,11 +424,20 @@ def _twin(groups, rows):
     return next((_group(r) for r in rows if _pair(groups, r)), None)
 
 
+def _one_answer(elements):
+    """All categories or labels, when they came in one single answer. A longer list comes in pages, and what an early page says can be old
+    by the last one: then nothing is sent. A shop with a thousand categories does this in Clover."""
+    elements = list(elements)
+    if len(elements) >= PAGE_SIZE:
+        raise ValueError("more than one page")
+    return elements
+
+
 def _fits(client, row):
     """The category or label a row puts an item in still has the name the owner approved: Clover links them by id."""
     if row["field"] not in LINKED or len(_ids(row, "after")) <= len(_ids(row, "before")):
         return True
-    names = dict(parse_categories(client.list_tags() if row["field"] == "tags" else client.list_categories()))
+    names = dict(parse_categories(_one_answer(client.list_tags() if row["field"] == "tags" else client.list_categories())))
     return ", ".join(sorted(names.get(i, "") for i in _ids(row, "after"))) == row["after"]
 
 
@@ -516,7 +525,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
 
     def read_groups():
         nonlocal groups, whole
-        raw = list(client.list_categories())
+        raw = _one_answer(client.list_categories())
         groups, whole = parse_categories(raw), _whole(raw)
 
     def look(row, last=False):

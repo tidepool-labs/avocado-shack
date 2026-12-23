@@ -41,6 +41,7 @@ READ_AGAIN = (0, 1, 3)   # seconds before each try of a read-back: Clover's read
 BY_WEIGHT = re.compile(r"(.+?)\s*(?:/|per|a)\s*(?:lb|pound)\.?", re.I)
 FIELDS = {"A": ("code", "sku"), "B": ("new",), "C": ("hidden",), "N": ("name",), "G": ("categories",), "M": ("categories",), "K": ("made",), "D": ("stock",)}
 LABELS = {"A": "barcode or SKU change", "B": "new item", "C": "hide change", "N": "name change", "G": "category change", "M": "move step", "K": "new category", "D": "count"}
+DOUBLES = ("new", "name", "sku", "code")   # what can end up on two items
 MAKES = ("new", "made")   # rows that add something: there is no id and no value before
 GIVEN = {"name": "to", "categories": "category", "stock": "count"}   # the word a row of the input uses, where it is not the field
 WORDS = {"code": "barcode", "sku": "SKU", "hidden": "at the register", "name": "name", "new": "new item", "categories": "category", "made": "new category", "stock": "count"}
@@ -526,7 +527,8 @@ def _spend(engine, db, code, entry, admitted, client, practice):
             for wait in READ_AGAIN:
                 time.sleep(wait)
                 if row["field"] == "made":
-                    right = (row["id"], row["name"]) in parse_categories(client.list_categories())
+                    groups = parse_categories(client.list_categories())
+                    right, twin = (row["id"], row["name"]) in groups, twin or _twin(groups, entry["rows"])   # a later read may lag behind this one
                 else:
                     raw = client.get_item(row["id"])
                     item = parse_item(raw)   # a missing `hidden` reads as showing there: that is no proof
@@ -553,12 +555,12 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                     for wait in READ_AGAIN:   # a read can show ours and not yet the one somebody made in that same moment: one look proves nothing
                         time.sleep(wait)
                         groups = parse_categories(client.list_categories())
-                        twin = _twin(groups, entry["rows"])
+                        twin = twin or _twin(groups, entry["rows"])
                         if twin or more and set(groups) - cats:
                             break
                     stop = "pair" if twin else "edited" if more and set(groups) != cats else None
                 else:
-                    for wait in READ_AGAIN if row["field"] in ("new", "name", "sku", "code") else (0,):   # only these can end up on two items
+                    for wait in READ_AGAIN if row["field"] in DOUBLES else (0,):   # only these can end up on two items
                         time.sleep(wait)
                         listed = parse_items(client.list_items())[0]
                         twin = _double(listed, ours)
@@ -616,14 +618,14 @@ def report(made, code):
         lines.append("It is in both categories now, so nothing is lost.")
     if done and made["batch"] == "B":
         lines.append(f"They are hidden at the register. If some are shown later, undo {code} hides them again; I never delete an item.")
-        if made["stopped"] != "twice":
-            lines.append("I saw no double, but Clover can show one late. If you added one of these just now too, please look at the items in Clover.")
     elif done and made["batch"] == "K":
         lines.append("They are empty until items go in. I never delete a category; you can do that in Clover.")
         if made["stopped"] != "pair":
             lines.append("I saw no double, but Clover can show one late. If you made a category just now too, please look at the list in Clover.")
     elif done and not made["undo_of"]:
         lines.append(f"To put the done rows back, say undo {code}.")
+    if made["stopped"] != "twice" and any(o["status"] == "done" and r["field"] in DOUBLES and r["after"] for r, o in zip(rows, made["outcome"])):
+        lines.append("I saw no double, but Clover can show one late. If you gave an item the same name or number just now too, please look at the items in Clover.")
     return "\n".join(lines)
 
 

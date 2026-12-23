@@ -1589,6 +1589,29 @@ class ItemTax(Lists):
                         self.said(code)
                         self.assertEqual((len(self.writes()), self.outcome(code)[0]), (1, ["wrong"]) if read == 3 else (0, ["skipped"]))
 
+    def test_the_tax_read_shows_an_edit_of_the_item(self):
+        """Edited, renamed or answered with another item, seen only by the tax read of a look: nothing is sent. At the read-back another item is no proof."""
+        for change in ({"modifiedTime": 99, "price": 777}, {"name": "Damson jam"}, {"id": "BATCH00002"}):
+            for read in (1, 2, 3):
+                if read == 3 and "id" not in change:
+                    continue
+                with self.subTest(change=change, read=read):
+                    self.setUp()
+                    self.open()
+                    code = batch.tax(self.engine, "plum jam", "no ", sender="mike", chat="private")[0]
+                    self.till.seen.clear()
+                    real, reads = self.till, []
+
+                    def transport(req):
+                        reply = real(req)   # noqa: B023
+                        if "expand=taxRates" not in req.url:
+                            return reply
+                        reads.append(1)   # noqa: B023
+                        return Response(200, {}, json.dumps({**json.loads(reply.body), **change}).encode()) if len(reads) >= read else reply   # noqa: B023
+                    self.engine = self.make(transport=transport)
+                    self.said(code)
+                    self.assertEqual((len(self.writes()), self.outcome(code)[0]), (1, ["wrong"]) if read == 3 else (0, ["skipped"]))
+
     def test_somebody_else_changes_it(self):
         def own():
             self.jam["taxRates"] = {"elements": [self.OWN]}

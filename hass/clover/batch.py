@@ -103,6 +103,11 @@ def _ids(row, side):
     return tuple(row["ids"][side]) if "ids" in row else (row["category"],) if row[side] else ()
 
 
+def _tax_of(client, item_id):
+    raw = client.get_tax(item_id)
+    return _taxed(raw) if raw.get("id") == item_id else None
+
+
 def _is(item, row, side):
     """The till shows the row's `side` ("before" or "after"). Categories and labels count by their ids as well: two can have one name, and links the
     till did not give in full (None) are never "no category"."""
@@ -491,8 +496,9 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 if row["field"] != "new":
                     seen = next((i for i in listed if i.id == row["id"]), None)
                     why = "twice" if twin else _moved(row, seen)
-            if row["field"] == "taxed" and not why and _taxed(client.get_tax(row["id"])) is not row["before"]:
-                why = "changed"
+            if row["field"] == "taxed" and not why:   # the newest read of the item: its name and its time count as well
+                raw = client.get_tax(row["id"])
+                why = _moved(row, parse_item(raw)) or (None if _taxed(raw) is row["before"] else "changed")
             why = why or ("twice" if twin else "taken" if _taken(row, listed) else "edited" if _edited(listed, known) else None)
         except CloverNotFound:
             why = "gone"
@@ -550,7 +556,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                     raw = client.get_item(row["id"])
                     item = parse_item(raw)   # a missing `hidden` reads as showing there: that is no proof
                     right = item.id == row["id"] and _shows(item, row) and (row["field"] != "hidden" or type(raw.get("hidden")) is bool) and (
-                        row["field"] != "taxed" or _taxed(client.get_tax(row["id"])) is row["after"])
+                        row["field"] != "taxed" or _tax_of(client, row["id"]) is row["after"])
                 if right:
                     break
             mark(n, "done" if right else "wrong")
@@ -670,7 +676,7 @@ def tax(engine, query, none, *, sender, chat):
 
 
 def _tax(client, item, on, undo_of=None):
-    now = _taxed(client.get_tax(item.id))
+    now = _tax_of(client, item.id)
     if now is None:
         raise d.DraftRefused(f"{voice.quote(item.name)} has a tax rate of its own, or the till did not say in full. Please change it in Clover.")
     if now == on:

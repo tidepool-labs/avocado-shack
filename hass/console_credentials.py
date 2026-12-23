@@ -12,8 +12,11 @@ import hmac
 import os
 import re
 import secrets
+import sqlite3
 import unicodedata
+from contextlib import closing
 from dataclasses import dataclass, field
+from urllib.parse import quote
 
 from hass.console_store import SECRET, Store, _hash, _safe
 
@@ -134,6 +137,14 @@ class Credentials(Store):
                 return None, self._wrong(db, row[0], at)[1]
             db.execute("UPDATE codes SET used=1 WHERE hash=?", (_hash(pending),))
             return self._sign_in(db, row[0], at), False
+
+    def whose(self, pending):
+        """The owner a code was made for: whom to text. Never something to tell the visitor. Reads only."""
+        if not isinstance(pending, str) or not SECRET.fullmatch(pending) or not _safe(self._path):
+            return None
+        with closing(sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=5)) as db:
+            row = db.execute("SELECT who FROM codes WHERE hash=?", (_hash(pending),)).fetchone()
+        return row and row[0]
 
     @staticmethod
     def _code(pending, code):

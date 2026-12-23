@@ -2,11 +2,13 @@
 Run: python3 -m unittest discover -s hass/tests -p 'test_intake_batch.py' -v
 """
 import json
+import os
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace as Item
+from unittest import mock
 
 from PIL import Image
 
@@ -154,6 +156,9 @@ class LookTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
+        settled = mock.patch.object(intake, "SETTLED", 0)   # the photos here are made a moment ago
+        settled.start()
+        self.addCleanup(settled.stop)
 
     def photo(self, name="IMG_1.jpg"):
         exif = Image.Exif()
@@ -178,12 +183,109 @@ class LookTests(unittest.TestCase):
 
     def test_a_read_photo_is_not_read_again_but_a_failed_one_is(self):
         path, reads = self.photo(), {}
-        self.assertIn("run it again", self.look(path, reads, Reader({}, "timeout"))["why"])
+        self.assertIn("asks again", self.look(path, reads, Reader({}, "timeout"))["why"])
         self.assertEqual(reads, {})
         good = Reader(FRONT)
         first = self.look(path, reads, good)
         self.assertEqual(self.look(path, json.loads(json.dumps(reads)), good), first)
         self.assertEqual(len(good.seen), 1)
+
+    def test_a_file_that_is_still_being_copied_waits(self):
+        path, reader = self.photo(), Reader(FRONT)
+        with mock.patch.object(intake, "SETTLED", 60):
+            self.assertEqual(self.look(path, {}, reader)["waits"], "copy")
+            os.utime(path, (1_600_000_000, 1_600_000_000))      # scp -p, rsync, Finder: a file from today with the photo's own old date
+            self.assertEqual(self.look(path, {}, reader)["waits"], "copy")
+        self.assertEqual(reader.seen, [])
+        self.assertNotIn("waits", self.look(path, {}, reader))
+
+    def test_a_reader_that_is_down_is_asked_five_times_not_five_hundred(self):
+        photos = []
+        for i in range(12):
+            Image.new("RGB", (60, 40), (20 * i, 0, 0)).save(self.dir / f"{i}.png")
+            photos.append((self.dir / f"{i}.png", f"{i}.png"))
+        reads, saved, told, down = {}, [], [], Reader({}, "timeout")
+        go = lambda reader: intake.look_all(photos, reads, reader, ("general",), saved.append, lambda *n: told.append(n), lambda im: [])  # noqa: E731
+        self.assertEqual({x["waits"] for x in go(down)}, {"reader"})
+        self.assertEqual((len(down.seen), told[-1], saved), (intake.GIVE_UP, (12, 12), []))
+        good = Reader(FRONT)   # the next run goes on; the one after that has nothing left to ask
+        self.assertFalse([x for x in go(good) if "waits" in x])
+        self.assertEqual((len(good.seen), len(saved), told[-1]), (12, 12, (12, 0)))
+        go(good)
+        self.assertEqual((len(good.seen), len(saved)), (12, 12))
+
+    def test_a_burst_of_one_product_is_one_product_and_other_flavours_are_not(self):
+        scene = lambda: Image.effect_noise((7, 7), 120).resize((400, 400), Image.Resampling.BICUBIC).convert("RGB")   # soft light and dark areas  # noqa: E731
+        im = scene()
+        shifted = Image.new("RGB", im.size)
+        shifted.paste(im, (1, 1))
+        one, two = intake.face(im), intake.face(shifted)
+        self.assertEqual(intake.face(im), one)
+        mixed = {**FRONT, "name": "Preserves, boysenberry"}   # the reader gave the words in another order
+
+        def rows(b_label, b_face=two, codes=([], [])):
+            looks = [{"photo": n, "sha": n, "codes": c, "label": v, "face": f} for n, c, v, f in (("1.jpg", codes[0], FRONT, one), ("2.jpg", codes[1], b_label, b_face))]
+            return [r["photos"] for r in intake.run(looks, TILL, [], {})["products"]]
+        together, apart = [["1.jpg", "2.jpg"]], [["1.jpg"], ["2.jpg"]]
+        self.assertEqual(rows(mixed), together)
+        self.assertEqual(rows({**mixed, "size": None}), together)
+        self.assertEqual(rows(mixed, intake.face(scene())), apart)   # another picture
+        self.assertEqual(rows({**FRONT, "name": "Blueberry preserves"}), apart)                 # same shelf spot, other flavour
+        self.assertEqual(rows({**mixed, "size": "5 oz"}), apart)
+        self.assertEqual(rows({}), apart)                                                        # nothing read: asked, not guessed
+        self.assertEqual(rows(mixed, codes=([JAM], [UNKNOWN])), apart)
+
+    def test_a_run_of_shots_never_bridges_two_sizes_or_two_barcodes(self):
+        same = f"{0:064x}"
+
+        def rows(*shots):
+            looks = [{"photo": f"{i}.jpg", "sha": str(i), "codes": codes, "label": {**FRONT, "name": name, "size": size}, "face": f}
+                     for i, (size, codes, name, f) in enumerate(shots)]
+            return [[p[0] for p in r["photos"]] for r in intake.run(looks, TILL, [], {})["products"]]
+        a, b, far = "Boysenberry preserves", "Preserves, boysenberry", "f" * 64
+        self.assertEqual(rows(("8 oz", [], a, same), (None, [], b, same), (None, [], a, same)), [["0", "1", "2"]])
+        self.assertEqual(rows(("8 oz", [], a, same), (None, [], b, same), ("16 oz", [], a, same)), [["0"], ["1"], ["2"]])           # 1 could be either
+        self.assertEqual(rows((None, [JAM], a, same), (None, [], b, same), (None, [UNKNOWN], a, same)), [["0"], ["1"], ["2"]])
+        self.assertEqual(rows((None, [], a, same), ("8 oz", [], "Fig jam", far), (None, [], b, same)), [["0"], ["1"], ["2"]])         # not one after the other
+        # 0 and 3 are one product by barcode; 3 brings its size along, so the 16 oz shot next to 0 stays out
+        self.assertEqual(rows((None, [JAM], a, same), ("16 oz", [], b, same), ("9 oz", [], "Fig jam", far), ("8 oz", [JAM], a, far)), [["0", "3"], ["1"], ["2"]])
+        # 0 and 3 are one row by their words but show two barcodes, which is a question; the shot next to 0 stays out of it
+        self.assertEqual(rows(("8 oz", [JAM], a, same), (None, [], b, same), ("9 oz", [], "Fig jam", far), ("8 oz", [UNKNOWN], a, far)), [["0", "3"], ["1"], ["2"]])
+
+    def test_a_photo_that_is_not_usable_ends_a_run_of_shots(self):
+        shot = lambda n, name: {"photo": n, "sha": n, "codes": [], "label": {**FRONT, "name": name, "size": None}, "face": "0" * 64}  # noqa: E731
+        a, c = shot("1.jpg", "Boysenberry preserves"), shot("3.jpg", "Preserves, boysenberry")
+        shelf = {**shot("2.jpg", "Shelf"), "label": {"several": True}}
+        between = {"nothing": [], "waits": [{"photo": "2.jpg", "why": "still being copied", "waits": "copy"}],
+                   "does not open": [{"photo": "2.jpg", "why": "the file does not open"}], "a shelf": [shelf], "a copy": [{**a, "photo": "2.jpg"}]}
+        got = {k: [r["photos"] for r in intake.run([a, *b, c], TILL, [], {})["products"]] for k, b in between.items()}
+        self.assertEqual(got.pop("nothing"), [["1.jpg", "3.jpg"]])
+        self.assertEqual(got, dict.fromkeys(got, [["1.jpg"], ["3.jpg"]]))
+
+    def test_readings_of_the_earlier_version_are_taken_over_once(self):
+        work = self.dir / "work"
+        work.mkdir()
+        (work / "reads.json").write_text(json.dumps({"aa": {"label": {"name": "old"}}, "bb": {"label": {"name": "old"}}}))
+        (work / "reads").mkdir()
+        (work / "reads" / "bb.json").write_text(json.dumps({"label": {"name": "newer"}}))
+        for _ in range(2):
+            got = intake.kept_reads(work)
+            self.assertEqual({k: v["label"]["name"] for k, v in got.items()}, {"aa": "old", "bb": "newer"})      # a newer reading is not replaced
+        self.assertEqual((work / "reads" / "aa.json").stat().st_mode & 0o777, 0o600)
+        self.assertTrue((work / "reads.json").exists())
+        self.assertEqual(intake.kept_reads(self.dir), {})
+        path, reader = self.photo(), Reader(FRONT)                                                                # and the reader is not asked for them
+        sha = intake.hashlib.sha256(path.read_bytes()).hexdigest()
+        self.look(path, {sha: {"codes": [], "label": FRONT}}, reader)
+        self.assertEqual(reader.seen, [])
+
+    def test_iphone_photos_open_when_the_addon_is_there(self):
+        addon = mock.Mock()
+        with mock.patch.dict("sys.modules", {"pillow_heif": addon}):
+            self.assertTrue(intake.open_heic())
+        addon.register_heif_opener.assert_called_once_with()
+        with mock.patch.dict("sys.modules", {"pillow_heif": None}):   # not installed
+            self.assertFalse(intake.open_heic())
 
     def test_files_that_do_not_open_are_reported(self):
         bad = self.dir / "a.heic"

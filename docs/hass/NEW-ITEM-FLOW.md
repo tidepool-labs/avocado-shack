@@ -79,6 +79,13 @@ that came first: short answers, then the rules. Mike's side is in [the phone gui
   A product, colour or style mismatch rules out that edit.
   If a first edit changes the colour, the remaining time may allow one colour-preserving cutout. It runs
   only when at least half an image call and the full verification time remain in the original budget.
+* **Cut-out instead of an image model:** `photoCutout: {"python": ..., "model": ..., "cache": ...}` (absolute paths, needs
+  `photo_polish`; absent = the image model as above). The local renderer in `skills/product-render` cuts the product out of the
+  photo and lays it on the page colour, so no word on the pack is painted again. The product, colour and label checks still run.
+  A cut-out from a busy place (a shelf, a counter) can miss a corner that no check sees, so it is never used by itself: with
+  `photoOwnerCheck` the card shows it and asks the owner to compare it with the package; without that setting the local render follows.
+  It works in a memory-capped scope of its own, apart from the worker. A photo it holds is not tried again: the local render or
+  a new photo follows. Set-up of the Python and the model: `skills/product-render/SKILL.md`. Off again: remove the setting.
 * The simple brain can retry a failed cleanup from the stored original on the next listing turn or preview request.
   It can use a passing local render in the meantime. Where neither picture works, it explains the problem and can
   show an unpostable text preview. Only a rejected image after a retry can prompt a retake, once per item.

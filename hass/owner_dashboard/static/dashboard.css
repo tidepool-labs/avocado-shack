@@ -43,6 +43,17 @@ td { white-space: nowrap; }
 thead th { background: var(--panel); }
 td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .pager { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0.75rem 0; }
+.sells { min-width: 0; }
+.sells th[scope="row"], .items th[scope="row"] { overflow-wrap: anywhere; }
+.facts { display: grid; grid-template-columns: minmax(7rem, auto) 1fr; gap: 0; margin: 0 0 0.75rem; }
+.facts dt, .facts dd { margin: 0; padding: 0.45rem 0.5rem 0.45rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.facts dt { color: var(--muted); }
+details { margin: 0.75rem 0; }
+summary { min-height: 2.25rem; cursor: pointer; font-weight: 600; }
+@media (max-width: 47.99rem) {   /* a phone: name, count, status and price; the item's own page has the rest */
+  .items { min-width: 0; }
+  .items tr > :nth-child(2), .items tr > :nth-child(3), .items tr > :nth-child(4), .items tr > :nth-child(7) { display: none; }
+}
 @media (min-width: 48rem) {
   main { padding: 1rem 1.5rem; }
   .tally { grid-template-columns: repeat(4, minmax(0, 1fr)); }

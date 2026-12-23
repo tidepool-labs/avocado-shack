@@ -164,12 +164,36 @@ class SyncTests(CliCase):
         self.addCleanup(db.close)
         return {r[0]: r for r in db.execute("SELECT id, name, sku, code, price_cents, category_ids, hidden, stock FROM items")}
 
+    def test_an_answer_without_the_whole_category_list_is_counted(self):
+        """Clover may leave the list out for an item that has none, or send it in part. An empty list is an answer; the rest is not."""
+        whole = {"elements": [{"id": "FAKECAT000001", "name": "Pantry"}]}
+        for block, unknown in ((whole, 0), ({"elements": []}, 0), (None, 1), ({}, 1), ({"elements": [{"id": "FAKECAT000001"}]}, 1)):
+            with self.subTest(block=block):
+                answers = good()
+                item = {k: v for k, v in answers[ITEMS][2]["elements"][0].items() if k != "categories"}
+                answers[ITEMS] = (200, {}, {"elements": [item if block is None else {**item, "categories": block}]})
+                self.assertEqual(self.run_cli("sync", transport=ReplayTransport(answers))[1]["categoriesUnknown"], unknown)
+
+    def test_an_item_sent_twice_counts_once_as_the_copy_that_is_kept(self):
+        whole, none = {"categories": {"elements": []}}, {}
+        for first, second, unknown in ((none, none, 1), (whole, whole, 0), (none, whole, 0), (whole, none, 1)):
+            for older_first in (True, False):   # the newer copy is kept, wherever it is on the list
+                with self.subTest(first=first, second=second, older_first=older_first):
+                    answers = good()
+                    item = {k: v for k, v in answers[ITEMS][2]["elements"][0].items() if k != "categories"}
+                    copies = [{**item, **first, "modifiedTime": 5}, {**item, **second, "modifiedTime": 6}]
+                    answers[ITEMS] = (200, {}, {"elements": copies if older_first else copies[::-1]})
+                    got = self.run_cli("sync", transport=ReplayTransport(answers))[1]
+                    self.assertEqual((got["items"], got["skipped"], got["categoriesUnknown"]), (1, 1, unknown))
+        answers[ITEMS] = (200, {}, {"elements": [{**item, "modifiedTime": 5}, {**item, **whole, "modifiedTime": 5}]})   # a tie: the first listed
+        self.assertEqual(self.run_cli("sync", transport=ReplayTransport(answers))[1]["categoriesUnknown"], 1)
+
     def test_sync_fills_the_private_cache_from_items_and_item_stocks(self):
         transport = ReplayTransport(good())
         code, doc, text = self.run_cli("sync", transport=transport)
         self.assertEqual(code, 0)
-        self.assertEqual({k: doc[k] for k in ("result", "items", "counted", "skipped", "asOf")},
-                         {"result": "ok", "items": 6, "counted": 5, "skipped": 0, "asOf": "2026-11-10T20:00:00+00:00"})
+        self.assertEqual({k: doc[k] for k in ("result", "items", "counted", "skipped", "categoriesUnknown", "asOf")},
+                         {"result": "ok", "items": 6, "counted": 5, "skipped": 0, "categoriesUnknown": 2, "asOf": "2026-11-10T20:00:00+00:00"})
         self.assertEqual([r.url.split("?")[0] for r in transport.seen], [f"https://api.clover.com{BASE}/items", f"https://api.clover.com{BASE}/item_stocks"])
         rows = self.rows()
         self.assertEqual(rows["FAKEITEM00001"], ("FAKEITEM00001", "Sunshine olive oil", "AS-PAN-SUNSHINE-OLIVE-OIL-01", "0123456789012", 1250,

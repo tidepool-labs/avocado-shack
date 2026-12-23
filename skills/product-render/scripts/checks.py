@@ -86,6 +86,17 @@ def shadow_under(seen, source, product):
     return float(np.median(got)) if got else 0.0
 
 
+def outline(product):
+    """(width of the soft edge in px, extra pieces). Behind goods in a busy place there is no paper to compare with, so the outline itself has
+    to be sure: a firm one is about 2 px soft all round; a doubtful one is wide. A neighbour cut out with the goods is an extra piece."""
+    firm = (product > .5).astype(np.uint8)
+    line = firm - cv2.erode(firm, np.ones((3, 3), np.uint8))
+    soft = ((product > .1) & (product < .9)).sum() / max(1, int(line.sum()))
+    n, _, stat, _ = cv2.connectedComponentsWithStats(firm, connectivity=8)
+    areas = sorted((int(stat[i, cv2.CC_STAT_AREA]) for i in range(1, n)), reverse=True)
+    return round(float(soft), 2), sum(a > .01 * areas[0] for a in areas[1:])
+
+
 def measure(webp, source, product, raw, st):
     """``source``: the photo, evenly lit, moved to the same place on the page colour. ``product``: its outline 0..1 there.
     ``raw``: the same photo before anything was cut away."""
@@ -98,7 +109,9 @@ def measure(webp, source, product, raw, st):
     out = {"frame_edge": frame(seen, page, st["bare_frame"]), "label_detail": round(detail(seen.mean(2), source.mean(2), solid), 3),
            "colour_mean": round(float(off.mean()), 2), "colour_worst": round(float(np.percentile(off, 99.5)), 2),
            "size_in_frame": round(float(max(xs.max() - xs.min(), foot - ys.min()) + 1) / s, 3), "ground_line": round((foot + 1) / s, 3),
-           "shadow": round(shadow_under(seen, source, product), 1), "lost_product": round(lost(seen, raw, product, page), 4)}
+           "shadow": round(shadow_under(seen, source, product), 1), "lost_product": 0.0 if st.get("busy") else round(lost(seen, raw, product, page), 4)}
+    if st.get("busy"):
+        out["outline_width"], out["extra_pieces"] = outline(product)
     for width in st["phone_widths"]:  # the browser shrinks the picture; the frame must stay bare there too
         small = cv2.resize(seen, (width, width), interpolation=cv2.INTER_AREA)
         out[f"frame_edge_{width}"] = frame(small, page, st["bare_frame"])
@@ -119,4 +132,8 @@ def fails(found, st):
         bad.append("the soft shadow under the product is missing or too strong")
     if found["lost_product"] > lim["lost_product"]:
         bad.append("a part of the product was cut away")
+    if found.get("outline_width", 0) > lim["outline_width"]:
+        bad.append("the outline is not sure on this background; take the photo in front of something plain")
+    if found.get("extra_pieces"):
+        bad.append("more than one thing was cut out; move the other goods away")
     return bad

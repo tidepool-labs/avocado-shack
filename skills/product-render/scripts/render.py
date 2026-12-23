@@ -51,19 +51,20 @@ def open_photo(data):
 
 # ------------------------------------------------------------------ light: turn the photo's own paper into the page colour
 def paper(rgb, product, st):
-    """The bare background as a smooth surface, fitted to empty cells; a cast shadow gets almost no say."""
+    """(the bare background as a smooth surface, its gain, how plain it is 0..1). The surface is fitted to empty cells; a cast shadow gets
+    almost no say. Plain: the share of empty cells within 12 levels of that surface; 0 when it is not pale at all."""
     n, k = 64, np.zeros(6)
     h, w = product.shape
     small = cv2.resize(rgb, (n, n), interpolation=cv2.INTER_AREA)
     near = cv2.dilate((cv2.resize(product, (n, n), interpolation=cv2.INTER_AREA) > .008).astype(np.uint8), np.ones((5, 5), np.uint8))
     free = near.ravel() == 0
     if free.sum() < n * n // 12:
-        raise Held("the product fills the whole photo; there is no background left to measure")
+        return None, None, 0.0      # the product fills the photo: no paper to measure
     yy, xx = np.mgrid[0:n, 0:n] / (n - 1) - .5
     term = lambda x, y: np.stack([np.ones_like(x), x, y, x * y, x * x, y * y], -1)  # noqa: E731
     a = term(xx, yy).reshape(-1, 6)[free]
     big = term(*np.meshgrid((np.arange(w) + .5) / w * n / (n - 1) - .5 / (n - 1) - .5, (np.arange(h) + .5) / h * n / (n - 1) - .5 / (n - 1) - .5))
-    out = np.empty_like(rgb)
+    out, even = np.empty_like(rgb), np.ones(int(free.sum()), bool)
     for c in range(3):
         v = small[..., c].ravel()[free].astype(np.float64)
         weight = np.where(np.abs(v - np.quantile(v, .7)) < 12, 1.0, .01)
@@ -71,12 +72,11 @@ def paper(rgb, product, st):
             k = np.linalg.solve(a.T @ (a * weight[:, None]) + np.eye(6) * 1e-9, a.T @ (v * weight))
             left = v - a @ k
             weight = np.where(left < -2.5, .02, 1 / (1 + np.abs(left)))
+        even &= np.abs(v - a @ k) < 12
         out[..., c] = np.maximum(big @ k, 1)
     lo, hi = st["light"]["paper_gain"]
     gain = np.array(st["page_rgb"]) / out.reshape(-1, 3).mean(0)
-    if not ((gain >= lo) & (gain <= hi)).all():
-        raise Held("the background is not plain pale paper; clean the photo first (photo_polish)")
-    return out, gain
+    return out, gain, float(even.mean()) if ((gain >= lo) & (gain <= hi)).all() else 0.0
 
 
 def missed(rgb, mask):
@@ -98,6 +98,13 @@ def missed(rgb, mask):
         return mask
     keep |= cv2.dilate(keep, np.ones((7, 7), np.uint8)) & weak
     return np.maximum(mask, cv2.GaussianBlur(keep.astype(np.float32), (0, 0), 1.2))
+
+
+def whole(mask):
+    """Hold goods that run out of the photo: the pack itself, or a neighbour that was cut out with it."""
+    edge = np.concatenate([mask[:3].max(0), mask[-3:].max(0), mask[:, :3].max(1), mask[:, -3:].max(1)]) > .5
+    if edge.sum() > .01 * sum(mask.shape):
+        raise Held("the product, or another one beside it, runs out of the photo; leave space all round and move the others away")
 
 
 def tidy(mask):
@@ -157,9 +164,22 @@ def fit(flat, a, box, st):
         flat, a = cv2.GaussianBlur(flat, (0, 0), sig), cv2.GaussianBlur(a, (0, 0), sig)
     seen = cv2.warpAffine(flat, mat, (s, s), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_CONSTANT, borderValue=st["page_rgb"])
     al = np.clip(cv2.warpAffine(a, mat, (s, s), flags=cv2.INTER_CUBIC), 0, 1)
+    if st.get("busy"):
+        return own_edges(seen, al), al, mat, seen
     al = np.maximum(al, np.maximum(clear_parts(seen, al, page, st) * inside(st, .02), near_light(seen, al, page, st) * inside(st, .06)))
     thin = np.clip(al, .02, 1)[..., None]
     return np.clip((seen - (1 - thin) * page) / thin, 0, 255), al, mat, seen
+
+
+def own_edges(seen, al):
+    """The soft edge pixels hold some of the wall behind the goods. Give each the colour of the nearest pixel that is all goods."""
+    whole = (cv2.erode((al > .97).astype(np.uint8), np.ones((3, 3), np.uint8)) == 0).astype(np.uint8)
+    if whole.all():
+        raise Held("no firm outline of the product")
+    _, lab = cv2.distanceTransformWithLabels(whole, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    table = np.zeros((lab.max() + 1, 3), np.float32)
+    table[lab[whole == 0]] = seen[whole == 0]
+    return np.where((whole == 1)[..., None], table[lab], np.clip(seen, 0, 255))
 
 
 def clear_parts(seen, al, page, st):
@@ -235,9 +255,17 @@ def render(data, st, model, cache=None):
     if side > 2400:
         im.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
     rgb = np.asarray(im, np.float32)
-    mask = missed(rgb, matte.outline(im, model, cache, sha(data)))
-    bg, gain = paper(rgb, mask, st)
-    flat = np.clip(rgb * (np.array(st["page_rgb"], np.float32) / bg), 0, 255)
+    mask = matte.outline(im, model, cache, sha(data))
+    whole(mask)
+    _, _, plain = paper(rgb, mask, st)
+    st = {**st, "busy": plain < st["light"]["plain_from"]}
+    if st["busy"]:      # a shelf, a kitchen: no paper to match, so the photo keeps its own light and only the goods stay
+        flat, gain = rgb, [1.0, 1.0, 1.0]
+        mask = np.clip((mask - .25) / .75, 0, 1)      # a little inside the outline: the wall shows in its softest part
+    else:
+        mask = missed(rgb, mask)
+        bg, gain, _ = paper(rgb, mask, st)
+        flat = np.clip(rgb * (np.array(st["page_rgb"], np.float32) / bg), 0, 255)
     col, al, mat, raw = place(flat, tidy(mask), st)
     picture = layers(sharpen(col, al, st), al, shadow(al, st), st)
     buf = io.BytesIO()
@@ -248,7 +276,7 @@ def render(data, st, model, cache=None):
     found = checks.measure(webp, source_on_page, al, raw, st)
     fails = checks.fails(found, st)
     return webp, {"style": st["version"], "photo_sha256": sha(data), "matte_model_sha256": matte.model_sha(model),
-                  "picture_sha256": sha(webp), "bytes": len(webp), "paper_gain": [round(float(g), 4) for g in gain],
+                  "picture_sha256": sha(webp), "bytes": len(webp), "background": "busy" if st["busy"] else "plain", "plain": round(plain, 3), "paper_gain": [round(float(g), 4) for g in gain],
                   "transform": [[round(float(v), 4) for v in row] for row in mat], "checks": found, "fails": fails}
 
 

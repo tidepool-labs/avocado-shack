@@ -121,6 +121,34 @@ class ProductRender(unittest.TestCase):
         with mock.patch.object(render, "missed", lambda rgb, mask: mask):
             self.assertIn("a part of the product was cut away", run(photo(orange=True))[1]["fails"])
 
+    def test_on_a_busy_background_only_the_goods_stay(self):
+        # Bug: a real photo from the shop kept wall and counter round the pack, and every check passed.
+        rng = np.random.default_rng(7)
+        im = np.asarray(Image.open(io.BytesIO(photo())), np.uint8).copy()
+        goods = np.zeros(im.shape[:2], bool)
+        goods[BOX[1]:BOX[3] + 1, BOX[0]:BOX[2] + 1] = True
+        wall = cv2.resize(rng.integers(40, 250, (40, 40, 3), np.uint8), (1000, 1000), interpolation=cv2.INTER_LINEAR)
+        b = io.BytesIO()
+        Image.fromarray(np.where(goods[..., None], im, wall).astype(np.uint8)).save(b, "PNG")
+        webp, note, rest = run(b.getvalue(), {**ST, "shadow": {**ST["shadow"], "line": 0.0, "pool": 0.0}})
+        self.assertEqual(note["background"], "busy")
+        seen = np.abs(checks.on_page(webp, ST["page_rgb"]) - PAGE).max(2)
+        far = cv2.dilate((rest[1] > .5).astype(np.uint8), np.ones((9, 9), np.uint8)) == 0
+        self.assertLessEqual(seen[far].max(), 1)
+        edge = (rest[1] > .3) & (rest[1] < .9)      # the soft edge has the pack's own red, not the wall's colours
+        colour = np.asarray(Image.open(io.BytesIO(webp)).convert("RGBA"), np.float32)[..., :3][edge]
+        self.assertLess(np.abs(np.median(colour, 0) - (178, 52, 40)).max(), 25)
+
+    def test_goods_that_run_out_of_the_photo_are_held(self):
+        # Bug: a bottle with half a neighbour at the photo's edge, and a carton cut off at the side, passed every check.
+        with self.assertRaisesRegex(render.Held, "runs out of the photo"):
+            beside = lambda im, *_: np.maximum(outline(im), np.float32(np.arange(im.width)[None] > im.width - 90) * np.float32(np.arange(im.height)[:, None] > 500))  # noqa: E731
+            with mock.patch.object(matte, "outline", beside), mock.patch.object(matte, "model_sha", lambda p: "0"):
+                render.render(photo(), ST, "model")
+
+    def test_plain_paper_is_recognised(self):
+        self.assertEqual(run(photo())[1]["background"], "plain")
+
     def test_a_held_photo_leaves_no_picture(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)

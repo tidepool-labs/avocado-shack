@@ -603,3 +603,20 @@ name. It is an undo, so the daily cap never blocks it; it still needs its own fr
 `yes <code>`, which re-reads the item and refuses if it moved again. The count stays
 and nothing is deleted. The first count's `undo` (a count is never deleted) names the
 create's code instead.
+
+## Write go-live (AGE-7674)
+
+The owner's yes on the go-live card comes first. The write key (`hass-write`, Inventory Read + Write) is already stored in its own private file; nobody opens
+it. `scripts/hass/clover_write_switch.py` connects it by changing five fields of host.json and nothing else. All commands run in the folder of the installed
+runtime. HOST is the path of host.json, FILE the path of the write key file. The switch holds the locks of `host.py mode` and of a runtime release; while one
+of those runs it answers `busy` and changes nothing.
+
+1. `python3 -B scripts/hass/clover_write_switch.py on --host HOST --write-token-file FILE` says what would change; the same with `--apply` does it and
+   keeps a copy of the old file. The daily limit starts at 5. It refuses while FENCE is missing, so no till session can be open, and while the demo lock is on.
+2. `python3 -B hass/host.py check --host HOST` must say `clover: ok` and `writeMode: live`; then
+   `python3 -B scripts/hass/clover_write_readiness.py --host HOST` must exit 0. Restart `hass-worker`.
+3. In an attended session: the price of TESTITEM up one cent and back, each with the owner's yes. Then, on another day, the first five changes, each with its own yes (one list only if the card allowed lists).
+4. When those are right, `python3 -B scripts/hass/clover_write_switch.py on --host HOST --write-token-file FILE --cap 25 --apply` raises the daily limit to 25. Restart `hass-worker`.
+
+**Back to read-only at any time:** `python3 -B hass/clover/cli.py session stop --host HOST` ends a running session at once;
+`python3 -B scripts/hass/clover_write_switch.py off --host HOST --apply` takes the five fields out again, also after a later release has rewritten host.json. Restart `hass-worker`. Reading goes on as before.

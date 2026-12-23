@@ -93,6 +93,7 @@ class Response:
 
 class CloverClient:
     """Reads items and stock. `token` is a credential.Token; `transport` is the injected HTTP layer."""
+    _paths = READ_PATHS   # sales.SalesClient has its own list instead of this one, never on top of it
 
     def __init__(self, merchant_id, token, transport, environment="sandbox", *, page_size=PAGE_SIZE, max_retries=3,
                  min_interval=0.25, sleep=time.sleep, monotonic=time.monotonic):
@@ -175,9 +176,9 @@ class CloverClient:
         """The Request for an allowed read, or CloverRefused. Public so tests can prove what is refused."""
         if method not in READ_METHODS:
             raise CloverRefused("method not allowed")
-        if not any(p.fullmatch(path) for p in READ_PATHS):
+        if not any(p.fullmatch(path) for p in self._paths):
             raise CloverRefused("path not allowed")
-        qs = urlencode(query, safe=">=,")  # modifiedTime>=123 and expand=a,b stay readable; everything else is escaped
+        qs = urlencode(query, doseq=True, safe=">=,")  # modifiedTime>=123 and expand=a,b stay readable; everything else is escaped
         url = f"{HOSTS[self.environment]}/v3/merchants/{self._merchant}{path}" + (f"?{qs}" if qs else "")
         headers = SecretHeaders({"Authorization": self._token.authorization(), "Accept": "application/json", "User-Agent": USER_AGENT})
         return Request("GET", url, headers)

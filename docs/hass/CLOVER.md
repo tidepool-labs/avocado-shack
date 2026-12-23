@@ -210,7 +210,7 @@ the client's path allow-list), not by the token.
 
 | Need | Clover permission to tick | Endpoints (all under `/v3/merchants/{mId}`) |
 |---|---|---|
-| Read items, stock, categories | **Inventory: Read** only | `GET /items` (`expand=itemStock,categories,tags`, `limit` up to 1000, `offset`, `filter=modifiedTime>=ms`, `filter=sku=...`), `GET /items/{id}`, `GET /item_stocks` (paged), `GET /item_stocks/{id}`, `GET /categories` |
+| Read items, stock, categories | **Inventory: Read** only | `GET /items` (`expand=itemStock,categories,tags`, `limit` up to 1000, `offset`, `filter=modifiedTime>=ms`, `filter=sku=...`), `GET /items/{id}`, `GET /item_stocks` (paged), `GET /item_stocks/{id}`, `GET /categories`, `GET /tags` (item labels, only when a label change is asked for) |
 | The merchant's basic record (`check` only) | Merchant: Read (**not** ticked; see below) | `GET /v3/merchants/{mId}` (no expand). With an Inventory-only token Clover may answer 401/403: `check` then shows `"merchant": "4xx"` and still passes on the items read |
 | Create item | **Inventory: Write** | `POST /items` (required: `name`, `price` in cents), then `POST /category_items` to file it |
 | Set price | **Inventory: Write** | `POST /items/{id}` with `{"price": cents}` |

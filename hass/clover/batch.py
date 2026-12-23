@@ -98,6 +98,11 @@ def _taxed(raw):
     return None if rates else False
 
 
+def _ids(row, side):
+    """The category ids of a row's `side`. A list stored before moves were built names only the one category it fills in."""
+    return tuple(row["ids"][side]) if "ids" in row else (row["category"],) if row[side] else ()
+
+
 def _is(item, row, side):
     """The till shows the row's `side` ("before" or "after"). Categories and labels count by their ids as well: two can have one name, and links the
     till did not give in full (None) are never "no category"."""

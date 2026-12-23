@@ -240,7 +240,15 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
                 self.assertIn("Done, and I read the till back", self.yes(code)[0])   # the accepted limit
         self.item(iid).update(start)
         for text, edit in (("change price of Heirloom tomatoes to 5.00", {"price": 555}), ("hide Heirloom tomatoes on the till", {"hidden": True})):
-            with self.subTest(text=text):   # the same last look for every change of one item
+            with self.subTest(text=text):   # the same last look, and the same sentence, for every change of one item and its undo
+                self.item(iid).update(start)
+                self.new_day()
+                reply, code = self.draft(text)
+                self.assertIn("in the very second I write, theirs is replaced", reply)
+                self.yes(code)
+                self.say(f"undo {code}")
+                self.assertIn("in the very second I write, theirs is replaced", self.replies()[0])
+                self.item(iid).update(start)
                 _, code = self.draft(text)
                 with self.cut_in(iid, edit, look=1):
                     self.assertIn("The till changed", self.yes(code)[0])

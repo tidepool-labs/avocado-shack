@@ -90,9 +90,10 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
         for iid, sold in (("FAKEITEM00002", sent - hour), ("FAKEITEM00001", sent + hour / 2)):
             self.item(iid)["itemStock"] = {"quantity": -4, "modifiedTime": int(sold.timestamp() * 1000)}
         self.now = sent + hour
-        text = "counts on the till:\nHass avocado 30\nSunshine olive oil 7"
-        for n, (received, says) in enumerate(((sent.isoformat(), "Count: 1"), ("", "can't tell when you sent"), ((sent + 3 * hour).isoformat(), "can't tell when you sent"))):
-            with self.subTest(received=received):
+        avocado, oil = "count on the till: Hass avocado 30", "count on the till: Sunshine olive oil 7"
+        for n, (text, received, says) in enumerate(((avocado, sent.isoformat(), ""), (oil, sent.isoformat(), "Sunshine olive oil was sold, or counted again, after that shelf count"),
+                                                    (avocado, "", "can't tell when you sent"), (avocado, (sent + 3 * hour).isoformat(), "can't tell when you sent"))):
+            with self.subTest(text=text, received=received):
                 self.assertEqual(self.conv.handle(conversation.Inbound(f"late{n}", CHAT, OWNER, text, False, "new", received)), "till-draft")
                 reply = self.replies()[0]
                 if n:
@@ -100,7 +101,6 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
                     self.assertNotIn("Reply yes", reply)
                     continue
                 self.assertIn("Hass avocado: count -4 -> 30", reply)
-                self.assertIn("Sunshine olive oil was sold, or counted again, after that shelf count", reply)
                 code = re.search(r"Reply yes ([0-9a-f]{8})", reply)[1]
         self.assertIn("Done and read back: 1.", self.yes(code)[0])
         self.assertEqual([self.item(i)["itemStock"]["quantity"] for i in ("FAKEITEM00002", "FAKEITEM00001")], [30, -4])

@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parents[1] / "skills/product-render"
 sys.path.insert(0, str(HERE / "scripts"))
@@ -43,7 +44,7 @@ class ReleaseTests(unittest.TestCase):
             self.picture(item)
         ready, held = self.held(("same", "", "same", "a" * 64, "IMG_1"), ("real", "", "real photo", "a" * 64, ""), ("loose", "", "no label", "a" * 64, ""),
                                 ("wrong", "", "wrong words", "a" * 64, "IMG_1"), ("missing", "", "words missing", "a" * 64, "IMG_1"), ("unread", "", "cannot tell", "a" * 64, "IMG_1"))
-        self.assertEqual([p.stem for p in ready], ["loose", "real", "same"])
+        self.assertEqual(ready, {"loose.webp": b"loose", "real.webp": b"real", "same.webp": b"same"})
         self.assertEqual(set(held), {"wrong", "missing", "unread", "absent"})
         self.assertIn("nobody compared", held["absent"])
 
@@ -71,6 +72,33 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual([p.name for p in (self.dir / "out").iterdir()], ["good.webp"])
         self.assertEqual(release.main([*args, str(self.record(("bad", "", "wrong words", "a" * 64, "I"), ("bad", "", "same", "a" * 64, "I")))]), 2)
         self.assertEqual(release.main([*args, str(self.record(columns=("item", "result")))]), 2)
+
+    def test_a_picture_replaced_after_its_check_does_not_go_out(self):
+        # Bug (review of #862): the file was opened again for the copy, so a second render in between went out unchecked.
+        self.picture("good")
+        real = release.sort_out
+
+        def then_replaced(*args):
+            out = real(*args)
+            (self.dir / "p/good.webp").write_bytes(b"another photo, never compared")
+            return out
+        args = ["--pictures", str(self.dir / "p"), "--into", str(self.dir / "out"), "--style", str(self.dir / "style.json"),
+                "--record", str(self.record(("good", "", "no label", "a" * 64, "")))]
+        with mock.patch.object(release, "sort_out", then_replaced):
+            self.assertEqual(release.main(args), 0)
+        self.assertEqual((self.dir / "out/good.webp").read_bytes(), b"good")
+
+    def test_two_releases_never_write_to_one_folder_together(self):
+        self.picture("good")
+        (self.dir / "out").mkdir()
+        (self.dir / "out/good.webp").write_bytes(b"live now")
+        args = ["--pictures", str(self.dir / "p"), "--into", str(self.dir / "out"), "--style", str(self.dir / "style.json"),
+                "--record", str(self.record(("good", "", "no label", "a" * 64, "")))]
+        with release.only_writer(self.dir / "out"):
+            self.assertEqual(release.main(args), 2)
+            self.assertEqual((self.dir / "out/good.webp").read_bytes(), b"live now")
+        self.assertEqual(release.main(args), 0)
+        self.assertEqual({p.name: p.read_bytes() for p in (self.dir / "out").iterdir()}, {"good.webp": b"good"})   # and nothing left behind
 
     def test_the_shipped_record_is_readable_and_knows_the_wrong_ones(self):
         rows = release.read_record(HERE / "labels.csv")

@@ -5,14 +5,19 @@
 ``--pictures`` is a folder render.py wrote. ``labels.csv`` says for each item what a person or a reader saw when the pack in the photo was
 compared with the real pack: ``same`` (every readable word), ``real photo`` (the photo is a photo of the pack itself) or ``no label`` (loose
 goods). Anything else, or no row at all, holds the item. The row names the photo by its sha256, so another photo needs another comparison.
-Without ``--into`` it only counts. Exit 0: something is ready and copied or countable. Exit 1: nothing is ready. Exit 2: the record is unusable.
+Without ``--into`` it only counts. Each picture is read once: the bytes that were checked are the bytes that are written, whatever happens to
+the file meanwhile. Exit 0: something is ready and copied or countable. Exit 1: nothing is ready. Exit 2: the record is unusable, or another
+release is writing to the same folder.
 """
 import argparse
 import csv
+import fcntl
 import hashlib
 import json
-import shutil
+import os
 import sys
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parents[1]
@@ -34,13 +39,13 @@ def read_record(path):
     return rows
 
 
-def why_held(note, row, picture, version):
+def why_held(note, row, data, version):
     """None when the picture may go out, else the reason in plain words."""
     if note.get("result") != "pass" or note.get("fails"):
         return "the picture failed its checks: " + "; ".join(note.get("fails") or ["no result"])
     if note.get("style") != version:
         return f"made with style {note.get('style')}, the standard is {version}"
-    if not picture.is_file() or hashlib.sha256(picture.read_bytes()).hexdigest() != note.get("picture_sha256"):
+    if data is None or hashlib.sha256(data).hexdigest() != note.get("picture_sha256"):
         return "the picture file is missing or was changed after its checks"
     if row is None:
         return "nobody compared its label with the real pack"
@@ -54,16 +59,43 @@ def why_held(note, row, picture, version):
 
 
 def sort_out(pictures, record, version):
-    """(ready picture paths, {item: reason})."""
-    ready, held = [], {}
+    """({file name: its checked bytes}, {item: reason})."""
+    ready, held = {}, {}
     for path in sorted(Path(pictures).glob("*.json")):
         note, picture = json.loads(path.read_text("utf-8")), path.with_suffix(".webp")
-        reason = why_held(note, record.get(path.stem), picture, version)
+        data = picture.read_bytes() if picture.is_file() else None
+        reason = why_held(note, record.get(path.stem), data, version)
         if reason:
             held[path.stem] = reason
         else:
-            ready.append(picture)
+            ready[picture.name] = data
     return ready, held
+
+
+@contextmanager
+def only_writer(folder):
+    """The one release that may write to this folder now. The lock is on the folder itself, so no extra file ends up among the pictures."""
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def put(folder, name, data):
+    """The whole new file or the old one, never a part."""
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".release-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, Path(folder) / name)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def main(argv=None):
@@ -83,8 +115,13 @@ def main(argv=None):
         print(f"held  {item}: {reason}")
     if args.into and ready:
         Path(args.into).mkdir(parents=True, exist_ok=True)
-        for picture in ready:
-            shutil.copyfile(picture, Path(args.into) / picture.name)
+        try:
+            with only_writer(args.into):
+                for name, data in ready.items():
+                    put(args.into, name, data)
+        except BlockingIOError:
+            print(f"another release is writing to {args.into}; nothing was copied", file=sys.stderr)
+            return 2
     print(f"ready {len(ready)}, held {len(held)}" + (f", copied to {args.into}" if args.into and ready else ""))
     return 0 if ready else 1
 

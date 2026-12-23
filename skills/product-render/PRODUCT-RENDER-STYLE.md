@@ -4,7 +4,7 @@ The values live in `style.json`; this page says what they mean. Change a value t
 
 | What | Value | Why |
 |---|---|---|
-| Page colour | `#f7f2e7` | `--gallery-paper` in the site's `style.css`. The picture itself is see-through, so the page shows |
+| Page colour | `#f7f2e7` | the background the live site has behind every product picture, in the grid and on the item page (`--gallery-paper` in `style.css` on the `hass/live` branch; `main` has an older copy without it). The picture itself is see-through, so the page shows |
 | Canvas | 1080 x 1080 px, WebP, quality 82, outline lossless | sharp on a phone with three pixels per point |
 | Bare frame | outer 3 percent, exactly the page colour | no photo box can show; measured at full size and at 430, 390 and 180 px |
 | Product size | longest side 90 percent of the canvas; never enlarged more than 1.25 times | same size on the shelf; a small photo is refused rather than blown up |

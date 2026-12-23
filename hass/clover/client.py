@@ -148,6 +148,10 @@ class CloverClient:
     def get_item(self, item_id):
         return self._get(f"/items/{item_id}", {"expand": EXPAND})
 
+    def get_tax(self, item_id):
+        """One item with its tax rates: a read of its own, because Clover expands at most three fields in one call."""
+        return self._get(f"/items/{item_id}", {"expand": "taxRates"})
+
     def get_stock(self, item_id):
         return self._get(f"/item_stocks/{item_id}", {})
 
@@ -269,7 +273,8 @@ class CloverClient:
 
 # AGE-2237 (Clover item-safety research, sections 3.1 and 8): a write carries ONLY the fields it changes. Clover's own sample
 # update body also sets defaultTaxRates and isRevenue, so a copied body would silently change tax and revenue; server-set
-# fields (id, modifiedTime, deleted, stockCount, itemStock) are never written. Hass writes no tax or revenue field at all.
+# fields (id, modifiedTime, deleted, stockCount, itemStock) are never written. Hass writes no revenue field at all, and
+# `defaultTaxRates` only alone in its own call, when the owner says so for one item.
 UNLINK = "/category_items?delete=true"
 LABEL, UNLABEL = "/tag_items", "/tag_items?delete=true"
 ITEM_WRITE_FIELDS = frozenset({"name", "price", "priceType", "unitName", "sku", "hidden", "available", "autoManage"})
@@ -278,7 +283,8 @@ ITEM_WRITE_FIELDS = frozenset({"name", "price", "priceType", "unitName", "sku", 
 def check_write(method, path, payload):
     """Refuse (CloverRefused, nothing sent) any write outside Hass's few shapes:
     POST /items or /items/{id} with only ITEM_WRITE_FIELDS; POST /items/{id} with `code` ALONE, a retail barcode or "" (batch.py: a
-    barcode never travels with a price or any other field) or `cost` ALONE, whole cents (never next to a price: the two are easily mixed up); PUT /item_stocks/{id} with only `quantity`;
+    barcode never travels with a price or any other field) or `cost` ALONE, whole cents (never next to a price: the two are easily mixed up)
+    or `defaultTaxRates` ALONE, true or false (batch.py: the owner's own words about the tax of one item); PUT /item_stocks/{id} with only `quantity`;
     POST /category_items whose every link names BOTH a category id and an item id (Clover reads a link call with one side
     missing as "remove ALL links on the other side"); POST /category_items?delete=true with exactly ONE such link (batch.py: the undo of a
     category Hass filled in, and the second step of a move; it takes the item out of that one category and deletes neither);
@@ -298,6 +304,9 @@ def check_write(method, path, payload):
         elif set(payload) == {"cost"} and path != "/items":
             if type(payload["cost"]) is not int or payload["cost"] < 0:
                 raise CloverRefused("not a cost")
+        elif set(payload) == {"defaultTaxRates"} and path != "/items":
+            if type(payload["defaultTaxRates"]) is not bool:
+                raise CloverRefused("not a yes or no")
         elif set(payload) - ITEM_WRITE_FIELDS:
             raise CloverRefused("write field not allowed")
     elif method == "PUT" and re.fullmatch(rf"/item_stocks/{ID}", path):

@@ -93,6 +93,7 @@ Only when the till is connected for changes (a Clover write setup; without one H
 - `rename category Snacks to Chips and nuts on the till` — Draft to give a till category another name. Its items stay in it; `undo` gives the old name back.
 - `label Sunshine olive oil as Local on the till` — Draft to put a label the till already has on an item. A label can belong to a printer in Clover; the draft says so.
 - `take the label Local off Sunshine olive oil on the till` — Draft to take one label off an item. `undo` puts it back.
+- `charge no tax on Sunshine olive oil on the till`, `charge tax on Blue mug on the till` — Draft to switch the till's usual tax off or on for one item. `undo` puts it back. An item with a tax rate of its own is changed in Clover.
 - `yes <code>` / `no <code>` — `yes` makes the change, reads the item back from the till and replies `Done, and I read the till back: ...`; `no` drops it.
 - `undo <code>` — Drafts the change back (its own yes); it refuses when the item changed again since.
 

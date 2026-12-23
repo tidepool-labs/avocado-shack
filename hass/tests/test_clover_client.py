@@ -117,7 +117,7 @@ class RefusalTests(NoNetwork):
 
     def test_only_the_item_stock_category_and_tag_reads_exist(self):
         public = {n for n in dir(self.client) if not n.startswith("_")}
-        self.assertEqual(public, {"build", "environment", "find_by_sku", "get_item", "get_stock", "list_categories", "list_items", "list_stocks", "list_tags",
+        self.assertEqual(public, {"build", "environment", "find_by_sku", "get_item", "get_stock", "get_tax", "list_categories", "list_items", "list_stocks", "list_tags",
                                   "get_merchant", "first_items"})
 
     def test_sales_customer_and_staff_paths_are_refused(self):

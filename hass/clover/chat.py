@@ -38,6 +38,7 @@ TILL_WRITES = (("received", re.compile(r"(?:we )?received (?P<n>\d+(?:\.\d+)?) (
                ("category", re.compile(r"put (?P<q>.+) in(?:to)? (?P<n>.+?) on the till", re.I)),   # the last "in": item names have one too
                ("label", re.compile(r"label (?P<q>.+) as (?P<n>.+?) on the till", re.I)),
                ("unlabel", re.compile(r"(?:take|remove) the label (?P<n>.+?) (?:off|from) (?P<q>.+) on the till", re.I)),
+               ("tax", re.compile(r"charge (?P<n>no )?(?:the )?(?:usual |sales )?tax on (?P<q>.+) on the till", re.I)),
                # AGE-2237: take off = hidden + not for sale (undo puts it back); delete = gone for good, only with "permanently"
                ("delete", re.compile(r"(?:delete|remove) (?P<q>.+?) (?:from|off) the till (?:permanently|for good|forever)", re.I)),
                ("delete", re.compile(r"permanently (?:delete|remove) (?P<q>.+?) (?:from|off) the till", re.I)),
@@ -62,6 +63,7 @@ HELP = "Till (each needs your yes and its code): " + "; ".join(map(voice.quote, 
     "hide Sunshine olive oil on the till", "show Sunshine olive oil on the till", "rename Sunshine olive oil to Sunshine olive oil 500 ml on the till",
     "put Sunshine olive oil in Pantry on the till", "rename category Snacks to Chips and nuts on the till",
     "label Sunshine olive oil as Local on the till", "take the label Local off Sunshine olive oil on the till",
+    "charge no tax on Sunshine olive oil on the till", "charge tax on Blue mug on the till",
     "take Sunshine olive oil off the till",
     "delete Sunshine olive oil from the till permanently", "undo <code>"))) + "." \
        + " Website links (owner only): " + "; ".join(map(voice.quote, ("link all <code>", "link Sunshine olive oil to <SKU>", "unlink Sunshine olive oil",
@@ -192,9 +194,9 @@ class TillDesk:
         return "TillDesk(read-only)"
 
     def first(self, text, sender, chat):
-        """Till words before the commands: (yes|no|undo, code) of this sender's till change here, or `show <item> on the till`, a till rename or a till category, a label."""
+        """Till words before the commands: (yes|no|undo, code) of this sender's till change here, or `show <item> on the till`, a till rename or a till category, a label, the tax of an item."""
         t = _clean(text) if self.engine is not None else ""
-        if t.startswith(("show ", "rename ", "change the name of ", "put ", "label ", "take the label ", "remove the label ")) and t.endswith(" on the till"):
+        if t.startswith(("show ", "rename ", "change the name of ", "put ", "label ", "take the label ", "remove the label ", "charge ")) and t.endswith(" on the till"):
             return self._till_write(text)
         if m := CODED.fullmatch(t):
             with self.engine.journal.locked() as db:
@@ -373,7 +375,7 @@ class TillDesk:
         try:
             if intent[0] == "undo":
                 return self.engine.undo(intent[1], sender=sender, chat=chat, site=lambda iid: self._site(iid, worktree))[1]
-            if one := {"rename": batch.rename, "category_name": batch.rename_category, "label": batch.label, "unlabel": batch.unlabel, "category": batch.categorize}.get(intent[1]):
+            if one := {"rename": batch.rename, "category_name": batch.rename_category, "label": batch.label, "unlabel": batch.unlabel, "tax": batch.tax, "category": batch.categorize}.get(intent[1]):
                 return one(self.engine, *intent[2:], sender=sender, chat=chat)[1]
             return self.engine.offer(self._draft(*intent[1:], worktree), sender=sender, chat=chat)[1]
         except MapError as exc:   # DraftRefused, NotExact, a bad price and SITE_UNKNOWN are plain sentences for the owner

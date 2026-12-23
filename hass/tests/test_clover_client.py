@@ -117,12 +117,12 @@ class RefusalTests(NoNetwork):
 
     def test_only_the_item_stock_category_and_tag_reads_exist(self):
         public = {n for n in dir(self.client) if not n.startswith("_")}
-        self.assertEqual(public, {"build", "environment", "find_by_sku", "get_item", "get_stock", "list_categories", "list_items", "list_stocks",
+        self.assertEqual(public, {"build", "environment", "find_by_sku", "get_item", "get_stock", "list_categories", "list_items", "list_stocks", "list_tags",
                                   "get_merchant", "first_items"})
 
     def test_sales_customer_and_staff_paths_are_refused(self):
         for path in ("/orders", "/orders/ABC", "/payments", "/payments/ABC", "/customers", "/employees", "/employees/ABC/shifts", "/refunds",
-                     "/credits", "/devices", "/properties", "/tags", "/", "/items/", "/items/AB/orders", "/items/../orders", "/items/A%2Fb",
+                     "/credits", "/devices", "/properties", "/tags/AB", "/tags/AB/items", "/", "/items/", "/items/AB/orders", "/items/../orders", "/items/A%2Fb",
                      "/items/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "/v3/merchants/OTHER/items", "/category_items", "/item_groups"):
             with self.subTest(path=path), self.assertRaises(cl.CloverRefused):
                 self.client.build("GET", path, {})

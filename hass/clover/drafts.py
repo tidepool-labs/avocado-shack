@@ -24,7 +24,7 @@ from hass.clover.mapper import (CATEGORIES, MapError, clean_name, create_payload
 from hass.clover.mapper import parse_selling_price
 
 DATA_CLASS = "finance-local"   # prices and counts: local code only; no cloud model ever sees a draft or a Clover answer
-KINDS = ("create_item", "set_price", "set_stock", "set_sku", "set_hidden", "take_off", "delete_item")
+KINDS = ("create_item", "set_price", "set_stock", "set_sku", "set_hidden", "take_off", "delete_item", "set_unit")
 SITE_WORDS = {"yes": "Available today", "limited": "Limited", "no": "Sold out"}
 
 
@@ -65,7 +65,7 @@ class Draft:
 
     def render(self, code):
         """The owner-facing text: the change, any warnings, and the one line that names the code."""
-        out = list(self.lines) + [f"Note: {w}" for w in self.warnings]
+        out = list(self.lines) + [f"Note: {w}" for w in self.warnings] + ([SAME_SECOND] if self.kind in _OWN else [])
         out.append(f"Reply yes {code} to do this, or no {code} to drop it. Nothing changes until you say yes.")
         return "\n".join(out)
 
@@ -79,12 +79,28 @@ def _base(item):
     return {"modifiedTime": item.modified_time, "stockModifiedTime": item.stock_modified}
 
 
+# The one round trip Clover leaves open (CLOVER.md, "Stale check at apply"): in the preview of every kind of _OWN and of its undo.
+SAME_SECOND = "If somebody changes the same thing on this item in Clover in the very second I write, theirs is replaced."
+# What a change that leaves the count alone reads and writes. A sale moves only the stock's own time, so for these kinds it is no edit: a busy
+# item's price could otherwise never be approved, or undone, once one was sold. An edit in Clover moves the item's time.
+_OWN = {"set_price": lambda i: {"price": i.price_cents}, "set_sku": lambda i: {"sku": i.sku}, "set_hidden": lambda i: {"hidden": i.hidden},
+        "set_unit": lambda i: _unit_values(i)}
+
+
+def _touched(kind, base, item):
+    """The item was changed since `base` was read, as far as this kind of change cares."""
+    now = _base(item)
+    return base.get("modifiedTime") != now["modifiedTime"] if kind in _OWN else base != now
+
+
 def is_stale(draft, fresh_item):
-    """True when the till item changed after the draft was made (price, SKU, hidden or count): approval must not apply it.
+    """True when the till item changed after the draft was made (price, SKU, hidden; the count too, where the change is about it): approval must not apply it.
     A create has no item to compare; its guard is the live SKU check (`CloverClient.find_by_sku`) right before the call."""
     if draft.kind == "create_item":
         return False
-    if fresh_item is None or draft.base != _base(fresh_item):
+    if fresh_item is None or _touched(draft.kind, draft.base, fresh_item):
+        return True
+    if draft.kind in _OWN and _OWN[draft.kind](fresh_item) != draft.before:
         return True
     # A missing or unchanged modification time is not proof that a removal is still the one previewed.
     if draft.kind in ("delete_item", "take_off") and not fresh_item.removal_flags_known:
@@ -238,6 +254,51 @@ def build_set_price(item, new_cents, config, *, writes_today=0):
     return Draft("set_price", item.id, item.name, lines, {"price": item.price_cents}, {"price": new_cents},
                  ({"method": "POST", "path": f"/items/{item.id}", "json": {"price": new_cents}},), _base(item),
                  warnings=tuple(warnings))
+
+
+def _unit_values(item):
+    """How the till sells it. A price type or unit the till did not name is None: it equals no value we ever sent or showed."""
+    return {"price": item.price_cents, "priceType": item.price_type if item.selling_known else None, "unitName": item.unit_name}
+
+
+def _unit_request(item, after):
+    """One call with the whole way of selling: a price without its unit, or the other way round, would ring up wrong in between. A price typed
+    at the register has no price to send, and a unit goes along only with a price by weight."""
+    body = {k: v for k, v in after.items() if not (k == "price" and v is None or k == "unitName" and after["priceType"] != "PER_UNIT")}
+    return ({"method": "POST", "path": f"/items/{item.id}", "json": body},)
+
+
+def sold_as(v):
+    """How the register sells it, in plain words, from the journal's values (_unit_values)."""
+    if v["priceType"] == "VARIABLE" or v["price"] is None:
+        return "at a price typed at the register"
+    return format_money(v["price"]) + (f" per {voice.quote(v['unitName'] or 'unit')}" if v["priceType"] == "PER_UNIT" else " each")
+
+
+def _unit_draft(item, after, headline, *, warnings=(), undo_of=None):
+    before = _unit_values(item)
+    return Draft("set_unit", item.id, item.name, (headline, f"  Now: {sold_as(before)}", f"  After: {sold_as(after)}"), before, after,
+                 _unit_request(item, after), _base(item), warnings=tuple(warnings), undo_of=undo_of)
+
+
+def build_set_unit(item, new_cents, unit, config, *, writes_today=0):
+    """'sell X by the pound at 3.99' (`unit` "lb") or 'sell X each at 3.99' (None). Already sold that way: only the price changes,
+    and it still goes out with its unit, so a unit changed in between can't make it a price for something else."""
+    if not item.selling_known:   # nothing to put back later
+        raise DraftRefused(f"I couldn't check how the till sells {voice.quote(item.name)} now, so nothing was prepared. Please look at it in Clover.")
+    after = {"price": new_cents, "priceType": "PER_UNIT" if unit else "FIXED", "unitName": unit or ""}
+    if (item.price_type, item.unit_name) == (after["priceType"], after["unitName"]):
+        price = build_set_price(item, new_cents, config, writes_today=writes_today)
+        return replace(price, kind="set_unit", before=_unit_values(item), after=after, requests=_unit_request(item, after))
+    _gate(config, writes_today)
+    if type(new_cents) is not int or not 0 < new_cents <= config.max_price_cents:
+        raise DraftRefused(f"A price has to be between $0.01 and {format_money(config.max_price_cents)}.")
+    warnings = []
+    if item.stock is not None:
+        warnings.append(f"the count stays {format_quantity(item.stock)}, and from then on it means {'pounds' if unit else 'single items'}")
+    if item.hidden:
+        warnings.append("this item is hidden on the till")
+    return _unit_draft(item, after, f"Change how {_label(item)} is sold?", warnings=warnings)
 
 
 CLEAR = "clear"   # _site_restore's answer for "the product had no word before": the undo takes the word off (product.clear_availability)
@@ -427,7 +488,7 @@ def build_undo(entry, current, config, *, site_product=None):
     """The draft that restores the values before `entry` (a journalled Draft.to_dict(), plus `result_item_id` for a create).
     `current` is the till item read right now. Undo is exempt from the daily cap and from the big-change second yes, because it only
     puts back what was there; it still needs its own yes. It refuses when the item changed after the draft: it never overwrites newer values."""
-    if entry.get("result_base") is not None and (current is None or _base(current) != entry["result_base"]):
+    if entry.get("result_base") is not None and (current is None or _touched(entry["kind"], entry["result_base"], current)):
         raise DraftRefused("The item was changed again; I will not undo over a newer value.")
     kind, cid = entry["kind"], entry["change_id"]
     if kind == "delete_item":   # AGE-2237: Clover has no restore; checked before any read (the item is gone)
@@ -453,6 +514,10 @@ def build_undo(entry, current, config, *, site_product=None):
         if current.price_cents != entry["after"]["price"]:
             raise moved
         return _undo_price(current, entry["before"]["price"], cid)
+    if kind == "set_unit":
+        if _unit_values(current) != entry["after"]:
+            raise moved
+        return _unit_draft(current, entry["before"], f"Undo: sell {_label(current)} as before?", undo_of=cid)
     if kind == "set_stock":
         if current.stock is None or format_quantity(current.stock) != entry["after"]["stock"]:
             raise moved

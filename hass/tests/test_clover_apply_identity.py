@@ -39,16 +39,19 @@ class IdentityTests(base.ApplyTests):
             return tuple(db.execute('SELECT status,result FROM changes WHERE code=?', (code,)).fetchone())
 
     def test_wrong_preflight_item_id_refuses_before_write(self):
-        code = self.offer(d.build_set_price(self.item(), 100, self.cfg))
-        self.till.wrong_after_gets = 0
-        with self.assertRaises(d.DraftRefused):
-            self.yes(code)
-        self.assertFalse(self.writes())
-        self.assertEqual(self.status(code), ('failed', 'null'))
+        for good in (0, 1):   # wrong at the check, wrong at the last look right before the write
+            with self.subTest(good=good):
+                code = self.offer(d.build_set_price(self.item(), 100, self.cfg))
+                self.till.wrong_after_gets = self.till.item_gets + good
+                with self.assertRaises(d.DraftRefused):
+                    self.yes(code)
+                self.assertFalse(self.writes())
+                self.assertEqual(self.status(code), ('failed', 'null'))
+                self.till.wrong_after_gets = None
 
     def test_wrong_readback_id_is_not_applied(self):
         code = self.offer(d.build_set_price(self.item(), 100, self.cfg))
-        self.till.wrong_after_gets = 1  # preflight correct, readback returns ITEMB with the desired values
+        self.till.wrong_after_gets = 2  # check and last look correct, readback returns ITEMB with the desired values
         self.assertEqual(self.yes(code), 'failed')
         self.assertEqual(len(self.writes()), 1)
         self.assertEqual(self.status(code), ('failed', 'null'))

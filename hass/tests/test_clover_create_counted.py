@@ -118,7 +118,9 @@ class CountedTill:
         assert item_id == self.item["id"]
         return {**self.item, **self.price_readback}
 
-    def write(self, method, path, body):
+    def write(self, method, path, body, last=None):   # as CloverWriteClient.write: the last look comes right before the send
+        if last:
+            last()
         self.writes.append((method, path, body))
         if (method, path) == ("POST", "/items"):
             self.item = {**body, "id": "FAKEITEM00001", "modifiedTime": 1,

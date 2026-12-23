@@ -267,7 +267,11 @@ class SafetyTests(unittest.TestCase):
         dr = d.build_set_price(oil, 1400, CFG)
         self.assertFalse(d.is_stale(dr, oil))
         self.assertTrue(d.is_stale(dr, item(**{**oil.__dict__, "modified_time": oil.modified_time + 1})))
-        self.assertTrue(d.is_stale(dr, item(**{**oil.__dict__, "stock_modified": 5})))
+        sold = item(**{**oil.__dict__, "stock_modified": 5})   # a sale: an edit for a count, not for a price, a SKU, a hide or a way of selling
+        self.assertTrue(d.is_stale(d.build_set_stock(oil, 7, CFG), sold))
+        for other in (dr, d.build_set_hidden(oil, True, CFG), d.build_set_unit(oil, 399, "lb", CFG), d.build_set_sku(item(**{**oil.__dict__, "sku": ""}), [], CFG)):
+            self.assertEqual(d.is_stale(other, sold), other.kind == "set_sku")   # that one was drafted for no SKU, and there is one now
+        self.assertTrue(d.is_stale(dr, item(**{**oil.__dict__, "price_cents": 1300})))
         self.assertTrue(d.is_stale(dr, None))
         self.assertFalse(d.is_stale(d.build_create_item("N", 100, None, [], CFG), None))
 

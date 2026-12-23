@@ -622,7 +622,7 @@ def report(made, code):
         if made["stopped"] != "pair":
             lines.append("I saw no double, but Clover can show one late. If you made a category just now too, please look at the list in Clover.")
     elif done and made["batch"] == "R":
-        lines.append("Its items are still in it." + ("" if made["undo_of"] else f" To give it its old name back, say undo {code}."))
+        lines.append("I sent only the new name, so its items stay in it." + ("" if made["undo_of"] else f" To give it its old name back, say undo {code}."))
         if made["stopped"] != "pair":
             lines.append("I saw no double, but Clover can show one late. If you made or renamed a category just now too, please look at the list in Clover.")
     elif done and not made["undo_of"]:

@@ -1229,7 +1229,7 @@ class CategoryName(Lists):
         self.assertEqual(self.writes(), [])
         code = next(c for c, r in self.rows().items() if r["status"] == "draft")
         text = self.said(code)
-        for said in ("Done and read back: 1.", "Its items are still in it.", f"say undo {code}", "Clover can show one late"):
+        for said in ("Done and read back: 1.", "I sent only the new name, so its items stay in it.", f"say undo {code}", "Clover can show one late"):
             self.assertIn(said, text)
         self.assertEqual(self.names(), ["Pantry", "Chips and nuts"])
         back, asked = self.engine.undo(code, sender="mike", chat="private")

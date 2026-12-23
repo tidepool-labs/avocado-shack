@@ -6,7 +6,7 @@
           the HTTP status class of each call, the item count if Clover reports one, elapsed ms, the configured merchant id, and booleans
           (tokenFileOk, tokenAccepted, merchantMatches). It writes nothing.
   sync    pulls every item and stock record into the PRIVATE cache <state>/clover/cache.sqlite3 (folder 0700, file 0600) with paging,
-          pacing, retries and a backoff between failing runs. The hass-clover-sync.timer runs it every 15 minutes. --force ignores the backoff.
+          pacing, retries and a backoff between failing runs. The hass-clover-sync.timer runs it every hour. --force ignores the backoff.
   status  the cache facts (as of, item count, last result, failures) and the till they belong to (environment, merchantId); no
           network, no token. A cache of another till, or with no identity, prints result "identity" (HASS-CLOVER-1-FIX-2).
 

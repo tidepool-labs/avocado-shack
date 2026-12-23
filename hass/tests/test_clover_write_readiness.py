@@ -20,7 +20,7 @@ from hass.tests.test_clover_client import NoNetwork
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/hass/clover_write_readiness.py"
 NOW = datetime(2032, 3, 4, tzinfo=timezone.utc)
-READS = tuple(NOW - timedelta(minutes=30 * i) for i in range(49, 0, -1))
+READS = tuple(NOW - timedelta(minutes=90 * i) for i in range(17, 0, -1))
 TOKEN_BYTES = b"fixture-only contents, not a usable token"
 ITEM = "SYNTHETICITEM"
 
@@ -118,7 +118,7 @@ class ReadinessTests(NoNetwork):
         cases = (
             ("boundary pass", READS, "ok", 0, "ok"),
             ("old gap outside run", (READS[0] - timedelta(hours=2), *READS), "ok", 0, "ok"),
-            ("gap", READS[:20] + READS[21:], "ok", 0, "coverage"),
+            ("gap", READS[:8] + READS[9:], "ok", 0, "coverage"),
             ("short", READS[1:], "ok", 0, "coverage"),
             ("stale", tuple(t - timedelta(seconds=1) for t in READS), "ok", 0, "stale"),
             ("future", (*READS, NOW + timedelta(seconds=1)), "ok", 0, "stale"),

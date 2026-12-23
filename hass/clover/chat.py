@@ -1,7 +1,8 @@
-"""HASS-CLOVER-2: the owner's till questions in the chat, answered from the PRIVATE cache only (never a live call, never a model).
+"""HASS-CLOVER-2: the owner's till questions in the chat, answered from the PRIVATE cache (never a model). A question about ONE item
+reads that item again first when the cache is over 5 minutes old (one GET with the read key, through `live`; AGE-7674).
 
 Three reads: "how many <item> do we have", "low stock", "is <item> in stock". Answers come from hass/clover/reads.py templates with the
-voice rules there: plain words, the count as the till has it; older than 20 minutes says "as of <time>"; when the last pull failed it
+voice rules there: plain words, the count as the till has it; older than 75 minutes says "as of <time>"; when the last pull failed it
 starts "I can't reach the till right now"; nothing is quoted from a pull over 24 hours old. There are NO writes: any request to add or
 change a till item, a count or a price gets WRITE_REPLY (writes come later, behind a separate approval and a write token).
 
@@ -17,6 +18,7 @@ from decimal import Decimal
 from hass import voice
 from hass.clover import cache, drafts as d, links as linkmod, reads, reports
 from hass.clover.apply import ApplyEngine
+from hass.clover.client import CloverNotFound
 from hass.clover.config import from_settings
 from hass.clover.mapper import (CATEGORIES, MapError, NotExact, ambiguous_reply, cents_from_text, format_money, norm_name, parse_item, parse_items,
                                 parse_site_product, resolve_exact)
@@ -165,10 +167,11 @@ def _query(q):
 
 
 class TillDesk:
-    """Reads the cache under `state`; holds no token and makes no network call (HASS-CLOVER-4 writes go through `engine` only)."""
+    """Reads the cache under `state` and, through `live`, one item of the till; holds no token (HASS-CLOVER-4 writes go through `engine` only)."""
     HELP, SITE_NOT_YET, SITE_MOVED = HELP, SITE_NOT_YET, SITE_MOVED
 
-    def __init__(self, state, settings, read=cache.read, engine=None):
+    def __init__(self, state, settings, read=cache.read, engine=None, live=None):
+        self._live = live   # item id -> that one item as Clover has it now (hass/host.py); None: the saved copy only
         self.state, self.config, self._read, self.engine = state, from_settings(settings), read, engine   # engine: a BundleEngine, or None (read-only)
         self.identity = cache.identity_of(self.config)   # only this till's cache is read (RETURN t_54d7c993)
 
@@ -243,6 +246,21 @@ class TillDesk:
         except Exception:  # noqa: BLE001 - an unreadable cache is "can't reach the till", never a crash of the conversation
             return None, False
 
+    def one_now(self, item, snapshot, reachable, now):
+        """(snapshot, reachable) for a question about this ONE item. When the saved copy is over 5 minutes old, the snapshot is that item
+        alone as the till has it now (name and SKU too), so nothing else can be quoted as fresh. Till not answering: the saved copy as unreachable, so the reply says so and dates the count."""
+        if self._live is None or reachable and abs(reads.age(snapshot, now)) <= reads.RECHECK:
+            return snapshot, reachable
+        try:
+            got = parse_item(self._live(item.id))
+            if got.id != item.id:
+                raise ValueError("another item")
+        except CloverNotFound:   # deleted in Clover since the last sync: never quote its old count
+            return replace(snapshot, items=tuple(i for i in snapshot.items if i.id != item.id)), reachable
+        except Exception:  # noqa: BLE001 - no answer, key or readable item: the saved copy answers, labelled
+            return snapshot, False
+        return reads.Snapshot((got,), now), True
+
     def report(self, now, worktree):
         """G-only caller; freshly computed headline, never a file's arbitrary text."""
         from hass.clover import reports
@@ -271,11 +289,14 @@ class TillDesk:
             return NEVER_READ if reachable else DOWN_NO_DATA
         if intent[0] == "low":
             return reads.low_stock(snapshot, now, self.config.low_stock_threshold, reachable, show=voice.quote)
-        if intent[0] == "in_stock":
-            return reads.in_stock(intent[1], snapshot, now, reachable, show=voice.quote)
-        if intent[0] == "sold_out":
-            return reads.in_stock(intent[1], snapshot, now, reachable, show=voice.quote, sold_out=True)
-        return reads.how_many(intent[1], snapshot, now, reachable, show=voice.quote)
+        query, note = intent[1], ""
+        if item := reads.one(query, snapshot):
+            snapshot, reachable = self.one_now(item, snapshot, reachable, now)
+            if note := reads.changed(query, item, snapshot, voice.quote):
+                query = snapshot.items[0].name
+        if intent[0] == "how_many":
+            return note + reads.how_many(query, snapshot, now, reachable, show=voice.quote)
+        return note + reads.in_stock(query, snapshot, now, reachable, show=voice.quote, sold_out=intent[0] == "sold_out")
 
     def _link(self, intent, sender, chat, worktree):
         """`link all <code>`, `link X to <SKU>`, `unlink X`, `stock yes|no <code>`: Mike only. Links never set a website word."""

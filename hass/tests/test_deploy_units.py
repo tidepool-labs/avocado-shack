@@ -64,7 +64,7 @@ class UnitTest(unittest.TestCase):
         self.assertIn("statebackup.py create --state", parse("hass-backup.service")["Service"]["ExecStart"])
         for timer in ("hass-health", "hass-backup"): self.assertEqual(parse(f"{timer}.timer")["Install"]["WantedBy"], "timers.target")
 
-    def test_clover_sync_is_a_read_only_15_minute_oneshot(self):
+    def test_clover_sync_is_a_read_only_hourly_oneshot(self):
         """HASS-CLOVER-2: a template only (the operator installs it after review); the token is never in the unit."""
         service = parse("hass-clover-sync.service")["Service"]
         self.assertEqual(service["Type"], "oneshot")
@@ -75,7 +75,7 @@ class UnitTest(unittest.TestCase):
         for word in ("token", "Bearer", "Authorization", "--force", "StartLimit"):
             self.assertNotIn(word, text)
         timer = parse("hass-clover-sync.timer")
-        self.assertEqual((timer["Timer"]["OnCalendar"], timer["Timer"]["Persistent"]), ("*:0/15", "true"))
+        self.assertEqual((timer["Timer"]["OnCalendar"], timer["Timer"]["Persistent"]), ("hourly", "true"))
         self.assertEqual(timer["Install"]["WantedBy"], "timers.target")
 
 

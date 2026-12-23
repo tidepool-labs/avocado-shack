@@ -3,7 +3,7 @@
 A Snapshot is the last items-and-stock pull plus when it was taken. Answers are plain text from fixed templates: no model writes or reads them.
 Nothing here asks Clover anything; `hass/clover/cli.py sync` fills the private cache and `hass/clover/chat.py` reads it (docs/hass/CLOVER.md).
 
-Staleness (design question 6): a count under 20 minutes old is quoted as is; older gets "as of <time>"; when Clover cannot be reached the
+Staleness (design question 6): a count up to 75 minutes old (the hourly sync and a little) is quoted as is; older gets "as of <time>"; when Clover cannot be reached the
 answer says so and quotes the last count labelled as old; a snapshot over 24 hours old is not quoted at all.
 
 `show` (HASS-CLOVER-2) formats an item name or SKU for the reply; the chat passes voice.quote, so a till name ("Eggs, dozen") or a SKU
@@ -16,7 +16,8 @@ from zoneinfo import ZoneInfo
 from hass.clover.mapper import format_quantity, norm_name, suggest
 
 PACIFIC = ZoneInfo("America/Los_Angeles")
-FRESH = timedelta(minutes=20)
+FRESH = timedelta(minutes=75)    # the hourly sync plus its delay
+RECHECK = timedelta(minutes=5)   # a question about ONE item reads that item again when the saved copy is older (chat.TillDesk.one_now)
 TOO_OLD = timedelta(hours=24)
 SKEW = timedelta(minutes=5)    # a stamp this far ahead of `now` is ordinary clock skew; further ahead is not quoted
 LIST_LIMIT = 15
@@ -34,19 +35,23 @@ def when(moment, now):
     return clock if t.date() == now.astimezone(PACIFIC).date() else f"{t:%a} {clock}"
 
 
+def age(snapshot, now):
+    """Elapsed time between instants: same-zone aware datetimes would subtract wall clocks and ignore a DST change between them."""
+    return now.astimezone(timezone.utc) - snapshot.fetched_at.astimezone(timezone.utc)
+
+
 def freshness(snapshot, now, reachable=True):
     """(state, label): state is fresh | stale | unreachable | too-old; label is the sentence to put before or after an answer."""
-    # Elapsed time between instants: same-zone aware datetimes would subtract wall clocks and ignore a DST change between them.
-    age = now.astimezone(timezone.utc) - snapshot.fetched_at.astimezone(timezone.utc)
-    if age < -SKEW:
+    old = age(snapshot, now)
+    if old < -SKEW:
         # Stamped in the future (clock jump, restored backup, edited cache): nobody can say how old it is, so it is never quoted.
         return "too-old", "I can't tell how old the till count is, so I will not quote it. Check the till, or ask me again in a few minutes."
-    if age > TOO_OLD:
+    if old > TOO_OLD:
         return "too-old", (f"I have not been able to read the till since {when(snapshot.fetched_at, now)}, "
                            "so I will not quote a count that old. Check the till, or ask me again in a few minutes.")
     if not reachable:
         return "unreachable", f"I can't reach the till right now. The last count I have is from {when(snapshot.fetched_at, now)}, so treat it as old."
-    if age > FRESH:
+    if old > FRESH:
         return "stale", f"(till count as of {when(snapshot.fetched_at, now)})"
     return "fresh", ""
 
@@ -71,6 +76,20 @@ def exact(query, snapshot):
     """The items `query` names exactly (name or SKU); visible ones first, hidden ones only when no visible item matches."""
     hits = [i for i in snapshot.items if norm_name(i.name) == norm_name(query) or (i.sku and i.sku.casefold() == norm_name(query))]
     return [i for i in hits if not i.hidden] or hits
+
+
+def one(query, snapshot):
+    """The one item an answer about `query` would quote a count for (named exactly, or the only 'closest is'), or None."""
+    hits = exact(query, snapshot) or suggest(query, snapshot.items)
+    return hits[0] if len(hits) == 1 else None
+
+
+def changed(query, item, snapshot, show=_as_is):
+    """The sentence to say first when `item`, read again just now (alone in `snapshot`), was asked about by a name or SKU it no longer has."""
+    old, new = Snapshot((item,), snapshot.fetched_at), snapshot.items[0] if len(snapshot.items) == 1 else None
+    if new is None or new.id != item.id or not exact(query, old) or exact(query, snapshot):
+        return ""
+    return f"The till changed that item: it is now {show(new.name)}, {'SKU ' + show(new.sku) if new.sku else 'no SKU'}. "
 
 
 def names_something(query, snapshot):

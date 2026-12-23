@@ -2,6 +2,7 @@
 
 Synthetic till, fake token files, sockets patched (the admission harness). Run: python3 -B -m unittest hass.tests.test_clover_batch -v
 """
+import html
 import json
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -495,9 +496,33 @@ class SomebodyElse(Lists):
     def test_the_preview_says_what_can_happen(self):
         for kind, words in (("A", "I could replace what you type without noticing"), ("N", "I could replace a name you save at the same moment without noticing"),
                             ("C", "until I answer: I would stop there"), ("B", "the till has it twice; I would stop and tell you which")):
-            text = batch.render(batch.build(kind, self.lists()[kind], self.items()), "ab12cd34")
+            made = batch.build(kind, self.lists()[kind], self.items())
+            text = batch.render(made, "ab12cd34")
             self.assertIn(words, text)
             self.assertEqual(voice.guard(voice.till(text), long_ok=True)[1], [], text)
+
+    def test_the_page_says_the_same_before_a_yes(self):
+        """The page can be approved by itself (its own yes line): every note of the chat preview is on it, forward, undo and in a rehearsal."""
+        def notes(made):
+            return [line for line in batch.render(made, "ab12cd34").splitlines()[1:-1] if not line.startswith("  ")]
+        for kind in ("A", "B", "C", "N"):
+            for undo in (False, True):
+                with self.subTest(kind=kind, undo=undo):
+                    self.setUp()
+                    self.open()
+                    made = batch.build(kind, self.lists()[kind], self.items())
+                    if undo:
+                        code = batch.offer(self.engine, made, sender="mike", chat="private")[0]
+                        self.yes(code)
+                        for item in self.till.items.values():
+                            item["hidden"] = item["hidden"] if kind == "C" else False   # a new item shown since is what an undo hides again
+                        made = batch.build_undo(batch.result(self.engine, code), self.items())
+                    self.assertIn(f"until I answer: {batch.RISK[made['batch']]}.", notes(made)[-1])
+                    n = len(made["rows"])
+                    for page in (batch.page(made, "ab12cd34"), batch.page(made, outcome=[{"status": "practiced", "why": None}] * n)):
+                        for line in notes(made):
+                            self.assertIn(html.escape(line), page)
+                    self.assertNotIn("until I answer", batch.page(made, "ab12cd34", [{"status": "done", "why": None}] * n))
 
 
 class HideAndRename(Lists):

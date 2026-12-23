@@ -57,7 +57,7 @@ Order of introduction: A, then B, then C. D and E stay one change per yes until 
    - N, name: a name somebody saves on the same item in that moment is replaced without a warning.
    - B, new item: if somebody adds the same one in that moment, the till has two. The check after the write stops the list and names it; ours is still hidden, and Hass deletes nothing.
 
-   The approval text says so for its own kind, the go-live question to the owner says so, and `test_a_save_while_the_write_is_on_its_way` and `test_the_one_round_trip_per_kind` pin it.
+   The approval text and the page say so for their own kind, the go-live question to the owner says so, and `test_a_save_while_the_write_is_on_its_way` and `test_the_one_round_trip_per_kind` pin it.
 
 ## Undo
 

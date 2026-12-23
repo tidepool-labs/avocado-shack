@@ -220,17 +220,22 @@ def _room(engine, db, batch):
         raise d.DraftRefused(f"This list has {len(batch['rows'])} rows, and today I can still make {max(0, cap - used)} till changes. Nothing was changed.")
 
 
+def _notes(batch):
+    """What an owner must know before his yes, the same in the chat and on the page. Nobody can lock Clover, so the last one says what the one
+    open round trip can do."""
+    new = ["Please check every price. The items are added hidden: nobody sees them at the register until you say show and the name, on the till.",
+           "Tax is your till's usual setting. Barcodes come after, in a list of their own."] if batch["batch"] == "B" else []
+    return [*new, "Nothing else on the till changes. I check each one again before I send it, and read it back.",
+            f"Please don't edit items in Clover until I answer: {RISK[batch['batch']]}."]
+
+
 def render(batch, code):
     lines = [f"Undo {batch['label']} on the till?" if batch["undo_of"] else f"Make {batch['label']} on the till?"]
     lines += [f"  {n}. {voice.quote(r['name'])}: {WORDS[r['field']]} {voice.quote(shown(r['field'], r['before']) or 'none')} -> "
               f"{voice.quote(shown(r['field'], r['after']) or 'none')}"
               for n, r in enumerate(batch["rows"], 1)]
     lines += [f"  Left alone, changed since: {voice.quote(name)}" for name in batch["left"]]
-    if batch["batch"] == "B":
-        lines += ["Please check every price. The items are added hidden: nobody sees them at the register until you say show and the name, on the till.",
-                  "Tax is your till's usual setting. Barcodes come after, in a list of their own."]
-    return "\n".join([*lines, "Nothing else on the till changes. I check each one again before I send it, and read it back.",
-                      f"Please don't edit items in Clover until I answer: {RISK[batch['batch']]}.",
+    return "\n".join([*lines, *_notes(batch),
                       f"Reply yes {code} to do this, or no {code} to drop it. Nothing changes until you say yes."])
 
 
@@ -507,10 +512,12 @@ def page(batch, code=None, outcome=(), note="", photos=None):
         body.append("<tr>" + "".join(f"<td>{c}</td>" for c in cells) + "</tr>")
     head = "".join(f"<th>{h}</th>" for h in ("", "Photo", "Name on the till", "Field", "Now", "After") + (("Result",) if outcome else ()))
     left = "".join(f"<li>{html.escape(name)}</li>" for name in batch["left"])
+    asking = not outcome or any(o["status"] == "practiced" for o in outcome)   # not on a page of results
+    notes = "".join(f"<p><b>{html.escape(line)}</b></p>" for line in _notes(batch)) if asking else ""
     ask = f"<p>To approve exactly this page, text Hass: <b>yes {code}</b>. To drop it: <b>no {code}</b>.</p>" if code and not outcome else ""
     return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             '<meta name="robots" content="noindex"><title>Till list</title><style>body{margin:0 auto;max-width:900px;padding:14px;font:16px/1.4 '
             'system-ui,sans-serif;background:#f7f2e7;color:#143c2d}table{border-collapse:collapse;width:100%}td,th{border-top:1px solid #d9d0bd;'
             'padding:8px 6px;text-align:left;vertical-align:top;overflow-wrap:anywhere}img{width:90px}</style>'
-            f"<h1>{html.escape(batch['label'])}{' (undo)' if batch['undo_of'] else ''}</h1><p>{html.escape(note)}</p>{ask}"
+            f"<h1>{html.escape(batch['label'])}{' (undo)' if batch['undo_of'] else ''}</h1><p>{html.escape(note)}</p>{notes}{ask}"
             f"<table><tr>{head}</tr>{''.join(body)}</table>{'<p>Left alone, changed since:</p><ul>' + left + '</ul>' if left else ''}</html>\n")

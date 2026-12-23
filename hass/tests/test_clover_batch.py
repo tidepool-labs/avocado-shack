@@ -1,0 +1,409 @@
+"""One yes for a list of till changes (hass/clover/batch.py, docs/hass/CLOVER-AUTO.md kind A): the stop, skip and undo cases.
+
+Synthetic till, fake token files, sockets patched (the admission harness). Run: python3 -B -m unittest hass.tests.test_clover_batch -v
+"""
+import json
+from dataclasses import replace
+from datetime import datetime, timezone
+
+from hass import voice
+from hass.clover import admission, batch, cache, chat, drafts as d, dryrun
+from hass.clover.chat import BundleEngine
+from hass.clover.client import CloverRefused, CloverWriteClient, Response, check_write
+from hass.clover.config import from_settings
+from hass.clover.mapper import barcode, parse_items
+from hass.tests.test_clover_admission import Admitted, voiced
+from hass.tests.test_clover_cli import CliCase
+from hass.tests.test_clover_client import NoNetwork
+from hass.tests.test_clover_one_item import NewItemTill
+
+PHOTO = "cd" * 32
+CODES = {"Plum jam": "850019701012", "Rye loaf": "036000291452", "Fig bar": "4006381333931"}
+
+
+def raw(n, name, **over):
+    return {"id": f"BATCH{n:05d}", "name": name, "price": 500, "priceType": "FIXED", "hidden": False, "modifiedTime": 10 + n, **over}
+
+
+class ListTill(NewItemTill):
+    """The synthetic till, answering 404 for an item that is not there, as Clover does."""
+
+    def __call__(self, req):
+        tail = req.url.split("?", 1)[0].rsplit("/items/", 1)
+        if len(tail) == 2 and tail[1] not in self.items:
+            return Response(404, {}, b"{}")
+        return super().__call__(req)
+
+
+class Lists(Admitted):
+    def setUp(self):
+        super().setUp()
+        self.till = ListTill()
+        self.till.items = {i["id"]: i for i in (raw(1, "Plum jam"), raw(2, "Rye loaf"), raw(3, "Fig bar"), raw(4, "Old tea", code="702168472063", sku="T-1"))}
+        self.ids = {i["name"]: i["id"] for i in self.till.items.values()}
+
+    def make(self, cfg=None, transport=None):   # the production chat class, as hass/host.py and the attended sender build it
+        def factory(token, check=None):
+            return CloverWriteClient("FAKEMERCH0001", token, transport or self.till, min_interval=0, check=check)
+        return BundleEngine(self.state, cfg or self.cfg, factory, mike=("mike", "private"), clock=self.clock, attended=True)
+
+    def items(self):
+        return parse_items(self.till.items.values())[0]
+
+    def ask(self, *names):
+        return [{"id": self.ids[n], "name": n, "code": CODES[n], "reads": [CODES[n]] * 2, "photo": PHOTO} for n in names]
+
+    def offered(self, *names):
+        return batch.offer(self.engine, batch.build("A", self.ask(*(names or CODES)), self.items()), sender="mike", chat="private")
+
+    def outcome(self, code):
+        made = batch.result(self.engine, code)
+        return [o["status"] for o in made["outcome"]], made["stopped"], made["journal"]
+
+    def said(self, code):
+        """What the owner reads after his yes, through the real desk and the voice rules."""
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        text, ops = desk.approve(code, sender="mike", chat="private")
+        self.assertEqual(ops, ())
+        delivered, broken = voice.guard(text, long_ok=True)
+        self.assertEqual(broken, [], text)
+        return delivered
+
+    def before_write(self, n, act):
+        """`act` runs when the n-th write is about to be handed over (after its check, as another person or a crash would)."""
+        real, seen = self.till, []
+
+        def transport(req):
+            if req.method != "GET":
+                seen.append(1)
+                if len(seen) == n:
+                    act()
+            return real(req)
+        self.engine = self.make(transport=transport)
+
+
+class OneYes(Lists):
+    def test_every_row_is_sent_once_read_back_and_undone_by_one_code(self):
+        self.open()
+        code, text = self.offered()
+        for name, value in CODES.items():
+            self.assertIn(f"{voice.quote(name)}: barcode {voice.quote('none')} -> {voice.quote(value)}", text)
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(voice.guard(voice.till(text), long_ok=True)[1], [])
+        self.assertIn("Rows on the list: 3. Done and read back: 3.", self.said(code))
+        self.assertEqual({i["name"]: i.get("code") for i in self.till.items.values()}, {**CODES, "Old tea": "702168472063"})
+        self.assertEqual([json.loads(r.body) for r in self.till.seen if r.method != "GET"], [{"code": v} for v in CODES.values()])
+        with self.assertRaisesRegex(d.DraftRefused, "not a current till approval code"):   # a code works once
+            self.yes(code)
+        self.till.items[self.ids["Rye loaf"]]["code"] = "012345678905"   # somebody corrected one since
+        back, text = self.engine.undo(code, sender="mike", chat="private")
+        self.assertIn("Left alone, changed since: " + voice.quote("Rye loaf"), text)
+        self.assertIn("Done and read back: 2.", self.said(back))
+        self.assertEqual([self.till.items[self.ids[n]]["code"] for n in CODES], ["", "012345678905", ""])
+        with self.assertRaisesRegex(d.DraftRefused, "That was an undo"):
+            self.engine.undo(back, sender="mike", chat="private")
+
+    def test_the_code_covers_the_whole_page_and_the_session(self):
+        with self.assertRaisesRegex(d.DraftRefused, "session is not open"):
+            self.offered()
+        self.open()
+        code = self.offered()[0]
+        self.assertEqual(self.offered()[0], code)                       # the same page is the same code
+        self.assertNotEqual(self.offered("Plum jam", "Rye loaf")[0], code)   # a struck row is another
+        with self.assertRaisesRegex(d.DraftRefused, "Only the owner"):
+            batch.offer(self.engine, batch.build("A", self.ask("Fig bar"), self.items()), sender="other", chat="private")
+        with self.engine.journal.locked() as db:   # a row changed behind the code
+            db.execute("UPDATE changes SET draft=replace(draft,'850019701012','850019701029') WHERE code=?", (code,))
+        with self.assertRaisesRegex(d.DraftRefused, "not a current till approval code"):
+            self.yes(code)
+        self.assertEqual(self.writes(), [])
+        admission.close_session(self.engine.journal, self.clock)
+        self.open()
+        with self.assertRaisesRegex(d.DraftRefused, "earlier till session"):
+            self.yes(self._other_session_code())
+
+    def _other_session_code(self):
+        with self.engine.journal.locked() as db:
+            row = db.execute("SELECT code FROM changes WHERE status='draft' ORDER BY rowid DESC LIMIT 1").fetchone()
+            db.execute("UPDATE changes SET expires=expires+999999 WHERE code=?", (row[0],))
+        return row[0]
+
+    def test_the_daily_cap_counts_rows_and_leaves_an_undo_free(self):
+        self.engine = self.make(cfg=replace(self.cfg, daily_write_cap=4))
+        self.open()
+        self.yes(self.offered()[0])
+        self.ids["Date bar"] = "BATCH00005"
+        self.till.items["BATCH00005"] = raw(5, "Date bar")
+        self.till.items["BATCH00006"] = raw(6, "Oat bar")
+        two = [{"id": "BATCH00005", "name": "Date bar", "sku": True}, {"id": "BATCH00006", "name": "Oat bar", "sku": True}]
+        with self.assertRaisesRegex(d.DraftRefused, "2 rows, and today I can still make 1 till"):
+            batch.offer(self.engine, batch.build("A", two, self.items()), sender="mike", chat="private")
+        batch.offer(self.engine, batch.build("A", two[:1], self.items()), sender="mike", chat="private")
+        done = next(c for c, r in self.rows().items() if r["status"] == "applied")
+        self.assertEqual(self.yes(self.engine.undo(done, sender="mike", chat="private")[0]), "applied")
+
+
+class SkipAndStop(Lists):
+    def test_a_row_that_changed_or_went_is_skipped_and_the_others_go_on(self):
+        self.open()
+        code = self.offered()[0]
+        self.till.items[self.ids["Plum jam"]].update(price=550, modifiedTime=99)
+        del self.till.items[self.ids["Rye loaf"]]
+        text = self.said(code)
+        self.assertEqual(self.outcome(code), (["skipped", "skipped", "done"], None, "applied"))
+        self.assertIn("Rows on the list: 3. Done and read back: 1.", text)
+        self.assertIn("Skipped, it changed on the till after this list was made: Plum jam.", text)
+        self.assertIn("Skipped, it is not on the till any more: Rye loaf.", text)
+
+    def test_a_number_taken_meanwhile_is_skipped(self):
+        self.open()
+        code = self.offered("Plum jam", "Rye loaf")[0]
+        self.till.items[self.ids["Old tea"]]["code"] = "0" + CODES["Plum jam"]   # the same number in its 13-digit form
+        self.assertEqual(self.yes(code), "applied")
+        self.assertEqual(self.outcome(code)[0], ["skipped", "done"])
+
+    def test_the_first_wrong_read_back_stops_the_list(self):
+        self.open()
+        code = self.offered()[0]
+        self.before_write(2, lambda: setattr(self.till, "mismatch", True))
+        text = self.said(code)
+        self.assertEqual(self.outcome(code), (["done", "wrong", "waiting"], "wrong", "failed"))
+        self.assertEqual(len(self.writes()), 2)
+        self.assertIn("Does not show the approved value: Rye loaf.", text)
+        self.assertIn("Not sent: Fig bar.", text)
+
+    def test_a_lost_answer_is_settled_by_the_read_back_and_never_sent_again(self):
+        self.open()
+        code = self.offered("Plum jam", "Rye loaf")[0]
+        self.till.lose = True
+        self.assertEqual(self.yes(code), "applied")
+        self.assertEqual(len(self.writes()), 2)
+
+    def test_no_read_back_leaves_the_row_unclear_and_stops(self):
+        self.open()
+        code = self.offered()[0]
+        real, dead = self.till, []
+
+        def transport(req):
+            if dead and req.method == "GET":
+                raise OSError("line down")
+            if req.method != "GET":
+                dead.append(1)
+            return real(req)
+        self.engine = self.make(transport=transport)
+        self.engine_client_never_waits()
+        text = self.said(code)
+        self.assertEqual(self.outcome(code), (["sent", "waiting", "waiting"], "unclear", "uncertain"))
+        self.assertEqual(len(self.writes()), 1)
+        self.assertIn("Unclear, please check on the till: Plum jam.", text)
+
+    def engine_client_never_waits(self):
+        real = self.engine.factory
+        self.engine.factory = lambda token, check=None: self._quick(real(token, check=check))
+
+    @staticmethod
+    def _quick(client):
+        client._sleep = lambda seconds: None
+        return client
+
+    def test_stop_and_fence_end_the_list_before_the_next_write(self):
+        for marker in ("STOP", "FENCE"):
+            with self.subTest(marker=marker):
+                self.setUp()
+                self.open()
+                code = self.offered()[0]
+                self.before_write(1, lambda: admission._put(self.engine.journal, marker))
+                self.assertEqual(self.yes(code), "failed")
+                self.assertEqual(self.outcome(code), (["done", "waiting", "waiting"], "ended", "failed"))
+                self.assertEqual(len(self.writes()), 1)
+
+    def after_look(self, item_id, n, act):
+        """`act` runs right after the n-th read of this item: another person typing in Clover between Hass's look and its write."""
+        real, seen = self.till, []
+
+        def transport(req):
+            reply = real(req)
+            if req.method == "GET" and f"/items/{item_id}" in req.url:
+                seen.append(1)
+                if len(seen) == n:
+                    act()
+            return reply
+        self.engine = self.make(transport=transport)
+
+    def test_a_value_typed_between_the_look_and_the_write_is_kept(self):
+        jam = self.ids["Plum jam"]
+        sku = [{"id": jam, "name": "Plum jam", "sku": True}, {"id": self.ids["Rye loaf"], "name": "Rye loaf", "sku": True}]
+        for field, asked in (("code", self.ask("Plum jam", "Rye loaf")), ("sku", sku)):
+            with self.subTest(field=field):
+                self.setUp()
+                self.open()
+                code = batch.offer(self.engine, batch.build("A", asked, self.items()), sender="mike", chat="private")[0]
+                self.after_look(jam, 1, lambda: self.till.items[jam].update({field: "MIKES-OWN", "modifiedTime": 99}))   # noqa: B023
+                self.assertIn("Skipped, it changed on the till after this list was made: Plum jam.", self.said(code))
+                self.assertEqual(self.outcome(code)[0], ["skipped", "done"])
+                self.assertEqual(self.till.items[jam][field], "MIKES-OWN")
+                self.assertEqual(len(self.writes()), 1)
+
+    def test_a_save_while_the_write_is_on_its_way(self):
+        """The last look has passed and the request is out: Clover has no conditional write (CLOVER-AUTO.md, gate 7). Another person's save of this
+        item is caught when it touched anything else on it; a value typed into the same empty field alone, in that one round trip, is replaced."""
+        jam = self.ids["Plum jam"]
+        for field, asked, theirs in (("code", self.ask("Plum jam"), "012345678905"), ("sku", [{"id": jam, "name": "Plum jam", "sku": True}], "MIKES-OWN")):
+            for undo in (False, True):
+                for save, stop in (({"price": 650}, "edited"), ({field: theirs, "name": "Plum jam 8 oz"}, "edited"), ({field: theirs}, None)):
+                    with self.subTest(field=field, undo=undo, save=save):
+                        self.setUp()
+                        self.open()
+                        made = batch.build("A", asked, self.items())
+                        code = batch.offer(self.engine, made, sender="mike", chat="private")[0]
+                        if undo:
+                            self.yes(code)
+                            code = self.engine.undo(code, sender="mike", chat="private")[0]
+                        self.before_write(1, lambda: self.till.items[jam].update(save, modifiedTime=99))   # noqa: B023
+                        text = self.said(code)
+                        self.assertEqual(self.outcome(code)[:2], (["done"], stop))
+                        self.assertEqual("Somebody changed an item in Clover while I was working" in text, stop == "edited")
+                        self.assertEqual(self.till.items[jam][field], "" if undo else made["rows"][0]["after"])
+
+    def test_an_undo_keeps_a_value_typed_between_the_look_and_the_write(self):
+        self.open()
+        jam, code = self.ids["Plum jam"], self.offered("Plum jam")[0]
+        self.yes(code)
+        back = self.engine.undo(code, sender="mike", chat="private")[0]
+        self.after_look(jam, 1, lambda: self.till.items[jam].update(code="012345678905", modifiedTime=99))
+        self.assertIn("Done and read back: 0.", self.said(back))
+        self.assertEqual((self.till.items[jam]["code"], len(self.writes())), ("012345678905", 1))
+
+    def test_the_last_look_gone_or_unreadable_sends_nothing(self):
+        jam = self.ids["Plum jam"]
+        for act, outcome in ((lambda: self.till.items.pop(jam), (["skipped", "done"], None, "applied")),
+                             (lambda: self.till.items[jam].update(name=7), (["waiting", "waiting"], "unread", "failed"))):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                self.open()
+                code = self.offered("Plum jam", "Rye loaf")[0]
+                self.after_look(jam, 1, act)
+                self.yes(code)
+                self.assertEqual(self.outcome(code), outcome)
+
+    def test_somebody_editing_in_clover_stops_the_list(self):
+        self.open()
+        code = self.offered()[0]
+        self.before_write(1, lambda: self.till.items["BATCH00004"].update(price=650, modifiedTime=99))
+        self.assertIn("Somebody changed an item in Clover while I was working, so I stopped there.", self.said(code))
+        self.assertEqual(self.outcome(code), (["done", "waiting", "waiting"], "edited", "failed"))
+
+    def test_a_second_item_with_the_sku_stops_the_list(self):
+        self.open()
+        rows = [{"id": self.ids[n], "name": n, "sku": True} for n in ("Plum jam", "Rye loaf")]
+        made = batch.build("A", rows, self.items())
+        code = batch.offer(self.engine, made, sender="mike", chat="private")[0]
+        self.before_write(1, lambda: self.till.items["BATCH00004"].update(sku=made["rows"][0]["after"]))
+        self.assertIn("Two till items now have the same barcode or SKU, so I stopped there.", self.said(code))
+
+    def test_a_second_item_with_the_barcode_stops_the_list(self):
+        self.open()
+        code = self.offered()[0]
+        self.before_write(1, lambda: self.till.items["BATCH00004"].update(code=CODES["Plum jam"]))   # typed in Clover at the same moment
+        self.assertIn("Two till items now have the same barcode or SKU, so I stopped there.", self.said(code))
+        self.assertEqual(self.outcome(code)[0], ["done", "waiting", "waiting"])
+
+    def test_a_crash_mid_list_is_unclear_never_replayed_and_the_done_rows_can_be_undone(self):
+        self.open()
+        code = self.offered()[0]
+        self.before_write(2, lambda: setattr(self.till, "crash", True))
+        with self.assertRaises(KeyboardInterrupt):
+            self.yes(code)
+        self.till.crash = False
+        self.assertEqual(self.outcome(code), (["done", "sent", "waiting"], "ended", "intent"))
+        self.engine.recover()
+        self.assertEqual(self.outcome(code)[2], "uncertain")
+        self.assertEqual(len(self.writes()), 2)
+        _, text = self.engine.undo(code, sender="mike", chat="private")
+        self.assertIn("Undo 1 barcode or SKU change on the till?", text)
+
+
+class WhatMayBeOnAList(Lists):
+    def refused(self, rows, why, kind="A"):
+        with self.assertRaises(d.DraftRefused) as got:
+            batch.build(kind, rows, self.items())
+        self.assertIn(why, voiced(got.exception))
+
+    def test_only_certain_rows(self):
+        jam = self.ask("Plum jam")[0]
+        self.refused([{**jam, "reads": [jam["code"]]}], "not read twice")
+        self.refused([{**jam, "reads": [jam["code"], "850019701029"]}], "not read twice")
+        self.refused([{**jam, "code": "850019701013", "reads": ["850019701013"] * 2}], "right check digit")
+        self.refused([{**jam, "photo": None}], "photo of that barcode is missing")
+        self.refused([{**jam, "name": "Plum butter"}], "no such item")
+        self.refused([{**jam, "id": "BATCH00004", "name": "Old tea"}], "already has a barcode")
+        self.refused([jam, jam], "already has a barcode")
+        self.refused([{**jam, "code": "702168472063", "reads": ["0702168472063"] * 2}], "another till item already has")
+        self.refused([{**jam, "price": 1}], "not one barcode or one SKU")
+        self.refused([], "1 to 25 rows")
+        self.refused([jam] * 26, "1 to 25 rows")
+        self.refused([jam], "only fill empty", kind="B")
+
+    def test_skus_on_one_list_never_repeat(self):
+        self.till.items["BATCH00005"] = raw(5, "Olive oil from the big green hill 1")
+        self.till.items["BATCH00006"] = raw(6, "Olive oil from the big green hill 2")
+        rows = [{"id": i, "name": self.till.items[i]["name"], "sku": True, "category": "pantry"} for i in ("BATCH00005", "BATCH00006")]
+        self.assertEqual([r["after"][-2:] for r in batch.build("A", rows, self.items())["rows"]], ["01", "02"])
+        self.till.items["BATCH00006"]["name"] = self.till.items["BATCH00005"]["name"]
+        self.refused([rows[0]], "two till items are called")
+
+
+class Shapes(NoNetwork):
+    def test_a_barcode_travels_alone(self):
+        for body in ({"code": "850019701012"}, {"code": ""}):
+            check_write("POST", "/items/ABC123", body)
+        for path, body in (("/items/ABC123", {"code": "850019701012", "price": 100}), ("/items/ABC123", {"code": "850019701012", "sku": "A"}),
+                           ("/items/ABC123", {"code": "850019701013"}), ("/items/ABC123", {"code": 850019701012}), ("/items", {"code": "850019701012"}),
+                           ("/items", {"name": "Jam", "price": 1, "code": "850019701012"})):
+            with self.subTest(body=body), self.assertRaises(CloverRefused):
+                check_write("POST", path, body)
+        self.assertEqual([barcode(t) for t in ("0850019701012", "4006381333931", "85001970101", "https://x.example", None)],
+                         ["850019701012", "4006381333931", "", "", ""])
+
+
+class Rehearsal(CliCase):
+    """The installed command with writes off: the page, the yes and the report from the cached till; no token is opened, nothing is sent."""
+
+    def test_rehearse_writes_the_page_and_needs_no_token(self):
+        rows = [raw(n, name) for n, name in enumerate(CODES, 1)]
+        cache.write_items(self.state, [{**dict.fromkeys(cache.COLUMNS), "id": r["id"], "name": r["name"], "sku": "", "code": "", "price_cents": 500,
+                                        "price_type": "FIXED", "unit_name": "", "category_ids": "[]", "categories": "[]", "hidden": 0, "available": 1,
+                                        "modified_time": r["modifiedTime"]} for r in rows],
+                          datetime(2032, 3, 4, tzinfo=timezone.utc), cache.identity_of(from_settings(self.block())))
+        self.token_file.unlink()
+        photo = self.root / "side.jpg"
+        photo.write_bytes(b"\xff\xd8 not really a picture")
+        asked = [{"id": r["id"], "name": r["name"], "code": CODES[r["name"]], "reads": [CODES[r["name"]]] * 2, "photo": str(photo)} for r in rows[:2]]
+        asked.append({"id": rows[2]["id"], "name": rows[2]["name"], "sku": True})
+        source, out = self.root / "rows.json", self.root / "pages"
+        source.write_text(json.dumps({"kind": "A", "rows": asked}))
+        source.chmod(0o600)
+        out.mkdir()
+        code, got, _ = self.run_cli("batch", "rehearse", "--file", str(source), "--out", str(out))
+        self.assertEqual((code, got["result"], got["rows"], got["wouldSend"]), (0, "rehearsed", 3, 3), got)
+        page = (out / got["page"]).read_text()
+        for text in (*CODES, CODES["Plum jam"], "AS-GEN-FIG-BAR-01", "data:image/jpeg;base64,", "Nothing was sent", "practice: would be sent"):
+            self.assertIn(text, page)
+        self.assertNotIn("text Hass", page)
+        self.assertEqual([p.name for p in (self.state / "clover").iterdir()], ["cache.sqlite3"])   # no journal, no code to approve
+        code, got, _ = self.run_cli("batch", "rehearse", "--strike", "1,3", "--file", str(source), "--out", str(out))
+        self.assertEqual((code, got["rows"]), (0, 1))
+        code, got, _ = self.run_cli("batch", "offer", "--file", str(source), "--out", str(out))
+        self.assertEqual((code, got["result"]), (2, "refused"), got)   # no owner, no session, no key: nothing is offered
+
+
+class Practice(Lists):
+    def test_a_practice_yes_records_and_sends_nothing(self):
+        client = dryrun.DryRunWriteClient(CloverWriteClient("FAKEMERCH0001", None, self.till, min_interval=0))
+        client._read_client = batch.CachedTill(self.items())
+        engine = dryrun.DryRunEngine(self.state, self.cfg, lambda token: client, read_loader=lambda path: None, mike=("mike", "private"), clock=self.clock)
+        code, _ = batch.offer(engine, batch.build("A", self.ask("Plum jam", "Fig bar"), self.items()), sender="mike", chat="private")
+        self.assertEqual(engine.handle("yes " + code, sender="mike", chat="private"), "dry-run")
+        self.assertEqual([r["json"] for r in client.requests], [{"code": CODES["Plum jam"]}, {"code": CODES["Fig bar"]}])
+        self.assertIn("Practice only: nothing was sent to the till. Rows on the list: 2. Would be sent: 2.", batch.report(batch.result(engine, code), code))
+        self.assertEqual(self.writes(), [])

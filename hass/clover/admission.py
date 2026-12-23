@@ -53,6 +53,7 @@ LIVE_SENDER_READY = True   # CL2a-3: only the released foreground child can hold
 _SENDER = {}
 MAX_SESSION_MINUTES = 120
 ADMISSION_SECONDS = 120
+ROW_SECONDS = 8   # each row of a list (batch.py): four paced calls, read, write, read back, list
 MARKERS = ("STOP", "FENCE")
 ENDED = "The till session is not open, so I can't change the till now. Nothing was changed."
 BUSY = "Another till approval is still being processed, so nothing was changed."
@@ -365,6 +366,11 @@ def _check_testitem_price(db, entry):
         raise d.DraftRefused(TESTITEM_PRICE_ONLY)
 
 
+def seconds(entry):
+    """How long one yes lasts: a single change, or a list with time for each of its rows. Never past the session end."""
+    return ADMISSION_SECONDS + ROW_SECONDS * len(entry.get("rows") or ())
+
+
 def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -552,13 +558,14 @@ class SessionGate:
         # 699-R2 item 2: the approval's monotonic bound starts when the yes is taken up (`started`, before the journal lock)
         # or at the latest HERE, before any blocking preparation (journal reads, token load, the admission write); time
         # spent preparing is spent from the approval, never added to it.
-        mono_end = (time.monotonic() if started is None else min(started, time.monotonic())) + ADMISSION_SECONDS
+        begun = time.monotonic() if started is None else min(started, time.monotonic())
         sess, now = self.require_open(db), self.clock()
         try:
             entry = json.loads(stored_draft)
             issued_in, legs = entry.get("session"), len(entry.get("requests") or ())
         except (ValueError, AttributeError, TypeError):
             entry, issued_in, legs = {}, None, 0
+        mono_end, wall = begun + seconds(entry), seconds(entry)
         if issued_in != sess["id"]:   # #691 RETURN item 2: a code is good only in the session that showed its draft
             raise d.DraftRefused(EARLIER)
         db.execute("UPDATE admissions SET state='expired' WHERE state='admitted' AND expires<=?", (now,))
@@ -575,7 +582,7 @@ class SessionGate:
         mono_end = min(mono_end, authority_bound() or 0.0)
         if not time.monotonic() < mono_end:          # preparation outlasted the approval or the session: nothing admitted
             raise d.DraftRefused(ENDED)
-        expires = min(sess["until"], now + ADMISSION_SECONDS)
+        expires = min(sess["until"], now + wall)
         db.execute("INSERT INTO admissions(code,session,draft_sha,admitted_at,expires,state) VALUES(?,?,?,?,?,'admitted')",
                    (code, sess["id"], sha(stored_draft), now, expires))
         return Admission(self, db, code, sess, sha(stored_draft), now, expires, legs, token, mono_end, testitem_marker(entry))

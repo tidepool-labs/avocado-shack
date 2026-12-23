@@ -35,7 +35,9 @@ def hand_off(journal, db, text, sender, chat, code, started):
 
 
 def wait_result(journal, code, started):
-    limit = started + HANDOFF_SECONDS + admission.ADMISSION_SECONDS + DEATH_SECONDS
+    with journal.locked() as db:
+        draft = db.execute("SELECT draft FROM changes WHERE code=?", (code,)).fetchone()
+    limit = started + HANDOFF_SECONDS + admission.seconds(json.loads(draft["draft"]) if draft else {}) + DEATH_SECONDS
     while True:
         with journal.locked() as db:
             row = db.execute("SELECT state, result FROM handoffs WHERE code=?", (code,)).fetchone()

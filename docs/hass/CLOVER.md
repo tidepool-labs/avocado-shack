@@ -224,8 +224,9 @@ are off in the settings, so the worker builds no write client; a till session ha
 the go-live yes the hidden test item comes first (CLOVER-TESTITEM.md), then each change with its own yes.
 Clover answers **401 for both a bad token and a missing permission** (its 401 page says so), so a permission mistake looks like "the till refused the key".
 
-**What Hass writes to Clover.** `name`, `price` (cents), `priceType: FIXED`, `sku`, `hidden`, the item-category link, and the stock `quantity`. Never `code` (the barcode:
-read, used for matching, never written), tax (the till's default applies and the draft says so), `cost`, `available` or `autoManage` (Clover manages those; Hass leaves them).
+**What Hass writes to Clover.** `name`, `price` (cents), `priceType: FIXED`, `sku`, `hidden`, the item-category link, and the stock `quantity`. `code` (the barcode) in one
+case only: an empty barcode field, filled with a barcode read from the shop's own photo ([CLOVER-AUTO.md](CLOVER-AUTO.md), kind A; it travels alone, never with a
+price, and Hass never replaces one). Never tax (the till's default applies and the draft says so), `cost`, `available` or `autoManage` (Clover manages those; Hass leaves them).
 
 **Rate limits** (Clover, "API usage and rate limits"): **16 requests per second and 5 concurrent per token** (50/s and 10 concurrent per app); a breach is HTTP 429 with an
 `X-RateLimit-...` header naming the limit, and a concurrency breach carries `Retry-After`. The client is synchronous (one request at a time), spaces requests at least 0.25 s
@@ -244,7 +245,7 @@ write card must also hold a separate write token.
 | `id` | (none: kept in the private link) | the stable key for every write |
 | `name` | `name` | **never synced**. The site's name and the till's name may differ; a mismatch is reported (`status`), not fixed |
 | `sku` | (none: kept in the private link) | the site has no SKU by design; `sku` is a refused word in site text (`live_policy.COMMERCE_WORDS`) |
-| `code` (barcode) | (none) | read-only to Hass; a matching aid |
+| `code` (barcode) | (none) | a matching aid; Hass fills it only when it is empty, from the shop's own photo (CLOVER-AUTO.md, kind A) |
 | `price` (cents), `priceType` (`FIXED`, `VARIABLE`, `PER_UNIT`), `unitName` | **never** | prices stay off the site (AGENTS.md catalog-only scope; the live policy refuses price words). Variable-price items have no price to change |
 | `categories` (names) | `category` (one of the nine site words) | a settings map `categoryMap` {site word: Clover category name}; Hass never creates a Clover category |
 | `tags` | none | read and cached, used for nothing in v1 |
@@ -317,7 +318,9 @@ negative or over $1,000.00 is refused with a plain sentence), checks `pantry` is
 * **Approval is the existing approval.** The conversation layer turns the draft into a proposal with a code; only the owner's `yes <code>` applies it, bound to sender, chat, change id, draft hash, base revision and expiry,
   exactly as for a site change (`docs/hass/COMMANDS.md`). A bare `yes`, a reaction, an edit or a `yes?` approves nothing. `stop changes` stops Clover writes too. A draft's id is `clv-` plus 12 hex of the SHA-256 of
   its full content, so a changed draft is a different draft and needs its own yes.
-* **Daily cap:** at most `dailyWriteCap` Clover changes per Pacific day (default 20). Over the cap: "I have already made 20 changes to the till today, which is my daily limit. Nothing was changed. The count starts again at
+* **One yes, several rows** ([CLOVER-AUTO.md](CLOVER-AUTO.md), `hass/clover/batch.py`): a list of up to 25 changes of one kind has one code and one yes. The admission is bound
+  to the whole list and spent row by row: each row is checked live, sent once and read back, and the first one that does not read back right stops the list.
+* **Daily cap:** at most `dailyWriteCap` Clover changes per Pacific day (default 20; a list counts its rows, so the operator sets 25 for a batch day). Over the cap: "I have already made 20 changes to the till today, which is my daily limit. Nothing was changed. The count starts again at
   midnight Pacific." Checked when the draft is made and again at apply. `undo` is exempt (it only puts back what was there) but still needs its own yes.
 * **One owner yes for every kind, including prices.** G amended this on 2026-11-16: `priceConfirmPct` never requires a second yes (the legacy setting only affects warnings). A price must stay between $0.01 and `maxPriceCents` (default $1,000.00) as a typo guard.
 * **Take off, not delete (AGE-2237, `docs/hass/CLOVER-ITEM-SAFETY.md`).** Clover's DELETE is permanent and a re-created item gets a new id, so taking an item off the till is one call that sets only

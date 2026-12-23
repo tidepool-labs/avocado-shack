@@ -91,6 +91,7 @@ Only when the till is connected for changes (a Clover write setup; without one H
 - `rename Sunshine olive oil to Sunshine olive oil 500 ml on the till` — Draft to change the item's name on the till. The website name stays as it is.
 - `put Sunshine olive oil in Pantry on the till` — Draft to put an item in a category the till already has. When it is in another one, it moves: first in, then out of the old one, and `undo` moves it back.
 - `rename category Snacks to Chips and nuts on the till` — Draft to give a till category another name. Its items stay in it; `undo` gives the old name back.
+- `next till change` — The next change we prepared for you, checked against the till as it is now, with its own yes. `no` drops it and it does not come back. It says how many are left.
 - `yes <code>` / `no <code>` — `yes` makes the change, reads the item back from the till and replies `Done, and I read the till back: ...`; `no` drops it.
 - `undo <code>` — Drafts the change back (its own yes); it refuses when the item changed again since.
 

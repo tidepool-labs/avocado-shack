@@ -4,11 +4,12 @@ Synthetic till, fake token files, sockets patched (the admission harness). Run: 
 """
 import html
 import json
+import re
 from dataclasses import replace
 from datetime import datetime, timezone
 from unittest import mock
 
-from hass import voice
+from hass import statebackup, voice
 from hass.clover import admission, batch, cache, chat, drafts as d, dryrun
 from hass.clover.chat import BundleEngine
 from hass.clover.client import CloverRefused, CloverWriteClient, Response, check_write
@@ -432,6 +433,71 @@ class OneAtATime(Lists):
         for bad in (0, 26, True, "5", None):
             with self.subTest(bad=bad), self.assertRaisesRegex(ConfigProblem, "listRows"):
                 from_settings({**self.settings, "listRows": bad})
+
+
+class NextTillChange(Lists):
+    """`next till change`. Believable bugs caught: a change he said no to that keeps coming back; one that comes back after its undo; one stale row
+    that blocks the rest; a prepared value written over what the till has now; a stranger who asks."""
+    LISTS = [{"kind": "C", "rows": [{"name": "Fig bar", "hidden": True}]}, {"kind": "N", "rows": [{"name": "Plum jam", "to": "Damson jam"}, {"name": "Rye loaf", "to": "Rye bread"}]}]
+
+    def setUp(self):
+        super().setUp()
+        self.engine = self.make(cfg=from_settings({k: v for k, v in self.settings.items() if k != "listRows"}))
+        self.queue([{**p, "rows": [{**r, "id": self.ids[r["name"]]} for r in p["rows"]]} for p in self.LISTS])
+        self.open()
+
+    def queue(self, lists):
+        (self.state / batch.PREPARED).write_text(json.dumps({"lists": lists}))
+
+    def next(self, sender="mike"):
+        """(code or None, the answer) as the chat gives it."""
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        self.assertEqual(desk.first("Next till change.", sender, "private"), ("till", "next", None, None))
+        text = voice.plain(desk.answer(("till", "next", None, None), None, sender=sender, chat="private"))
+        found = re.search(r"yes ([0-9a-f]{8})", text)
+        return found and found[1], text
+
+    def test_one_after_the_other_in_order(self):
+        for name, left in (("Fig bar", "2 more are prepared. For the next one say: next till change."), ("Plum jam", "1 more is prepared."), ("Rye loaf", "This is the last prepared one.")):
+            code, text = self.next()
+            self.assertIn(f"  1. {name}: ", text)
+            self.assertNotIn("  2. ", text)
+            self.assertIn(left, text)
+            self.said(code)
+            self.assertEqual(self.outcome(code)[0], ["done"])
+        self.assertEqual(self.next(), (None, "There is no prepared till change left."))
+        self.assertEqual(len(self.writes()), 3)
+
+    def test_asking_again_shows_the_same_one(self):
+        self.assertEqual(self.next(), self.next())
+        self.assertEqual(self.writes(), [])
+
+    def test_a_no_and_an_undo_do_not_come_back(self):
+        code, _ = self.next()
+        chat.TillDesk(self.state, self.settings, engine=self.engine).answer(("no", code), None, sender="mike", chat="private")
+        code, text = self.next()
+        self.assertIn("Plum jam", text)
+        self.said(code)
+        self.said(self.engine.undo(code, sender="mike", chat="private")[0])
+        self.assertIn("Rye loaf", self.next()[1])
+
+    def test_what_no_longer_fits_is_counted_and_left_out(self):
+        self.till.items[self.ids["Fig bar"]]["hidden"] = True   # Mike hid it himself
+        self.till.items[self.ids["Plum jam"]]["name"] = "Plum jam 8 oz"
+        code, text = self.next()
+        self.assertIn("  1. Rye loaf: ", text)
+        self.assertIn("2 prepared changes do not fit the till any more, so I leave them out.", text)
+        self.said(code)
+        self.assertEqual(self.next()[1], "There is no prepared till change left.\n2 prepared changes do not fit the till any more, so I leave them out.")
+
+    def test_nobody_else_and_no_file(self):
+        self.assertIn("Only the owner", self.next("other")[1])
+        for odd in ("{", "[]", "{}"):
+            (self.state / batch.PREPARED).write_text(odd)
+            self.assertEqual(self.next()[1], "There is no prepared till change left.")
+        (self.state / batch.PREPARED).unlink()
+        self.assertEqual(self.next()[1], "There is no prepared till change left.")
+        self.assertEqual(self.writes(), [])
 
 
 class WhatMayBeOnAList(Lists):
@@ -1595,6 +1661,34 @@ class Rehearsal(CliCase):
         source.write_text(json.dumps({"kind": "K", "rows": [{"name": "Jam and honey"}]}))
         code, got, _ = self.run_cli("batch", "rehearse", "--file", str(source), "--out", str(out))
         self.assertEqual((code, got["wouldSend"]), (0, 1), got)
+
+
+class Queue(CliCase):
+    """`batch queue`: what `next till change` offers. It reads no key and no till."""
+
+    def test_queue_replaces_what_was_there_and_is_not_in_the_backup(self):
+        self.token_file.unlink()
+        source = self.root / "lists.json"
+        hide, named = {"id": "BATCH00001", "name": "Plum jam", "hidden": True}, {"id": "BATCH00002", "name": "Rye loaf", "to": "Rye bread"}
+
+        def queue(doc):
+            source.write_text(doc if isinstance(doc, str) else json.dumps(doc))
+            source.chmod(0o600)
+            return self.run_cli("batch", "queue", "--file", str(source), "--out", str(self.root))[:2]
+        first = {"lists": [{"kind": "C", "rows": [hide]}, {"kind": "N", "rows": [named]}, {"kind": "K", "rows": [{"name": "Honey"}]},
+                           {"kind": "A", "rows": [{"id": "BATCH00001", "name": "Plum jam", "sku": True}]}]}
+        self.assertEqual(queue(first), (0, {"result": "queued", "rows": 4}))
+        kept = self.state / batch.PREPARED
+        self.assertEqual((json.loads(kept.read_text()), kept.stat().st_mode & 0o777), (first, 0o600))
+        for bad in ("{", {"lists": 1}, {"rows": []}, {"lists": [{"kind": "B", "rows": [{"name": "Fig jam", "price": "4"}]}]}, {"lists": [{"kind": "N", "rows": [{**named, "id": 7}]}]},
+                    {"lists": [{"kind": "C", "rows": [named]}]}, {"lists": [{"kind": "C", "rows": ["Plum jam"]}]},
+                    {"lists": [{"kind": "A", "rows": [{"id": "BATCH00001", "name": "Plum jam", "code": "850019701012", "reads": ["850019701012"] * 2, "photo": "x.jpg"}]}]}):
+            with self.subTest(bad=bad):
+                self.assertEqual(queue(bad), (2, {"result": "refused", "problem": "file"}))
+        self.assertEqual(json.loads(kept.read_text()), first)
+        self.assertEqual(queue({"lists": [{"kind": "C", "rows": [hide]}]})[1]["rows"], 1)
+        self.assertEqual([p.name for p in kept.parent.iterdir()], ["prepared.json"])
+        self.assertEqual(statebackup._scan(self.state), ([], []))
 
 
 class Practice(Lists):

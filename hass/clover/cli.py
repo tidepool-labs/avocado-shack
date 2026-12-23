@@ -22,7 +22,7 @@
   batch rehearse|offer --file F --out DIR [--strike 3,7] | batch show --code CODE --out DIR   (docs/hass/CLOVER-AUTO.md, hass/clover/batch.py)
           rehearse: the page, the yes and the report from the cached till, in a throwaway journal: no token, no network, nothing to approve.
           offer: in an open attended session, checks the list against the till as it is now (read key), stores it for the owner's one yes
-          and writes its page. show: the page with what happened to each row. Each prints counts and the code, never a name or a number.
+          and writes its page. queue: FILE is {"lists": [{"kind", "rows"}]}, what `next till change` offers one by one. show: the page with what happened to each row. Each prints counts and the code, never a name or a number.
   item --code CODE | --id ID --sku SKU  [--hidden yes|no] [--count N]  ONE fresh read-only GET of exactly that item (with its count) -
           no cache, no sync, no hook, nothing written. --code takes the id + SKU from the journal receipt of an APPLIED create (this
           session's own item). result "pass" only when the id answers with that SKU and every asked fact holds; prints booleans
@@ -466,6 +466,26 @@ def _batch_input(args):
         raise Stop({"result": "refused", "problem": "file"}) from None
 
 
+def _batch_queue(args, state, batch):
+    """The changes `next till change` offers, in this order, instead of those from before. Nothing is offered or read from the till here."""
+    from hass.clover import reports
+    try:
+        lists = [{"kind": p["kind"], "rows": p["rows"]} for p in json.loads(reports._read_regular(Path(args.file)))["lists"]]
+        for part in lists:   # a barcode needs its photo next to it, and a new item its price: those are asked in another way
+            if part["kind"] not in ("A", "C", "N", "G", "K") or not all(
+                    isinstance(r, dict) and "photo" not in r and isinstance(r.get("name"), str) and (part["kind"] == "K" or isinstance(r.get("id"), str)) and batch._what(part["kind"], r) for r in part["rows"]):
+                raise ValueError("row")
+    except (OSError, ValueError, TypeError, KeyError, StopIteration, cache.CacheUnsafe):
+        raise Stop({"result": "refused", "problem": "file"}) from None
+    path = Path(state) / batch.PREPARED
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    part = path.with_suffix(".part")
+    with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as fh:
+        json.dump({"lists": lists}, fh)
+    os.replace(part, path)
+    return {"result": "queued", "rows": sum(len(p["rows"]) for p in lists)}
+
+
 def _batch_page(args, name, text):
     out = Path(args.out).resolve()
     if not out.is_dir() or out == REPO_ROOT or REPO_ROOT in out.parents:
@@ -497,6 +517,8 @@ def batch_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic):
         if args.file and (rows := batch.barcodes(made, _batch_rows(args)[1])):   # new items: their barcodes as the next list, ready for `offer`
             out["barcodes"] = _batch_page(args, f"till-list-{args.code}-barcodes.json", json.dumps({"kind": "A", "rows": rows}, indent=1))
         return out, 0
+    if args.action == "queue":
+        return _batch_queue(args, state, batch), 0
     kind, asked, photos = _batch_input(args)
     try:
         if args.action == "rehearse":
@@ -626,7 +648,7 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
     p.add_argument("--undo")
     p.add_argument("--host", required=True)
     p = sub.add_parser("batch")
-    p.add_argument("action", choices=("rehearse", "offer", "show"))
+    p.add_argument("action", choices=("rehearse", "offer", "show", "queue"))
     p.add_argument("--file", default="")
     p.add_argument("--strike")
     p.add_argument("--code")

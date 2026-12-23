@@ -637,6 +637,46 @@ def report(made, code):
     return "\n".join(lines)
 
 
+PREPARED = "clover/prepared.json"   # {"lists": [{"kind", "rows"}]} in the order they are offered; written by `cli.py batch queue`
+
+
+def _what(kind, row):
+    """(field, item id or name) of a prepared row, as its row in the journal has it."""
+    return next(f for f in FIELDS[kind] if f == "made" or GIVEN.get(f, f) in row), row.get("id") or clean_name(row["name"])
+
+
+def _answered(engine):
+    """What was sent once, whatever came of it, or got a no: never offered again by itself, also not after its undo."""
+    got = set()
+    with engine.journal.locked() as db:
+        for code, stored, status in db.execute("SELECT code, draft, status FROM changes").fetchall():
+            entry = json.loads(stored)
+            if entry.get("kind") == KIND:
+                sent = {n for n, s in db.execute("SELECT n, status FROM batch_rows WHERE code=?", (code,)) if s in ("sent", "done", "wrong")}
+                got |= {(r["field"], r["name"] if r["field"] == "made" else r["id"]) for n, r in enumerate(entry["rows"]) if status == "dropped" or n in sent}
+    return got
+
+
+def next_prepared(engine, prepared, *, sender, chat):
+    """`next till change`: (code, text) of the first prepared change that still fits the till as it is now, as a list of one."""
+    client, answered = engine._client(), _answered(engine)
+    items, categories = parse_items(client.list_items())[0], parse_categories(client.list_categories())
+    ready, unfit = [], 0
+    for kind, row in ((p["kind"], row) for p in prepared for row in p["rows"]):
+        if _what(kind, row) in answered:
+            continue
+        try:
+            ready.append(build(kind, [row], items, engine.config.max_price_cents, categories))
+        except d.DraftRefused:   # done by hand, renamed, gone: a person looks at the prepared list, not at the till
+            unfit += 1
+    out = f"\n{unfit} prepared {'change does' if unfit == 1 else 'changes do'} not fit the till any more, so I leave {'it' if unfit == 1 else 'them'} out." if unfit else ""
+    if not ready:
+        raise d.DraftRefused("There is no prepared till change left." + out)
+    code, text = offer(engine, ready[0], sender=sender, chat=chat)
+    more = len(ready) - 1
+    return code, text + (f"\n{more} more {'is' if more == 1 else 'are'} prepared. For the next one say: next till change." if more else "\nThis is the last prepared one.") + out
+
+
 def rename(engine, query, name, *, sender, chat):
     """`rename X to Y on the till`: (code, text) of a list of one, from the till as it is now."""
     items = parse_items(engine._client().list_items())[0]

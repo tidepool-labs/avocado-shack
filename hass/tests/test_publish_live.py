@@ -222,6 +222,50 @@ class ReleaseCase(unittest.TestCase):
         (source / 'style.css').write_text('body { color: black; }')
         self.assertEqual(p.sitegen.counter_card_layout(source), {'shop.js': approved['shop.js']})
 
+    def layout_builds(self):
+        """A builder that behaves like build(): a baseline takes the pending layout along unless it is asked to keep the old one."""
+        source, old = self.pending_counter()
+        new = p.sitegen.counter_card_layout(source)
+        self.live.build = lambda commit, today, cid, label, checks=False, keep_layout=False: {
+            **self.fixture_build(commit, today, cid, label, checks), **(old if label != 'baseline' or keep_layout else new),
+            **({'assets/products/photo-new.webp': b'picture'} if label == 'baseline' else {})}
+        return old, new
+
+    def test_build_keeps_the_pending_layout_out_of_a_baseline_only_when_asked(self):
+        with (mock.patch.object(p, 'load_and_validate'), mock.patch.object(p.tarfile, 'open'), mock.patch.object(self.live, '_pending_counter', return_value=True),
+              mock.patch.object(p.sitegen, 'publish_files') as made):
+            for label, extra, want in (('baseline', {}, False), ('baseline', {'keep_layout': True}, True), ('new', {}, True)):
+                p.LiveEditor.build(self.live, self.repo.head(), self.live.day(), 'x', label, **extra)
+                self.assertEqual(made.call_args.kwargs['preserve_counter'], want, (label, extra))
+
+    def test_a_picture_baseline_can_leave_the_pending_layout_out(self):
+        # Bug (AGE-7674): releasing 64 pictures as a baseline would have taken the unreleased card layout along.
+        old, _ = self.layout_builds()
+        plain, kept = self.live.operate('baseline'), self.live.operate('baseline', keep_layout=True)
+        self.assertEqual((plain['new_layout'], kept['new_layout']), (True, False))
+        self.assertNotEqual(plain['manifest'], kept['manifest'])
+        for rel, data in old.items():
+            self.assertEqual((Path(kept['preview_dir']) / rel).read_bytes(), data)
+        self.assertEqual(self.live.operate('baseline', confirm=kept['manifest'])['result'], 'preview')   # the code without the switch
+        self.assertEqual(self.push_calls, 0)
+        self.assertEqual(self.live.operate('baseline', confirm=kept['manifest'], keep_layout=True)['result'], 'ok')
+        self.assertEqual(self.push_calls, 1)
+        for rel, data in old.items():
+            self.assertEqual((self.site / rel).read_bytes(), data)
+
+    def test_bytes_nobody_confirmed_are_not_published_while_a_layout_is_pending(self):
+        self.layout_builds()
+        kept, real = self.live.operate('baseline', keep_layout=True), self.live.build
+        calls = []
+
+        def moved(*args, **kw):   # the first build is the confirmed one; after the yes the content is another
+            calls.append(args)
+            return real(*args, **kw) if len(calls) == 1 else {**real(*args, **kw), 'late.txt': b'x'}
+        self.live.build = moved
+        self.live.operate('baseline', confirm=kept['manifest'], keep_layout=True)
+        self.assertEqual(self.push_calls, 0)
+        self.assertNotIn(self.entry()['state'], p.journal.LANDED)
+
     def test_stale_and_bad_hash_are_not_applied_duplicate_does_not_push(self):
         d = self.draft()
         result = self.live.apply(d['change_id'], 'wrong')

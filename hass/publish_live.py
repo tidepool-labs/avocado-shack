@@ -249,6 +249,11 @@ def fetch_live(url, base):
         return data
 
 
+def manifest_code(files):
+    """The confirm code of a build: every path with its bytes."""
+    return sha(json.dumps({p: sha(b) for p, b in files.items()}, sort_keys=True).encode())[:12]
+
+
 class LiveEditor(conversation.Editor):
     def __init__(self, state, release, host_dir, *, registry=None, clock=utcnow, sleep=time.sleep,
                  git=None, fetch=fetch_live):
@@ -1025,7 +1030,7 @@ class LiveEditor(conversation.Editor):
             published = self.tree()
         return all(published.get(rel) == (source / rel).read_bytes() for rel in changes)
 
-    def build(self, commit, today, cid, label, checks=False):
+    def build(self, commit, today, cid, label, checks=False, keep_layout=False):
         folder = self.root / 'build' / cid / label
         if folder.exists(): shutil.rmtree(folder)
         folder.mkdir(parents=True, mode=0o700)
@@ -1036,9 +1041,20 @@ class LiveEditor(conversation.Editor):
             if sitegen.stale_paths(content, folder) or migration_check.run_checks(folder)[0]: raise ValueError('build-check')
             subprocess.run([sys.executable, '-B', '-m', 'unittest', 'hass.tests.test_publish', 'hass.tests.test_content',
                             'hass.tests.test_style_no_commerce'], cwd=folder, capture_output=True, timeout=300, check=True)
-        # A routine content release must never carry an unapproved redesign along with it.
-        keep = label != 'baseline' and self._pending_counter(folder)
+        # A routine content release must never carry an unapproved redesign along with it; a baseline does so only when asked to keep it.
+        keep = (label != 'baseline' or keep_layout) and self._pending_counter(folder)
         return sitegen.publish_files(content, folder, today=date.fromisoformat(today), preserve_counter=keep)
+
+    def confirmed_baseline(self, j):
+        """The baseline build the operator confirmed. The confirm code decides about the pending card layout, so the publish step and a
+        retry need no extra record: with a layout pending, bytes that do not match the code are never published."""
+        args = (j['writer_after'], j['today'], j['change_id'], 'baseline')
+        files = self.build(*args, checks=True)
+        if manifest_code(files) == j['code']: return files
+        kept = self.build(*args, keep_layout=True)
+        if kept == files: return files
+        if manifest_code(kept) != j['code']: raise ValueError('confirmed-build')
+        return kept
 
     def baseline(self, books, cid):
         if books['last_build_today'] is None: raise ValueError('baseline-date')
@@ -1176,8 +1192,8 @@ class LiveEditor(conversation.Editor):
             return
         # A built record is the durable intent for mirroring and committing locally.
         try:
-            label = 'baseline' if j['kind'] == 'baseline' else 'new'
-            files = self.build(j['writer_after'], j['today'], j['change_id'], label, checks=True)
+            files = (self.confirmed_baseline(j) if j['kind'] == 'baseline'
+                     else self.build(j['writer_after'], j['today'], j['change_id'], 'new', checks=True))
             old = self.tree()
             before = self.build(j['writer_before'], j['today'], j['change_id'], 'before')
             if j['kind'] != 'baseline':
@@ -1440,7 +1456,7 @@ class LiveEditor(conversation.Editor):
             db.commit()
         finally: db.close()
 
-    def operate(self, command, cid=None, confirm=None, resolution=None, from_remote=False):
+    def operate(self, command, cid=None, confirm=None, resolution=None, from_remote=False, keep_layout=False):
         if 'admitFile' in self.cfg and command in self.ATTENDED_REFUSED: return {'result': 'refused', 'reason': 'attended-session'}
         if command == 'revert-last': return self.revert_last()
         with self.books.lock() as held:
@@ -1478,8 +1494,8 @@ class LiveEditor(conversation.Editor):
                     if self.stopped(): return {'result': 'held'}
                 self.site_state(books['last_site_commit'])
                 head = self.git('rev-parse', 'HEAD', cwd=self.wt)
-                files = self.build(head, self.day(), 'baseline', 'baseline', checks=True)
-                manifest = sha(json.dumps({p: sha(b) for p, b in files.items()}, sort_keys=True).encode())[:12]
+                files = self.build(head, self.day(), 'baseline', 'baseline', checks=True, **({'keep_layout': True} if keep_layout else {}))
+                manifest = manifest_code(files)
                 risks = baseline_privacy(files, self.tree(), 'hass baseline: ' + head, self.private_values())
                 if confirm != manifest or risks:
                     # The exact pages this baseline would publish (writer HEAD, today's date), for G to open and look at.
@@ -1487,7 +1503,8 @@ class LiveEditor(conversation.Editor):
                     if shown.exists(): shutil.rmtree(shown)
                     shown.mkdir(parents=True, mode=0o700)
                     sitegen.write_files(files, shown)
-                    return {'result': 'preview', 'paths': len(files), 'privacy': risks, 'manifest': manifest, 'preview_dir': str(shown), 'writer_head': head}
+                    return {'result': 'preview', 'paths': len(files), 'privacy': risks, 'manifest': manifest, 'preview_dir': str(shown), 'writer_head': head,
+                            'new_layout': not keep_layout and self._pending_counter(self.wt)}  # True: a card layout nobody released yet rides along
                 cid = 'chg-' + sha((head + manifest + self.clock().isoformat()).encode())[:12]
                 j = dict(change_id=cid, code=manifest, kind='baseline', orig=None, draft_hash=manifest, writer_before=head,
                     writer_after=head, site_before=books['last_site_commit'], today=self.day(), seq=self.books.next_seq(),
@@ -1540,6 +1557,7 @@ def main(argv=None):
     ap.add_argument('--confirm')
     ap.add_argument('--as', dest='resolution', choices=['live', 'reverted'])
     ap.add_argument('--from-remote', action='store_true')
+    ap.add_argument('--keep-layout', action='store_true', help='baseline: leave the pending card layout out')
     ap.add_argument('--minutes', type=int, default=3)
     ap.add_argument('--cutoff')  # `open`: the step's latest-start instant with its offset, e.g. 2026-11-30T07:55:00-08:00
     args = ap.parse_args(argv)
@@ -1559,7 +1577,7 @@ def main(argv=None):
         elif args.command == 'unadmit': out = live.unadmit()
         elif args.command == 'open': out = live.open_window(args.cutoff)
         elif args.command == 'capability': out = live.capability()
-        else: out = live.operate(args.command, args.change_id, args.confirm, args.resolution, args.from_remote)
+        else: out = live.operate(args.command, args.change_id, args.confirm, args.resolution, args.from_remote, args.keep_layout)
         # CLI never emits paths, sender, owner text or push history.
         out = {k: v for k, v in out.items() if k not in ('pushes', 'latest_attempt')}
         code = 0 if out['result'] in ('ok', 'adopted', 'preview') else 1

@@ -265,6 +265,8 @@ def _notes(batch):
     open round trip can do."""
     new = ["Please check every price. The items are added hidden: nobody sees them at the register until you say show and the name, on the till.",
            "Tax is your till's usual setting. Barcodes come after, in a list of their own."] if batch["batch"] == "B" else []
+    if batch["batch"] == "K":
+        new = ["This one has no undo: I never delete a category. An empty one changes nothing on your items, and you can delete it in Clover."]
     return [*new, "Nothing else on the till changes. I check each one again before I send it, and read it back.",
             f"Please don't edit items in Clover until I answer: {RISK[batch['batch']]}."]
 

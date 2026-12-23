@@ -719,6 +719,11 @@ class NewCategories(Lists):
         code, text = self.offered("Cheese", "Jam and honey")
         self.assertIn(f"{voice.quote('Cheese')}: new category {voice.quote('not on the till')} -> {voice.quote('empty, no items in it yet')}", text)
         self.assertIn("Make 2 new categories on the till?", text)
+        page = batch.page(batch.build("K", [{"name": "Cheese"}], self.items(), categories=self.HAVE), code)
+        for said in ("This one has no undo: I never delete a category.", "if you make the same category at the same moment, the till has it twice"):
+            self.assertIn(said, text)
+            self.assertIn(said, page)
+        self.assertEqual(voice.guard(voice.till(text), long_ok=True)[1], [])
         self.assertEqual(self.names(), ["Pantry"])
         self.assertIn("Rows on the list: 2. Done and read back: 2.", self.said(code))
         self.assertEqual(self.names(), ["Pantry", "Cheese", "Jam and honey"])

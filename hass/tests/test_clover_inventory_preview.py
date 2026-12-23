@@ -61,7 +61,8 @@ class PreviewTests(NoNetwork):
                                                                 f'Website: matches "{NAME}" at $8.00 per lb'))
         change = plain(preview.render(counted(0, 30), SITE, {"sku": SKU}, CODE))   # sold out on the site: 30 brings the word back
         self.assertEqual(change, ["Set the till count of Blue mug?", "  Item: Blue mug", f"  SKU: {SKU}", "  Count: 0 -> 30",
-                                  f'Website: marks "{NAME}" as Available today', f'Link: "{NAME}" on the website is tied to SKU {SKU}', LAST])
+                                  f'Website: marks "{NAME}" as Available today', f'Link: "{NAME}" on the website is tied to SKU {SKU}',
+                                  "If one is sold, or its count is changed in Clover, in the very second I write, that is missing from the count.", LAST])
         self.assertEqual(plain(preview.render(counted(12, 30, "yes"), SITE, None, CODE))[4], f'Website: no change to "{NAME}"')
         # C1b: the website line names the product the site op writes to, not the till item; a draft for "Blue mug" that changes the site's
         # "Red mug" read "marks Blue mug" before, so the yes named a change that was not the one made. A product that is not the op's target is refused.

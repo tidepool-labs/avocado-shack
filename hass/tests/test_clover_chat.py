@@ -146,7 +146,7 @@ class ParseTests(DeskCase):
 
     def test_writes_are_claimed_and_refused(self):
         for text in ("change the price of Hass avocado to 2.00", "set the price of eggs, dozen to $8", "raise prices", "price of olive oil to 14",
-                     "add olive oil to the till", "new item: olive oil, 12.50, pantry", "received 12 Sunshine olive oil",
+                     "add olive oil to the till", "new item: olive oil, 12.50, pantry", "received 12 Sunshine olive oil", "sell eggs, dozen by the pound at 3.99",
                      "set the count of eggs, dozen to 12", "hide the old honey jar on the till", "give eggs a sku", "update clover",
                      "lower the tomato price"):
             with self.subTest(text=text):

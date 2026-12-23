@@ -27,6 +27,7 @@ WRITE_REPLY = "I can read the till but I can't change it yet."
 # HASS-CLOVER-4: the owner's till changes by fixed words (docs/hass/CLOVER.md section 5), tried only with a write engine attached.
 TILL_WRITES = (("received", re.compile(r"(?:we )?received (?P<n>\d+(?:\.\d+)?) (?:of )?(?P<q>.+)", re.I)),
                ("price", re.compile(r"change (?:the )?price (?:of|for) (?P<q>.+?) to (?P<n>\$?[\d,]+(?:\.\d+)?)", re.I)),
+               ("unit", re.compile(r"sell (?P<q>.+?) (?P<v>by the (?:pound|lb)|each)(?: (?:at|for) (?P<n>\$?[\d,]+(?:\.\d+)?))?", re.I)),
                ("set", re.compile(r"set (?!(?:the )?price\b)(?:the count of )?(?P<q>.+?) to (?P<n>\d+(?:\.\d+)?)", re.I)),
                ("sold_out", re.compile(r"(?P<q>.+?) (?:is |are )?(?:now )?sold out", re.I)),
                ("new", re.compile(r"new (?:(?P<v>hidden) )?(?:till )?item ?: ?(?P<q>.+)", re.I)),
@@ -53,6 +54,7 @@ SITE_MOVED = ("The website word for that item changed after you were shown this 
 HELP = "Till (each needs your yes and its code): " + "; ".join(map(voice.quote, (
     "received 12 Sunshine olive oil", "set Sunshine olive oil to 7", "Sunshine olive oil is sold out", "new item: Sunshine olive oil, 12.50, pantry",
     "new hidden item: Sunshine olive oil, 12.50, pantry", "change price of Sunshine olive oil to 14.00",
+    "sell Navel oranges by the pound at 3.99", "sell Navel oranges each at 1.25",
     "new counted till item: Sunshine olive oil, 12.50, stock 7",
     "hide Sunshine olive oil on the till", "show Sunshine olive oil on the till", "rename Sunshine olive oil to Sunshine olive oil 500 ml on the till",
     "put Sunshine olive oil in Pantry on the till", "counts on the till: Sunshine olive oil 7; Navel oranges 30",
@@ -140,7 +142,7 @@ PRICE_WRITE = re.compile(r"\b(?:change|set|update|raise|lower|increase|decrease|
                          r"|\bprices? (?:of|for|on) .+? (?:to|=) ?\$?\d|\bnew prices?\b")
 TILL_WRITE = re.compile(r"\b(?:add|put|create|change|update|set|edit|rename|remove|delete|hide|unhide|take|mark|enter|ring up)\b.*"
                         r"\b(?:the till|clover|cash register|pos|point of sale)\b")
-STOCK_WRITE = re.compile(r"^(?:we )?received \d|^new (?:hidden )?(?:till )?item ?:|\bgive .+ an? sku\b"
+STOCK_WRITE = re.compile(r"^(?:we )?received \d|^sell .+ (?:by the (?:pound|lb)|each) (?:at|for) \$?\d|^new (?:hidden )?(?:till )?item ?:|\bgive .+ an? sku\b"
                          r"|\b(?:set|change|update|fix|adjust) (?:the )?(?:count|stock count|stock level|quantity|inventory)\b"
                          r"|\b(?:count|quantity|inventory) (?:of|for) .+ to \d")
 SITE_WORDS = re.compile(r"\b(?:description|headline|website|web site|site|page|photo|picture|hikes?|makers?|notice|banner|specials?|post)\b")
@@ -231,6 +233,8 @@ class TillDesk:
                 q = _query(m["q"].lower()) if kind != "new" else m["q"].strip()
                 if kind == "sold_out" and not ((snap := self._snapshot()[0]) is not None and reads.exact(q, snap)):
                     return None
+                if kind == "unit":
+                    return ("till", kind, q, (m["n"] or "") + (" each" if m["v"].lower() == "each" else " per lb"))
                 return ("till", kind, q, m["v"].lower() if kind == "hide" else (m["v"] or "").lower() or None if kind == "new" else m.groupdict().get("n"))
 
     def _claim(self, text, kind, query):
@@ -412,6 +416,14 @@ class TillDesk:
             return d.build_set_price(self._shared_testitem(items), cents_from_text(value, cfg.max_price_cents), cfg)
         hidden = [i for i in items if i.hidden and norm_name(i.name) == norm_name(query)]
         item = hidden[0] if value == "show" and len(hidden) == 1 else resolve_exact(query, items)
+        if kind == "unit":
+            amount, _, how = value.partition(" ")
+            if not amount:
+                raise MapError(f"What price? Say it like this: sell {voice.quote(item.name)} {'by the pound' if how == 'per lb' else 'each'} at 3.99.")
+            got = parse_item(client.get_item(item.id))   # the undo needs what it is now, from the item itself
+            if (got.id, got.name) != (item.id, item.name):
+                raise NotExact("The till changed. Please ask again so I can check the right item.")
+            return d.build_set_unit(got, cents_from_text(amount, cfg.max_price_cents), "lb" if how == "per lb" else None, cfg)
         if kind in ("price", "hide"):
             return d.build_set_price(item, cents_from_text(value, cfg.max_price_cents), cfg) if kind == "price" else d.build_set_hidden(item, value == "hide", cfg)
         site = self._site(item.id, worktree)
@@ -489,6 +501,7 @@ class TillDesk:
             return NOT_DONE[status], ()
         with self.engine.journal.locked() as db: e = json.loads(db.execute("SELECT result FROM changes WHERE code=?", (code,)).fetchone()[0])  # noqa: E701
         now = {"set_price": lambda a: f"now costs {format_money(a['price'])}", "set_stock": lambda a: f"now shows {a['stock']}",
+               "set_unit": lambda a: f"is now sold {'' if a['price'] is None else 'at '}{d.sold_as(a)}",
                "create_item": lambda a: f"is in it, SKU {voice.quote(a['sku'])}", "set_hidden": lambda a: "is hidden" if a["hidden"] else "is showing",
                "take_off": lambda a: "is off the till: hidden and not for sale" if True in (a.get("hidden"), a.get("available") is False, a.get("autoManage") is False) else "is back as it was",
                "delete_item": lambda a: "is gone: the till answers that it has no such item"}[e["kind"]](e["after"])

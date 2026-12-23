@@ -5,6 +5,7 @@ Synthetic till, fake token files, sockets patched (the admission harness). Run: 
 import html
 import json
 import re
+import time
 from dataclasses import replace
 from datetime import datetime, timezone
 from unittest import mock
@@ -27,6 +28,10 @@ CODES = {"Plum jam": "850019701012", "Rye loaf": "036000291452", "Fig bar": "400
 def raw(n, name, **over):
     return {"id": f"BATCH{n:05d}", "name": name, "price": 500, "priceType": "FIXED", "hidden": False, "modifiedTime": 10 + n,
             "categories": {"elements": []}, **over}
+
+
+def tail_id(req):
+    return req.url.rsplit("/", 1)[1]
 
 
 class ListTill(NewItemTill):
@@ -62,6 +67,8 @@ class ListTill(NewItemTill):
         if len(tail) == 2 and tail[1] not in self.items:
             return Response(404, {}, b"{}")
         reply = super().__call__(req)
+        if req.method == "PUT" and "/item_stocks/" in req.url:   # Clover answers with the count, not the item
+            return Response(200, {}, json.dumps({"item": {"id": tail_id(req)}, **self.items[tail_id(req)]["itemStock"]}).encode())
         if req.method == "POST" and req.url.endswith("/items"):   # each new item its own id
             made = self.items.pop("NEWITEM")
             made["id"] = f"MADE{sum(i.startswith('MADE') for i in self.items) + 1:05d}"
@@ -1615,6 +1622,157 @@ class NewItems(Lists):
         self.engine = self.make(transport=shown)
         self.said(code)
         self.assertEqual(self.outcome(code), (["wrong", "waiting"], "wrong", "failed"))
+
+
+class Counts(Lists):
+    """Kind D. Believable bugs caught: an old shelf count written over a sale; a list that stops because the shop sells; a first count "undone" to 0."""
+    AT = "2026-12-01T10:00:00-08:00"
+    SEEN = 1_000   # the till's last sale of each item, long before AT
+
+    def setUp(self):
+        super().setUp()
+        for name, quantity in (("Plum jam", -3), ("Rye loaf", 12)):
+            self.till.items[self.ids[name]]["itemStock"] = {"quantity": quantity, "modifiedTime": self.SEEN}
+        self.till.items[self.ids["Fig bar"]].update(priceType="PER_UNIT", unitName="lb")   # never counted
+
+    def counts(self, **counts):
+        asked = [{"id": self.ids[n], "name": n, "count": c, "counted": self.AT} for n, c in (counts or {"Plum jam": 7, "Rye loaf": 11, "Fig bar": "2.5"}).items()]
+        return batch.offer(self.engine, batch.build("D", asked, self.items()), sender="mike", chat="private")
+
+    def stock(self, name):
+        return self.till.items[self.ids[name]].get("itemStock", {}).get("quantity")
+
+    def sells(self, name, by=1):
+        kept = self.till.items[self.ids[name]]["itemStock"]
+        self.till.items[self.ids[name]]["itemStock"] = {"quantity": kept["quantity"] - by, "modifiedTime": kept["modifiedTime"] + 5}
+
+    def test_counts_go_in_and_back(self):
+        self.open()
+        code, text = self.counts()
+        for line in ("Make 3 counts on the till?", "  1. Plum jam: count -3 -> 7", "  2. Rye loaf: count 12 -> 11", "  3. Fig bar: count not counted -> 2.5",
+                     "Only the counts on the till change, not the website.", "in the very second I write it, that is missing from the count."):
+            self.assertIn(line, voice.plain(text))
+        self.assertIn("Done and read back: 3.", self.said(code))
+        self.assertEqual([(r.url.partition("/FAKEMERCH0001")[2], json.loads(r.body)) for r in self.till.seen if r.method != "GET"],
+                         [(f"/item_stocks/{self.ids[n]}", {"quantity": q}) for n, q in (("Plum jam", 7), ("Rye loaf", 11), ("Fig bar", 2.5))])
+        self.sells("Rye loaf")
+        back, text = self.engine.undo(code, sender="mike", chat="private")
+        for name in ("Rye loaf", "Fig bar"):
+            self.assertIn(f"Left alone, sold or counted since, or it had no count before: {name}", voice.plain(text))
+        self.assertIn("Done and read back: 1.", self.said(back))
+        self.assertEqual([self.stock(n) for n in ("Plum jam", "Rye loaf", "Fig bar")], [-3, 10, 2.5])
+
+    def test_undo_leaves_a_later_count_alone_also_at_our_number(self):
+        """We wrote 7; one was sold and a person counted 7 again. That 7 is his: after our read-back, or already before it. And when Clover's
+        answer to our write was lost or doesn't say when it saved it or how many, nothing proves the 7 on the till is ours."""
+        def again():
+            self.sells("Plum jam")
+            self.sells("Plum jam", by=-1)
+        for what in ("later", "before the read-back", "no time", "no number", "another item", "no item", "no item id", "lost"):
+            with self.subTest(what=what):
+                self.setUp()
+                self.open()
+                code = self.counts(**{"Plum jam": 7, "Rye loaf": 11})[0]
+                real, wrote = self.till, []
+
+                def transport(req):
+                    reply = real(req)   # noqa: B023
+                    if req.method == "GET" or wrote:   # noqa: B023
+                        return reply
+                    wrote.append(1)   # noqa: B023
+                    said = json.loads(reply.body)
+                    if what == "before the read-back":   # noqa: B023
+                        again()
+                    elif what == "lost":   # noqa: B023
+                        raise OSError("lost")
+                    elif what != "later":   # noqa: B023
+                        said.update(item={"another item": {"id": self.ids["Rye loaf"]}, "no item id": {}}[what]) if what in ("another item", "no item id") else said.pop(   # noqa: B023
+                            {"no time": "modifiedTime", "no number": "quantity", "no item": "item"}[what])   # noqa: B023
+                    return Response(200, {}, json.dumps(said).encode())
+                self.engine = self.make(transport=transport)
+                self.said(code)
+                self.assertEqual((self.outcome(code)[0], self.stock("Plum jam")), (["done", "done"], 7))
+                if what == "later":
+                    again()
+                back, text = self.engine.undo(code, sender="mike", chat="private")
+                self.assertIn("Left alone, sold or counted since, or it had no count before: Plum jam", voice.plain(text))
+                self.said(back)
+                self.assertEqual((self.stock("Plum jam"), self.stock("Rye loaf")), (7, 12))
+
+    def test_no_undo_is_offered_that_can_not_be(self):
+        self.open()
+        text = self.said(self.counts(**{"Fig bar": "2.5"})[0])   # never counted before
+        self.assertIn("I can't undo this: the till had no count before, or did not say when it saved mine.", text)
+        self.assertNotIn("say undo", text)
+
+    def test_a_moment_just_ahead_is_no_moment(self):
+        """Counted, then one sold, and the count says half a minute from now: it would look newer than the sale."""
+        now = time.time()
+        self.till.items[self.ids["Rye loaf"]]["itemStock"]["modifiedTime"] = int(now * 1000) - 1000
+        with self.assertRaisesRegex(d.DraftRefused, "when was"):
+            batch.build("D", [{"id": self.ids["Rye loaf"], "name": "Rye loaf", "count": 7, "counted": datetime.fromtimestamp(now + 30, timezone.utc).isoformat()}], self.items())
+
+    def test_what_is_no_count(self):
+        row = {"id": self.ids["Rye loaf"], "name": "Rye loaf", "count": 7, "counted": self.AT}
+        for change, why in (({"counted": None}, "when was"), ({"counted": "2026-12-01T10:00:00"}, "when was"), ({"counted": "2999-01-01T00:00:00+00:00"}, "when was"),
+                            ({"counted": "1970-01-01T00:00:00.900+00:00"}, "sold, or counted again, after that shelf count"), ({"count": 12}, "already shows 12"),
+                            ({"count": 1.5}, "whole items"), ({"count": -1}, "less than 0"), ({"count": "1e2"}, "could not read"), ({"count": 5000}, "too high"),
+                            ({"count": True}, "could not read"), ({"price": "1"}, "is not one count"), ({"name": "Plum jam"}, "no such item")):
+            with self.subTest(change=change), self.assertRaisesRegex(d.DraftRefused, why):
+                batch.build("D", [{**row, **change}], self.items(), max_stock=1000)
+        with self.assertRaisesRegex(d.DraftRefused, "on this list twice"):
+            batch.build("D", [row, {**row, "count": 8}], self.items())
+        del row["counted"]
+        with self.assertRaisesRegex(d.DraftRefused, "when was"):
+            batch.build("D", [row], self.items())
+        del self.till.items[self.ids["Rye loaf"]]["itemStock"]["modifiedTime"]   # the till doesn't say when it sold one last
+        with self.assertRaisesRegex(d.DraftRefused, "count it once more"):
+            batch.build("D", [{**row, "counted": self.AT}], self.items())
+
+    def test_a_sale_while_a_list_of_counts_runs(self):
+        """Up to the last look a sale skips that row, is named, and the rest goes on. In the one round trip after it the sale is missing (the limit the
+        preview names). After the write the count reads one less than approved: that stops the list. Forward and undo."""
+        jam = self.ids["Plum jam"]
+        for undo in (False, True):
+            old, new = (7, -3) if undo else (-3, 7)
+            for when, outcome, stop, left in (("before the yes", ["skipped", "done"], None, old - 1), (1, ["skipped", "done"], None, old - 1), (2, ["skipped", "done"], None, old - 1),
+                                              ("write", ["done", "done"], None, new), ("read back", ["wrong", "waiting"], "wrong", new - 1)):
+                with self.subTest(undo=undo, when=when):
+                    self.setUp()
+                    self.open()
+                    code = self.counts(**{"Plum jam": 7, "Rye loaf": 11})[0]
+                    if undo:
+                        self.yes(code)
+                        code, text = self.engine.undo(code, sender="mike", chat="private")
+                        self.assertIn("that is missing from the count", text)
+                    sold = lambda: self.sells("Plum jam")   # noqa: E731
+                    if when == "before the yes":
+                        sold()
+                    elif when == "write":
+                        self.before_write(1, sold)
+                    elif when == "read back":
+                        self.sold_after_the_write(sold)
+                    else:
+                        self.after_look(jam, when, sold)   # 2: between the last look at the item and the last read of the whole till
+                    text = self.said(code)
+                    self.assertEqual(self.outcome(code)[:2], (outcome, stop))
+                    self.assertEqual(self.stock("Plum jam"), left)
+                    self.assertEqual("Skipped, sold or counted again since, so please count it once more: Plum jam." in text, outcome[0] == "skipped")
+
+    def sold_after_the_write(self, act):
+        real, wrote = self.till, []
+
+        def transport(req):
+            reply = real(req)
+            if req.method != "GET" and not wrote:
+                wrote.append(1)
+                act()
+            return reply
+        self.engine = self.make(transport=transport)
+
+    def test_a_count_from_the_saved_till_keeps_its_clock(self):
+        kept = parse_items(batch.CachedTill(self.items()).list_items())[0]
+        self.assertEqual([(i.stock, i.stock_modified) for i in kept], [(i.stock, i.stock_modified) for i in self.items()])
 
 
 class Shapes(NoNetwork):

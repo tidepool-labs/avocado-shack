@@ -61,6 +61,8 @@ def _compared_values(entry, raw):
 
 
 class ApplyEngine:
+    rows_now = None   # the attended sender's own look at the current `listRows` (cli.sender_engine): it runs longer than a setting may last
+
     def __init__(self, state, config, client_factory, *, mike, g=None, g_is_owner=False, clock=time.time, attended=False):
         self.config, self.factory, self.clock = config, client_factory, clock
         self.owners = {mike} | ({g} if g_is_owner and g else set())  # explicit (sender, private chat) pairs

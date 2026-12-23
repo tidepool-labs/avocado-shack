@@ -90,7 +90,7 @@ def same_second(kind):
 # What a change that leaves the count alone reads and writes. A sale moves only the stock's own time, so for these kinds it is no edit: a busy
 # item's price could otherwise never be approved, or undone, once one was sold. An edit in Clover moves the item's time.
 _OWN = {"set_price": lambda i: {"price": i.price_cents}, "set_sku": lambda i: {"sku": i.sku}, "set_hidden": lambda i: {"hidden": i.hidden},
-        "set_unit": lambda i: _unit_values(i), "set_cost": lambda i: {"cost": i.cost_cents or 0}}
+        "set_unit": lambda i: _unit_values(i), "set_cost": lambda i: {"cost": i.cost_cents}}   # None: the till did not say; that equals no value we showed
 
 
 def _touched(kind, base, item):
@@ -263,7 +263,9 @@ def build_set_price(item, new_cents, config, *, writes_today=0):
 
 
 def _cost_draft(item, new_cents, headline, *, warnings=(), undo_of=None):
-    before = item.cost_cents or 0   # Clover keeps 0 for "never filled in"
+    before = item.cost_cents   # Clover keeps 0 for "never filled in"
+    if before is None:   # not said, or not a whole number of cents: nothing to show him now and nothing to put back later
+        raise DraftRefused(f"The till didn't tell me what {voice.quote(item.name)} costs you now, so nothing was prepared. Please look at it in Clover.")
 
     def said(cents):
         return f"{format_money(cents)}{_per(item)}" if cents else "not filled in"

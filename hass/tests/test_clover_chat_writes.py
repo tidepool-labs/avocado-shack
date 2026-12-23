@@ -138,7 +138,41 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
                                  {k: v for k, v in was.items() if k not in ("price", "priceType", "unitName", "modifiedTime")})
         self.assertEqual((self.calls, self.drafts(), self.runner.called), ([], [], False))
 
+    def test_a_cost_the_till_does_not_say_is_never_a_zero(self):
+        """Left out, empty or odd: no draft; and at either look of a yes, forward and undo, nothing is written over it. A real 0 is "not filled in"."""
+        iid, text, odd = "FAKEITEM00005", "Heirloom tomatoes costs us 2.10", (None, "180", -5, 1.5, True, {})
+        for cost in ("left out", *odd):
+            with self.subTest(cost=cost):
+                self.item(iid)["cost"] = cost
+                if cost == "left out":
+                    del self.item(iid)["cost"]
+                self.assertEqual(self.say(text), "till-draft")
+                reply = self.replies()[0]
+                self.assertIn("didn't tell me what", reply)
+                self.assertNotIn("Reply yes", reply)
+        for start in (0, 180):
+            for undo in (False, True):
+                for cost in odd:
+                    with self.subTest(start=start, undo=undo, cost=cost):
+                        self.new_day()
+                        self.item(iid)["cost"] = start
+                        _, code = self.draft(text)
+                        if undo:
+                            self.yes(code)
+                            self.say(f"undo {code}")
+                            code = re.search(r"Reply yes ([0-9a-f]{8})", self.replies()[0])[1]
+                        writes = len([r for r in self.till.seen if r.method != "GET"])
+                        with self.cut_in(iid, {"cost": cost}, look=1):   # after the first look, so the last one sees it
+                            self.assertIn("The till changed", self.yes(code)[0])
+                        self.assertEqual((len([r for r in self.till.seen if r.method != "GET"]), self.item(iid)["cost"]), (writes, cost))
+        self.new_day()
+        self.item(iid)["cost"] = 180
+        _, code = self.draft(text)
+        del self.item(iid)["cost"]   # gone before the first look
+        self.assertIn("The till changed", self.yes(code)[0])
+
     def test_what_an_item_costs_him_and_back(self):
+        self.item("FAKEITEM00005")["cost"] = 0   # as Clover keeps it when nobody filled it in
         for text, line, undo_line, sent in (("Hass avocado costs us 0.75.", "$0.60 each -> $0.75 each", "$0.75 each -> $0.60 each", (75, 60)),
                                             ("Heirloom tomatoes costs us $2.10 per lb", "not filled in -> $2.10 per lb", "$2.10 per lb -> not filled in", (210, 0))):
             with self.subTest(text=text):

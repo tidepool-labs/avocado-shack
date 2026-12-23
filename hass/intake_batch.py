@@ -2,7 +2,7 @@
 
     python3 -B hass/intake_batch.py --host host.json --inbox PHOTOS --work PRIVATE_DIR --page intake.html
 
-Needs Pillow and zxing-cpp (a venv of its own; the Hass services do not import this file). Every photo is turned upright and copied without
+Needs Pillow and zxing-cpp, and pillow-heif for iPhone photos (a venv of its own; the Hass services do not import this file). Every photo is turned upright and copied without
 its metadata (place, phone) first; only that copy is scanned here and read by Hass's own label reader (hass/label_reader.py, the route in
 host.json). Each reading is kept in ``reads/`` by picture, so a stopped run goes on where it was and a photo is never read twice.
 
@@ -243,6 +243,16 @@ class OneProductReader(label_reader.LabelReader):
         return {**label_reader.keep(result, categories), **({"several": True} if result.get("several") is True else {})}
 
 
+def open_heic():
+    """Let Pillow open iPhone photos. Without the add-on such a photo is reported with what to do, like any file that does not open."""
+    try:
+        import pillow_heif
+    except ImportError:
+        return False
+    pillow_heif.register_heif_opener()
+    return True
+
+
 def upright(path):
     """The picture turned the right way, as pixels only: whatever else the file said (place, time, phone) stays behind."""
     with Image.open(path) as im:
@@ -378,6 +388,7 @@ def main(argv=None):
     for name in ("--host", "--inbox", "--work", "--page"):
         ap.add_argument(name, required=True)
     args = ap.parse_args(argv)
+    open_heic()
     clover, state = cli._setup(args.host)
     snapshot, _ = cache.read(state, cache.identity_of(clover))
     if snapshot is None:

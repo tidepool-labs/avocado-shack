@@ -232,6 +232,14 @@ class LookTests(unittest.TestCase):
         self.assertEqual(rows({}), apart)                                                        # nothing read: asked, not guessed
         self.assertEqual(rows(mixed, codes=([JAM], [UNKNOWN])), apart)
 
+    def test_iphone_photos_open_when_the_addon_is_there(self):
+        addon = mock.Mock()
+        with mock.patch.dict("sys.modules", {"pillow_heif": addon}):
+            self.assertTrue(intake.open_heic())
+        addon.register_heif_opener.assert_called_once_with()
+        with mock.patch.dict("sys.modules", {"pillow_heif": None}):   # not installed
+            self.assertFalse(intake.open_heic())
+
     def test_files_that_do_not_open_are_reported(self):
         bad = self.dir / "a.heic"
         bad.write_bytes(b"x")

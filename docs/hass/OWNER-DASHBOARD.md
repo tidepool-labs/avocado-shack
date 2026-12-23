@@ -41,6 +41,20 @@ boundary test fails any PR that makes the storefront, the site generator, the pu
   no third-party script, font, frame or form target. A failing read is shown as a fixed "not available" page.
 - View handlers are private and demand a `Grant`, which only the gate can make.
 
+## Sign-in (AGE-8149, built, off)
+
+`hass/owner_dashboard/signin.py` is the sign-in for the gate above, and `hass/console_store.py` keeps its links and sessions. Nothing
+mounts them, nothing makes a link yet, and no owner is enrolled. Turning it on, and making the console reachable, is Graham's decision.
+
+- An owner texts Hass `console` (to build) and gets a link in his own private chat. It works once, for 10 minutes, and ends every earlier
+  link of his. At most 5 links an hour.
+- Opening the link only shows a button, because Messages opens links by itself to draw a preview. Pressing the button spends the link and
+  signs that phone in for 30 days, at most 5 phones per owner. The pages stay read only.
+- The phone keeps a random secret in a cookie for this one host: https only, not readable by scripts, not sent along when another site posts here.
+  The store has only SHA-256 hashes of links and sessions, in `<state>/console/` (0700/0600, not in the nightly backup).
+- Every request asks the store and then the owner gate, so signing out, revoking an owner or switching the dashboard off works at once.
+- There is no password. Who holds an owner's unlocked phone can read the console, as he can approve changes by text today.
+
 ## Pages (T009)
 
 Two pages, both behind the gate and both read only. Proof: V02 page journey in

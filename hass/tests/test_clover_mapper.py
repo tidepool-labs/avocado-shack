@@ -86,7 +86,7 @@ class ItemMappingTests(unittest.TestCase):
         self.assertEqual((oil.name, oil.sku, oil.code, oil.price_cents, oil.price_type), ("Sunshine olive oil", "AS-PAN-SUNSHINE-OLIVE-OIL-01", "0123456789012", 1250, "FIXED"))
         self.assertEqual((oil.stock, oil.stock_modified, oil.hidden, oil.available, oil.modified_time), (Decimal("12.0"), 1794250100000, False, True, 1794250000000))
         self.assertEqual((oil.categories, oil.tags), (("Pantry",), ("Local",)))
-        self.assertNotIn("cost", {f for f in oil.__dataclass_fields__})      # the shop's cost never comes in
+        self.assertEqual(oil.cost_cents, 700)      # read for the owner's own change; never printed (next line) and never cached (test_clover_cli)
         self.assertNotIn("700", repr(oil))
 
     def test_special_items(self):

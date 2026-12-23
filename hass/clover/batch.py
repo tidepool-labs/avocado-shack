@@ -72,6 +72,14 @@ def _on(item, field):
     return ", ".join(item.categories) if field == "categories" else getattr(item, field)
 
 
+def _is(item, row, side):
+    """The till shows the row's `side` ("before" or "after"). Categories count by their ids as well: two can have one name, and links the
+    till did not give in full (None) are never "no category"."""
+    if row["field"] == "categories" and item.category_ids != ((row["category"],) if row[side] else ()):
+        return False
+    return _on(item, row["field"]) == row[side]
+
+
 def shown(field, value):
     """A value as a person reads it."""
     if field == "new":
@@ -84,7 +92,7 @@ class CachedTill:
 
     def __init__(self, items):
         self._raw = {i.id: {"id": i.id, "name": i.name, "sku": i.sku, "code": i.code, "price": i.price_cents, "priceType": i.price_type,
-                            "hidden": i.hidden, "modifiedTime": i.modified_time, "categories": {"elements": [{"name": n} for n in i.categories]}} for i in items}
+                            "hidden": i.hidden, "modifiedTime": i.modified_time, "categories": {"elements": [{"id": f"CACHED{k}", "name": n} for k, n in enumerate(i.categories)]}} for i in items}
 
     def list_items(self):
         return list(self._raw.values())
@@ -173,6 +181,8 @@ def build(kind, asked, items, max_price_cents=MAX_PRICE_CENTS, categories=()):
             raise d.DraftRefused(f"Row {n}: {voice.quote(item.name)} already has a {WORDS[field]}, and I never replace one." if kind in ("A", "G") and _on(item, field) else
                                  f"Row {n}: {voice.quote(item.name)} is on this list twice.")
         proof = {}
+        if field == "categories" and item.category_ids != ():
+            raise d.DraftRefused(f"Row {n}: the till did not say in full which categories {voice.quote(item.name)} has, so I can't tell whether it has none.")
         if field == "hidden":
             if item.hidden:
                 raise d.DraftRefused(f"Row {n}: {voice.quote(item.name)} is already hidden.")
@@ -201,7 +211,7 @@ def build(kind, asked, items, max_price_cents=MAX_PRICE_CENTS, categories=()):
             except skumod.DuplicateItem:
                 raise d.DraftRefused(f"Row {n}: two till items are called {voice.quote(item.name)}. Rename one of them first.") from None
         rows.append({"id": item.id, "name": item.name, "field": field, "before": _on(item, field), "after": value, "base": item.modified_time, **proof})
-        now[item.id] = replace(item, **{field: (value,) if field == "categories" else value})   # the next row must not take the same number
+        now[item.id] = replace(item, **{field: value} if field != "categories" else {field: (value,), "category_ids": (proof["category"],)})   # the next row must not take the same number
     return _entry(kind, rows)
 
 
@@ -267,7 +277,7 @@ def _taken(row, listed):
 def _moved(row, item):
     if item is None:
         return "gone"
-    if (item.id, norm_name(item.name), item.modified_time, _on(item, row["field"])) != (row["id"], norm_name(row["name"]), row["base"], row["before"]):
+    if (item.id, norm_name(item.name), item.modified_time) != (row["id"], norm_name(row["name"]), row["base"]) or not _is(item, row, "before"):
         return "changed"
     return None
 
@@ -283,7 +293,7 @@ def _receipt(reply, listed):
 def _shows(item, row):
     """The till shows what was approved."""
     if row["field"] != "new":
-        return _on(item, row["field"]) == row["after"]
+        return _is(item, row, "after")
     return {"name": item.name, "price": item.price_cents, "priceType": item.price_type, "sku": item.sku, "hidden": item.hidden,
             **({"unitName": item.unit_name} if item.unit_name else {})} == row["after"]
 
@@ -403,7 +413,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                     break
             mark(n, "done" if right else "wrong")
             known.setdefault(row["id"], [None]).append(item)
-            own = {row["field"]: None}
+            own = {row["field"]: None, **({"category_ids": None} if row["field"] == "categories" else {})}
             other = row["field"] != "new" and _plain(item, **own) != _plain(seen, **own)   # somebody saved this very item while our write was on its way
             stop = "wrong" if not right else "edited" if other else None
         except Exception:  # noqa: BLE001
@@ -507,7 +517,7 @@ def build_undo(made, items):
                 rows.append({"id": hits[0].id, "name": r["name"], "field": "hidden", "before": False, "after": True, "base": hits[0].modified_time})
             continue
         item = now.get(r["id"])
-        if item is None or _on(item, r["field"]) != r["after"]:
+        if item is None or not _is(item, r, "after"):
             left.append(r["name"])
         else:
             rows.append({"id": item.id, "name": item.name, "field": r["field"], "before": r["after"], "after": r["before"], "base": item.modified_time,

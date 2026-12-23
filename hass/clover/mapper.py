@@ -115,6 +115,7 @@ class CloverItem:
     available: bool
     modified_time: int          # ms since the epoch
     auto_manage: bool = False   # AGE-2237: Clover turns `available` on/off by stock when true; a take-off saves it and turns it off
+    category_ids: "tuple | None" = None   # every category link by id; None when the till's answer left them out or was not whole: no proof of "none"
     removal_flags_known: bool = False  # display defaults and the read-only cache cannot prove a removal or its undo
 
 
@@ -127,6 +128,14 @@ def _names(raw, key):
     block = raw.get(key)
     els = block.get("elements") if isinstance(block, dict) else None
     return tuple(sorted({_text(e, "name", 100) for e in els if isinstance(e, dict) and _text(e, "name", 100)})) if isinstance(els, list) else ()
+
+
+def _links(raw):
+    block = raw.get("categories")
+    els = block.get("elements") if isinstance(block, dict) else None
+    if not isinstance(els, list) or not all(isinstance(e, dict) and isinstance(e.get("id"), str) and e["id"] and _text(e, "name", 100) for e in els):
+        return None
+    return tuple(sorted(e["id"] for e in els))
 
 
 def _int(raw, key):
@@ -161,6 +170,7 @@ def parse_item(raw):
         stock_modified=_int(stock_obj, "modifiedTime") if stock_obj else None,
         hidden=raw.get("hidden") is True, available=raw.get("available") is not False,
         modified_time=_int(raw, "modifiedTime") or 0, auto_manage=raw.get("autoManage") is True,
+        category_ids=_links(raw),
         removal_flags_known=all(type(raw.get(k)) is bool for k in ("hidden", "available", "autoManage")))
 
 

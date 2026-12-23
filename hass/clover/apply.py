@@ -37,6 +37,13 @@ class CreateUnverified(Exception):
     """The create went out but its receipt does not name a NEW item with the drafted SKU: no dependent write is sent."""
 
 
+class _Moved(SessionEnded):
+    """The last look, before any byte of the write, did not find the item as approved. Its message is the owner's answer."""
+
+
+CHANGED = "The till changed; ask for a fresh draft and approve its new code."
+
+
 def _compared_values(entry, raw):
     item = parse_item(raw)
     if entry.get("kind") == "take_off" and not item.removal_flags_known:
@@ -134,11 +141,22 @@ class ApplyEngine:
             item_id = draft.item_id
             sent = 0
             before = None   # the till's item ids before a create: its receipt must name none of them
+
+            def look():
+                fresh = parse_item(client.get_item(item_id))
+                if fresh.id != item_id or d.is_stale(draft, fresh) or not self._still_created_item(db, entry, fresh):
+                    raise d.DraftRefused(CHANGED)
+
+            def last_look():   # right before the write, with the connection up. One round trip stays open: Clover has no conditional write
+                try:
+                    look()
+                except d.DraftRefused as refusal:
+                    raise _Moved(str(refusal)) from None
+                except Exception:  # noqa: BLE001 - no answer is no proof, and nothing was sent
+                    raise _Moved("I couldn't read the till right before the change, so nothing was sent. Please ask again.") from None
             try:
                 if item_id:
-                    fresh = parse_item(client.get_item(item_id))
-                    if fresh.id != item_id or d.is_stale(draft, fresh) or not self._still_created_item(db, entry, fresh):
-                        raise d.DraftRefused("The till changed; ask for a fresh draft and approve its new code.")
+                    look()
                 sku = entry["after"].get("sku")
                 if sku and (draft.kind == "set_sku" or not item_id):
                     listed = client.list_items()
@@ -155,7 +173,7 @@ class ApplyEngine:
                     payload = json.loads(json.dumps(request["json"]).replace("{newItemId}", item_id or "{newItemId}"))
                     path = request["path"].replace("{newItemId}", item_id or "{newItemId}")   # a counted create's count
                     try:
-                        result = client.write(request["method"], path, payload)
+                        result = client.write(request["method"], path, payload, last=last_look if entry["item_id"] else None)
                     except CloverError as exc:
                         if self.config.single_key_testitem and exc.status in (401, 403):
                             raise d.DraftRefused("Clover would not let me make the TESTITEM change. Don't send it again; the key may not be allowed to change the till.") from None
@@ -177,12 +195,12 @@ class ApplyEngine:
                 return status
             except CreateUnverified:
                 return self._read_back(db, row["code"], entry, client, None, before)   # by the drafted SKU; nothing more is sent
-            except SessionEnded:
+            except SessionEnded as ended:
                 if sent <= 1:   # refused at the spend or before the first write's bytes: nothing reached the till
                     if admitted:
                         admitted.void()
                     self.journal.settle(db, row["code"], "failed")
-                    raise d.DraftRefused(admission.ENDED) from None
+                    raise d.DraftRefused(str(ended) if isinstance(ended, _Moved) else admission.ENDED) from None
                 return self._read_back(db, row["code"], entry, client, item_id, before)
             except d.DraftRefused:
                 if admitted:

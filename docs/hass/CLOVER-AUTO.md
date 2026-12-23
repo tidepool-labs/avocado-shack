@@ -1,6 +1,6 @@
 # New items and changes into Clover, in batches
 
-Status: kind A (barcode and SKU), new items (kind B), hiding (kind C), names (kind N) and categories (kind G) are built and off; the other kinds are a design. Nothing here writes to Clover until the owner approves this exact process and the write go-live in CLOVER.md is done. [CLOVER.md](CLOVER.md) stays the rule book; where this page asks for something it does not allow today, the section "What would have to change" says so.
+Status: kind A (barcode and SKU), new items (kind B), hiding (kind C), names (kind N), categories (kind G) and new categories (kind K) are built and off; the other kinds are a design. Nothing here writes to Clover until the owner approves this exact process and the write go-live in CLOVER.md is done. [CLOVER.md](CLOVER.md) stays the rule book; where this page asks for something it does not allow today, the section "What would have to change" says so.
 
 ## The idea
 
@@ -27,6 +27,7 @@ What always waits for a person: every write to Clover.
 | C. Hide | `hidden` only, and only from showing to hidden; showing an item stays its own yes | a person's list | show it again |
 | N. Names | `name` only; never a name another till item has | a person's list, or `rename X to Y on the till` | the old name |
 | G. Categories | an item's category, only when the till says in full that it has none (an answer without its categories is no proof; they are compared by id, not by name); the category must exist on the till | a person's list, or `put X in Y on the till` | take the item out of that one category again; the item and the category stay |
+| K. New categories | an empty category, by name; never a second one with a name the till has | a person's list | none: Hass never deletes a category. An empty one changes no item, and a person can delete it in Clover |
 | D. Counts | the stock count | a person's shelf count, never a guess from a photo | the old count, unless something was sold since |
 | E. Prices | `price` | **typed by a person**, never read from a photo or a website | the old price, unless it was changed since |
 
@@ -58,6 +59,9 @@ Order of introduction: A, then B, then C. D and E stay one change per yes until 
    - N, name: a name somebody saves on the same item in that moment is replaced without a warning.
    - G, category: nothing is lost. If somebody puts the same item in another category in that moment, it is in both; the read-back stops the list and names it.
    - B, new item: if somebody adds the same one in that moment, the till has two. The check after the write stops the list and names it; ours is still hidden, and Hass deletes nothing.
+   - K, new category: the same as a new item. The till then has two with one name, ours still empty; the check after the write stops the list and names it. A read can show ours
+     and not yet the other one, so Hass looks three times over about four seconds, and again at every later row for all it made. A double that Clover shows
+     later than that is not found; the answer says so and asks the person to look.
 
    The approval text and the page say so for their own kind, the go-live question to the owner says so, and `test_a_save_while_the_write_is_on_its_way` and `test_the_one_round_trip_per_kind` pin it.
 
@@ -78,7 +82,7 @@ Prices, first counts, anything with two candidates, showing an item at the regis
 ## Using the lists
 
 The input is a private JSON file (mode 600): `{"kind": "A", "rows": [...]}`. A row is `{"id", "name", "code", "reads": [two readings], "photo": path}` or
-`{"id", "name", "sku": true, "category"}`; for kind C `{"id", "name", "hidden": true}`; for kind N `{"id", "name", "to"}`; for kind G `{"id", "name", "category": "its name on the till"}`; for kind B `{"name", "price": "12.50", "category", "code", "reads", "photo"}` (a price can also be `"3.99 per lb"`), where the last four may be missing and a row without a price is refused. `id` and `name` are the till's. One row that is not certain refuses the whole list.
+`{"id", "name", "sku": true, "category"}`; for kind C `{"id", "name", "hidden": true}`; for kind N `{"id", "name", "to"}`; for kind G `{"id", "name", "category": "its name on the till"}`; for kind K `{"name"}`; for kind B `{"name", "price": "12.50", "category", "code", "reads", "photo"}` (a price can also be `"3.99 per lb"`), where the last four may be missing and a row without a price is refused. `id` and `name` are the till's. One row that is not certain refuses the whole list.
 
 ```text
 python3 -B hass/clover/cli.py batch rehearse --file rows.json --out DIR --host host.json   # cached till, no key, nothing sent

@@ -226,7 +226,8 @@ Clover answers **401 for both a bad token and a missing permission** (its 401 pa
 
 **What Hass writes to Clover.** `name`, `price` (cents), `priceType` (`FIXED`; `PER_UNIT` with `unitName: lb`; `VARIABLE` only to undo), `sku`, `hidden`, the item-category link, and the stock `quantity`. `code` (the barcode) in one
 case only: an empty barcode field, filled with a barcode read from the shop's own photo ([CLOVER-AUTO.md](CLOVER-AUTO.md), kind A; it travels alone, never with a
-price, and Hass never replaces one). Never tax (the till's default applies and the draft says so), `cost`, `available` or `autoManage` (Clover manages those; Hass leaves them).
+price, and Hass never replaces one). `cost` alone in a call of its own, when the owner says
+what an item costs him. Never tax (the till's default applies and the draft says so), `available` or `autoManage` (Clover manages those; Hass leaves them).
 
 **Rate limits** (Clover, "API usage and rate limits"): **16 requests per second and 5 concurrent per token** (50/s and 10 concurrent per app); a breach is HTTP 429 with an
 `X-RateLimit-...` header naming the limit, and a concurrency breach carries `Retry-After`. The client is synchronous (one request at a time), spaces requests at least 0.25 s
@@ -252,7 +253,8 @@ write card must also hold a separate write token.
 | `itemStock.quantity`, `stockAlertThreshold` | `available` (`yes` / `limited` / `no`) | approved draft (flow 5), or the separately opted-in Website stock words path below. The site never shows a count |
 | `hidden`, `available`, `autoManage` | `status` (`active`/`hidden`/`held`) | different meanings (hidden on the Register vs. hidden on the website); a disagreement is reported, never copied |
 | `modifiedTime` (ms) | (none) | the stale check and the incremental sync |
-| `cost`, tax rates, modifiers, employee or customer fields | n/a | **dropped on read** (the mapper is a whitelist) |
+| `cost` | **never** | read with the item for `X costs us 6.20`; not printed, not in the cache, never on the site |
+| tax rates, modifiers, employee or customer fields | n/a | **dropped on read** (the mapper is a whitelist) |
 | (none) | `brand`, `producerKey`, `description`, `image`, `displayBrand` | site-only; never sent to Clover |
 
 **The link.** The private table `<state>/clover/links.json` (mode 0600, never in Git, written only by the `link` commands below and by the SKU recorded at creation) holds
@@ -326,7 +328,7 @@ negative or over $1,000.00 is refused with a plain sentence), checks `pantry` is
 * **Take off, not delete (AGE-2237, `docs/hass/CLOVER-ITEM-SAFETY.md`).** Clover's DELETE is permanent and a re-created item gets a new id, so taking an item off the till is one call that sets only
   `hidden: true`, `available: false` and `autoManage: false` (whichever differ), with the values before journalled; its `undo` writes exactly those back. `hide X on the till` still sets only `hidden`.
   A real `DELETE /items/{id}` (one item, no body, never the bulk form) exists only for `delete X from the till permanently`, and only for an item a Hass create added hidden and no Hass change has shown
-  since; the full item is journalled first and the read-back must find no such item. Every write body is checked by `client.check_write`: only Hass's own fields, never tax, revenue, cost or a server field,
+  since; the full item is journalled first and the read-back must find no such item. Every write body is checked by `client.check_write`: only Hass's own fields, never tax, revenue or a server field, and a cost only by itself,
   and a category link call must name both the category and the item. A count record is never deleted.
 * **Journal and undo.** Before a call, the apply step writes an *intent* row (draft, before, after) to `<state>/clover/journal.sqlite3` (0600); after the call it reads the item back from Clover, compares, and settles
   the row `applied` or `failed`. A restart settles rows left `intent` by reading the item (the same idea as the editor's `recover`): it never applies twice. `undo` drafts the inverse (`build_undo`): old price,
@@ -337,7 +339,7 @@ negative or over $1,000.00 is refused with a plain sentence), checks `pantry` is
 * **Durable till yes (M2):** before acknowledging a yes, its bounded job is saved in the same conversation transaction as the provider id. Desk attachment at startup and provider redelivery reconcile these jobs under a process lock. Drafts may run once through all existing gates; interrupted intents become durable uncertainty and are never resent. Settled results only enqueue an outcome to the approving owner's chat. Job completion and that outbox row commit together; completed jobs may be pruned, pending jobs are never evicted (256-row cap, backpressure before acknowledgement). This guarantees one queued outcome, not exactly-once transport delivery across a lost send receipt. Website bundle crash recovery remains a separate gate; no engine is connected by this change.
 * **Stale check at apply:** the item is re-read live; if its `modifiedTime` or, for a count, a take-off or a delete, its stock's `modifiedTime` moved since the draft (a sale decrements stock on its own; a price, SKU, hide or way of selling is not about the count, so there a sale is no change), the draft is stale, nothing is written, and Mike gets a fresh draft
   that needs its own yes. The item is read once more right before the write, with the connection up, by the same check; any difference, or no answer, sends nothing.
-  **Limit:** Clover has no conditional write, so a price, way of selling, SKU or hide that somebody saves on the same item in the one round trip after that last read is replaced, forward and undo (accepted by the
+  **Limit:** Clover has no conditional write, so a price, way of selling, cost, SKU or hide that somebody saves on the same item in the one round trip after that last read is replaced, forward and undo (accepted by the
   captain's ruling of 2026-12-23 in the bound spec). Every preview of such a change and of its undo says so, and so does the question that asks Graham for writing. "Received 12" is computed from the till's current count and shown as both numbers ("Count: 12 -> 24"); a sale before that last read stops it. A sale, or a count
   typed in Clover, in the one round trip after it is missing from the count: Clover takes a count only as a whole new number. Both previews of a count say so.
 * **Clover is the source of truth for price and stock.** The site never shows a price or a count; the live policy still refuses price words in site changes (`COMMERCE_WORDS`, the "prices" protected sentences, the

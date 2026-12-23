@@ -1,0 +1,129 @@
+"""AGE-8149: one-time sign-in links and signed-in phones for the owners' private pages. Built, off: nothing makes a link yet.
+
+An owner asks Hass for the console in his own private chat; Hass answers with a link that works once, for LINK_MINUTES. Opening it and
+pressing the button signs that phone in for SESSION_DAYS. There is no password: it trusts the phone that already approves every change.
+
+`<state>/console/signin.sqlite3` (folder 0700, file 0600) keeps the SHA-256 of each link and each session, whose it is and until when.
+Never the link or the session itself, a phone number or an address: who copies this file can't sign in with it. The nightly backup
+leaves the folder out; when it is lost, the owners ask for a new link.
+"""
+import hashlib
+import os
+import re
+import secrets
+import sqlite3
+import stat
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote
+
+DIRNAME, FILENAME = "console", "signin.sqlite3"
+LINK_MINUTES, SESSION_DAYS = 10, 30
+LINKS_AN_HOUR = 5     # per owner; only his newest link works
+PHONES = 5            # signed-in phones per owner; the oldest one drops out
+SECRET = re.compile(r"[A-Za-z0-9_-]{43}")   # token_urlsafe(32): 256 random bits
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS links(hash TEXT PRIMARY KEY, who TEXT NOT NULL, made INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, who TEXT NOT NULL, made INTEGER NOT NULL, until INTEGER NOT NULL);
+"""
+
+
+class StoreUnsafe(Exception):
+    """The folder or file is not private to this user, or not a plain file. The text is that word, never a path."""
+
+
+class TooMany(Exception):
+    """This owner asked for LINKS_AN_HOUR links within the hour."""
+
+
+def path_for(state):
+    return Path(state) / DIRNAME / FILENAME
+
+
+def _hash(secret):
+    return hashlib.sha256(secret.encode("ascii")).hexdigest()
+
+
+def _safe(path):
+    """True when the store is there and private, False when there is none."""
+    for part, kind in ((path.parent, stat.S_ISDIR), (path, stat.S_ISREG)):
+        try:
+            st = os.lstat(part)
+        except FileNotFoundError:
+            return False
+        if not kind(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise StoreUnsafe("unsafe")
+    return True
+
+
+class Store:
+    def __init__(self, state):
+        self._path = path_for(state)
+
+    def __repr__(self):
+        return "Store()"
+
+    @contextmanager
+    def _change(self):
+        """One transaction no other process can write into."""
+        if not _safe(self._path):
+            self._path.parent.mkdir(mode=0o700, exist_ok=True)
+            os.close(os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+            if not _safe(self._path):
+                raise StoreUnsafe("unsafe")
+        with closing(sqlite3.connect(self._path, isolation_level=None, timeout=10)) as db:
+            db.executescript(SCHEMA)
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+
+    def new_link(self, who, now):
+        """The secret of a new link for the owner `who`. It ends every earlier link of his."""
+        if not isinstance(who, str) or not who:
+            raise ValueError("who")
+        at = int(now.timestamp())
+        secret = secrets.token_urlsafe(32)
+        with self._change() as db:
+            db.execute("DELETE FROM links WHERE made<=?", (at - 3600,))
+            if db.execute("SELECT count(*) FROM links WHERE who=?", (who,)).fetchone()[0] >= LINKS_AN_HOUR:
+                raise TooMany()
+            db.execute("UPDATE links SET used=1 WHERE who=?", (who,))
+            db.execute("INSERT INTO links(hash,who,made) VALUES(?,?,?)", (_hash(secret), who, at))
+        return secret
+
+    def redeem(self, secret, now):
+        """(session secret, seconds it lasts) for a link that is unused and in time, else None. The link is spent in the same step."""
+        if not isinstance(secret, str) or not SECRET.fullmatch(secret) or not _safe(self._path):
+            return None
+        at, lasts = int(now.timestamp()), SESSION_DAYS * 86_400
+        session = secrets.token_urlsafe(32)
+        with self._change() as db:
+            row = db.execute("SELECT who FROM links WHERE hash=? AND used=0 AND made<=? AND made>?", (_hash(secret), at, at - LINK_MINUTES * 60)).fetchone()
+            if row is None:
+                return None
+            db.execute("UPDATE links SET used=1 WHERE hash=?", (_hash(secret),))
+            db.execute("DELETE FROM sessions WHERE until<=?", (at,))
+            db.execute("INSERT INTO sessions VALUES(?,?,?,?)", (_hash(session), row[0], at, at + lasts))
+            db.execute("DELETE FROM sessions WHERE who=? AND hash NOT IN (SELECT hash FROM sessions WHERE who=? ORDER BY made DESC, rowid DESC LIMIT ?)", (row[0], row[0], PHONES))
+        return session, lasts
+
+    def session(self, secret, now):
+        """(who, until) of a signed-in phone, else None. Reads only."""
+        if not isinstance(secret, str) or not SECRET.fullmatch(secret) or not _safe(self._path):
+            return None
+        with closing(sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=5)) as db:
+            row = db.execute("SELECT who, until FROM sessions WHERE hash=? AND until>?", (_hash(secret), int(now.timestamp()))).fetchone()
+        return row and (row[0], datetime.fromtimestamp(row[1], timezone.utc))
+
+    def sign_out(self, who):
+        """Every phone and every open link of this owner ends now. Returns how many phones were signed in."""
+        if not _safe(self._path):
+            return 0
+        with self._change() as db:
+            db.execute("UPDATE links SET used=1 WHERE who=?", (who,))
+            return db.execute("DELETE FROM sessions WHERE who=?", (who,)).rowcount

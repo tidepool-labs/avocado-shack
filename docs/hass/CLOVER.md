@@ -183,7 +183,7 @@ everything". This section wins where older text below says "inventory only".
 3. **SKU:** `AS-<CAT>-<NAME up to 18>-<NN>`, e.g. `AS-PAN-SUNSHINE-OLIVE-OIL-01`; deterministic, issued once and never changed, collision-checked against every SKU and barcode in the till and again live right before the create.
 4. **Write safety:** every write is a draft in plain words, needs the owner's `yes <code>` bound to the asker, daily cap, one yes even for a big price move, no deletes (hide only), journalled before and after so `undo` restores, Clover decides price and stock, the site never shows a price; no checkout, payment, refund, discount or order calls exist.
 5. **Inventory flows:** `how many X`, `low stock` (reads); `received 12 X`, `set X to 7`, `X sold out`, `new item: ...`, `change price of X to ...` (drafts); a count that reaches zero (or restarts from zero) carries the website's Sold out / Available word in the same draft, one yes.
-6. **Sync:** read-only pull every 15 minutes plus on demand, a private cache, answers older than 20 minutes labelled "as of", "can't reach the till" when it is down, nothing quoted after 24 hours, writes never from cache; only items and stock are pulled, no sales or customer data, nothing leaves the box except the HTTPS calls to Clover.
+6. **Sync:** read-only pull every hour, one fresh read of the item a question is about, a private cache, answers older than 75 minutes labelled "as of", "can't reach the till" when it is down, nothing quoted after 24 hours, writes never from cache; only items and stock are pulled, no sales or customer data, nothing leaves the box except the HTTPS calls to Clover.
 7. **Rollout:** G makes a developer account, a sandbox merchant and a sandbox token; build cards follow on the sandbox; a go-live card (G approves) swaps in a read-only production token first and a write token only after a clean read-only week.
 
 ---
@@ -230,7 +230,7 @@ read, used for matching, never written), tax (the till's default applies and the
 **Rate limits** (Clover, "API usage and rate limits"): **16 requests per second and 5 concurrent per token** (50/s and 10 concurrent per app); a breach is HTTP 429 with an
 `X-RateLimit-...` header naming the limit, and a concurrency breach carries `Retry-After`. The client is synchronous (one request at a time), spaces requests at least 0.25 s
 (4/s), retries 429 and 5xx up to 3 times (waiting `Retry-After` seconds, clamped to 1-30, else 1, 2, 4 seconds), then raises `RateLimited` (the reply says "the till is busy,
-try again in a minute"). A normal day is a handful of requests every 15 minutes; the limits are not a design pressure.
+try again in a minute"). A normal day is a handful of requests every hour; the limits are not a design pressure.
 
 **Sandbox.** All build and rehearsal use a Clover **sandbox test merchant** (created in the developer dashboard under *Test Merchants*; Clover provides a sample inventory file to
 import). HASS-CLOVER-2: G installed a **production read token** (Inventory: Read only) on 2026-11-10 and the real store is connected READ-ONLY with
@@ -369,17 +369,18 @@ unchanged. "Got more honey in" with a linked product asks "How many came in?" (a
 
 ## 6. Sync, cache, staleness, privacy
 
-* **Pull** (read-only, the client in section 1): every 15 minutes an incremental pull (`filter=modifiedTime>=` the last pull minus 2 minutes, `expand=itemStock,categories,tags`), plus a full pull nightly at 03:15 Pacific that replaces the
+* **Pull, as designed** (read-only, the client in section 1): an incremental pull (`filter=modifiedTime>=` the last pull minus 2 minutes, `expand=itemStock,categories,tags`), plus a full pull nightly at 03:15 Pacific that replaces the
   cache (this catches items removed in the till). **On demand:** a question about one item re-reads that item first if the cache is over 5 minutes old; a write always re-reads the item live (at draft time and again at apply).
 * **Cache (HASS-CLOVER-2, built):** `<state>/clover/cache.sqlite3` (folder 0700, file 0600, owner the service user; `hass/clover/cache.py`). One sync replaces every row
   in one transaction. Per item: id, name, SKU, barcode `code`, price in cents, price type, unit, category ids and names, hidden, available, the stock count (from
   `GET /item_stocks` where the merchant counts the item, else none) and modified times; plus `asOf`, `lastAttempt`, `lastResult` (one fixed word), `failures` and
   `nextAttempt`. It is derivable and not in the state backup; it is never in git (the sync refuses a state folder inside the repository) and never on the site.
   No `cost`, no tax, no sales, no customer or employee data exists in it.
-* **Built in HASS-CLOVER-2:** a FULL pull every 15 minutes (`hass-clover-sync.timer`; a shop's few hundred items are 2 requests), paging, pacing (0.25 s),
-  retries (429/5xx, `Retry-After`), and a backoff between failing runs (15, 30, 60, 120, then every 240 minutes; `--force` ignores it). The incremental pull and
-  the on-demand re-read above are not built (a later card may add them).
-* **Staleness label** (`hass/clover/reads.py`): up to 20 minutes old, answered as is; older, `(till count as of 3:09 pm)` (`Sun 4:30 pm` if not today); Clover unreachable: `I can't reach the till right now. The last count I have is from 2:00 pm,
+* **Built in HASS-CLOVER-2:** a FULL pull every hour (`hass-clover-sync.timer`, hourly since AGE-7674, every 15 minutes before; a shop's few hundred items are 2 requests), paging, pacing (0.25 s),
+  retries (429/5xx, `Retry-After`), and a backoff between failing runs (15, 30, 60, 120, then every 240 minutes; `--force` ignores it). The incremental pull is
+  not built. The on-demand re-read is (AGE-7674, `TillDesk.one_now`): one GET of the one item asked about, 5 second limit, no retry; when it fails the saved
+  copy answers as "I can't reach the till right now" with its time.
+* **Staleness label** (`hass/clover/reads.py`): up to 75 minutes old, answered as is; older, `(till count as of 3:09 pm)` (`Sun 4:30 pm` if not today); Clover unreachable: `I can't reach the till right now. The last count I have is from 2:00 pm,
   so treat it as old.` before the answer; over 24 hours old: no count is quoted at all ("I have not been able to read the till since Sun 2:30 pm, so I will not quote a count that old.").
 * **When Clover is unreachable** (network down, 5xx after retries, 429 after retries, 401 after the token is revoked or expired): reads answer from the cache with the label above; **writes are refused** ("I can't reach the till, so nothing
   was changed") and a 401 is reported as a health problem to the operator by reason word only (the token is never mentioned). The site and the rest of Hass are unaffected.
@@ -436,11 +437,11 @@ Facts: merchant id `W68KRZHTAH801` (an identifier, not a secret); environment `p
 6. **Chat:** `systemctl --user restart hass-worker` (the worker reads host.json at start; with the block it answers till questions). Owner smoke test:
    `how many <item> do we have`, `low stock`, `is <item> in stock`, `is <item> sold out` answer from the cache; `change the price of <item> to 5` answers
    "I can read the till but I can't change it yet."; a hike or website question is unchanged.
-7. **Health:** `hass-health` now also reports `clover-token` (one word) and `clover-sync` (no good pull for over 2 h, with the last result word).
+7. **Health:** `hass-health` now also reports `clover-token` (one word) and `clover-sync` (no good pull for over 3 h, with the last result word).
 8. **Turn it off:** `systemctl --user disable --now hass-clover-sync.timer`, remove the `clover` block, restart `hass-worker`. The cache may stay (private) or be
    removed by the operator. G revokes the token in the Clover dashboard if it is ever exposed.
 
-What the owner sees (voice rules): counts as the till has them; after 20 minutes `(till count as of 3:05 pm)`; when the last pull failed, "I can't reach the
+What the owner sees (voice rules): counts as the till has them; after 75 minutes `(till count as of 3:05 pm)`; when the last pull failed, "I can't reach the
 till right now. The last count I have is from 2:00 pm, so treat it as old."; over 24 hours, no count at all; before the first pull, "I haven't been able to
 read the till yet ..."; any add/change of an item, count or price: "I can read the till but I can't change it yet." A question is claimed only when it uses
 stock words (`do we have`, `left`, `in stock`, `on hand`, `sold out`) or names a till item; hike, sign-up, website, draft or photo questions go on as before.
@@ -603,3 +604,20 @@ name. It is an undo, so the daily cap never blocks it; it still needs its own fr
 `yes <code>`, which re-reads the item and refuses if it moved again. The count stays
 and nothing is deleted. The first count's `undo` (a count is never deleted) names the
 create's code instead.
+
+## Write go-live (AGE-7674)
+
+The owner's yes on the go-live card comes first. The write key (`hass-write`, Inventory Read + Write) is already stored in its own private file; nobody opens
+it. `scripts/hass/clover_write_switch.py` connects it by changing five fields of host.json and nothing else. All commands run in the folder of the installed
+runtime. HOST is the path of host.json, FILE the path of the write key file. The switch holds the locks of `host.py mode` and of a runtime release; while one
+of those runs it answers `busy` and changes nothing.
+
+1. `python3 -B scripts/hass/clover_write_switch.py on --host HOST --write-token-file FILE` says what would change; the same with `--apply` does it and
+   keeps a copy of the old file. The daily limit starts at 5. It refuses while FENCE is missing, so no till session can be open, and while the demo lock is on.
+2. `python3 -B hass/host.py check --host HOST` must say `clover: ok` and `writeMode: live`; then
+   `python3 -B scripts/hass/clover_write_readiness.py --host HOST` must exit 0. Restart `hass-worker`.
+3. In an attended session: the price of TESTITEM up one cent and back, each with the owner's yes. Then, on another day, the first five changes, each with its own yes (one list only if the card allowed lists).
+4. When those are right, `python3 -B scripts/hass/clover_write_switch.py on --host HOST --write-token-file FILE --cap 25 --apply` raises the daily limit to 25. Restart `hass-worker`.
+
+**Back to read-only at any time:** `python3 -B hass/clover/cli.py session stop --host HOST` ends a running session at once;
+`python3 -B scripts/hass/clover_write_switch.py off --host HOST --apply` takes the five fields out again, also after a later release has rewritten host.json. Restart `hass-worker`. Reading goes on as before.

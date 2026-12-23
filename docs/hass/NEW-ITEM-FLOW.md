@@ -17,6 +17,8 @@ that came first: short answers, then the rules. Mike's side is in [the phone gui
    JPEG), wired into `photos.install` behind the setting `houseRender` (off unless the setting is the JSON value `true`). Its
    pinned dependency is Pillow 13.0.0 (`PILLOW_VERSION` in `.github/workflows/check.yml`, [PILLOW-HOST.md](PILLOW-HOST.md));
    the venv `~/.local/share/hass/venv` has it, the system python does not.
+   For pictures made by an agent instead of in a chat (the whole catalog, a folder of photos) use the skill
+   [skills/product-render](../../skills/product-render/SKILL.md): the reviewed standard, with its checks and release gate.
 3. **Descriptions and maker stories.** Descriptions: 2 to 3 sentences, 59 to 167 characters, present tense, no digits, `!`,
    `?` or hype words, a serving suggestion in a calm voice. Maker stories: 3 to 4 sentences, third person, present tense,
    taken from the maker's own about page. The checks are in `hass/house_style.py` and `hass/claims.py`.

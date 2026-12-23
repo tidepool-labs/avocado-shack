@@ -43,7 +43,7 @@ class FutureStampTests(unittest.TestCase):
         at = reads.when(NOW - 25 * timedelta(hours=1), NOW)
         for age, reachable, want in (
                 (10 * M, True, ("fresh", "")),
-                (21 * M, True, ("stale", f"(till count as of {reads.when(NOW - 21 * M, NOW)})")),
+                (76 * M, True, ("stale", f"(till count as of {reads.when(NOW - 76 * M, NOW)})")),
                 (timedelta(hours=25), True, ("too-old", f"I have not been able to read the till since {at}, "
                                              "so I will not quote a count that old. Check the till, or ask me again in a few minutes.")),
                 (21 * M, False, ("unreachable", "I can't reach the till right now. The last count I have is from "

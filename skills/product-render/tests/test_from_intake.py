@@ -81,6 +81,35 @@ class FromIntake(unittest.TestCase):
         self.photos(a="bad now")                                      # its old picture must not stay behind
         self.assertEqual(len(self.run_all(*both)[2]), 1)
 
+    def test_a_picture_goes_when_its_product_is_no_draft_of_this_report_any_more(self):
+        self.photos(a="good a", b="good b", c="good c")
+        jam, honey, figs = product("a.jpg"), product("b.jpg", name="Honey"), product("c.jpg", name="Figs")
+        mine = lambda: sorted(p.name[:-12] for p in self.out.glob("*.json"))  # noqa: E731
+        self.run_all(jam, honey, figs)
+        self.assertEqual(len(mine()), 3)
+        (self.out / "other.json").write_text('{"somebody": "else"}')
+        renamed = product("b.jpg", name="Wildflower honey")
+        _, _, made = self.run_all({**jam, "draft": None}, renamed)        # one is a question now, one has another name, one is gone
+        self.assertEqual(made, [f"{fi.name_of(renamed)}.webp"])
+        self.assertEqual(sorted(p.name for p in self.out.glob("*.json")), sorted([f"{fi.name_of(renamed)}.json", "other.json"]))
+        _, page, made = self.run_all()
+        self.assertEqual((made, "0 drafts" in page), ([], True))
+
+    def test_one_run_at_a_time_for_a_folder_and_for_a_page(self):
+        self.photos(a="good a")
+        self.run_all(product("a.jpg"))
+        state = lambda: [(p.name, p.stat().st_mtime_ns) for p in sorted([*self.out.iterdir(), self.dir / "p.html"])]  # noqa: E731
+        before = state()
+        other = self.dir / "other"
+        other.mkdir()
+        self.photos(a="bad now")                                          # this run would take the picture away and rewrite the page
+        for out, page in ((self.out, other / "x.html"), (other, self.dir / "p.html")):
+            with fi.only_run(out, page):
+                self.assertEqual(self.run_all(product("a.jpg"))[0], 75)
+            self.assertEqual(state(), before)
+        self.assertEqual(self.asked, ["good a"])
+        self.assertEqual(self.run_all(product("a.jpg"))[0], 1)            # free again
+
     def test_a_changed_check_makes_the_picture_again_and_a_busy_photo_asks_for_a_look(self):
         self.photos(a="good busy a")
         _, page, _ = self.run_all(product("a.jpg"))

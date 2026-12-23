@@ -6,13 +6,17 @@
 question, waits. The front photo comes first, then the others. A product none of whose photos is good enough is listed with the reason for
 each one, so somebody can take a better photo. Nothing is published, linked or changed: the output is a private folder and a private page.
 
-A picture made earlier is kept as long as the photo, the style and the checks are the same, so a second run only does what is new.
-Exit 0: every draft has a picture. Exit 1: some have none (the page says why). Exit 2: wrong use or a missing tool.
+A picture made earlier is kept as long as the photo, the style and the checks are the same, so a second run only does what is new. The folder
+holds the drafts of this report and nothing older: the picture of a product that is gone, renamed or no draft any more is taken out first.
+One run at a time for a folder and for a page.
+Exit 0: every draft has a picture. Exit 1: some have none (the page says why). Exit 2: wrong use or a missing tool. Exit 75: another run is
+at work, try again later.
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import html
 import io
@@ -21,6 +25,7 @@ import os
 import re
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -48,6 +53,29 @@ def write(path, data):
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+@contextmanager
+def only_run(out, page):
+    """One run at a time for this folder and for this page, from reading the report to the last write: an older run never lands on a newer one."""
+    held = []
+    try:
+        for path, how in ((out, os.O_RDONLY | os.O_DIRECTORY), (Path(page).with_name(f".{Path(page).name}.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW)):
+            held.append(os.open(path, how | os.O_CLOEXEC, 0o600))
+            fcntl.flock(held[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        for fd in held:
+            os.close(fd)
+
+
+def clear_old(out, names):
+    """Take out the pictures of an earlier report. Only pairs this script wrote (their note says which photo and rules); the note goes first,
+    because the release reads the notes."""
+    for note_at in out.glob("*.json"):
+        if note_at.stem not in names and {"photo", "rules", "picture_sha256"} <= set(json.loads(note_at.read_text("utf-8"))):
+            note_at.unlink()
+            note_at.with_suffix(".webp").unlink(missing_ok=True)
 
 
 def name_of(product):
@@ -83,7 +111,7 @@ def picture(product, inbox, out, st, model, cache):
         write(webp_at, webp)
         write(note_at, (json.dumps({"photo": photo, "result": "pass", "rules": st["rules"], **note}, indent=1, sort_keys=True) + "\n").encode())
         return {"name": name, "photo": photo, "tried": tried, "busy": note.get("background") == "busy"}
-    for old in (out / f"{name}.webp", out / f"{name}.json"):
+    for old in (out / f"{name}.json", out / f"{name}.webp"):
         old.unlink(missing_ok=True)      # made from a photo that is gone or no longer good enough
     return {"name": name, "photo": None, "tried": tried}
 
@@ -133,10 +161,21 @@ def main(argv=None):
     except ImportError:
         pass
     render.cv2.setNumThreads(1)
-    st, out = render.load_style(args.style), Path(args.out)
-    st["rules"] = rules(args.style)
+    out = Path(args.out)
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        with only_run(out, args.page):
+            return make(args, out)
+    except BlockingIOError:
+        print(f"another run is using {out} or {args.page}; nothing was changed", file=sys.stderr)
+        return 75
+
+
+def make(args, out):
+    st = render.load_style(args.style)
+    st["rules"] = rules(args.style)
     drafts = [p for p in json.loads(Path(args.report).read_text("utf-8"))["products"] if p.get("draft")]
+    clear_old(out, {name_of(p) for p in drafts})
     done = []
     for product in drafts:
         done.append((product, picture(product, args.inbox, out, st, args.model, args.cache)))

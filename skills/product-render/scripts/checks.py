@@ -44,12 +44,34 @@ def frame(seen, page, share):
 
 
 def lost(seen, raw, product, page):
-    """Share of the product's area that is clearly goods in the photo (strong colour or dark) but bare page in the picture."""
+    """Share of the product's area that is clearly goods in the photo (strong colour or dark) but bare page in the picture. The deep
+    shadow at the foot of the goods is dark too, but it fades out; a lost piece ends in a sharp edge, so only those pieces count."""
     share = raw / page
     goods = (share.max(2) - share.min(2) > .38) | (share.mean(2) < .40)
-    goods = cv2.morphologyEx(goods.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)) > 0
-    bare = np.abs(seen - page).max(2) < 12
-    return float((goods & bare).sum() / max(1, (product > .5).sum()))
+    goods = cv2.morphologyEx(goods.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    hit = goods & (np.abs(seen - page).max(2) < 12).astype(np.uint8)
+    hit = cv2.morphologyEx(hit, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))  # thinner than this is the outline's own tolerance
+    n, lab, stat, _ = cv2.connectedComponentsWithStats(hit, connectivity=8)
+    near = cv2.dilate((product > .3).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    total = 0
+    for i in range(1, n):
+        if stat[i, cv2.CC_STAT_AREA] >= 30 and edge_step(raw, lab == i, near) > EDGE:
+            total += int(stat[i, cv2.CC_STAT_AREA])
+    return total / max(1, int((product > .5).sum()))
+
+
+EDGE = 80  # levels between a piece and what lies just outside it; measured: shadows 24 to 38, real lost pieces 105 to 208
+
+
+def edge_step(raw, piece, near):
+    """Median brightness and colour step across the free outer edge of a piece, from 3 px inside to 5 px outside."""
+    k = np.ones((3, 3), np.uint8)
+    m = piece.astype(np.uint8)
+    out = (cv2.dilate(m, k, iterations=5) > 0) & (cv2.dilate(m, k, iterations=4) == 0) & ~near
+    if out.sum() < 12:
+        return 0.0
+    mean_in = cv2.blur(raw * m[..., None], (17, 17)) / np.maximum(cv2.blur(m.astype(np.float32), (17, 17)), 1e-3)[..., None]
+    return float(np.median(np.abs(raw - mean_in).max(2)[out]))
 
 
 def shadow_under(seen, source, product):

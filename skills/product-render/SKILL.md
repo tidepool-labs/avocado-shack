@@ -31,19 +31,19 @@ Same photo, same `style.json`, same model file: same bytes. Change the look only
 | colour_mean, colour_worst | the product's colour moved by more than 2.0 on average or 8.0 at worst (Lab) |
 | size_in_frame | the product fills less than 60 or more than 93 percent |
 | shadow | the added shadow is missing or above the style's own cap |
-| lost_product | more than 0.3 percent of the product is in the photo but bare page in the picture |
+| lost_product | more than 0.3 percent of the product is in the photo but bare page in the picture. Only pieces at least 9 px thick with a sharp outer edge count; a shadow fades out |
 
 ## What it does not check
 
 - Whether the words are right for the item. Read the label against the listing's title yourself.
-- A pale part cut away from a pale product (a white tub). Look at the picture.
+- A pale part cut away from a pale product (a white tub), or a strip thinner than 9 px. Look at the picture.
 - Leftover grey under or around clear plastic, roots and leaves. Look at the picture.
 - How natural the shadow looks. The check only knows that it is there.
 
 ## When a photo is held
 
 - "the background is not plain pale paper": clean it first with `hass/photo_polish.py`, then run again.
-- "a part of the product was cut away": compare photo and picture. A very dark shadow at the foot of the goods can cause this too; the picture then needs a person's yes. Do not raise the limit to get one photo through.
+- "a part of the product was cut away": compare photo and picture. Do not raise the limit to get one photo through.
 - "the photo is only N px": ask for a larger photo. Never enlarge it first.
 
 ## Tests

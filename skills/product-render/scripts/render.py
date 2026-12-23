@@ -113,15 +113,49 @@ def tidy(mask):
     return a
 
 
+def soft_foot(seen, al, page, st):
+    """How much of the photo's own shadow to keep under the goods, 0..1. Only where the outline ends inside a soft shadow: there a cut
+    would show as a hard line, so the shadow fades out over a few pixels instead. A product that ends sharply at the ground (a tub, a
+    jug) gets nothing. Never cuts into the goods."""
+    r = st["foot"]
+    g = cv2.GaussianBlur(seen.mean(2), (0, 0), 1)
+    step = np.zeros_like(g)
+    step[3:-3] = np.abs(g[6:] - g[:-6])                       # brightness step across 6 px, up and down
+    h, w = g.shape
+    firm = al > .5
+    soft = np.zeros(w, np.float32)
+    lows = np.full(w, h, np.int32)
+    for x in np.nonzero(firm.any(0))[0]:
+        low = lows[x] = h - 1 - int(np.argmax(firm[::-1, x]))
+        if low + 8 < h and step[max(0, low - 2):low + 5, x].max() <= r["soft"] and page.mean() - g[low + 2, x] > r["dark"]:
+            soft[x] = 1
+    soft = cv2.GaussianBlur(cv2.morphologyEx(soft[None], cv2.MORPH_OPEN, np.ones((1, 9))), (0, 0), sigmaX=12, sigmaY=.1)[0]
+    t = np.clip(1 - cv2.distanceTransform((~firm).astype(np.uint8), cv2.DIST_L2, 5) / r["fade"], 0, 1)
+    under = np.arange(h)[:, None] > lows[None] - 4
+    need = np.maximum((page - seen) / page, 0).max(2)
+    return np.clip(need * t * t * (3 - 2 * t) * soft[None] * under, 0, 1)
+
+
+def inside(st):
+    """1 in the picture, falling to 0 before the bare outer frame."""
+    s = st["size"]
+    e = np.minimum(np.arange(s), s - 1 - np.arange(s)).astype(np.float32) / s
+    t = np.clip((e - st["bare_frame"] - .002) / .02, 0, 1)
+    return np.outer(t, t)
+
+
 # ------------------------------------------------------------------ frame: same size, same ground line for every product
 def place(flat, a, st):
     ys, xs = np.nonzero(a > .5)
     box = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
     _col, al, mat, _raw = fit(flat, a, box, st)
-    ys, xs = np.nonzero(al > .06)  # clear rims reach past the firm outline: fit again to everything that shows
-    k, left, top = mat[0, 0], mat[0, 2], mat[1, 2]
-    wide = (xs.min() - left) / k, (xs.max() + 1 - left) / k, (ys.min() - top) / k, (ys.max() + 1 - top) / k
-    return fit(flat, a, (min(box[0], wide[0]), max(box[1], wide[1]), min(box[2], wide[2]), max(box[3], wide[3])), st)
+    for _ in range(2):  # clear rims reach past the firm outline: fit again to everything that shows well
+        ys, xs = np.nonzero(al > .3)
+        k, left, top = mat[0, 0], mat[0, 2], mat[1, 2]
+        wide = (xs.min() - left) / k, (xs.max() + 1 - left) / k, (ys.min() - top) / k, (ys.max() + 1 - top) / k
+        box = min(box[0], wide[0]), max(box[1], wide[1]), min(box[2], wide[2]), max(box[3], wide[3])
+        col, al, mat, raw = fit(flat, a, box, st)
+    return col, al, mat, raw
 
 
 def fit(flat, a, box, st):
@@ -135,15 +169,39 @@ def fit(flat, a, box, st):
         flat, a = cv2.GaussianBlur(flat, (0, 0), sig), cv2.GaussianBlur(a, (0, 0), sig)
     seen = cv2.warpAffine(flat, mat, (s, s), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_CONSTANT, borderValue=st["page_rgb"])
     al = np.clip(cv2.warpAffine(a, mat, (s, s), flags=cv2.INTER_CUBIC), 0, 1)
-    # clear plastic and glass rims: fine lines right beside the product, as thin as they are in the photo
-    g = seen.mean(2)
-    fine = np.abs(g - cv2.GaussianBlur(g, (0, 0), 6))
-    line = cv2.GaussianBlur(np.clip((fine - 1.6) / 3, 0, 1).astype(np.float32), (0, 0), 1.5)
-    zone = cv2.GaussianBlur(cv2.dilate((al > .5).astype(np.float32), np.ones((37, 37), np.uint8)), (0, 0), 3)
-    need = np.maximum((page - seen) / page, (seen - page) / (255 - page)).max(2)
-    al = np.maximum(al, np.clip(need * line * zone, 0, 1))
+    al = np.maximum(al, np.maximum(clear_parts(seen, al, page, st), soft_foot(seen, al, page, st)) * inside(st))
     thin = np.clip(al, .02, 1)[..., None]
     return np.clip((seen - (1 - thin) * page) / thin, 0, 255), al, mat, seen
+
+
+def clear_parts(seen, al, page, st):
+    """How much of clear plastic and glass to keep beside the firm outline, 0..1. A moulded rim catches light: it has strong bright and
+    strong dark lines side by side (22 levels or more each way in the shop's photos). A cast shadow never has both (17 at most), so it
+    is left out. A see-through pack has no edge to cut along: inside the hull of goods and rims the photo is shown as it is, and
+    outside it fades out over a few pixels, so a lip, a corner or a tab is whole."""
+    r = st["clear"]
+    g = seen.mean(2)
+    fine = g - cv2.GaussianBlur(g, (0, 0), r["line_sigma"])
+    line = np.clip((np.abs(fine) - r["line_from"]) / r["line_range"], 0, 1).astype(np.float32)
+    firm = (al > .5).astype(np.uint8)
+    zone = cv2.dilate(firm, np.ones((r["reach"], r["reach"]), np.uint8))
+    outside = zone & (1 - cv2.dilate(firm, np.ones((5, 5), np.uint8)))
+    sharp = cv2.morphologyEx(((line > .5).astype(np.uint8)) & outside, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    n, lab, stat, _ = cv2.connectedComponentsWithStats(sharp, connectivity=8)
+    rim = np.zeros(firm.shape, np.uint8)
+    for i in range(1, n):  # a rim is a long line; grain and paper marks are short
+        if max(stat[i, cv2.CC_STAT_WIDTH], stat[i, cv2.CC_STAT_HEIGHT]) >= r["min_length"]:
+            low, high = np.percentile(fine[lab == i], (5, 95))
+            if min(-low, high) >= r["both_ways"]:
+                rim[lab == i] = 1
+    if not rim.any():
+        return np.zeros(firm.shape, np.float32)
+    points = cv2.findNonZero(firm | rim)
+    pack = cv2.fillConvexPoly(np.zeros(firm.shape, np.uint8), cv2.convexHull(points), 1)
+    t = np.clip(1 - cv2.distanceTransform(1 - pack, cv2.DIST_L2, 5) / r["fade"], 0, 1)
+    keep = (t * t * (3 - 2 * t)).astype(np.float32)
+    need = np.maximum((page - seen) / page, (seen - page) / (255 - page)).max(2)
+    return np.clip(need * keep, 0, 1)
 
 
 def sharpen(col, al, st):

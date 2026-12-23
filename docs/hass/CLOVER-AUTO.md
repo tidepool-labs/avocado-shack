@@ -50,7 +50,7 @@ Order of introduction: A, then B, then C. D and E stay one change per yes until 
 4. A barcode is written only if no other till item has it. A barcode that is already on two till items is a question for a person.
 5. A new item is refused if the till has an item with the same barcode, or the same name, hidden ones included.
 6. The private state is backed up before the session, and the restore is proven first.
-7. One sender at a time: a batch is admitted once, under the same lock that covers its checks and its writes, so two workers can never send the same batch or give two items one barcode. Someone can still edit Clover by hand at the same moment. Clover offers no lock against that, so after each barcode or new item Hass reads the till again for a second item with the same barcode, and stops the batch if it finds one.
+7. One sender at a time: a batch is admitted once, under the same lock that covers its checks and its writes, so two workers can never send the same batch or give two items one barcode. Someone can still edit Clover by hand at the same moment. Clover offers no lock and no conditional write against that, so: the approval text asks that nobody edits items until Hass answers; each item is read once more inside the send, after the connection is up, and is skipped if it changed; and after each row Hass reads the till again and stops the batch if a second item has the same barcode or SKU, or if any other item was edited meanwhile (a sale does not count as an edit). What stays open is one round trip, well under a second: a value typed into the same field of the same item in that moment would be replaced.
 
 ## Undo
 

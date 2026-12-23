@@ -34,6 +34,11 @@ class ListTill(NewItemTill):
     lag = 0   # how many reads of the categories don't show a new one yet
 
     def __call__(self, req):
+        if "/categories/" in req.url:   # one category: only its name
+            self.seen.append(req)
+            one = next(c for c in self.__dict__.setdefault("groups", [{"id": "FAKECAT00001", "name": "Pantry"}]) if c["id"] == req.url.rsplit("/", 1)[1])
+            one.update(json.loads(req.body))
+            return Response(200, {}, json.dumps(one).encode())
         if req.url.split("?", 1)[0].endswith("/categories"):
             self.seen.append(req)
             have = self.__dict__.setdefault("groups", [{"id": "FAKECAT00001", "name": "Pantry"}])
@@ -1077,6 +1082,171 @@ class NewCategories(Lists):
                           ([{"name": "Eggs", "price": "1"}], "not one new category"), (["Eggs"], "not one new category")):
             with self.subTest(why=why), self.assertRaisesRegex(d.DraftRefused, why):
                 batch.build("K", rows, self.items(), categories=self.HAVE)
+
+
+class CategoryName(Lists):
+    """`rename category X to Y on the till`."""
+
+    def setUp(self):
+        super().setUp()
+        self.till.groups = [{"id": "FAKECAT00001", "name": "Pantry"}, {"id": "FAKECAT00002", "name": "Snacks"}]
+
+    def names(self):
+        return [c["name"] for c in self.till.groups]
+
+    def writes(self):
+        return [(r.method, r.url.split("FAKEMERCH0001", 1)[1], json.loads(r.body)) for r in self.till.seen if r.method != "GET"]
+
+    def renaming(self, undo=False):
+        """The code of a waiting rename of Snacks to Chips, or of its undo."""
+        self.open()
+        code = batch.rename_category(self.engine, "snacks", "Chips", sender="mike", chat="private")[0]
+        if undo:
+            self.said(code)
+            code = self.engine.undo(code, sender="mike", chat="private")[0]
+        self.till.seen.clear()
+        return code
+
+    def at_read(self, n, act):
+        """`act` runs right after the n-th read of the categories from now on ("write": while our write is on its way)."""
+        real, reads = self.till, []
+
+        def transport(req):
+            if req.method == "POST" and n == "write":
+                act()
+            reply = real(req)
+            if req.method == "GET" and req.url.split("?", 1)[0].endswith("/categories"):
+                reads.append(1)
+                if len(reads) == n:
+                    act()
+            return reply
+        self.engine = self.make(transport=transport)
+
+    def test_by_text_and_back(self):
+        self.open()
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        intent = desk.first("Rename category snacks to Chips and nuts on the till.", "mike", "private")
+        self.assertEqual(intent, ("till", "category_name", "snacks", "Chips and nuts"))
+        text = desk.answer(intent, None, sender="mike", chat="private")
+        for said in ("Make 1 category name change on the till?", "Chips and nuts", "I could replace a name you give this category at the same moment without noticing",
+                     "if you make one with the new name, the till has it twice"):
+            self.assertIn(said, text)
+        self.assertEqual(self.writes(), [])
+        code = next(c for c, r in self.rows().items() if r["status"] == "draft")
+        text = self.said(code)
+        for said in ("Done and read back: 1.", "Its items are still in it.", f"say undo {code}", "Clover can show one late"):
+            self.assertIn(said, text)
+        self.assertEqual(self.names(), ["Pantry", "Chips and nuts"])
+        back, asked = self.engine.undo(code, sender="mike", chat="private")
+        self.assertIn("Undo 1 category name change on the till?", asked)
+        self.assertNotIn("say undo", self.said(back))
+        self.assertEqual(self.names(), ["Pantry", "Snacks"])
+        self.assertEqual(self.writes(), [("POST", "/categories/FAKECAT00002", {"name": "Chips and nuts"}), ("POST", "/categories/FAKECAT00002", {"name": "Snacks"})])
+        with self.assertRaisesRegex(d.DraftRefused, "That was an undo"):
+            self.engine.undo(back, sender="mike", chat="private")
+        self.assertEqual(desk.first("rename plum jam to Category jam on the till", "mike", "private")[1], "rename")   # an item's own rename stays one
+
+    def test_capitals_only(self):
+        self.open()
+        code = batch.rename_category(self.engine, "Snacks", "SNACKS", sender="mike", chat="private")[0]
+        self.said(code)
+        self.assertEqual((self.outcome(code), self.names()), ((["done"], None, "applied"), ["Pantry", "SNACKS"]))
+
+    def test_somebody_else_at_either_look_sends_nothing(self):
+        for undo in (False, True):
+            new = "Snacks" if undo else "Chips"
+            for read in (1, 2):   # after the first look and before the last one; and after it: that is the accepted round trip
+                for what, act, outcome in (
+                        ("renamed", lambda: self.till.groups[1].update(name="Nibbles"), (["skipped"], None, "failed")),
+                        ("deleted", lambda: self.till.groups.pop(1), (["skipped"], None, "failed")),
+                        ("name taken", lambda: self.till.groups.append({"id": "FAKECAT00003", "name": new.upper()}), (["skipped"], None, "failed")),   # noqa: B023
+                        ("another one", lambda: self.till.groups.append({"id": "FAKECAT00003", "name": "Tea"}), (["waiting"], "edited", "failed"))):
+                    if read == 2 and what == "deleted":
+                        continue   # nothing left to rename: the fake has no such answer
+                    with self.subTest(undo=undo, read=read, what=what):
+                        self.setUp()
+                        code = self.renaming(undo)
+                        self.at_read(read, act)
+                        text = self.said(code)
+                        if read == 1:
+                            self.assertEqual((self.outcome(code), self.writes()), (outcome, []))
+                            self.assertNotIn(f"category {new}", text)
+                        else:
+                            self.assertEqual(len(self.writes()), 1)
+                            self.assertEqual(self.outcome(code)[1], "pair" if what == "name taken" else None)
+
+    def test_a_double_is_named_also_when_it_shows_late(self):
+        for hidden in (0, 1, 3):
+            with self.subTest(hidden=hidden):
+                self.setUp()
+                code, real, reads = self.renaming(), self.till, []
+
+                def transport(req):
+                    reply = real(req)   # noqa: B023
+                    if req.method == "POST":
+                        reads.append(1)   # noqa: B023
+                    elif reads and req.url.split("?", 1)[0].endswith("/categories"):   # noqa: B023
+                        reads.append(1)   # noqa: B023
+                        if len(reads) > hidden + 1:   # noqa: B023
+                            return Response(200, {}, json.dumps({"elements": [*real.groups, {"id": "FAKECAT00009", "name": "CHIPS"}]}).encode())   # noqa: B023
+                    return reply
+                self.engine = self.make(transport=transport)
+                text = self.said(code)
+                self.assertEqual(self.outcome(code), (["done"], "pair", "failed"))
+                self.assertIn("Please look at Chips on the till: there are two now.", text)
+                self.assertNotIn("I saw no double", text)
+
+    def test_no_proof_is_no_done(self):
+        """The answer says yes and the name is not there; the answer is lost and it is; it can't be read back at all."""
+        def answer(real, req, how):
+            if how == "ignored" and req.method == "POST":
+                self.till.seen.append(req)
+                return Response(200, {}, b"{}")
+            reply = real(req)
+            if how == "lost" and req.method == "POST" or how == "silent" and self.writes():
+                raise OSError("no answer")
+            return reply
+        for how, outcome, name in (("ignored", (["wrong"], "wrong", "failed"), "Snacks"), ("lost", (["done"], None, "applied"), "Chips"),
+                                   ("silent", (["sent"], "unclear", "uncertain"), "Chips")):
+            with self.subTest(how=how):
+                self.setUp()
+                code, real = self.renaming(), self.till
+                self.engine = self.make(transport=lambda req: answer(real, req, how))   # noqa: B023
+                self.said(code)
+                self.assertEqual((self.outcome(code), len(self.writes()), self.names()[1]), (outcome, 1, name))
+                if how != "lost":
+                    self.engine = self.make()   # the till answers again
+                    with self.assertRaisesRegex(d.DraftRefused, "was not renamed"):
+                        self.engine.undo(code, sender="mike", chat="private")
+
+    def test_an_undo_never_replaces_a_newer_name(self):
+        code = self.renaming()
+        self.said(code)
+        self.till.groups[1]["name"] = "Nibbles"
+        with self.assertRaisesRegex(d.DraftRefused, "its name was changed since"):
+            self.engine.undo(code, sender="mike", chat="private")
+        self.till.groups = [{"id": "FAKECAT00002", "name": "Chips"}, {"id": "FAKECAT00003", "name": "snacks"}]
+        with self.assertRaisesRegex(d.DraftRefused, "already has a category"):
+            self.engine.undo(code, sender="mike", chat="private")
+
+    def test_what_is_refused(self):
+        self.open()
+        for old, new, why in (("Bread", "Loaves", "no category with that name"), ("Snacks", "pantry", "already has a category"), ("Snacks", "Snacks", "already has that name")):
+            with self.subTest(old=old, new=new), self.assertRaisesRegex(d.DraftRefused, why):
+                batch.rename_category(self.engine, old, new, sender="mike", chat="private")
+        with self.assertRaisesRegex(d.DraftRefused, "Only the owner"):
+            batch.rename_category(self.engine, "Snacks", "Chips", sender="other", chat="private")
+        with self.assertRaises(d.DraftRefused):
+            batch.build("R", [{"name": "Snacks", "to": "Chips"}], self.items(), categories=[("FAKECAT00002", "Snacks")])   # by text only
+        with self.assertRaisesRegex(d.DraftRefused, "that setting has to change first"):
+            batch._renamed(("FAKECAT00002", "Snacks"), "Chips", [("FAKECAT00002", "Snacks")], {"pantry": "snacks"})
+        self.till.groups.append({"id": "FAKECAT00003", "name": "SNACKS"})
+        with self.assertRaisesRegex(d.DraftRefused, "two categories"):
+            batch.rename_category(self.engine, "Snacks", "Chips", sender="mike", chat="private")
+        for path, body in (("/categories/FAKECAT00002", {"name": "Chips", "items": []}), ("/categories/FAKECAT00002", {"name": " "}), ("/categories/a/b", {"name": "Chips"}),
+                           ("/categories/FAKECAT00002?x=1", {"name": "Chips"}), ("/categories/FAKECAT00002", {"deleted": True})):
+            with self.subTest(path=path, body=body), self.assertRaises(CloverRefused):
+                check_write("POST", path, body)
 
 
 class NewItems(Lists):

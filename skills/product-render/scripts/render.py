@@ -76,11 +76,14 @@ def paper(rgb, product, st):
         out[..., c] = np.maximum(big @ k, 1)
     lo, hi = st["light"]["paper_gain"]
     gain = np.array(st["page_rgb"]) / out.reshape(-1, 3).mean(0)
-    return out, gain, float(even.mean()) if ((gain >= lo) & (gain <= hi)).all() else 0.0
+    fair = ((gain >= lo) & (gain <= hi)).all() and gain.max() / gain.min() <= st["light"]["cast"]      # more than this is no small correction any more
+    return out, gain, float(even.mean()) if fair else 0.0
 
 
 def missed(rgb, mask):
-    """Goods beside the product that the outline model left out (a whole orange behind a jar), never a warm shadow."""
+    """Goods beside the product that the outline model left out (a whole orange behind a jar), never a deep or warm shadow. Goods have a
+    sharp outer edge, and most have a colour of their own. Measured on the shop's 170 pictures: goods 60 to 122 levels of edge and .30 or
+    more of tint; shadows .25 at most, with 54 or less except for a few thin strips. What this leaves out wrongly, ``lost_product`` holds."""
     rim = np.concatenate([rgb[:20].reshape(-1, 3), rgb[-20:].reshape(-1, 3), rgb[:, :20].reshape(-1, 3), rgb[:, -20:].reshape(-1, 3)])
     share = rgb / np.maximum(np.median(rim, axis=0), 1)
     tint, luma = share.max(2) - share.min(2), share.mean(2)
@@ -89,11 +92,13 @@ def missed(rgb, mask):
     core = (mask > .5).astype(np.uint8)
     left = cv2.morphologyEx(weak & (1 - cv2.dilate(core, np.ones((5, 5), np.uint8))), cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
     n, lab, stat, _ = cv2.connectedComponentsWithStats(left, connectivity=8)
-    keep = np.zeros(core.shape, np.uint8)
+    keep, near = np.zeros(core.shape, np.uint8), cv2.dilate((mask > .3).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
     for i in range(1, n):
         one = lab == i
         if stat[i, cv2.CC_STAT_AREA] > .002 * core.size and strong[one].mean() > .4:
-            keep |= one.astype(np.uint8)
+            edge = checks.edge_step(rgb, one, near)
+            if edge > checks.EDGE or (edge > 45 and np.median(tint[one]) > .28):
+                keep |= one.astype(np.uint8)
     if not keep.any():
         return mask
     keep |= cv2.dilate(keep, np.ones((7, 7), np.uint8)) & weak
@@ -121,13 +126,14 @@ def tidy(mask):
 
 
 def near_light(seen, al, page, st):
-    """How much of the photo's own shadow to keep, 0..1: all of it at the goods, none past ``fade`` px, evenly in between. The same for
-    every product and every side, so no part of a shadow ends in a line or a patch. Never cuts into the goods."""
+    """How much of the photo's own shadow to keep, 0..1: all of it where the goods touch the ground, falling off fast (``curve``), none past
+    ``fade`` px. A broad dark shadow kept at one strength and then stopped looks like a band. The same for every product and every side.
+    Never cuts into the goods."""
     r = st["near"]
     t = np.clip(1 - cv2.distanceTransform((al <= .5).astype(np.uint8), cv2.DIST_L2, 5) / r["fade"], 0, 1)
     need = np.maximum((page - seen) / page, 0).max(2)
     need = np.clip((need - r["haze"]) / (1 - r["haze"]), 0, 1)     # paper grain is not a shadow
-    return need * t * t * (3 - 2 * t)
+    return need * t ** r["curve"]
 
 
 def inside(st, ramp):
@@ -139,7 +145,7 @@ def inside(st, ramp):
     return np.outer(t, t)
 
 
-# ------------------------------------------------------------------ frame: same size, same ground line for every product
+# ------------------------------------------------------------------ frame: every product looks equally large and stands on one line
 def place(flat, a, st):
     ys, xs = np.nonzero(a > .5)
     box = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
@@ -156,7 +162,8 @@ def place(flat, a, st):
 def fit(flat, a, box, st):
     s, f, page = st["size"], st["frame"], np.array(st["page_rgb"], np.float32)
     x0, x1, y0, y1 = box
-    k = min(f["fill"] * s / max(x1 - x0, y1 - y0), f["max_enlarge"])
+    # by the area one sees: a full square basket at the length of a bottle would look twice as big.
+    k = min(f["widest"] * s / (x1 - x0), f["tallest"] * s / (y1 - y0), f["look"] * s / float(np.sqrt((a > .5).sum())), f["max_enlarge"])
     mid = .5 + (y1 - y0) * k / s / 2
     foot = min(f["ground"], mid + f["pull_to_ground"] * max(0, f["ground"] - mid))
     mat = np.float32([[k, 0, s / 2 - (x0 + x1) / 2 * k], [0, k, foot * s - y1 * k]])
@@ -166,7 +173,7 @@ def fit(flat, a, box, st):
     al = np.clip(cv2.warpAffine(a, mat, (s, s), flags=cv2.INTER_CUBIC), 0, 1)
     if st.get("busy"):
         return own_edges(seen, al), al, mat, seen
-    al = np.maximum(al, np.maximum(clear_parts(seen, al, page, st) * inside(st, .02), near_light(seen, al, page, st) * inside(st, .06)))
+    al = np.maximum(al, np.maximum(clear_parts(seen, al, page, st) * inside(st, .02), near_light(seen, al, page, st) * inside(st, .02)))
     thin = np.clip(al, .02, 1)[..., None]
     return np.clip((seen - (1 - thin) * page) / thin, 0, 255), al, mat, seen
 
@@ -186,7 +193,8 @@ def clear_parts(seen, al, page, st):
     """How much of clear plastic and glass to keep beside the firm outline, 0..1. A moulded rim catches light: it has strong bright and
     strong dark lines side by side (22 levels or more each way in the shop's photos). A cast shadow never has both (17 at most), so it
     is left out. A see-through pack has no edge to cut along: inside the hull of goods and rims the photo is shown as it is, and
-    outside it fades out over a few pixels, so a lip, a corner or a tab is whole."""
+    outside it fades out over a few pixels, so a lip, a corner or a tab is whole. Such a rim stands off the goods (24 px or more in the
+    shop's clear packs); a shiny seam, dry roots or a basket's own lip stay within 12 px and are no reason to keep the ground."""
     r = st["clear"]
     g = seen.mean(2)
     fine = g - cv2.GaussianBlur(g, (0, 0), r["line_sigma"])
@@ -196,11 +204,11 @@ def clear_parts(seen, al, page, st):
     outside = zone & (1 - cv2.dilate(firm, np.ones((5, 5), np.uint8)))
     sharp = cv2.morphologyEx(((line > .5).astype(np.uint8)) & outside, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
     n, lab, stat, _ = cv2.connectedComponentsWithStats(sharp, connectivity=8)
-    rim = np.zeros(firm.shape, np.uint8)
+    rim, away = np.zeros(firm.shape, np.uint8), cv2.distanceTransform(1 - firm, cv2.DIST_L2, 5)
     for i in range(1, n):  # a rim is a long line; grain and paper marks are short
         if max(stat[i, cv2.CC_STAT_WIDTH], stat[i, cv2.CC_STAT_HEIGHT]) >= r["min_length"]:
             low, high = np.percentile(fine[lab == i], (5, 95))
-            if min(-low, high) >= r["both_ways"]:
+            if min(-low, high) >= r["both_ways"] and np.percentile(away[lab == i], 90) >= r["stands_off"]:
                 rim[lab == i] = 1
     if not rim.any():
         return np.zeros(firm.shape, np.float32)
@@ -235,7 +243,7 @@ def render(data, st, model, cache=None):
     if side > 2400:
         im.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
     rgb = np.asarray(im, np.float32)
-    mask = matte.outline(im, model, cache, sha(data))
+    mask = first = matte.outline(im, model, cache, sha(data))
     whole(mask)
     _, _, plain = paper(rgb, mask, st)
     st = {**st, "busy": plain < st["light"]["plain_from"]}
@@ -246,14 +254,12 @@ def render(data, st, model, cache=None):
         mask = missed(rgb, mask)
         bg, gain, _ = paper(rgb, mask, st)
         flat = np.clip(rgb * (np.array(st["page_rgb"], np.float32) / bg), 0, 255)
-    col, al, mat, raw = place(flat, tidy(mask), st)
+    col, al, mat, _ = place(flat, tidy(mask), st)
     picture = layers(sharpen(col, al, st), al)
     buf = io.BytesIO()
     picture.save(buf, "WEBP", quality=st["webp_quality"], alpha_quality=100, method=6)
     webp = buf.getvalue()
-    page = np.array(st["page_rgb"], np.float32)
-    source_on_page = col * al[..., None] + page * (1 - al[..., None])
-    found = checks.measure(webp, source_on_page, al, raw, st)
+    found = checks.measure(webp, rgb, first, mat, st)
     fails = checks.fails(found, st)
     return webp, {"style": st["version"], "photo_sha256": sha(data), "matte_model_sha256": matte.model_sha(model),
                   "picture_sha256": sha(webp), "bytes": len(webp), "background": "busy" if st["busy"] else "plain", "plain": round(plain, 3), "paper_gain": [round(float(g), 4) for g in gain],

@@ -1,4 +1,7 @@
-"""Measured checks: the finished picture as a shopper sees it (on the page colour) against the photo it came from."""
+"""Measured checks: the finished picture as a shopper sees it (on the page colour) against the untouched photo it came from.
+
+Nothing the renderer worked out on the way is trusted here, only where it put the photo: the light change, the colours, the print and
+what was cut away are all measured again from the two pictures."""
 from __future__ import annotations
 
 import io
@@ -43,21 +46,35 @@ def frame(seen, page, share):
     return int(np.abs(seen - page).max(2)[ring].max())
 
 
-def lost(seen, raw, product, page):
-    """Share of the product's area that is clearly goods in the photo (strong colour or dark) but bare page in the picture. The deep
-    shadow at the foot of the goods is dark too, but it fades out; a lost piece ends in a sharp edge, so only those pieces count."""
-    share = raw / page
+def moved(x, mat, size):
+    """The photo (or its outline) in the place the picture has it, and nothing else done to it."""
+    k = float(mat[0][0])
+    if k < 1 and (sig := .45 * (1 / k - 1)) > .05:
+        x = cv2.GaussianBlur(x, (0, 0), sig)
+    return cv2.warpAffine(x, np.float32(mat), (size, size), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE)
+
+
+def smooth(x, inside, sigma):
+    """Blur that only looks at pixels inside, so nothing beside the product colours it."""
+    m = inside.astype(np.float32)
+    return cv2.GaussianBlur(x * m[..., None], (0, 0), sigma) / np.maximum(cv2.GaussianBlur(m, (0, 0), sigma), 1e-3)[..., None]
+
+
+def lost(photo, paper, bare, product):
+    """Pixels that are clearly goods in the untouched photo but bare page in the picture. The deep shadow at the foot of the goods is dark
+    too, but it fades out: a lost piece has a sharp edge, and lost print has fine lines. Paper has neither."""
+    share = photo / paper
     goods = (share.max(2) - share.min(2) > .38) | (share.mean(2) < .40)
-    goods = cv2.morphologyEx(goods.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    hit = goods & (np.abs(seen - page).max(2) < 12).astype(np.uint8)
+    hit = cv2.morphologyEx(goods.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)) & bare
     hit = cv2.morphologyEx(hit, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))  # thinner than this is the outline's own tolerance
-    n, lab, stat, _ = cv2.connectedComponentsWithStats(hit, connectivity=8)
-    near = cv2.dilate((product > .3).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
-    total = 0
-    for i in range(1, n):
-        if stat[i, cv2.CC_STAT_AREA] >= 30 and edge_step(raw, lab == i, near) > EDGE:
-            total += int(stat[i, cv2.CC_STAT_AREA])
-    return total / max(1, int((product > .5).sum()))
+    near = cv2.dilate(product.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    n, lab_, stat, _ = cv2.connectedComponentsWithStats(hit, connectivity=8)
+    total = sum(int(stat[i, cv2.CC_STAT_AREA]) for i in range(1, n) if stat[i, cv2.CC_STAT_AREA] >= 30 and edge_step(photo, lab_ == i, near) > EDGE)
+    grey = photo.mean(2)
+    line = ((cv2.GaussianBlur(grey, (0, 0), 3) - grey) > 18) & (bare > 0) & ~near
+    word = cv2.morphologyEx(line.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n, _, stat, _ = cv2.connectedComponentsWithStats(word, connectivity=8)
+    return total + sum(int(stat[i, cv2.CC_STAT_AREA]) for i in range(1, n) if stat[i, cv2.CC_STAT_AREA] >= 60)
 
 
 EDGE = 80  # levels between a piece and what lies just outside it; measured: shadows 24 to 38, real lost pieces 105 to 208
@@ -74,11 +91,10 @@ def edge_step(raw, piece, near):
     return float(np.median(np.abs(raw - mean_in).max(2)[out]))
 
 
-def shadow_under(seen, source, product):
-    """How much darker than the photo the ground just under the product's lowest edge is, in levels 0..255. The standard adds nothing."""
+def dark_added(seen, source, product):
+    """How much darker than the photo the ground just under the product's lowest edge is, in levels. Below 0: the photo's shadow was faded."""
     s = seen.shape[0]
-    ins = product > .5
-    low = np.where(ins.any(0), s - 1 - np.argmax(ins[::-1], 0), -1)
+    low = np.where(product.any(0), s - 1 - np.argmax(product[::-1], 0), -1)
     foot = low.max()
     dark = source.mean(2) - seen.mean(2)
     got = [dark[low[x] + 2:low[x] + 9, x].mean() for x in np.nonzero(low > foot - 14)[0] if low[x] + 9 < s]
@@ -96,21 +112,31 @@ def outline(product):
     return round(float(soft), 2), sum(a > .01 * areas[0] for a in areas[1:])
 
 
-def measure(webp, source, product, raw, st):
-    """``source``: the photo, evenly lit, moved to the same place on the page colour. ``product``: its outline 0..1 there.
-    ``raw``: the same photo before anything was cut away."""
-    page = np.array(st["page_rgb"], np.float32)
-    seen, s = on_page(webp, st["page_rgb"]), st["size"]
-    solid = cv2.erode((product > .98).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-    off = np.linalg.norm(cv2.GaussianBlur(lab(seen), (0, 0), 6) - cv2.GaussianBlur(lab(source), (0, 0), 6), axis=2)[solid]
-    ys, xs = np.nonzero(product > .5)
+def measure(webp, photo, first, mat, st):
+    """``photo``: the untouched photo. ``first``: the outline model's own answer for it, 0..1, before anything was changed. ``mat``: where
+    the photo went in the picture."""
+    page, s = np.array(st["page_rgb"], np.float32), st["size"]
+    seen = on_page(webp, st["page_rgb"])
+    shown = np.asarray(Image.open(io.BytesIO(webp)).convert("RGBA"), np.float32)[..., 3] / 255
+    was, own = np.clip(moved(photo, mat, s), 0, 255), np.clip(moved(first, mat, s), 0, 1)
+    product, solid = shown > .5, cv2.erode((shown > .98).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    light = seen[solid].mean(0) / np.maximum(was[solid].mean(0), 1)      # one even light change is allowed, in small limits; all else is a colour change
+    even = np.clip(was * light, 0, 255)
+    off = np.linalg.norm(smooth(lab(seen), solid, 6) - smooth(lab(even), solid, 6), axis=2)[solid]
+    rim = np.concatenate([photo[:20].reshape(-1, 3), photo[-20:].reshape(-1, 3), photo[:, :20].reshape(-1, 3), photo[:, -20:].reshape(-1, 3)])
+    gone = int(((own > .5) & (shown < .1)).sum())      # the model called it product and it is not shown
+    if not st.get("busy"):      # in front of a shelf there is no paper, so what else was goods cannot be told
+        gone += lost(was, np.maximum(np.median(rim, 0), 1), (np.abs(seen - page).max(2) < 12).astype(np.uint8), product)
+    ys, xs = np.nonzero(product)
     foot = int(ys.max())
-    out = {"frame_edge": frame(seen, page, st["bare_frame"]), "label_detail": round(detail(seen.mean(2), source.mean(2), solid), 3),
+    out = {"frame_edge": frame(seen, page, st["bare_frame"]), "label_detail": round(detail(seen.mean(2), was.mean(2), solid), 3),
            "colour_mean": round(float(off.mean()), 2), "colour_worst": round(float(np.percentile(off, 99.5)), 2),
+           "light_change": round(float(np.abs(light - 1).max()), 3), "cast": round(float(light.max() / light.min()), 3),
            "size_in_frame": round(float(max(xs.max() - xs.min(), foot - ys.min()) + 1) / s, 3), "ground_line": round((foot + 1) / s, 3),
-           "shadow": round(shadow_under(seen, source, product), 1), "lost_product": 0.0 if st.get("busy") else round(lost(seen, raw, product, page), 4)}
+           "look": round(float(np.sqrt(product.mean())), 3), "dark_added": round(dark_added(seen, even, own > .5), 1),
+           "lost_product": round(gone / max(1, int(product.sum())), 4)}
     if st.get("busy"):
-        out["outline_width"], out["extra_pieces"] = outline(product)
+        out["outline_width"], out["extra_pieces"] = outline(own)
     for width in st["phone_widths"]:  # the browser shrinks the picture; the frame must stay bare there too
         small = cv2.resize(seen, (width, width), interpolation=cv2.INTER_AREA)
         out[f"frame_edge_{width}"] = frame(small, page, st["bare_frame"])
@@ -123,11 +149,13 @@ def fails(found, st):
         bad.append("the picture's edge shows against the page colour")
     if found["label_detail"] < lim["label_detail"]:
         bad.append("fine print differs from the photo")
-    if found["colour_mean"] > lim["colour_mean"] or found["colour_worst"] > lim["colour_worst"]:
+    if found["colour_mean"] > lim["colour_mean"] or found["colour_worst"] > lim["colour_worst"] or found["cast"] > lim["cast"]:
         bad.append("the product's colour differs from the photo")
     if not lim["size_in_frame"][0] <= found["size_in_frame"] <= lim["size_in_frame"][1]:
         bad.append("the product is too small or too large in the picture")
-    if not lim["shadow"][0] <= found["shadow"] <= lim["shadow"][1]:
+    if found["light_change"] > lim["light_change"]:
+        bad.append("the product is much lighter or darker than in the photo")
+    if found["dark_added"] > lim["dark_added"]:
         bad.append("something dark was added under the product")
     if found["lost_product"] > lim["lost_product"]:
         bad.append("a part of the product was cut away")

@@ -8,7 +8,7 @@ One photo in, one picture out: the product alone on the site's page colour, no p
 
 **The photo must be a real one.** This tool only promises that the picture's label is the same as in the photo it was given. The site's old product pictures (`photo-product-NNN`) were made by an image model and some of their labels are wrong: 070 says Boca Roots, the real tray says Jayleaf. For a labelled pack, use a real photo from the shop, or compare every readable word with one before release. `labels.csv` holds what was compared.
 
-The standard is version `floating-2`, chosen in five blind review rounds (AGE-7674). [PRODUCT-RENDER-STYLE.md](PRODUCT-RENDER-STYLE.md) says what each value is for.
+The standard is version `floating-3`, chosen in five blind review rounds (AGE-7674). [PRODUCT-RENDER-STYLE.md](PRODUCT-RENDER-STYLE.md) says what each value is for.
 
 ## Run
 
@@ -46,10 +46,11 @@ The skill measures how plain the background is (`plain` in the `.json`: studio p
 |---|---|
 | frame_edge (full size, 430, 390 and 180 px) | the outer frame differs from the page colour by more than 1 level of 255 |
 | label_detail | fine print is less than 0.85 alike in its weakest 1 percent of windows |
-| colour_mean, colour_worst | the product's colour moved by more than 2.0 on average or 8.0 at worst (Lab) |
-| size_in_frame | the product fills less than 60 or more than 93 percent |
-| shadow | something dark was added under the product |
-| lost_product | more than 0.3 percent of the product is in the photo but bare page in the picture. Only pieces at least 9 px thick with a sharp outer edge count; a shadow fades out |
+| colour_mean, colour_worst, cast | the product's colour moved by more than 2.0 on average or 8.0 at worst (Lab), or one colour more than 10 percent against another |
+| light_change | the product is more than 25 percent lighter or darker than in the photo |
+| size_in_frame | the product fills less than 60 or more than 94 percent |
+| dark_added | something dark was added under the product |
+| lost_product | more than 0.3 percent of the product is in the photo but not in the picture: a part of the model's outline, a clearly coloured or dark piece at least 9 px thick with a sharp edge, or fine dark lines (print). A shadow fades out and has none of these. In front of a busy background only the first can be measured |
 | outline_width (busy place) | the soft edge is wider than 4 px on average: the outline is not sure |
 | extra_pieces (busy place) | a second thing was cut out too |
 | before anything else | the goods, or a neighbour, run out of the photo; the short side is under 700 px |

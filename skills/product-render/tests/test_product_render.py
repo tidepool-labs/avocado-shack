@@ -99,6 +99,76 @@ class ProductRender(unittest.TestCase):
             im.paste(Image.merge("RGBA", (r, g.point(lambda v: min(255, v + 45)), b, a)))
         self.assertIn("the product's colour differs from the photo", self.verdict(changed(self.webp, redden)))
 
+    def inside(self, name, edit, data=None):
+        """The verdict when one step of the renderer itself goes wrong."""
+        real = getattr(render, name)
+        with mock.patch.object(render, name, lambda *a: edit(real(*a))):
+            return run(data or self.data)[1]["fails"]
+
+    def test_a_colour_change_made_by_the_renderer_is_caught(self):
+        # Bug (review of #862): the picture was compared with the photo after the renderer's own changes, so these passed.
+        colour, light = "the product's colour differs from the photo", "the product is much lighter or darker than in the photo"
+        self.assertIn(colour, self.inside("sharpen", lambda col: np.clip(col * np.float32([1.0, 1.0, .85]), 0, 255)))
+        self.assertIn(light, self.inside("sharpen", lambda col: np.clip(col * .7, 0, 255)))
+
+        def one_corner(col):
+            col = col.copy()
+            col[:540, :540] = np.clip(col[:540, :540] + np.float32([-40, 25, 25]), 0, 255)
+            return col
+        self.assertIn(colour, self.inside("sharpen", one_corner))
+
+    def test_print_the_renderer_wiped_is_caught(self):
+        def wipe(col):
+            return np.where(np.abs(col.mean(2) - col.mean(2).max())[..., None] < 60, np.float32([178, 52, 40]), col)      # pale letters painted over
+        self.assertIn("fine print differs from the photo", self.inside("sharpen", wipe))
+
+    def test_print_outside_the_outline_is_caught(self):
+        # Words on a clear lid: the outline model takes the box only, the picture would lose the words.
+        im = Image.open(io.BytesIO(self.data))
+        d = ImageDraw.Draw(im)
+        for i in range(4):
+            d.text((740, 300 + i * 40), "KEEP COLD", fill=(30, 40, 60), font_size=26)
+        b = io.BytesIO()
+        im.save(b, "PNG")
+        self.assertIn("a part of the product was cut away", run(b.getvalue())[1]["fails"])
+
+    def test_a_piece_of_the_outline_that_is_not_shown_is_caught(self):
+        def bite(mask):
+            mask = mask.copy()
+            mask[700:, 330:520] = 0
+            return mask
+        self.assertIn("a part of the product was cut away", self.inside("tidy", bite))
+
+    def test_light_far_from_the_page_is_left_alone(self):
+        # Paper that is much darker or tinted would need a big change of the pack's own colours: then the photo keeps its light.
+        for tint in ((.62, .62, .62), (1.0, .93, .78)):
+            im = np.asarray(Image.open(io.BytesIO(self.data)), np.float32) * np.float32(tint)
+            b = io.BytesIO()
+            Image.fromarray(im.astype(np.uint8)).save(b, "PNG")
+            note = run(b.getvalue())[1]
+            self.assertEqual(note["background"], "busy", tint)
+            self.assertLess(note["checks"]["light_change"], .02)
+
+    def test_full_and_slim_goods_look_equally_large(self):
+        # Bug (Graham, 12-22): at one length for all, baskets of berries looked huge and spread-out avocados small.
+        size = {}
+        for name, box in (("slim", (420, 100, 580, 900)), ("square", (190, 190, 810, 810)), ("wide", (150, 380, 850, 700))):
+            a = np.zeros((1000, 1000), np.float32)
+            a[box[1]:box[3], box[0]:box[2]] = 1
+            _, al, _, _ = render.fit(np.full((1000, 1000, 3), 200, np.float32), a, (box[0], box[2], box[1], box[3]), {**ST, "busy": True})
+            ys, xs = np.nonzero(al > .5)
+            size[name] = max(np.ptp(xs), np.ptp(ys)) / 1080, float(np.sqrt((al > .5).mean()))
+        self.assertAlmostEqual(size["square"][1], ST["frame"]["look"], delta=.01)
+        self.assertAlmostEqual(size["slim"][0], ST["frame"]["tallest"], delta=.01)
+        self.assertLess(size["square"][0], size["wide"][0])
+
+    def test_the_photos_shadow_stays_close(self):
+        shown = np.asarray(Image.open(io.BytesIO(self.webp)).convert("RGBA"))[..., 3]
+        goods = cv2.morphologyEx((shown > 250).astype(np.uint8), cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+        away = cv2.distanceTransform(1 - goods, cv2.DIST_L2, 5)
+        self.assertGreater(shown[(away > 3) & (away < 8)].max(), 20)      # there is one
+        self.assertLessEqual(shown[away > ST["near"]["fade"] + 4].max(), 2)
+
     def test_a_visible_photo_box_is_caught(self):
         def tint(im):
             sheet = Image.new("RGBA", im.size, (240, 236, 226, 255))
@@ -120,6 +190,34 @@ class ProductRender(unittest.TestCase):
         self.assertTrue(r > 200 and b < 90, (r, g, b))
         self.assertEqual(note["fails"], [])
 
+    def test_a_deep_shadow_is_not_taken_for_goods(self):
+        # Bug (Graham, 12-22: the watermelon's shadow is smudgy): a dark shadow was kept whole as if it were a second product.
+        im = np.asarray(Image.open(io.BytesIO(self.data)), np.float32)
+        dark = np.zeros(im.shape[:2], np.float32)
+        dark[800:900, 640:900] = 1
+        dark = cv2.GaussianBlur(dark, (0, 0), 16)[..., None] * .68
+        goods = np.zeros(im.shape[:2], bool)
+        goods[BOX[1]:BOX[3] + 1, BOX[0]:BOX[2] + 1] = True
+        b = io.BytesIO()
+        Image.fromarray(np.where(goods[..., None], im, im * (1 - dark)).astype(np.uint8)).save(b, "PNG")
+        webp, note, _ = run(b.getvalue())
+        (k, _, x), (_, _, y) = note["transform"]
+        shown = np.asarray(Image.open(io.BytesIO(webp)).convert("RGBA"))[..., 3]
+        self.assertEqual(note["fails"], [])
+        self.assertLess(shown[round(850 * k + y), round(780 * k + x)], 3)
+
+    def test_a_shiny_line_close_to_the_goods_is_no_clear_pack(self):
+        # Bug: a pouch's silver seam counted as a plastic rim, and the grey ground round the pouch was kept.
+        def lines(gap):
+            seen = np.full((1080, 1080, 3), 225, np.float32)
+            al = np.zeros((1080, 1080), np.float32)
+            al[300:800, 300:800] = 1
+            for i, v in enumerate((130, 130, 255, 255, 130, 130)):      # dark, bright, dark: how a moulded edge shines
+                seen[350:750, 800 + gap + i] = v
+            return float(render.clear_parts(seen, al, PAGE, ST)[350:750, 805:830].mean())
+        self.assertEqual(lines(6), 0)
+        self.assertGreater(lines(40), .02)
+
     def test_a_part_cut_away_is_caught(self):
         with mock.patch.object(render, "missed", lambda rgb, mask: mask):
             self.assertIn("a part of the product was cut away", run(photo(orange=True))[1]["fails"])
@@ -136,9 +234,10 @@ class ProductRender(unittest.TestCase):
         webp, note, rest = run(b.getvalue())
         self.assertEqual(note["background"], "busy")
         seen = np.abs(checks.on_page(webp, ST["page_rgb"]) - PAGE).max(2)
-        far = cv2.dilate((rest[1] > .5).astype(np.uint8), np.ones((9, 9), np.uint8)) == 0
+        goods = np.asarray(Image.open(io.BytesIO(webp)).convert("RGBA"), np.float32)[..., 3] / 255
+        far = cv2.dilate((checks.moved(rest[1], rest[2], ST["size"]) > .5).astype(np.uint8), np.ones((9, 9), np.uint8)) == 0
         self.assertLessEqual(seen[far].max(), 1)
-        edge = (rest[1] > .3) & (rest[1] < .9)      # the soft edge has the pack's own red, not the wall's colours
+        edge = (goods > .3) & (goods < .9)      # the soft edge has the pack's own red, not the wall's colours
         colour = np.asarray(Image.open(io.BytesIO(webp)).convert("RGBA"), np.float32)[..., :3][edge]
         self.assertLess(np.abs(np.median(colour, 0) - (178, 52, 40)).max(), 25)
 

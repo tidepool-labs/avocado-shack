@@ -831,6 +831,20 @@ class Simple(unittest.TestCase):
         self.assertEqual(self.say(chat, "what do shop towels ring up at?")[1],
                          ["The till changed that item: it is now Paper roll, SKU P-1. Paper roll: $7.00 each on the till."])
 
+    def test_asking_by_a_sku_the_item_no_longer_has_says_so_first(self):
+        from dataclasses import replace
+        for question, answer in (("price", "Shop towels: $4.50 each on the till."), ("how_many", "Shop towels: 11 in the till.")):
+            with self.subTest(question=question):
+                chat, _ = self.chat(act(playbook="till_read", question=question, item="OLD-1"))
+                self.till(chat, ("Shop towels", "12"), ("Trial tea", "3"))
+                snap = chat.conv.till._snapshot()[0]
+                snap = replace(snap, items=(replace(snap.items[0], sku="OLD-1"), *snap.items[1:]))
+                chat.conv.till._snapshot = lambda: (snap, True)   # noqa: B023
+                chat.now += timedelta(minutes=30)
+                chat.conv.till._live = lambda item_id: {"id": item_id, "name": "Shop towels", "sku": "NEW-1", "price": 450, "priceType": "FIXED",
+                                                        "itemStock": {"quantity": 11}}
+                self.assertEqual(self.say(chat, "what about OLD-1 on the till?")[1], ["The till changed that item: it is now Shop towels, SKU NEW-1. " + answer])
+
     def test_a_till_item_that_is_not_there_says_what_was_searched_and_the_next_step(self):
         chat, _ = self.chat(act(playbook="till_read", question="how_many", item="Radiatori pasta"))
         self.till(chat, ("Shop towels", "12"))

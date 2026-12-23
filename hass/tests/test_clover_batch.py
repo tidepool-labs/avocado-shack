@@ -4,6 +4,7 @@ Synthetic till, fake token files, sockets patched (the admission harness). Run: 
 """
 import html
 import json
+import time
 from dataclasses import replace
 from datetime import datetime, timezone
 from unittest import mock
@@ -1332,6 +1333,40 @@ class Counts(Lists):
             self.assertIn(f"Left alone, sold or counted since, or it had no count before: {name}", voice.plain(text))
         self.assertIn("Done and read back: 1.", self.said(back))
         self.assertEqual([self.stock(n) for n in ("Plum jam", "Rye loaf", "Fig bar")], [-3, 10, 2.5])
+
+    def test_undo_leaves_a_later_count_alone_also_at_our_number(self):
+        """We wrote 7; one was sold and a person counted 7 again. That 7 is his. The same when the till gave no time at our read-back."""
+        for what in ("recounted", "no time"):
+            with self.subTest(what=what):
+                self.setUp()
+                self.open()
+                code = self.counts(**{"Plum jam": 7, "Rye loaf": 11})[0]
+                if what == "no time":
+                    real, wrote = self.till, []
+
+                    def transport(req):
+                        reply = real(req)   # noqa: B023
+                        if req.method != "GET" and not wrote:   # noqa: B023
+                            wrote.append(1)   # noqa: B023
+                            real.items[self.ids["Plum jam"]]["itemStock"].pop("modifiedTime")   # noqa: B023
+                        return reply
+                    self.engine = self.make(transport=transport)
+                self.said(code)
+                self.assertEqual((self.outcome(code)[0], self.stock("Plum jam")), (["done", "done"], 7))
+                if what == "recounted":
+                    self.sells("Plum jam")
+                    self.sells("Plum jam", by=-1)
+                back, text = self.engine.undo(code, sender="mike", chat="private")
+                self.assertIn("Left alone, sold or counted since, or it had no count before: Plum jam", voice.plain(text))
+                self.said(back)
+                self.assertEqual((self.stock("Plum jam"), self.stock("Rye loaf")), (7, 12))
+
+    def test_a_moment_just_ahead_is_no_moment(self):
+        """Counted, then one sold, and the count says half a minute from now: it would look newer than the sale."""
+        now = time.time()
+        self.till.items[self.ids["Rye loaf"]]["itemStock"]["modifiedTime"] = int(now * 1000) - 1000
+        with self.assertRaisesRegex(d.DraftRefused, "when was"):
+            batch.build("D", [{"id": self.ids["Rye loaf"], "name": "Rye loaf", "count": 7, "counted": datetime.fromtimestamp(now + 30, timezone.utc).isoformat()}], self.items())
 
     def test_what_is_no_count(self):
         row = {"id": self.ids["Rye loaf"], "name": "Rye loaf", "count": 7, "counted": self.AT}

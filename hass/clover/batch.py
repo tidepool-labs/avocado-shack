@@ -230,7 +230,7 @@ def _count(n, a, item, max_stock):
         counted = datetime.fromisoformat(a["counted"])
     except (KeyError, TypeError, ValueError):
         counted = None
-    if counted is None or counted.tzinfo is None or counted.timestamp() > time.time() + 60:
+    if counted is None or counted.tzinfo is None or counted.timestamp() > time.time():
         raise d.DraftRefused(f"Row {n}: when was {voice.quote(item.name)} counted? Without that moment I can't tell whether one was sold since.")
     if item.stock is not None and (item.stock_modified is None or item.stock_modified > counted.timestamp() * 1000):
         raise d.DraftRefused(f"Row {n}: {voice.quote(item.name)} was sold, or counted again, after that shelf count. Please count it once more.")
@@ -539,6 +539,8 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                     right = item.id == row["id"] and _shows(item, row) and (row["field"] != "hidden" or type(raw.get("hidden")) is bool)
                 if right:
                     break
+            if row["field"] == "stock" and right:   # the undo needs it: a sale and a new count can end at our number again
+                row = entry["rows"][n] = {**row, "clock": item.stock_modified}
             mark(n, "done" if right else "wrong")
             other = False
             if row["field"] == "made":
@@ -693,7 +695,8 @@ def build_undo(made, items):
                 rows.append({"id": hits[0].id, "name": r["name"], "field": "hidden", "before": False, "after": True, "base": hits[0].modified_time})
             continue
         item = now.get(r["id"])
-        if item is None or not _is(item, r, "after") or r["field"] == "stock" and r["before"] is None:   # Clover can't stop counting one item
+        if item is None or not _is(item, r, "after") or r["field"] == "stock" and (
+                r["before"] is None or r.get("clock") is None or r["clock"] != item.stock_modified):   # Clover can't stop counting one item; sold or counted since ours
             left.append(r["name"])
         else:
             rows.append({"id": item.id, "name": item.name, "field": r["field"], "before": r["after"], "after": r["before"], "base": _base(item, r["field"]),

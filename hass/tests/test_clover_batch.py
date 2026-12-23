@@ -565,6 +565,32 @@ class SomebodyElse(Lists):
                     self.assertEqual(f"Please look at {name} on the till: there are two now." in text, bool(outcome))
                     self.assertEqual("I saw no double, but Clover can show one late." in text, not outcome)
 
+    def test_a_double_is_named_also_when_the_same_read_shows_the_next_row_changed(self):
+        """The last read before a row is sent shows two things at once: that row was edited or is gone, and a double of the first row. With and without rows after it."""
+        for more in (False, True):
+            for act in ("edited", "gone"):
+                with self.subTest(more=more, act=act):
+                    self.setUp()
+                    self.open()
+                    asked = [{"id": self.ids[n], "name": n, "to": to} for n, to in (("Plum jam", "Damson jam"), ("Rye loaf", "Rye bread"), ("Fig bar", "Fig roll"))[:3 if more else 2]]
+                    code = batch.offer(self.engine, batch.build("N", asked, self.items()), sender="mike", chat="private")[0]
+                    real, rye = self.till, self.ids["Rye loaf"]
+                    looks = []
+
+                    def transport(req):
+                        reply = real(req)   # noqa: B023
+                        if req.method == "GET" and f"/items/{rye}" in req.url:   # noqa: B023
+                            looks.append(1)   # noqa: B023
+                            if len(looks) == 2:   # noqa: B023  after the last look at this item alone, before the whole till is read
+                                real.items[self.TEA]["name"] = "damson JAM"   # noqa: B023
+                                real.items[rye].update(price=777, modifiedTime=99) if act == "edited" else real.items.pop(rye)   # noqa: B023
+                        return reply
+                    self.engine = self.make(transport=transport)
+                    text = self.said(code)
+                    self.assertEqual(self.outcome(code), (["done"] + ["waiting"] * (len(asked) - 1), "twice", "failed"))
+                    self.assertIn("Please look at Plum jam on the till: there are two now.", text)
+                    self.assertNotIn("I saw no double", text)
+
     def test_an_edit_does_not_end_the_looks_for_a_double(self):
         """Somebody edits something else in the moment of our write too: this very item, or another one. The double shows only at the second or third look."""
         for whose in ("BATCH00001", "BATCH00003"):

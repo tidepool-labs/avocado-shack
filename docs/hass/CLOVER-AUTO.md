@@ -30,6 +30,7 @@ What always waits for a person: every write to Clover.
 | M. Move | one item from its one category to another, by text only: `put X in Y on the till` when it is in one already. Two steps, first in, then out, so it is never in none; a stop in between leaves it in both | a person's words | the same two steps back, or only the first one's |
 | K. New categories | an empty category, by name; never a second one with a name the till has | a person's list | none: Hass never deletes a category. An empty one changes no item, and a person can delete it in Clover |
 | R. Category name | another name for one category, by text only: `rename category X to Y on the till`. Its items stay in it: Clover links them by id. Never a name another category has | a person's words | the old name back, when it still has ours |
+| L. Label | one label (Clover's API: tag) on one item or off it, by text only: `label X as Y on the till`, `take the label Y off X on the till`. Only a label the till has; its other labels stay. Refused when the till does not say in full which it has | a person's words | the reverse, when its labels are still ours |
 | D. Counts | the stock count | a person's shelf count, never a guess from a photo | the old count, unless something was sold since |
 | E. Prices | `price` | **typed by a person**, never read from a photo or a website | the old price, unless it was changed since |
 
@@ -64,6 +65,7 @@ Order of introduction: A, then B, then C. D and E stay one change per yes until 
    - B, new item: if somebody adds the same one in that moment, the till has two. The check after the write stops the list and names it; ours is still hidden, and Hass deletes nothing.
      Hass looks three times over about four seconds after every row with a new item, name, SKU or barcode, and again at every later row for all rows done. A double that
      Clover shows later than that is not found; the answer says so and asks the person to look.
+   - L, label: nothing is lost. A label somebody changes in that moment stays changed, and the read-back stops and names the item.
    - R, category name: a name somebody gives the same category in that moment is replaced without notice, as with N. A category somebody makes with the new name is a double, as with K below.
    - K, new category: the same as a new item. The till then has two with one name, ours still empty; the check after the write stops the list and names it. A read can show ours
      and not yet the other one, so Hass looks three times over about four seconds, and again at every later row for all it made. A double that Clover shows

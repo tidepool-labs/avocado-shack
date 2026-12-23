@@ -1,7 +1,7 @@
 """HASS-CLOVER-1/2: read-only Clover REST v3 client with an injected HTTP layer.
 
-READ ONLY: the client has no write method. It can only GET the paths in READ_PATHS: the merchant's basic record, items, item stocks and
-categories (nothing about sales, orders, payments, customers or employees); any other path, method or host is refused before a request
+READ ONLY: the client has no write method. It can only GET the paths in READ_PATHS: the merchant's basic record, items, item stocks,
+categories and item labels (nothing about sales, orders, payments, customers or employees); any other path, method or host is refused before a request
 exists. The HTTP layer is a callable `transport(Request) -> Response` that is passed in; tests pass recorded fixtures.
 
 Errors carry a status number or a fixed phrase, never a header, a body, a URL query or the token. Nothing here logs a header.
@@ -24,8 +24,8 @@ HOSTS = {"sandbox": "https://apisandbox.dev.clover.com", "production": "https://
 USER_AGENT = "AvocadoShack-Hass/1 (read-only inventory client)"
 MERCHANT_RE = re.compile(r"[A-Za-z0-9]{8,20}")
 ID = r"[A-Za-z0-9]{1,32}"
-# HASS-CLOVER-2: the ONLY reads: "" is the merchant's basic record (GET /v3/merchants/{mId}); then items, item stocks, categories.
-READ_PATH_TEXT = ("", r"/items", rf"/items/{ID}", r"/item_stocks", rf"/item_stocks/{ID}", r"/categories")
+# HASS-CLOVER-2: the ONLY reads: "" is the merchant's basic record (GET /v3/merchants/{mId}); then items, item stocks, categories, labels (tags).
+READ_PATH_TEXT = ("", r"/items", rf"/items/{ID}", r"/item_stocks", rf"/item_stocks/{ID}", r"/categories", r"/tags")
 READ_PATHS = tuple(re.compile(p) for p in READ_PATH_TEXT)
 READ_METHODS = frozenset({"GET"})
 PAGE_SIZE = 1000                 # documented maximum `limit` for GET /items
@@ -158,6 +158,10 @@ class CloverClient:
     def list_categories(self):
         return self._pages("/categories", {"limit": self._page_size})
 
+    def list_tags(self):
+        """The till's labels; Clover's API calls them tags."""
+        return self._pages("/tags", {"limit": self._page_size})
+
     def find_by_sku(self, sku):
         """Items whose SKU equals `sku` exactly (the collision check made right before a create)."""
         if not isinstance(sku, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", sku):
@@ -267,6 +271,7 @@ class CloverClient:
 # update body also sets defaultTaxRates and isRevenue, so a copied body would silently change tax and revenue; server-set
 # fields (id, modifiedTime, deleted, stockCount, itemStock) are never written. Hass writes no tax or revenue field at all.
 UNLINK = "/category_items?delete=true"
+LABEL, UNLABEL = "/tag_items", "/tag_items?delete=true"
 ITEM_WRITE_FIELDS = frozenset({"name", "price", "priceType", "unitName", "sku", "hidden", "available", "autoManage"})
 
 
@@ -276,7 +281,8 @@ def check_write(method, path, payload):
     barcode never travels with a price or any other field) or `cost` ALONE, whole cents (never next to a price: the two are easily mixed up); PUT /item_stocks/{id} with only `quantity`;
     POST /category_items whose every link names BOTH a category id and an item id (Clover reads a link call with one side
     missing as "remove ALL links on the other side"); POST /category_items?delete=true with exactly ONE such link (batch.py: the undo of a
-    category Hass filled in, and the second step of a move; it takes the item out of that one category and deletes neither); POST /categories (a new one) or
+    category Hass filled in, and the second step of a move; it takes the item out of that one category and deletes neither);
+    POST /tag_items, with or without ?delete=true, with exactly ONE link between a label and an item; POST /categories (a new one) or
     /categories/{id} (another name) with only a name; and DELETE of exactly one
     item, /items/{id} with no body (the bulk `?itemIds=` form can't match the path)."""
     if method == "DELETE":
@@ -309,6 +315,11 @@ def check_write(method, path, payload):
             raise CloverRefused("a link call must name both a category and an item")
         if path == UNLINK and len(links) != 1:
             raise CloverRefused("only one category link at a time can be taken away")
+    elif method == "POST" and path in (LABEL, UNLABEL):
+        links = payload.get("elements")
+        if set(payload) != {"elements"} or not isinstance(links, list) or len(links) != 1 or not isinstance(links[0], dict) or set(links[0]) != {"tag", "item"} or not all(
+                isinstance(end, dict) and set(end) == {"id"} and isinstance(end["id"], str) and re.fullmatch(ID, end["id"]) for end in links[0].values()):
+            raise CloverRefused("a label call must name exactly one label and one item")
     else:
         raise CloverRefused("write path not allowed")
 

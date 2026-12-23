@@ -3,7 +3,8 @@ kind B, new items, always added hidden, each with a price a person typed (their 
 kind C, hide items (showing one stays its own yes); kind N, a new name (`rename X to Y on the till` is a list of one);
 kind G, a category for an item that has none (`put X in Y on the till` is a list of one). A list never moves an item out of a category it has;
 kind M, that move, for one item by text only: two rows, first into the new category, then out of the old one, so it is never in none;
-kind K, new empty categories for those lists; kind R, another name for one category, by text only.
+kind K, new empty categories for those lists; kind R, another name for one category, by text only;
+kind L, a label the till has on one item, or off it, by text only.
 
 A batch is ONE row in the write journal (`changes`, kind "batch") and one row per change in `batch_rows`, so every existing gate holds
 as it is: owner and private chat, the attended session, STOP and FENCE before every write, pause, one admission per yes bound to the
@@ -27,7 +28,7 @@ from dataclasses import replace
 
 from hass import voice
 from hass.clover import admission, drafts as d, sku as skumod
-from hass.clover.client import UNLINK, CloverNotFound, SessionEnded
+from hass.clover.client import LABEL, UNLABEL, UNLINK, CloverNotFound, SessionEnded
 from hass.clover.mapper import (CATEGORIES, MAX_PRICE_CENTS, MapError, barcode, cents_from_text, clean_name, create_payload, format_money, norm_name,
                                 parse_categories, parse_item, parse_items, resolve_exact)
 
@@ -35,13 +36,14 @@ KIND = "batch"
 MAX_ROWS = 25
 READ_AGAIN = (0, 1, 3)   # seconds before each try of a read-back: Clover's reads can lag a moment behind a write. Only reads are repeated.
 BY_WEIGHT = re.compile(r"(.+?)\s*(?:/|per|a)\s*(?:lb|pound)\.?", re.I)
-FIELDS = {"A": ("code", "sku"), "B": ("new",), "C": ("hidden",), "N": ("name",), "G": ("categories",), "M": ("categories",), "K": ("made",), "R": ("renamed",)}
-LABELS = {"A": "barcode or SKU change", "B": "new item", "C": "hide change", "N": "name change", "G": "category change", "M": "move step", "K": "new category", "R": "category name change"}
+FIELDS = {"A": ("code", "sku"), "B": ("new",), "C": ("hidden",), "N": ("name",), "G": ("categories",), "M": ("categories",), "K": ("made",), "R": ("renamed",), "L": ("tags",)}
+LABELS = {"A": "barcode or SKU change", "B": "new item", "C": "hide change", "N": "name change", "G": "category change", "M": "move step", "K": "new category", "R": "category name change", "L": "label change"}
 DOUBLES = ("new", "name", "sku", "code")   # what can end up on two items
+LINKED = {"categories": "category_ids", "tags": "tag_ids"}   # fields that are links between two ids
 GROUPS = ("made", "renamed")   # rows about a category itself, not an item: looked at and read back in the list of categories
 MAKES = ("new", "made")   # rows that add something: there is no id and no value before
 GIVEN = {"name": "to", "categories": "category"}   # the word a row of the input uses, where it is not the field
-WORDS = {"code": "barcode", "sku": "SKU", "hidden": "at the register", "name": "name", "new": "new item", "categories": "category", "made": "new category", "renamed": "category name"}
+WORDS = {"code": "barcode", "sku": "SKU", "hidden": "at the register", "name": "name", "new": "new item", "categories": "category", "made": "new category", "renamed": "category name", "tags": "label"}
 ASKED = {"code": {"id", "name", "code", "reads", "photo"}, "sku": {"id", "name", "sku", "category"},
          "hidden": {"id", "name", "hidden"}, "name": {"id", "name", "to"}, "categories": {"id", "name", "category"}, "new": {"name", "price", "category", "code", "reads", "photo"}}
 SKIPPED = {"gone": "it is not on the till any more", "changed": "it changed on the till after this list was made",
@@ -57,7 +59,8 @@ RISK = {"A": "I could replace what you type without noticing", "C": "I would sto
         "M": "if you change its categories at the same moment, yours stay too; I would stop and tell you",
         "K": "if you make the same category at the same moment, the till has it twice; I look for that for a few seconds, then stop and tell you which",
         "R": "I could replace a name you give this category at the same moment without noticing, and if you make one with the new name, the till has it twice; "
-             "I look for that for a few seconds, then tell you"}   # in that one round trip
+             "I look for that for a few seconds, then tell you",
+        "L": "if you change its labels at the same moment, yours stay too; I would stop and tell you"}   # in that one round trip
 
 
 class Moved(SessionEnded):
@@ -78,14 +81,14 @@ def _named(items, item_id, name):
 
 
 def _on(item, field):
-    """The field as the till has it; an item's categories by name, as one text."""
-    return ", ".join(item.categories) if field == "categories" else getattr(item, field)
+    """The field as the till has it; an item's categories or labels by name, as one text."""
+    return ", ".join(getattr(item, field)) if field in LINKED else getattr(item, field)
 
 
 def _is(item, row, side):
-    """The till shows the row's `side` ("before" or "after"). Categories count by their ids as well: two can have one name, and links the
+    """The till shows the row's `side` ("before" or "after"). Categories and labels count by their ids as well: two can have one name, and links the
     till did not give in full (None) are never "no category"."""
-    if row["field"] == "categories" and item.category_ids != tuple(row["ids"][side]):
+    if row["field"] in LINKED and getattr(item, LINKED[row["field"]]) != tuple(row["ids"][side]):
         return False
     return _on(item, row["field"]) == row[side]
 
@@ -122,6 +125,8 @@ def _call(row):
     """The one till call of a row. A category is a link between two ids; its undo takes away that one link and nothing else."""
     if row["field"] == "made":
         return "POST", "/categories", row["after"]
+    if row["field"] == "tags":
+        return "POST", LABEL if len(row["ids"]["after"]) > len(row["ids"]["before"]) else UNLABEL, {"elements": [{"tag": {"id": row["tag"]}, "item": {"id": row["id"]}}]}
     if row["field"] == "renamed":
         return "POST", f"/categories/{row['id']}", {"name": row["after"]}
     if row["field"] == "categories":
@@ -228,7 +233,7 @@ def build(kind, asked, items, max_price_cents=MAX_PRICE_CENTS, categories=()):
     B: {"name", "price": "12.50" or "3.99 per lb" as a person typed it, "category"?, "code"?, "reads"?, "photo"?}; C: {"id", "name", "hidden": true};
     N: {"id", "name", "to"}; G: {"id", "name", "category": its name on the till}; K: {"name"}) and the till's items as just read, for G and K also its
     `categories` as (id, name). One row that is not certain refuses the whole list: it belongs on the choice page."""
-    if kind not in FIELDS or kind in ("M", "R"):
+    if kind not in FIELDS or kind in ("M", "R", "L"):
         raise d.DraftRefused("With a list I can only fill empty barcodes and SKUs, add hidden items, hide items, change names, fill in a category, or make one.")
     if not isinstance(asked, list) or not 1 <= len(asked) <= MAX_ROWS:
         raise d.DraftRefused(f"A list has 1 to {MAX_ROWS} rows.")
@@ -323,6 +328,8 @@ def _notes(batch):
            "Tax is your till's usual setting. Barcodes come after, in a list of their own."] if batch["batch"] == "B" else []
     if batch["batch"] == "K":
         new = ["This one has no undo: I never delete a category. An empty one changes nothing on your items, and you can delete it in Clover."]
+    if batch["batch"] == "L":
+        new = ["A label can belong to a printer in Clover. Then its items print there, and only there."]
     return [*new, "Nothing else on the till changes. I check each one again before I send it, and read it back.",
             f"Please don't edit items in Clover until I answer: {RISK[batch['batch']]}."]
 
@@ -341,7 +348,7 @@ def render(batch, code):
 
 def _taken(row, listed):
     """Another till item has this row's new number or name."""
-    if row["field"] in ("hidden", "categories", "made") or not row["after"]:
+    if row["field"] in ("hidden", "categories", "tags", "made") or not row["after"]:
         return False
     if row["field"] == "new":
         return _named(listed, row["id"], row["name"]) or _holds(listed, row["id"], row["after"]["sku"]) or _holds(listed, row["id"], row.get("code"))
@@ -524,7 +531,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
             else:
                 known.setdefault(row["id"], [None]).append(item)
                 ours += [row] if right else []
-                own = {row["field"]: None, **({"category_ids": None} if row["field"] == "categories" else {})}
+                own = {row["field"]: None, **({LINKED[row["field"]]: None} if row["field"] in LINKED else {})}
                 other = row["field"] != "new" and _plain(item, **own) != _plain(seen, **own)   # somebody saved this very item while our write was on its way
             stop = "pair" if twin else "wrong" if not right else "edited" if other else None   # a double once seen is named, whatever else went wrong
         except Exception:  # noqa: BLE001
@@ -622,6 +629,31 @@ def rename(engine, query, name, *, sender, chat):
     return offer(engine, build("N", [{"id": item.id, "name": item.name, "to": name}], items), sender=sender, chat=chat)
 
 
+def label(engine, query, name, *, sender, chat, on=True):
+    """`label X as Y on the till`: (code, text) of a list of one, from the till as it is now. Only a label the till has; `on=False` takes it off."""
+    client = engine._client()
+    item, tags = resolve_exact(query, parse_items(client.list_items())[0]), parse_categories(client.list_tags())
+    hits = [t for t in tags if norm_name(t[1]) == norm_name(name)]
+    if len(hits) != 1:
+        raise d.DraftRefused(f"The till has {'two labels' if hits else 'no label'} with that name. Make or rename it in Clover first.")
+    if item.tag_ids is None:
+        raise d.DraftRefused(f"The till did not say in full which labels {voice.quote(item.name)} has. Please change it in Clover.")
+    (tag, named), had, names = hits[0], set(item.tag_ids), dict(tags)
+    if (tag in had) == on:
+        raise d.DraftRefused(f"{voice.quote(item.name)} {'already has' if on else 'does not have'} the label {voice.quote(named)}. Nothing to change.")
+    if had - names.keys() or set(item.tags) != {names[t] for t in had} or len(item.tags) != len(had):   # two labels with one name on it, or one the list lacks
+        raise d.DraftRefused(f"I can't tell the labels of {voice.quote(item.name)} apart. Please change it in Clover.")
+    after = had | {tag} if on else had - {tag}
+    row = {"id": item.id, "name": item.name, "field": "tags", "before": _on(item, "tags"), "after": ", ".join(sorted(names[t] for t in after)), "base": item.modified_time,
+           "tag": tag, "ids": {"before": sorted(had), "after": sorted(after)}}
+    return offer(engine, _entry("L", [row]), sender=sender, chat=chat)
+
+
+def unlabel(engine, query, name, *, sender, chat):
+    """`take the label Y off X on the till`."""
+    return label(engine, query, name, sender=sender, chat=chat, on=False)
+
+
 def rename_category(engine, query, name, *, sender, chat):
     """`rename category X to Y on the till`: (code, text) of a list of one, from the categories as they are now."""
     categories = parse_categories(engine._client().list_categories())
@@ -697,7 +729,8 @@ def build_undo(made, items):
             left.append(r["name"])
         else:
             rows.append({"id": item.id, "name": item.name, "field": r["field"], "before": r["after"], "after": r["before"], "base": item.modified_time,
-                         **({"category": r["category"], "ids": {"before": r["ids"]["after"], "after": r["ids"]["before"]}} if "category" in r else {})})
+                         **({k: r[k] for k in ("category", "tag") if k in r}),
+                         **({"ids": {"before": r["ids"]["after"], "after": r["ids"]["before"]}} if "ids" in r else {})})
     if not rows:
         raise d.DraftRefused("Those items are hidden already, and I never delete one, so there is nothing to undo." if made["batch"] == "B" and not left else
                              "There is nothing in that list I can undo.")

@@ -47,6 +47,17 @@ class ListTill(NewItemTill):
                 return Response(200, {}, json.dumps(have[-1]).encode())
             self.lag -= (late := self.lag > 0 and len(have) > 1)
             return Response(200, {}, json.dumps({"elements": have[:-1] if late else have}).encode())
+        if req.url.split("?", 1)[0].endswith("/tags"):
+            self.seen.append(req)
+            return Response(200, {}, json.dumps({"elements": self.tags}).encode())
+        if "/tag_items" in req.url:   # as category_items
+            self.seen.append(req)
+            (link,) = json.loads(req.body)["elements"]
+            item = self.items[link["item"]["id"]]
+            had = [t for t in item["tags"]["elements"] if t["id"] != link["tag"]["id"]]
+            item["tags"] = {"elements": had if req.url.endswith("?delete=true") else [*had, next(t for t in self.tags if t["id"] == link["tag"]["id"])]}
+            item["modifiedTime"] += 1
+            return Response(200, {}, req.body)
         if "/category_items" in req.url:   # Clover's rule: the link is between the two ids; delete=true takes that link away
             self.seen.append(req)
             (link,) = json.loads(req.body)["elements"]
@@ -1245,6 +1256,136 @@ class CategoryName(Lists):
             batch.rename_category(self.engine, "Snacks", "Chips", sender="mike", chat="private")
         for path, body in (("/categories/FAKECAT00002", {"name": "Chips", "items": []}), ("/categories/FAKECAT00002", {"name": " "}), ("/categories/a/b", {"name": "Chips"}),
                            ("/categories/FAKECAT00002?x=1", {"name": "Chips"}), ("/categories/FAKECAT00002", {"deleted": True})):
+            with self.subTest(path=path, body=body), self.assertRaises(CloverRefused):
+                check_write("POST", path, body)
+
+
+class ItemLabels(Lists):
+    """`label X as Y on the till` and `take the label Y off X on the till`."""
+    LOCAL, SALE, TEA = {"id": "FAKETAG00001", "name": "Local"}, {"id": "FAKETAG00002", "name": "Sale"}, {"id": "FAKETAG00003", "name": "Tea"}
+
+    def setUp(self):
+        super().setUp()
+        self.till.tags = [self.LOCAL, self.SALE, self.TEA]
+        for item in self.till.items.values():
+            item["tags"] = {"elements": []}
+        self.jam = self.till.items[self.ids["Plum jam"]]
+        self.jam["tags"] = {"elements": [self.SALE]}
+
+    def on(self):
+        return sorted(t["name"] for t in self.jam["tags"]["elements"])
+
+    def writes(self):
+        return [(r.url.split("FAKEMERCH0001", 1)[1], json.loads(r.body)) for r in self.till.seen if r.method != "GET"]
+
+    def waiting(self, way):
+        """The code of a waiting change: Local goes "on", or "off" again, or the undo of either."""
+        self.open()
+        if way in ("off", "undo off"):
+            self.jam["tags"] = {"elements": [self.SALE, self.LOCAL]}
+        code = (batch.unlabel if way in ("off", "undo off") else batch.label)(self.engine, "plum jam", "local", sender="mike", chat="private")[0]
+        if way.startswith("undo"):
+            self.said(code)
+            code = self.engine.undo(code, sender="mike", chat="private")[0]
+        self.till.seen.clear()
+        return code
+
+    def test_on_and_off_by_text_and_back(self):
+        self.open()
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        link = {"elements": [{"tag": {"id": "FAKETAG00001"}, "item": {"id": self.jam["id"]}}]}
+        for sentence, intent, after, path in (
+                ("Label plum jam as Local on the till.", ("till", "label", "plum jam", "Local"), ["Local", "Sale"], "/tag_items"),
+                ("take the label local off Plum jam on the till", ("till", "unlabel", "plum jam", "local"), ["Sale"], "/tag_items?delete=true")):
+            with self.subTest(sentence=sentence):
+                self.till.seen.clear()
+                self.assertEqual(desk.first(sentence, "mike", "private"), intent)
+                before, drafts = self.on(), {c for c, r in self.rows().items() if r["status"] == "draft"}
+                text = desk.answer(intent, None, sender="mike", chat="private")
+                for said in ("Make 1 label change on the till?", "A label can belong to a printer in Clover. Then its items print there, and only there.", "yours stay too"):
+                    self.assertIn(said, text)
+                self.assertEqual(self.writes(), [])
+                code = next(c for c, r in self.rows().items() if r["status"] == "draft" and c not in drafts)
+                self.assertIn(f"say undo {code}", self.said(code))
+                self.assertEqual((self.on(), self.writes()), (after, [(path, link)]))
+                self.said(self.engine.undo(code, sender="mike", chat="private")[0])
+                self.assertEqual(self.on(), before)
+                self.jam["tags"] = {"elements": [self.SALE, self.LOCAL]}   # for the second sentence
+
+    def test_somebody_else_at_either_look(self):
+        """Another label, or the same change by hand: nothing goes out. After the last look it stays as that person left it, and the list stops."""
+        for way in ("on", "off", "undo on", "undo off"):
+            for look in (1, 2, 3):   # reads of the whole till: before anything, the last look, and right after it
+                with self.subTest(way=way, look=look):
+                    self.setUp()
+                    code = self.waiting(way)
+                    before = self.on()
+
+                    def tea():
+                        self.jam["tags"] = {"elements": [*self.jam["tags"]["elements"], self.TEA]}   # noqa: B023
+                        self.jam["modifiedTime"] += 1
+                    if look == 3:
+                        self.before_write(1, tea)
+                    else:
+                        self.after_look(None if look == 1 else self.jam["id"], 1, tea)
+                    text = self.said(code)
+                    if look < 3:
+                        self.assertEqual((self.outcome(code), self.writes(), self.on()), ((["skipped"], None, "failed"), [], sorted([*before, "Tea"])))
+                    else:
+                        self.assertEqual((self.outcome(code), len(self.writes())), ((["wrong"], "wrong", "failed"), 1))
+                        self.assertIn("Tea", self.on())
+                        self.assertIn("Does not show the approved value: Plum jam.", text)
+
+    def test_labels_the_till_did_not_give_in_full_are_not_none(self):
+        for odd in ("left out", None, {}, {"elements": None}, {"elements": [{"id": "FAKETAG00002"}]}, {"elements": [{"name": "Sale"}]}):
+            with self.subTest(odd=odd):
+                self.setUp()
+                self.open()
+                self.jam["tags"] = odd
+                if odd == "left out":
+                    del self.jam["tags"]
+                for ask in (batch.label, batch.unlabel):
+                    with self.assertRaisesRegex(d.DraftRefused, "did not say in full"):
+                        ask(self.engine, "plum jam", "Local", sender="mike", chat="private")
+                for reads in (2, 3, 4, 5):   # this answer only from the n-th read of the item or the till on: three in the two looks, then the read-back
+                    self.setUp()
+                    code, real, seen = self.waiting("on"), self.till, []
+
+                    def transport(req):
+                        reply = real(req)   # noqa: B023
+                        if req.method != "GET" or "/items" not in req.url:
+                            return reply
+                        seen.append(1)   # noqa: B023
+                        body = json.loads(reply.body)
+                        for item in body.get("elements", [body]) if len(seen) >= reads else ():   # noqa: B023
+                            if item["id"] == self.jam["id"]:
+                                item.pop("tags")
+                                item.update({} if odd == "left out" else {"tags": odd})   # noqa: B023
+                        return Response(200, {}, json.dumps(body).encode())
+                    self.engine = self.make(transport=transport)
+                    self.said(code)
+                    self.assertEqual((len(self.writes()), self.outcome(code)[0]), (1, ["wrong"]) if reads == 5 else (0, ["skipped"]))
+
+    def test_what_is_refused(self):
+        self.open()
+        for ask, item, name, why in ((batch.label, "plum jam", "Sale", "already has the label"), (batch.unlabel, "plum jam", "Local", "does not have the label"),
+                                     (batch.label, "plum jam", "Organic", "no label with that name")):
+            with self.subTest(name=name), self.assertRaisesRegex(d.DraftRefused, why):
+                ask(self.engine, item, name, sender="mike", chat="private")
+        with self.assertRaisesRegex(d.DraftRefused, "Only the owner"):
+            batch.label(self.engine, "plum jam", "Local", sender="other", chat="private")
+        with self.assertRaises(d.DraftRefused):
+            batch.build("L", [{"id": self.jam["id"], "name": "Plum jam", "label": "Local"}], self.items())   # by text only
+        self.till.tags = [self.LOCAL, {"id": "FAKETAG00009", "name": "LOCAL"}]
+        with self.assertRaisesRegex(d.DraftRefused, "two labels"):
+            batch.label(self.engine, "plum jam", "Local", sender="mike", chat="private")
+        self.till.tags = [self.LOCAL]   # the one it has is not in the list of labels
+        with self.assertRaisesRegex(d.DraftRefused, "can't tell the labels"):
+            batch.label(self.engine, "plum jam", "Local", sender="mike", chat="private")
+        tag, item = {"id": "FAKETAG00001"}, {"id": self.jam["id"]}
+        for path, body in (("/tag_items", {"elements": [{"item": item}]}), ("/tag_items", {"elements": [{"tag": tag}]}), ("/tag_items?delete=true", {"elements": [{"tag": tag}]}),
+                           ("/tag_items", {"elements": []}), ("/tag_items", {"elements": [{"tag": tag, "item": item}] * 2}), ("/tag_items", {"elements": [{"tag": {**tag, "name": "x"}, "item": item}]}),
+                           ("/tag_items?delete=true&x=1", {"elements": [{"tag": tag, "item": item}]}), ("/tags", {"name": "New"}), ("/tags/FAKETAG00001", {"name": "New"})):
             with self.subTest(path=path, body=body), self.assertRaises(CloverRefused):
                 check_write("POST", path, body)
 

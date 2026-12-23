@@ -11,7 +11,7 @@ Clover, and the output is field names and fixed words, never a value or a path. 
 --apply runs from the installed runtime only, and holds both locks under which host.json is rewritten: the one of `host.py mode` and
 `demo-lock`, and the one of a runtime release (hass/runtime_release.py). When either is taken it answers "busy" and changes nothing.
 
-`on` needs FENCE in place (no till session can be open), a private write key file that is not the read key, and no single-key trial. Even then
+`on` needs FENCE in place (no till session can be open), no demo lock (`host.py demo-lock` refuses the other order), a private write key file that is not the read key, and no single-key trial. Even then
 nothing can change on the till: that takes an attended session and the owner's yes for each change or list (hass/clover/admission.py).
 """
 import argparse
@@ -28,7 +28,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from hass import editor, host  # noqa: E402
+from hass import editor, host, release_journal  # noqa: E402
 from hass.clover import admission, credential  # noqa: E402
 from hass.clover.config import ConfigProblem, from_settings  # noqa: E402
 from hass.clover.journal import Journal  # noqa: E402
@@ -112,6 +112,8 @@ def run(args):
 def _switch(args, path):
     before = path.read_bytes()   # before parsing: an edit by hand in between shows as a difference below
     raw = host._private_json(path)
+    if args.action == "on" and ("demoLock" in raw or release_journal.demo_marked(path.resolve().parent)):
+        raise Refused("demo-lock")
     new = switched(raw, args.action, getattr(args, "write_token_file", ""), getattr(args, "cap", 5))
     changed = [f for f in FIELDS if new["clover"].get(f) != raw["clover"].get(f)]
     if not args.apply or not changed:

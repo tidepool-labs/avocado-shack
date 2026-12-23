@@ -591,7 +591,7 @@ runtime. HOST is the path of host.json, FILE the path of the write key file. The
 of those runs it answers `busy` and changes nothing.
 
 1. `python3 -B scripts/hass/clover_write_switch.py on --host HOST --write-token-file FILE` says what would change; the same with `--apply` does it and
-   keeps a copy of the old file. The daily limit starts at 5. It refuses while FENCE is missing, so no till session can be open.
+   keeps a copy of the old file. The daily limit starts at 5. It refuses while FENCE is missing, so no till session can be open, and while the demo lock is on.
 2. `python3 -B hass/host.py check --host HOST` must say `clover: ok` and `writeMode: live`; then
    `python3 -B scripts/hass/clover_write_readiness.py --host HOST` must exit 0. Restart `hass-worker`.
 3. In an attended session: the price of TESTITEM up one cent and back, each with the owner's yes. Then, on another day, the first five changes, each with its own yes (one list only if the card allowed lists).

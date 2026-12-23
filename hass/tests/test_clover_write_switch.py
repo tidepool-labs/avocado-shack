@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
-from hass import editor, host
+from hass import editor, host, release_journal
 from hass.clover import admission, credential
 from hass.clover.config import from_settings
 from hass.clover.journal import Journal
@@ -128,6 +128,26 @@ class WriteSwitch(SecretCase):
             self.assertEqual(self.run_it("off", "--apply")[1]["result"], "off")
         self.assertEqual(tried, [busy, {"result": "busy"}, False])
         self.assertFalse(from_settings(self.doc()["clover"]).writes_allowed)
+
+    def test_never_together_with_the_demo_lock(self):
+        """Demo first: `on` is refused, by the marker alone and by host.json alone; `off` still works. Writes first: the demo lock is refused."""
+        marker = self.path.parent / release_journal.DEMO_MARKER
+        marker.write_text("x")
+        before = self.path.read_bytes()
+        for argv in ((), ("--apply",)):
+            self.assertEqual(self.on(*argv), (2, {"result": "refused", "problem": "demo-lock"}))
+        self.assertEqual(self.path.read_bytes(), before)
+        marker.unlink()
+        plain = self.doc()
+        self.path.write_text(json.dumps({**plain, "demoLock": {"id": "demo-1", "tree": "a" * 40, "activation": "b" * 32}}))
+        self.assertEqual(self.on("--apply"), (2, {"result": "refused", "problem": "demo-lock"}))
+        self.path.write_text(json.dumps(plain))
+        self.assertEqual(self.on("--apply")[1]["result"], "on")
+        with self.assertRaises(host.Refuse) as refused, mock.patch.object(host, "_writer_tree", return_value="a" * 40):
+            host.set_demo_lock(self.path, True, "demo-1")
+        self.assertEqual(refused.exception.out["reason"], "clover-writes")
+        marker.write_text("x")
+        self.assertEqual(self.run_it("off", "--apply")[1]["result"], "off")
 
     def test_apply_only_from_the_installed_runtime(self):
         before = self.path.read_bytes()

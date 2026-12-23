@@ -57,6 +57,7 @@ STORES = (DB, INBOX, TRANSCRIPT, CLOVER, JOURNAL, BUNDLES, REHEARSAL)
 LOCKS = {JOURNAL: "clover/journal.lock", BUNDLES: "clover/bundles.lock", REHEARSAL: "clover/rehearsal.lock"}
 SITE_LOCK = "clover/site-stock.lock"
 SALES_DIR = "clover/sales"  # hass/clover/sales_store.py: private sales events, all read again from Clover when lost; never archived
+CONSOLE_DIR = "console"  # hass/console_store.py: hashes of sign-in links and sessions; never archived
 LINK_LOCK = "clover/links.lock"  # hass/clover/links.py: held by every link writer, and here from the listing to the last copy; never archived
 LINK_STATE = (LINK_LOCK, LINKS, "clover/link-notes.json", "clover/link-reviews.json")
 JOURNAL_SUFFIX = "-journal"  # sqlite's rollback journal beside a store, present only while a write is in flight (or after a crash)
@@ -196,6 +197,7 @@ def _scan(sdir: Path):
         if entry.is_symlink(): bad.append(f"symlink: {entry.name}")
         elif entry.is_dir(follow_symlinks=False) and entry.name == corrlog.FOLDER:
             continue  # The private log is not backed up; never traverse its contents.
+        elif entry.is_dir(follow_symlinks=False) and entry.name == CONSOLE_DIR: continue  # nor who is signed in: an owner asks for a new link
         elif entry.is_dir(follow_symlinks=False) and entry.name in DIRS + ("journal", "clover"):
             for sub in sorted(os.scandir(entry.path), key=lambda e: e.name):
                 rel = f"{entry.name}/{sub.name}"

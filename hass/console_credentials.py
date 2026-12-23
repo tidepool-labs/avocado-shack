@@ -127,7 +127,6 @@ class Credentials(Store):
                 db.execute("UPDATE codes SET tries=tries+1 WHERE hash=?", (_hash(pending),))
                 return None, self._wrong(db, row[0], at)[1]
             db.execute("UPDATE codes SET used=1 WHERE hash=?", (_hash(pending),))
-            db.execute("UPDATE wrong SET fresh=0 WHERE who=?", row[:1])   # the quarter of an hour starts anew, the day does not
             return self._sign_in(db, row[0], at), False
 
     @staticmethod
@@ -144,7 +143,7 @@ class Credentials(Store):
         """(the row of this wrong try, whether it locks his password)."""
         mine = db.execute("INSERT INTO wrong(who,at) VALUES(?,?)", (who, at)).lastrowid
         db.execute("DELETE FROM wrong WHERE at<=?", (at - DAY,))
-        day, lately = db.execute("SELECT count(*), coalesce(sum(at>? AND fresh),0) FROM wrong WHERE who=?", (at - WITHIN, who)).fetchone()
+        day, lately = db.execute("SELECT count(*), coalesce(sum(at>?),0) FROM wrong WHERE who=?", (at - WITHIN, who)).fetchone()
         until = FOR_GOOD if day >= WRONG_A_DAY else at + LOCK if lately >= WRONG else None
         if until is not None:
             db.execute("INSERT INTO locks VALUES(?,?,?) ON CONFLICT(who) DO UPDATE SET until=max(until,excluded.until), by=excluded.by", (who, until, mine))

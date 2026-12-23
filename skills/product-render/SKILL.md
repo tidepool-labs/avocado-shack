@@ -6,6 +6,8 @@ description: Use when a product photo goes on the site. Floats it.
 
 One photo in, one picture out: the product alone on the site's page colour, no photo box, a soft shadow at its foot. The label comes from the photo and is never redrawn.
 
+**The photo must be a real one.** This tool only promises that the picture's label is the same as in the photo it was given. The site's old product pictures (`photo-product-NNN`) were made by an image model and some of their labels are wrong: 070 says Boca Roots, the real tray says Jayleaf. For a labelled pack, use a real photo from the shop, or compare every readable word with one before release.
+
 STATUS: the shadow values in `style.json` are a placeholder until the independent review of round 2 picks the standard (AGE-7674). Do not release pictures made with version `floating-1`.
 
 ## Run

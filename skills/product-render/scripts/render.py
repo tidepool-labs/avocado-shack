@@ -113,34 +113,22 @@ def tidy(mask):
     return a
 
 
-def soft_foot(seen, al, page, st):
-    """How much of the photo's own shadow to keep under the goods, 0..1. Only where the outline ends inside a soft shadow: there a cut
-    would show as a hard line, so the shadow fades out over a few pixels instead. A product that ends sharply at the ground (a tub, a
-    jug) gets nothing. Never cuts into the goods."""
-    r = st["foot"]
-    g = cv2.GaussianBlur(seen.mean(2), (0, 0), 1)
-    step = np.zeros_like(g)
-    step[3:-3] = np.abs(g[6:] - g[:-6])                       # brightness step across 6 px, up and down
-    h, w = g.shape
-    firm = al > .5
-    soft = np.zeros(w, np.float32)
-    lows = np.full(w, h, np.int32)
-    for x in np.nonzero(firm.any(0))[0]:
-        low = lows[x] = h - 1 - int(np.argmax(firm[::-1, x]))
-        if low + 8 < h and step[max(0, low - 2):low + 5, x].max() <= r["soft"] and page.mean() - g[low + 2, x] > r["dark"]:
-            soft[x] = 1
-    soft = cv2.GaussianBlur(cv2.morphologyEx(soft[None], cv2.MORPH_OPEN, np.ones((1, 9))), (0, 0), sigmaX=12, sigmaY=.1)[0]
-    t = np.clip(1 - cv2.distanceTransform((~firm).astype(np.uint8), cv2.DIST_L2, 5) / r["fade"], 0, 1)
-    under = np.arange(h)[:, None] > lows[None] - 4
+def near_light(seen, al, page, st):
+    """How much of the photo's own shadow to keep, 0..1: all of it at the goods, none past ``fade`` px, evenly in between. The same for
+    every product and every side, so no part of a shadow ends in a line or a patch. Never cuts into the goods."""
+    r = st["near"]
+    t = np.clip(1 - cv2.distanceTransform((al <= .5).astype(np.uint8), cv2.DIST_L2, 5) / r["fade"], 0, 1)
     need = np.maximum((page - seen) / page, 0).max(2)
-    return np.clip(need * t * t * (3 - 2 * t) * soft[None] * under, 0, 1)
+    need = np.clip((need - r["haze"]) / (1 - r["haze"]), 0, 1)     # paper grain is not a shadow
+    return need * t * t * (3 - 2 * t)
 
 
-def inside(st):
-    """1 in the picture, falling to 0 before the bare outer frame."""
+def inside(st, ramp):
+    """1 in the picture, falling to 0 over ``ramp`` of its size before the bare outer frame."""
     s = st["size"]
     e = np.minimum(np.arange(s), s - 1 - np.arange(s)).astype(np.float32) / s
-    t = np.clip((e - st["bare_frame"] - .002) / .02, 0, 1)
+    t = np.clip((e - st["bare_frame"] - .002) / ramp, 0, 1)
+    t = t * t * (3 - 2 * t)
     return np.outer(t, t)
 
 
@@ -169,7 +157,7 @@ def fit(flat, a, box, st):
         flat, a = cv2.GaussianBlur(flat, (0, 0), sig), cv2.GaussianBlur(a, (0, 0), sig)
     seen = cv2.warpAffine(flat, mat, (s, s), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_CONSTANT, borderValue=st["page_rgb"])
     al = np.clip(cv2.warpAffine(a, mat, (s, s), flags=cv2.INTER_CUBIC), 0, 1)
-    al = np.maximum(al, np.maximum(clear_parts(seen, al, page, st), soft_foot(seen, al, page, st)) * inside(st))
+    al = np.maximum(al, np.maximum(clear_parts(seen, al, page, st) * inside(st, .02), near_light(seen, al, page, st) * inside(st, .06)))
     thin = np.clip(al, .02, 1)[..., None]
     return np.clip((seen - (1 - thin) * page) / thin, 0, 255), al, mat, seen
 

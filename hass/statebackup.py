@@ -56,6 +56,7 @@ SITE_REPORT = re.compile(r"clover/reports/(?:site-stock-totals\.json|stock-recon
 STORES = (DB, INBOX, TRANSCRIPT, CLOVER, JOURNAL, BUNDLES, REHEARSAL)
 LOCKS = {JOURNAL: "clover/journal.lock", BUNDLES: "clover/bundles.lock", REHEARSAL: "clover/rehearsal.lock"}
 SITE_LOCK = "clover/site-stock.lock"
+SALES_DIR = "clover/sales"  # hass/clover/sales_store.py: private sales events, all read again from Clover when lost; never archived
 LINK_LOCK = "clover/links.lock"  # hass/clover/links.py: held by every link writer, and here from the listing to the last copy; never archived
 LINK_STATE = (LINK_LOCK, LINKS, "clover/link-notes.json", "clover/link-reviews.json")
 JOURNAL_SUFFIX = "-journal"  # sqlite's rollback journal beside a store, present only while a write is in flight (or after a crash)
@@ -202,6 +203,7 @@ def _scan(sdir: Path):
                 elif sub.is_file(follow_symlinks=False) and FILE_RE.fullmatch(rel): files.append(rel)
                 elif rel in LOCKS.values() or rel in (SITE_LOCK, LINK_LOCK):
                     if not _private_lock(sub.stat(follow_symlinks=False)): bad.append(f"unsafe lock: {rel}")
+                elif rel == SALES_DIR and sub.is_dir(follow_symlinks=False): continue  # never traversed
                 elif rel in CLOVER_DIRS and sub.is_dir(follow_symlinks=False):
                     if rel == GATE_DIR and ((st := sub.stat(follow_symlinks=False)).st_uid != os.getuid()
                                             or stat.S_IMODE(st.st_mode) != 0o700):

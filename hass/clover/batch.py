@@ -226,7 +226,7 @@ def render(batch, code):
         lines += ["Please check every price. The items are added hidden: nobody sees them at the register until you say show and the name, on the till.",
                   "Tax is your till's usual setting. Barcodes come after, in a list of their own."]
     return "\n".join([*lines, "Nothing else on the till changes. I check each one again before I send it, and read it back.",
-                      "Please don't edit items in Clover until I answer.",
+                      "Please don't edit items in Clover until I answer: I could replace what you type without noticing.",
                       f"Reply yes {code} to do this, or no {code} to drop it. Nothing changes until you say yes."])
 
 

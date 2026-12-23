@@ -258,20 +258,22 @@ class SkipAndStop(Lists):
         """The last look has passed and the request is out: Clover has no conditional write (CLOVER-AUTO.md, gate 7). Another person's save of this
         item is caught when it touched anything else on it; a value typed into the same empty field alone, in that one round trip, is replaced."""
         jam = self.ids["Plum jam"]
-        for undo in (False, True):
-            for theirs, stop in (({"price": 650}, "edited"), ({"code": "012345678905", "name": "Plum jam 8 oz"}, "edited"), ({"code": "012345678905"}, None)):
-                with self.subTest(undo=undo, theirs=theirs):
-                    self.setUp()
-                    self.open()
-                    code = self.offered("Plum jam")[0]
-                    if undo:
-                        self.yes(code)
-                        code = self.engine.undo(code, sender="mike", chat="private")[0]
-                    self.before_write(1, lambda: self.till.items[jam].update(theirs, modifiedTime=99))   # noqa: B023
-                    text = self.said(code)
-                    self.assertEqual(self.outcome(code)[:2], (["done"], stop))
-                    self.assertEqual("Somebody changed an item in Clover while I was working" in text, stop == "edited")
-                    self.assertEqual(self.till.items[jam]["code"], "" if undo else CODES["Plum jam"])
+        for field, asked, theirs in (("code", self.ask("Plum jam"), "012345678905"), ("sku", [{"id": jam, "name": "Plum jam", "sku": True}], "MIKES-OWN")):
+            for undo in (False, True):
+                for save, stop in (({"price": 650}, "edited"), ({field: theirs, "name": "Plum jam 8 oz"}, "edited"), ({field: theirs}, None)):
+                    with self.subTest(field=field, undo=undo, save=save):
+                        self.setUp()
+                        self.open()
+                        made = batch.build("A", asked, self.items())
+                        code = batch.offer(self.engine, made, sender="mike", chat="private")[0]
+                        if undo:
+                            self.yes(code)
+                            code = self.engine.undo(code, sender="mike", chat="private")[0]
+                        self.before_write(1, lambda: self.till.items[jam].update(save, modifiedTime=99))   # noqa: B023
+                        text = self.said(code)
+                        self.assertEqual(self.outcome(code)[:2], (["done"], stop))
+                        self.assertEqual("Somebody changed an item in Clover while I was working" in text, stop == "edited")
+                        self.assertEqual(self.till.items[jam][field], "" if undo else made["rows"][0]["after"])
 
     def test_an_undo_keeps_a_value_typed_between_the_look_and_the_write(self):
         self.open()

@@ -2,6 +2,7 @@
 Run: python3 -m unittest discover -s hass/tests -p 'test_intake_batch.py' -v
 """
 import json
+import os
 import tempfile
 import unittest
 from datetime import datetime
@@ -193,6 +194,8 @@ class LookTests(unittest.TestCase):
         path, reader = self.photo(), Reader(FRONT)
         with mock.patch.object(intake, "SETTLED", 60):
             self.assertEqual(self.look(path, {}, reader)["waits"], "copy")
+            os.utime(path, (1_600_000_000, 1_600_000_000))      # scp -p, rsync, Finder: a file from today with the photo's own old date
+            self.assertEqual(self.look(path, {}, reader)["waits"], "copy")
         self.assertEqual(reader.seen, [])
         self.assertNotIn("waits", self.look(path, {}, reader))
 
@@ -231,6 +234,38 @@ class LookTests(unittest.TestCase):
         self.assertEqual(rows({**mixed, "size": "5 oz"}), apart)
         self.assertEqual(rows({}), apart)                                                        # nothing read: asked, not guessed
         self.assertEqual(rows(mixed, codes=([JAM], [UNKNOWN])), apart)
+
+    def test_a_run_of_shots_never_bridges_two_sizes_or_two_barcodes(self):
+        same = f"{0:064x}"
+
+        def rows(*shots):
+            looks = [{"photo": f"{i}.jpg", "sha": str(i), "codes": codes, "label": {**FRONT, "name": name, "size": size}, "face": f}
+                     for i, (size, codes, name, f) in enumerate(shots)]
+            return [[p[0] for p in r["photos"]] for r in intake.run(looks, TILL, [], {})["products"]]
+        a, b, far = "Boysenberry preserves", "Preserves, boysenberry", "f" * 64
+        self.assertEqual(rows(("8 oz", [], a, same), (None, [], b, same), (None, [], a, same)), [["0", "1", "2"]])
+        self.assertEqual(rows(("8 oz", [], a, same), (None, [], b, same), ("16 oz", [], a, same)), [["0"], ["1"], ["2"]])           # 1 could be either
+        self.assertEqual(rows((None, [JAM], a, same), (None, [], b, same), (None, [UNKNOWN], a, same)), [["0"], ["1"], ["2"]])
+        self.assertEqual(rows((None, [], a, same), ("8 oz", [], "Fig jam", far), (None, [], b, same)), [["0"], ["1"], ["2"]])         # not one after the other
+        # 0 and 3 are one product by barcode; 3 brings its size along, so the 16 oz shot next to 0 stays out
+        self.assertEqual(rows((None, [JAM], a, same), ("16 oz", [], b, same), ("9 oz", [], "Fig jam", far), ("8 oz", [JAM], a, far)), [["0", "3"], ["1"], ["2"]])
+
+    def test_readings_of_the_earlier_version_are_taken_over_once(self):
+        work = self.dir / "work"
+        work.mkdir()
+        (work / "reads.json").write_text(json.dumps({"aa": {"label": {"name": "old"}}, "bb": {"label": {"name": "old"}}}))
+        (work / "reads").mkdir()
+        (work / "reads" / "bb.json").write_text(json.dumps({"label": {"name": "newer"}}))
+        for _ in range(2):
+            got = intake.kept_reads(work)
+            self.assertEqual({k: v["label"]["name"] for k, v in got.items()}, {"aa": "old", "bb": "newer"})      # a newer reading is not replaced
+        self.assertEqual((work / "reads" / "aa.json").stat().st_mode & 0o777, 0o600)
+        self.assertTrue((work / "reads.json").exists())
+        self.assertEqual(intake.kept_reads(self.dir), {})
+        path, reader = self.photo(), Reader(FRONT)                                                                # and the reader is not asked for them
+        sha = intake.hashlib.sha256(path.read_bytes()).hexdigest()
+        self.look(path, {sha: {"codes": [], "label": FRONT}}, reader)
+        self.assertEqual(reader.seen, [])
 
     def test_iphone_photos_open_when_the_addon_is_there(self):
         addon = mock.Mock()

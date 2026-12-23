@@ -118,10 +118,21 @@ def group(seen):
                 parent[root(n)] = root(first[m])
             else:
                 first[m] = n
-    for i, n in enumerate(names):
-        for m in names[:i]:
-            if burst(seen[m], seen[n]):
-                parent[root(n)] = root(m)
+    runs = []      # shots taken one after the other; a look-alike further away in the folder is not a burst
+    for n in names:
+        if runs and burst(seen[runs[-1][-1]], seen[n]):
+            runs[-1].append(n)
+        else:
+            runs.append([n])
+    for shots in runs:
+        # All of a run or nothing. With two sizes or two barcodes in it, the shot that shows neither could belong to either product.
+        roots = {root(n) for n in shots}
+        joined = [n for n in names if root(n) in roots]
+        sizes = {norm_name(str(seen[n]["label"].get("size") or "")) for n in joined} - {""}
+        with_code = {root(n) for n in joined if seen[n]["codes"]}      # two groups never share a barcode: they would be one already
+        if len(roots) > 1 and len(sizes) < 2 and len(with_code) < 2:
+            for r in roots - {root(shots[0])}:
+                parent[r] = root(shots[0])
     out = {}
     for n in names:
         out.setdefault(root(n), []).append(n)
@@ -276,13 +287,27 @@ def scan(im):
     return sorted(out)
 
 
+def kept_reads(work):
+    """{sha: reading}. An earlier version kept all of them in one reads.json: what is in there is taken over once and never asked again."""
+    kept = Path(work) / "reads"
+    kept.mkdir(mode=0o700, exist_ok=True)
+    try:
+        old = json.loads((Path(work) / "reads.json").read_text("utf-8"))
+    except FileNotFoundError:
+        old = {}
+    for sha, one in old.items():
+        if not (kept / f"{sha}.json").exists():
+            write(kept / f"{sha}.json", json.dumps(one))
+    return {p.stem: json.loads(p.read_text("utf-8")) for p in kept.glob("*.json")}
+
+
 def look(path, name, reads, reader, categories, scanner=scan):
     """One photo -> {"photo", "sha", "codes", "label"} or {"photo", "why"}, with "waits" when the next run has to look again. A failed reading
     is not kept. Without a ``reader`` only kept readings count."""
     info = path.stat()
     if info.st_size > MAX_BYTES:
         return {"photo": name, "why": "the file is too large"}
-    if time.time() - info.st_mtime < SETTLED and time.time() - info.st_ctime < SETTLED:
+    if 0 <= time.time() - info.st_ctime < SETTLED:      # every write moves this one; a copy can keep the photo's own old date in the other
         return {"photo": name, "why": "still being copied; the next run reads it", "waits": "copy"}
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
     if sha not in reads:
@@ -397,9 +422,7 @@ def main(argv=None):
     work = Path(args.work)
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     with only_run(work, args.page):
-        kept = work / "reads"
-        kept.mkdir(mode=0o700, exist_ok=True)
-        reads = {p.stem: json.loads(p.read_text("utf-8")) for p in kept.glob("*.json")}
+        reads = kept_reads(work)
         reader = host.labels_of(host.load_host(args.host)["interpreter"], OneProductReader)
         photos = photos_in(args.inbox)
 
@@ -407,7 +430,7 @@ def main(argv=None):
             write(work / "progress.json", json.dumps({"photos": len(photos), "done": done - waiting, "waiting": waiting, "state": state,
                                                       "at": datetime.now(ZoneInfo("America/Los_Angeles")).isoformat(timespec="seconds")}))
         tell(0, 0)
-        looks = look_all(photos, reads, reader, CATEGORIES, lambda sha: write(kept / f"{sha}.json", json.dumps(reads[sha])), tell)
+        looks = look_all(photos, reads, reader, CATEGORIES, lambda sha: write(work / "reads" / f"{sha}.json", json.dumps(reads[sha])), tell)
         out = run(looks, snapshot.items, [p for p in content["products"] if p.get("status") == "active"], links,
                   [m["name"] for m in content.get("makers", {}).values() if isinstance(m, dict) and m.get("name")])
         write(work / "report.json", json.dumps(out, indent=1, ensure_ascii=False))

@@ -482,7 +482,8 @@ def _spend(engine, db, code, entry, admitted, client, practice):
             for wait in READ_AGAIN:
                 time.sleep(wait)
                 if row["field"] == "made":
-                    right = (row["id"], row["name"]) in parse_categories(client.list_categories())
+                    groups = parse_categories(client.list_categories())
+                    right, twin = (row["id"], row["name"]) in groups, twin or _twin(groups, entry["rows"])   # a later read may lag behind this one
                 else:
                     raw = client.get_item(row["id"])
                     item = parse_item(raw)   # a missing `hidden` reads as showing there: that is no proof
@@ -509,7 +510,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                     for wait in READ_AGAIN:   # a read can show ours and not yet the one somebody made in that same moment: one look proves nothing
                         time.sleep(wait)
                         groups = parse_categories(client.list_categories())
-                        twin = _twin(groups, entry["rows"])
+                        twin = twin or _twin(groups, entry["rows"])
                         if twin or more and set(groups) - cats:
                             break
                     stop = "pair" if twin else "edited" if more and set(groups) != cats else None

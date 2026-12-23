@@ -84,6 +84,14 @@ def one(query, snapshot):
     return hits[0] if len(hits) == 1 else None
 
 
+def changed(query, item, snapshot, show=_as_is):
+    """The sentence to say first when `item`, read again just now (alone in `snapshot`), was asked about by a name or SKU it no longer has."""
+    old, new = Snapshot((item,), snapshot.fetched_at), snapshot.items[0] if len(snapshot.items) == 1 else None
+    if new is None or new.id != item.id or not exact(query, old) or exact(query, snapshot):
+        return ""
+    return f"The till changed that item: it is now {show(new.name)}, {'SKU ' + show(new.sku) if new.sku else 'no SKU'}. "
+
+
 def names_something(query, snapshot):
     """HASS-CLOVER-2: True when `query` names a till item exactly or as a 'did you mean'; the chat only claims such a question."""
     return bool(exact(query, snapshot) or suggest(query, snapshot.items))

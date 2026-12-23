@@ -74,17 +74,20 @@ def answer(desk, question, item, also, now) -> str:
         return till_chat.NEVER_READ if reachable else till_chat.DOWN_NO_DATA
     searched, say = item or also[0], price if question == "price" else count
     found = (reads.exact(item, snapshot) if item else []) or matches([item, *also], snapshot.items)
+    note = ""
     if len(found) == 1:
-        snapshot, reachable = desk.one_now(found[0], snapshot, reachable, now)
-        found = [i for i in snapshot.items if i.id == found[0].id]
+        saved = found[0]
+        snapshot, reachable = desk.one_now(saved, snapshot, reachable, now)
+        found = [i for i in snapshot.items if i.id == saved.id]
+        note = reads.changed(searched, saved, snapshot, voice.quote)
     state, label = reads.freshness(snapshot, now, reachable)
     if state == "too-old":
         return label
     if not found:
         body = (f"I looked in the till (Clover) for {voice.quote(searched)} and found nothing with those words. "
                 "If the till calls it something else, tell me that name and I'll look again.")
-    elif len(found) == 1 and norm_name(found[0].name) == norm_name(searched):
-        body = _line(found[0], say=say) + "."
+    elif len(found) == 1 and (note or norm_name(found[0].name) == norm_name(searched)):
+        body = note + _line(found[0], say=say) + "."
     elif len(found) == 1:
         body = f"I looked in the till (Clover) for {voice.quote(searched)}. The closest is {_line(found[0], say=say)}. {NEXT}"
     else:

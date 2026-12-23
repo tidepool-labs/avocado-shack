@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -62,12 +63,12 @@ class OneItemNow(DeskCase):
         seed(self.state)
         self.raw = next(json.loads(json.dumps(i)) for i in fixture("items.json")["elements"] if i["name"] == "Hass avocado")
         self.raw["itemStock"] = {"quantity": 7}
-        self.asked, self.fail = [], None
+        self.asked, self.down = [], None
 
         def live(item_id):
             self.asked.append(item_id)
-            if self.fail:
-                raise self.fail
+            if self.down:
+                raise self.down
             return self.raw
         self.desk = chat.TillDesk(str(self.state), BLOCK, live=live)
 
@@ -82,16 +83,42 @@ class OneItemNow(DeskCase):
 
     def test_no_answer_says_so_and_dates_the_saved_count(self):
         for fail in (OSError("down"), CloverAuthError("no", 401), ValueError("unreadable")):
-            self.fail = fail
+            self.down = fail
             self.assertEqual(self.ask("how many hass avocado do we have", T0 + timedelta(minutes=6)),
                              "I can't reach the till right now. The last count I have is from 12:00 pm, so treat it as old. Hass avocado: 40 in the till.")
-        self.fail = None
+        self.down = None
         self.raw["id"] = "FAKEOTHER0001"   # another item's answer is never quoted
         self.assertNotIn("7 in the till", self.ask("how many hass avocado do we have", T0 + timedelta(minutes=6)))
 
     def test_an_item_deleted_since_the_sync_is_not_quoted(self):
-        self.fail = CloverNotFound("gone", 404)
+        self.down = CloverNotFound("gone", 404)
         self.assertNotIn("40", self.ask("how many hass avocado do we have", T0 + timedelta(minutes=6)))
+
+    def test_only_the_item_read_now_is_quoted_as_fresh(self):
+        """A hidden second item of the same name: when the one read now turns out hidden too, the other one's old count stays unsaid."""
+        snapshot = self.desk._snapshot()[0]
+        item = next(i for i in snapshot.items if i.id == self.raw["id"])
+        twin = replace(item, id="FAKETWIN00001", sku="TWIN-1", stock=item.stock + 51, hidden=True)
+        self.desk._snapshot = lambda: (replace(snapshot, items=(*snapshot.items, twin)), True)
+        self.raw["hidden"] = True
+        for ask, said in (("how many hass avocado do we have", "Hass avocado: 7 in the till. It is hidden on the till."),
+                          ("is hass avocado in stock", "Yes, Hass avocado: 7 in the till. It is hidden on the till.")):
+            for hours in (1, 30):
+                self.assertEqual(self.ask(ask, T0 + timedelta(hours=hours)), said)
+
+    def test_a_new_name_or_sku_is_said_and_the_count_goes_with_it(self):
+        snapshot, sku, later = self.desk._snapshot()[0], "avo-1", T0 + timedelta(minutes=6)
+        self.desk._snapshot = lambda: (replace(snapshot, items=tuple(replace(i, sku=sku) if i.id == self.raw["id"] else i for i in snapshot.items)), True)
+        self.raw.update(name="Large avocado", sku=sku)
+        self.assertEqual(self.ask("how many hass avocado do we have", later),
+                         f"The till changed that item: it is now Large avocado, SKU {sku}. Large avocado: 7 in the till.")
+        self.assertEqual(self.ask("is hass avocado in stock", later),
+                         f"The till changed that item: it is now Large avocado, SKU {sku}. Yes, Large avocado: 7 in the till.")
+        self.assertEqual(self.ask(f"how many {sku} do we have", later), "Large avocado: 7 in the till.")   # the SKU still names it
+        self.raw.update(name="Hass avocado", sku="NEW-1")
+        self.assertEqual(self.ask(f"how many {sku} do we have", later),
+                         "The till changed that item: it is now Hass avocado, SKU NEW-1. Hass avocado: 7 in the till.")
+        self.assertEqual(self.ask("how many hass avocado do we have", later), "Hass avocado: 7 in the till.")
 
     def test_lists_stay_on_the_saved_copy(self):
         self.ask("low stock", T0 + timedelta(minutes=30))

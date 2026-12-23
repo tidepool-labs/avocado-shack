@@ -247,8 +247,8 @@ class TillDesk:
             return None, False
 
     def one_now(self, item, snapshot, reachable, now):
-        """(snapshot, reachable) for a question about this ONE item, with its count, price and hidden flag as the till has them now when the
-        saved copy is over 5 minutes old. Till not answering: the saved copy as unreachable, so the reply says so and dates the count."""
+        """(snapshot, reachable) for a question about this ONE item. When the saved copy is over 5 minutes old, the snapshot is that item
+        alone as the till has it now (name and SKU too), so nothing else can be quoted as fresh. Till not answering: the saved copy as unreachable, so the reply says so and dates the count."""
         if self._live is None or reachable and abs(reads.age(snapshot, now)) <= reads.RECHECK:
             return snapshot, reachable
         try:
@@ -259,8 +259,7 @@ class TillDesk:
             return replace(snapshot, items=tuple(i for i in snapshot.items if i.id != item.id)), reachable
         except Exception:  # noqa: BLE001 - no answer, key or readable item: the saved copy answers, labelled
             return snapshot, False
-        got = replace(item, stock=got.stock, price_cents=got.price_cents, price_type=got.price_type, unit_name=got.unit_name, hidden=got.hidden)
-        return reads.Snapshot(tuple(got if i.id == item.id else i for i in snapshot.items), now), True
+        return reads.Snapshot((got,), now), True
 
     def report(self, now, worktree):
         """G-only caller; freshly computed headline, never a file's arbitrary text."""
@@ -290,13 +289,14 @@ class TillDesk:
             return NEVER_READ if reachable else DOWN_NO_DATA
         if intent[0] == "low":
             return reads.low_stock(snapshot, now, self.config.low_stock_threshold, reachable, show=voice.quote)
-        if item := reads.one(intent[1], snapshot):
+        query, note = intent[1], ""
+        if item := reads.one(query, snapshot):
             snapshot, reachable = self.one_now(item, snapshot, reachable, now)
-        if intent[0] == "in_stock":
-            return reads.in_stock(intent[1], snapshot, now, reachable, show=voice.quote)
-        if intent[0] == "sold_out":
-            return reads.in_stock(intent[1], snapshot, now, reachable, show=voice.quote, sold_out=True)
-        return reads.how_many(intent[1], snapshot, now, reachable, show=voice.quote)
+            if note := reads.changed(query, item, snapshot, voice.quote):
+                query = snapshot.items[0].name
+        if intent[0] == "how_many":
+            return note + reads.how_many(query, snapshot, now, reachable, show=voice.quote)
+        return note + reads.in_stock(query, snapshot, now, reachable, show=voice.quote, sold_out=intent[0] == "sold_out")
 
     def _link(self, intent, sender, chat, worktree):
         """`link all <code>`, `link X to <SKU>`, `unlink X`, `stock yes|no <code>`: Mike only. Links never set a website word."""

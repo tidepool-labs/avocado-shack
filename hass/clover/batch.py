@@ -147,7 +147,7 @@ def render(batch, code):
               for n, r in enumerate(batch["rows"], 1)]
     lines += [f"  Left alone, changed since: {voice.quote(name)}" for name in batch["left"]]
     return "\n".join([*lines, "Nothing else on these items changes. I check each one again before I send it, and read it back.",
-                      "Please don't edit items in Clover until I answer.",
+                      "Please don't edit items in Clover until I answer: I could replace what you type without noticing.",
                       f"Reply yes {code} to do this, or no {code} to drop it. Nothing changes until you say yes."])
 
 

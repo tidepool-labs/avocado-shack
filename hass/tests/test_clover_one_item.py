@@ -126,7 +126,8 @@ class LiveTill(OneItem):
                  "writes": True, "liveApproved": True, "dailyWriteCap": self.CAP, "categoryMap": {"pantry": "Pantry"}}
         self.config = from_settings(block)
         engine = chat.BundleEngine(self.state, self.config,
-                                   lambda token: CloverWriteClient("FAKEMERCH0001", token, self.till, min_interval=0), mike=(OWNER, CHAT))
+                                   lambda token, check=None: CloverWriteClient("FAKEMERCH0001", token, self.till,
+                                                                               min_interval=0, check=check), mike=(OWNER, CHAT))
         self.attach(block, engine)
 
     def created_and_counted(self, name="Lemon curd", count=5):

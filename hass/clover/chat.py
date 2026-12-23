@@ -17,7 +17,7 @@ from decimal import Decimal
 
 from hass import voice
 from hass.clover import batch, cache, drafts as d, links as linkmod, reads, reports
-from hass.clover.apply import ApplyEngine
+from hass.clover.apply import NOT_OWNER, ApplyEngine
 from hass.clover.client import CloverNotFound
 from hass.clover.config import from_settings
 from hass.clover.mapper import (CATEGORIES, MapError, NotExact, ambiguous_reply, cents_from_text, format_money, norm_name, parse_item, parse_items,
@@ -46,7 +46,7 @@ COUNTS = re.compile(r"\s*counts? on the till\s*:(.+)", re.I | re.S)   # AGE-7674
 CODED, SITE_OPS = re.compile(r"(yes|no|undo) ([0-9a-f]{8})"), frozenset({"product.set_availability", "product.clear_availability"})
 NEXT = re.compile(r"(?:show me )?(?:the )?next till change")   # AGE-7674: the prepared changes, one yes each
 HOW = "I change the till only with a few fixed sentences, like " + voice.quote("set Sunshine olive oil to 7") + ". Say help to see them all."
-NOT_OWNER = "I only change the till for the owner, in his own chat. Nothing was changed."
+
 TILL_DOWN, SITE_UNKNOWN = "I can't reach the till, so nothing was changed.", "I couldn't check the website for that item, so nothing was prepared."
 NOT_DONE = {"failed": "I sent that to the till, but when I read it back it did not show the change. I stopped there; nothing else was changed.",
             "uncertain": "I couldn't tell whether the till took that change. I won't send it again; please check that item on the till."}
@@ -78,25 +78,28 @@ STOCK_NO = "That stock code is not waiting for you, so nothing was changed."
 class BundleEngine(ApplyEngine):
     """HASS-CLOVER-4: CLOVER-3's engine plus a website word riding on a count (to 0, or up from 0): never a till field, never read back."""
 
-    def offer(self, draft, *, sender, chat, image_sha256=None):
+    def offer(self, draft, *, sender, chat, image_sha256=None, preview_session=None):
         if (sender, chat) not in self.owners or ";+;" in chat or any(o.get("op") not in SITE_OPS for o in draft.site_ops):
             raise d.DraftRefused(NOT_OWNER)
         if draft.kind == "set_hidden":   # wording only (not hashed): drafts.build_set_hidden states the 'before' backwards
             w = ("showing", "hidden")
             draft = replace(draft, lines=(draft.lines[0], f"  On the till: {w[draft.before['hidden']]} -> {w[draft.after['hidden']]}", *draft.lines[2:]))
-        return self._offer(draft, sender, chat, image_sha256)
+        return self._offer(draft, sender, chat, image_sha256, preview_session)
 
     _matches = staticmethod(lambda entry, raw: ApplyEngine._matches({**entry, "after": {k: v for k, v in entry["after"].items() if k != "site"}}, raw))
 
     def undo(self, code, *, sender, chat, site=lambda item_id: None):
+        if (sender, chat) not in self.owners or ";+;" in chat:
+            raise d.DraftRefused(NOT_OWNER)
         if (back := batch.undo(self, code, sender=sender, chat=chat)) is not None:   # a list: the reverse list, its own code and yes
             return back
         with self.journal.locked() as db:   # CLOVER-3's undo, given the linked website product so its word goes back too
             row = db.execute("SELECT result FROM changes WHERE code=? AND status='applied' AND sender=? AND chat=?", (code, sender, chat)).fetchone()
             if not row:
                 raise d.DraftRefused("That code is not a till change I made, so there is nothing to undo.")
+            sess = self._gate(db, code)
             e = json.loads(row[0])
-            current = None if e["kind"] == "delete_item" else parse_item(self._client().get_item(e["result_item_id"]))
+            current = None if e["kind"] == "delete_item" else parse_item(self._preview_client().get_item(e["result_item_id"]))
             try:
                 draft = d.build_undo(e, current, self.config, site_product=site(e["result_item_id"]))
             except d.DraftRefused as exc:
@@ -107,7 +110,7 @@ class BundleEngine(ApplyEngine):
                 if e["kind"] != "create_item":
                     raise
                 draft = self._take_off(e, current)
-        return self.offer(draft, sender=sender, chat=chat)
+        return self.offer(draft, sender=sender, chat=chat, preview_session=sess["id"] if sess else None)
 
     def _take_off(self, entry, current):
         """The one-step reverse of a new item whose count (or name) changed after it was created: hide exactly the item this create
@@ -379,6 +382,8 @@ class TillDesk:
             self.drop(intent[1], sender, chat)
             return "Okay, I've cancelled that. Nothing changed on the till."
         try:
+            if self.engine is None:
+                return WRITE_REPLY
             if intent[0] == "undo":
                 return self.engine.undo(intent[1], sender=sender, chat=chat, site=lambda iid: self._site(iid, worktree))[1]
             if intent[1] == "counts":
@@ -387,7 +392,9 @@ class TillDesk:
                 return batch.next_prepared(self.engine, self._prepared(), sender=sender, chat=chat)[1]
             if one := {"rename": batch.rename, "category_name": batch.rename_category, "label": batch.label, "unlabel": batch.unlabel, "category": batch.categorize}.get(intent[1]):
                 return one(self.engine, *intent[2:], sender=sender, chat=chat)[1]
-            return self.engine.offer(self._draft(*intent[1:], worktree), sender=sender, chat=chat)[1]
+            preview_session = self.engine._preview_start(sender, chat)
+            return self.engine.offer(self._draft(self.engine, intent[1], intent[2], intent[3], worktree),
+                                     sender=sender, chat=chat, preview_session=preview_session)[1]
         except MapError as exc:   # DraftRefused, NotExact, a bad price and SITE_UNKNOWN are plain sentences for the owner
             return str(exc)
         except Exception:  # noqa: BLE001 - the till could not be read or the token is not usable: nothing is drafted
@@ -400,9 +407,9 @@ class TillDesk:
         except (OSError, ValueError, KeyError, TypeError, cache.CacheUnsafe):
             return []
 
-    def _draft(self, kind, query, value, worktree):
+    def _draft(self, engine, kind, query, value, worktree):
         """The drafts.py draft for one fixed sentence, from the till as it is now (a live read, never the cache)."""
-        client, cfg = self.engine._client(), self.config
+        client, cfg = engine._preview_client(), self.config
         if kind == "new_counted":
             fields = re.fullmatch(r"([^,]+),\s*\$?([0-9]+\.[0-9]{2}),\s*stock ([0-9]+)", query, re.I)
             if not fields:

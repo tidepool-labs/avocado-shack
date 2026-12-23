@@ -149,11 +149,15 @@ class FakeCloverTests(NoNetwork):
             token_file = state / "fake-write"
             token_file.touch(mode=0o600)
             token_file.write_text(FAKE_TOKEN, encoding="utf-8")
+            read = state / "fake-read"
+            read.touch(mode=0o600)
+            read.write_text(FAKE_TOKEN, encoding="utf-8")
             cfg = from_settings({"environment": "sandbox", "merchantId": MERCHANT,
                                  "tokenFile": str(state / "fake-read"), "writeTokenFile": str(token_file),
                                  "writes": True, "liveApproved": True, "categoryMap": {"pantry": self.categories[0]["name"]}})
             owner = {"sender": "synthetic-owner", "chat": "synthetic-chat"}
-            engine = ApplyEngine(state, cfg, lambda token: CloverWriteClient(MERCHANT, token, self.fake, min_interval=0),
+            engine = ApplyEngine(state, cfg,
+                                 lambda token, check=None: CloverWriteClient(MERCHANT, token, self.fake, min_interval=0, check=check),
                                  mike=(owner["sender"], owner["chat"]))
             draft = build_create_item("Synthetic blue mug", 123, "pantry", [], cfg,
                                       categories=[(c["id"], c["name"]) for c in self.reader.list_categories()])

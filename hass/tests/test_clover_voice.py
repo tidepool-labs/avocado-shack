@@ -52,7 +52,7 @@ class TillVoice(unittest.TestCase):
         client.list_items.return_value = [raw]
         client.get_item.return_value = dict(raw, available=True, autoManage=False)
         engine = Mock()
-        engine._client.return_value = client
+        engine._preview_client.return_value = client
         engine.offer.side_effect = lambda draft, **kw: ("a1b2c3d4", draft.render("a1b2c3d4"))
         desk = chat.TillDesk("/not-read", settings, engine=engine)
         desk._created_hidden = lambda item: {"kind": "create_item", "result_item_id": item.id,

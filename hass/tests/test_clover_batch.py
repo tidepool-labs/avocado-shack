@@ -548,6 +548,32 @@ class NextTillChange(Lists):
             self.engine._preview_client().write("POST", f"/items/{self.ids['Fig bar']}", {"hidden": True})
         self.assertEqual(self.writes(), [])
 
+    def test_sibling_drafts_and_undo_refuse_before_reading_when_closed(self):
+        applied, _ = self.next()
+        self.said(applied)
+        maker = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        owner = {"sender": "mike", "chat": "private"}
+        single = "change the price of Plum jam to 4.70"
+        preview = voice.plain(maker.answer(maker.parse(single), Counts.AT, **owner))
+        match = re.search(r"yes ([0-9a-f]{8})", preview)
+        if match is None:
+            self.fail(preview)
+        single_code = match[1]
+        self.assertEqual(self.yes(single_code), "applied")
+        self.assertEqual(admission.close_session(self.engine.journal, self.clock)["result"], "ok")
+        for query in (
+            "rename Plum jam to Damson jam on the till", "rename category Pantry to Bread on the till",
+            "label Plum jam as Local on the till", "take the label Local off Plum jam on the till",
+            "put Plum jam in Pantry on the till", single, f"undo {applied}", f"undo {single_code}",
+        ):
+            with self.subTest(query=query):
+                self.till.seen.clear()
+                intent = maker.first(query, **owner) or maker.parse(query)
+                self.assertIsNotNone(intent)
+                text = voice.plain(maker.answer(intent, Counts.AT, **owner))
+                self.assertEqual(len(self.till.seen), 0)
+                self.assertIn("session is not open", text)
+
     def test_inflight_preview_does_not_cross_into_the_next_window(self):
         real = self.engine._preview_client
 

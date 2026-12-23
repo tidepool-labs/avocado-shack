@@ -47,7 +47,9 @@ class ListTill(NewItemTill):
             (link,) = json.loads(req.body)["elements"]
             item = self.items[link["item"]["id"]]
             had = [c for c in item.get("categories", {}).get("elements", []) if c["id"] != link["category"]["id"]]
-            item["categories"] = {"elements": had if req.url.endswith("?delete=true") else [*had, {"id": link["category"]["id"], "name": "Pantry"}]}
+            names = {c["id"]: c["name"] for c in self.__dict__.get("groups", ())}
+            item["categories"] = {"elements": had if req.url.endswith("?delete=true") else [
+                *had, {"id": link["category"]["id"], "name": names.get(link["category"]["id"], "Pantry")}]}
             item["modifiedTime"] += 1
             return Response(200, {}, req.body)
         tail = req.url.split("?", 1)[0].rsplit("/items/", 1)
@@ -694,6 +696,136 @@ class Categories(Lists):
                 self.assertEqual("Does not show the approved value: Plum jam." in self.said(code), look == "write")
                 self.assertEqual((self.outcome(code)[0][0], self.outcome(code)[1]), (status, stop))
                 self.assertIn("Snacks", self.held("Plum jam"))   # theirs stays in every case
+
+    CHEESE = {"id": "FAKECAT00002", "name": "Cheese"}
+    IN_PANTRY = {"id": "FAKECAT00001", "name": "Pantry"}
+
+    def moving(self, undo=False, **jam):
+        """The jam is in Pantry and is asked to go to Cheese: (code, preview), or the same of the undo of that move."""
+        self.setUp()
+        self.open()
+        self.till.groups = [self.IN_PANTRY, self.CHEESE]
+        self.till.items[self.ids["Plum jam"]].update(categories={"elements": [self.IN_PANTRY]}, **jam)
+        code, text = batch.categorize(self.engine, "plum jam", "cheese", sender="mike", chat="private")
+        if undo:
+            self.said(code)
+            code, text = self.engine.undo(code, sender="mike", chat="private")
+        self.till.seen.clear()
+        return code, text
+
+    def links(self):
+        return [(r.url.partition("/FAKEMERCH0001")[2], *(json.loads(r.body)["elements"][0]["category"].values())) for r in self.till.seen if r.method != "GET"]
+
+    def test_a_move_goes_in_first_then_out_and_back(self):
+        add, take = "/category_items", "/category_items?delete=true"
+        for undo, sent, end, head in ((False, [(add, "FAKECAT00002"), (take, "FAKECAT00001")], ["Cheese"], "Move Plum jam on the till?"),
+                                      (True, [(add, "FAKECAT00001"), (take, "FAKECAT00002")], ["Pantry"], "Undo: move Plum jam on the till?")):
+            with self.subTest(undo=undo):
+                code, text = self.moving(undo)
+                plain = voice.plain(text)
+                self.assertTrue(plain.startswith(head), plain)
+                was, new = ("Cheese", "Pantry") if undo else ("Pantry", "Cheese")
+                self.assertIn(f"  1. Plum jam: category {was} -> Cheese, Pantry", plain)
+                self.assertIn(f"  2. Plum jam: category Cheese, Pantry -> {new}", plain)
+                self.assertIn("if you take it out of the new category in the very second I take it out of the old one, it is in none; one you add stays", plain)
+                self.assertIn("Done and read back: 2.", self.said(code))
+                self.assertEqual((self.links(), self.held("Plum jam")), (sent, end))
+        with self.assertRaisesRegex(d.DraftRefused, "That was an undo"):
+            self.engine.undo(code, sender="mike", chat="private")
+
+    def test_a_move_that_stops_in_between_leaves_it_in_both_and_can_go_back(self):
+        for undo in (False, True):
+            with self.subTest(undo=undo):
+                code, _ = self.moving(undo)
+                jam = self.ids["Plum jam"]
+                self.after_look(jam, 3, lambda: self.till.items[jam].update(price=777, modifiedTime=99))   # an edit right after the first step was read back
+                text = self.said(code)
+                self.assertEqual(self.outcome(code)[0], ["done", "waiting"])
+                self.assertIn("Somebody changed an item in Clover while I was working", text)
+                self.assertEqual((sorted(self.held("Plum jam")), len(self.links())), (["Cheese", "Pantry"], 1))
+                if not undo:   # the first step alone goes back
+                    self.engine = self.make()
+                    self.till.seen.clear()
+                    back, text = self.engine.undo(code, sender="mike", chat="private")
+                    self.assertIn("Done and read back: 1.", self.said(back))
+                    self.assertEqual((self.held("Plum jam"), self.links()), (["Pantry"], [("/category_items?delete=true", "FAKECAT00002")]))
+
+    def test_somebody_changes_its_categories_during_a_move(self):
+        """Whatever they put in stays, at every moment; the old category is only taken away while the item is exactly as the first step left it."""
+        jam, snacks = "BATCH00001", {"id": "FAKECAT00003", "name": "Snacks"}
+        add = lambda: self.till.items[jam].update(categories={"elements": [*self.till.items[jam]["categories"]["elements"], snacks]}, modifiedTime=99)   # noqa: E731
+        for undo in (False, True):
+            for when, act, outcome, writes in (("before", None, ["skipped", "skipped"], 0), ("first look", 1, ["skipped", "skipped"], 0), ("last look", 2, ["skipped", "skipped"], 0),
+                                               ("first step on its way", "w1", ["wrong", "waiting"], 1), ("second step on its way", "w2", ["done", "wrong"], 2)):
+                with self.subTest(undo=undo, when=when):
+                    code, _ = self.moving(undo)
+                    if act is None:
+                        add()
+                    elif isinstance(act, int):
+                        self.after_look(jam, act, add)
+                    else:
+                        self.before_write(int(act[1]), add)
+                    self.said(code)
+                    self.assertEqual((self.outcome(code)[0], len(self.links())), (outcome, writes))
+                    self.assertIn("Snacks", self.held("Plum jam"))
+
+    def test_somebody_takes_it_out_of_the_category_it_goes_to(self):
+        """At a look of the second step nothing more is sent and it stays in the old one. In its round trip it ends in none: said before, named after, and one yes puts it back."""
+        jam = "BATCH00001"
+        for undo in (False, True):
+            new, old = ("Pantry", "Cheese") if undo else ("Cheese", "Pantry")
+            for when, writes, outcome, held in ((4, 1, ["done", "waiting"], [old]), (5, 1, ["done", "skipped"], [old]), ("w", 2, ["done", "wrong"], [])):
+                with self.subTest(undo=undo, when=when):
+                    code, text = self.moving(undo)
+                    self.assertIn("it is in none", text)
+
+                    def take():
+                        left = [c for c in self.till.items[jam]["categories"]["elements"] if c["name"] != new]   # noqa: B023
+                        self.till.items[jam].update(categories={"elements": left}, modifiedTime=99)
+                    self.before_write(2, take) if when == "w" else self.after_look(jam, when - 1, take)
+                    text = self.said(code)
+                    self.assertEqual((self.outcome(code)[0], len(self.links()), self.held("Plum jam")), (outcome, writes, held))
+                    self.assertEqual("It may be in no category now." in text, when == "w")
+                    self.assertEqual(f"put Plum jam in {new} on the till" in voice.plain(text), when == "w")
+                    if when == "w":
+                        self.engine = self.make()
+                        self.said(batch.categorize(self.engine, "plum jam", new, sender="mike", chat="private")[0])
+                        self.assertEqual(self.held("Plum jam"), [new])
+
+    def test_a_list_from_before_moves_still_runs_and_goes_back(self):
+        """Rows stored by the version before this one have the category and no `ids`."""
+        self.open()
+        self.till.groups = [self.IN_PANTRY]
+        jam = self.ids["Plum jam"]
+        self.till.items[jam]["categories"] = {"elements": []}
+        made = batch.build("G", [{"id": jam, "name": "Plum jam", "category": "Pantry"}], self.items(), categories=[("FAKECAT00001", "Pantry")])
+        for row in made["rows"]:
+            del row["ids"]
+        code = batch.offer(self.engine, made, sender="mike", chat="private")[0]
+        self.assertIn("Done and read back: 1.", self.said(code))
+        self.assertEqual(self.held("Plum jam"), ["Pantry"])
+        self.assertIn("Done and read back: 1.", self.said(self.engine.undo(code, sender="mike", chat="private")[0]))
+        self.assertEqual((self.held("Plum jam"), len(self.links())), ([], 2))
+
+    def test_a_move_that_is_refused(self):
+        jam = self.ids["Plum jam"]
+        self.open()
+        self.till.groups = [self.IN_PANTRY, self.CHEESE]
+        for has, to, why in (([self.IN_PANTRY], "Pantry", "already. Nothing to change"), ([self.IN_PANTRY], "Bread", "no category with that name"),
+                             ([self.IN_PANTRY, self.CHEESE], "Cheese", "more than one category"), ([{"name": "Pantry"}], "Cheese", "did not say which"),
+                             ([{"id": "FAKECAT00009", "name": "cheese"}], "Cheese", "two categories called")):
+            with self.subTest(why=why), self.assertRaises(d.DraftRefused) as got:
+                self.till.items[jam]["categories"] = {"elements": has}
+                batch.categorize(self.engine, "plum jam", to, sender="mike", chat="private")
+            self.assertIn(why, voice.plain(str(got.exception)))
+        with self.assertRaisesRegex(d.DraftRefused, "With a list I can only"):   # by text only
+            batch.build("M", [{"id": jam, "name": "Plum jam", "category": "Cheese"}], self.items(), categories=((self.CHEESE["id"], "Cheese"),))
+        code, _ = self.moving()
+        self.said(code)
+        self.till.items[jam]["categories"] = {"elements": [self.IN_PANTRY]}
+        with self.assertRaisesRegex(d.DraftRefused, "its categories were changed since"):
+            self.engine.undo(code, sender="mike", chat="private")
+        self.assertEqual(len(self.links()), 2)
 
     PARTIAL = (None, {"elements": None}, {"elements": [{"id": "FAKECAT00002"}]}, {"elements": [{"name": "Snacks"}]})
 

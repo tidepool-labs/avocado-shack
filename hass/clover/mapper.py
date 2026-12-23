@@ -117,6 +117,7 @@ class CloverItem:
     auto_manage: bool = False   # AGE-2237: Clover turns `available` on/off by stock when true; a take-off saves it and turns it off
     cost_cents: "int | None" = field(default=None, repr=False)   # what the shop pays: the owner's chat only; never printed, cached or sent to a model
     selling_known: bool = False  # the till itself named its price type, and the unit when sold by one: `price_type` may be a default, which proves nothing
+    category_ids: "tuple | None" = None   # every category link by id; None when the till's answer left them out or was not whole: no proof of "none"
     removal_flags_known: bool = False  # display defaults and the read-only cache cannot prove a removal or its undo
 
 
@@ -129,6 +130,14 @@ def _names(raw, key):
     block = raw.get(key)
     els = block.get("elements") if isinstance(block, dict) else None
     return tuple(sorted({_text(e, "name", 100) for e in els if isinstance(e, dict) and _text(e, "name", 100)})) if isinstance(els, list) else ()
+
+
+def _links(raw):
+    block = raw.get("categories")
+    els = block.get("elements") if isinstance(block, dict) else None
+    if not isinstance(els, list) or not all(isinstance(e, dict) and isinstance(e.get("id"), str) and e["id"] and _text(e, "name", 100) for e in els):
+        return None
+    return tuple(sorted(e["id"] for e in els))
 
 
 def _int(raw, key):
@@ -164,6 +173,7 @@ def parse_item(raw):
         hidden=raw.get("hidden") is True, available=raw.get("available") is not False,
         modified_time=_int(raw, "modifiedTime") or 0, auto_manage=raw.get("autoManage") is True, cost_cents=_int(raw, "cost"),
         selling_known=raw.get("priceType") in PRICE_TYPES and (price_type != "PER_UNIT" or bool(_text(raw, "unitName", 30))),
+        category_ids=_links(raw),
         removal_flags_known=all(type(raw.get(k)) is bool for k in ("hidden", "available", "autoManage")))
 
 
@@ -176,6 +186,12 @@ def parse_items(elements):
         except MapError:
             skipped += 1
     return items, skipped
+
+
+def parse_categories(elements):
+    """[(id, name)] of the till's categories; one without a usable id or name is left out."""
+    return [(raw["id"], _text(raw, "name", 100)) for raw in elements
+            if isinstance(raw.get("id"), str) and re.fullmatch(r"[A-Za-z0-9]{1,32}", raw["id"]) and _text(raw, "name", 100)]
 
 
 # ---------------------------------------------------------------------------------------------------------- site side

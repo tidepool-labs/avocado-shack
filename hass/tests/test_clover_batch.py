@@ -898,6 +898,33 @@ class NewCategories(Lists):
                 self.assertIn("Please look at Cheese on the till: there are two now.", self.said(code))
                 self.assertEqual(self.outcome(code), (["done"], "pair", "failed"))
 
+    def test_a_double_that_shows_before_our_own_or_before_the_till_goes_silent(self):
+        """Theirs is there, ours is not yet, or the next read fails: it is still a double, and it is named. With an earlier row done as well."""
+        for names, fails, rows in ((("Cheese",), False, ["wrong"]), (("Eggs", "Cheese"), False, ["done", "wrong"]), (("Cheese", "Eggs"), False, ["wrong", "waiting"]),
+                                   (("Cheese",), True, ["sent"]), (("Eggs", "Cheese"), True, ["done", "sent"])):
+            with self.subTest(names=names, fails=fails):
+                self.setUp()
+                self.open()
+                real, reads = self.till, []
+
+                def transport(req):
+                    ours = req.method == "POST" and json.loads(req.body) == {"name": "Cheese"}
+                    if ours or reads and req.method == "GET":   # noqa: B023
+                        reads.append(1)   # noqa: B023
+                    if len(reads) > 2 and fails:   # noqa: B023
+                        raise OSError("no answer")
+                    reply = real(req)   # noqa: B023
+                    if not reads or ours:   # noqa: B023
+                        return reply
+                    shown = [g for g in real.groups if g["name"] != "Cheese"]   # noqa: B023
+                    return Response(200, {}, json.dumps({"elements": [*shown, {"id": "FAKECAT00002", "name": "CHEESE"}]}).encode())
+                self.engine = self.make(transport=transport)
+                code = self.offered(*names)[0]
+                text = self.said(code)
+                self.assertEqual(self.outcome(code), (rows, "pair", "uncertain" if fails else "failed"))
+                self.assertIn("Please look at Cheese on the till: there are two now.", text)
+                self.assertNotIn("I saw no double", text)
+
     def test_a_read_that_lags_is_repeated_and_a_lost_answer_is_unclear(self):
         for lose, lag, want in ((False, 2, (["done"], None, "applied")), (False, 9, (["wrong"], "wrong", "failed")), (True, 0, (["sent"], "unclear", "uncertain"))):
             with self.subTest(lose=lose, lag=lag):

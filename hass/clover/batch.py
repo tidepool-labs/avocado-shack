@@ -465,9 +465,9 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 known.setdefault(row["id"], [None]).append(item)
                 own = {row["field"]: None, **({"category_ids": None} if row["field"] == "categories" else {})}
                 other = row["field"] != "new" and _plain(item, **own) != _plain(seen, **own)   # somebody saved this very item while our write was on its way
-            stop = "wrong" if not right else "edited" if other else None
+            stop = "pair" if twin else "wrong" if not right else "edited" if other else None   # a double once seen is named, whatever else went wrong
         except Exception:  # noqa: BLE001
-            stop = "unclear"
+            stop = "pair" if twin else "unclear"
             break
         if right and not stop:
             try:

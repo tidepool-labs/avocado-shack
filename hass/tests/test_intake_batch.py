@@ -7,6 +7,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace as Item
+from unittest import mock
 
 from PIL import Image
 
@@ -154,6 +155,9 @@ class LookTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
+        settled = mock.patch.object(intake, "SETTLED", 0)   # the photos here are made a moment ago
+        settled.start()
+        self.addCleanup(settled.stop)
 
     def photo(self, name="IMG_1.jpg"):
         exif = Image.Exif()
@@ -178,12 +182,55 @@ class LookTests(unittest.TestCase):
 
     def test_a_read_photo_is_not_read_again_but_a_failed_one_is(self):
         path, reads = self.photo(), {}
-        self.assertIn("run it again", self.look(path, reads, Reader({}, "timeout"))["why"])
+        self.assertIn("asks again", self.look(path, reads, Reader({}, "timeout"))["why"])
         self.assertEqual(reads, {})
         good = Reader(FRONT)
         first = self.look(path, reads, good)
         self.assertEqual(self.look(path, json.loads(json.dumps(reads)), good), first)
         self.assertEqual(len(good.seen), 1)
+
+    def test_a_file_that_is_still_being_copied_waits(self):
+        path, reader = self.photo(), Reader(FRONT)
+        with mock.patch.object(intake, "SETTLED", 60):
+            self.assertEqual(self.look(path, {}, reader)["waits"], "copy")
+        self.assertEqual(reader.seen, [])
+        self.assertNotIn("waits", self.look(path, {}, reader))
+
+    def test_a_reader_that_is_down_is_asked_five_times_not_five_hundred(self):
+        photos = []
+        for i in range(12):
+            Image.new("RGB", (60, 40), (20 * i, 0, 0)).save(self.dir / f"{i}.png")
+            photos.append((self.dir / f"{i}.png", f"{i}.png"))
+        reads, saved, told, down = {}, [], [], Reader({}, "timeout")
+        go = lambda reader: intake.look_all(photos, reads, reader, ("general",), saved.append, lambda *n: told.append(n), lambda im: [])  # noqa: E731
+        self.assertEqual({x["waits"] for x in go(down)}, {"reader"})
+        self.assertEqual((len(down.seen), told[-1], saved), (intake.GIVE_UP, (12, 12), []))
+        good = Reader(FRONT)   # the next run goes on; the one after that has nothing left to ask
+        self.assertFalse([x for x in go(good) if "waits" in x])
+        self.assertEqual((len(good.seen), len(saved), told[-1]), (12, 12, (12, 0)))
+        go(good)
+        self.assertEqual((len(good.seen), len(saved)), (12, 12))
+
+    def test_a_burst_of_one_product_is_one_product_and_other_flavours_are_not(self):
+        scene = lambda: Image.effect_noise((7, 7), 120).resize((400, 400), Image.Resampling.BICUBIC).convert("RGB")   # soft light and dark areas  # noqa: E731
+        im = scene()
+        shifted = Image.new("RGB", im.size)
+        shifted.paste(im, (1, 1))
+        one, two = intake.face(im), intake.face(shifted)
+        self.assertEqual(intake.face(im), one)
+        mixed = {**FRONT, "name": "Preserves, boysenberry"}   # the reader gave the words in another order
+
+        def rows(b_label, b_face=two, codes=([], [])):
+            looks = [{"photo": n, "sha": n, "codes": c, "label": v, "face": f} for n, c, v, f in (("1.jpg", codes[0], FRONT, one), ("2.jpg", codes[1], b_label, b_face))]
+            return [r["photos"] for r in intake.run(looks, TILL, [], {})["products"]]
+        together, apart = [["1.jpg", "2.jpg"]], [["1.jpg"], ["2.jpg"]]
+        self.assertEqual(rows(mixed), together)
+        self.assertEqual(rows({**mixed, "size": None}), together)
+        self.assertEqual(rows(mixed, intake.face(scene())), apart)   # another picture
+        self.assertEqual(rows({**FRONT, "name": "Blueberry preserves"}), apart)                 # same shelf spot, other flavour
+        self.assertEqual(rows({**mixed, "size": "5 oz"}), apart)
+        self.assertEqual(rows({}), apart)                                                        # nothing read: asked, not guessed
+        self.assertEqual(rows(mixed, codes=([JAM], [UNKNOWN])), apart)
 
     def test_files_that_do_not_open_are_reported(self):
         bad = self.dir / "a.heic"

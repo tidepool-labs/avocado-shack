@@ -483,6 +483,14 @@ def site_gate(cfg):
     return sandbox.Gate(source, identities)
 
 
+def labels_of(itp, cls=label_reader.LabelReader):
+    """The label reader for the host's interpreter block, with its one fallback."""
+    if itp.get("api") == "codex": return cloud_codex.reader(cls, itp)
+    fallback = itp.get("fallback")
+    return cls(itp["url"], itp["model"], timeout=itp.get("timeout", 30), api=itp.get("api", "ollama"),
+               fallback=cls(fallback["url"], fallback["model"], timeout=fallback.get("timeout", 30)) if fallback else None)
+
+
 def make_worker(cfg, store, *, editor=None, build=None, clock=_now, stage=stagelog.off) -> Worker:
     worktree = _worktree(cfg)
     build = build or interpreter_builder(cfg, worktree)
@@ -498,13 +506,7 @@ def make_worker(cfg, store, *, editor=None, build=None, clock=_now, stage=stagel
     photos, labels = None, None
     if cfg.get("photos"):
         photos = relay_photos.RelayPhotos(cfg["hostDir"], clock, Path(cfg["state"]) / "inbox.sqlite3")
-        itp = cfg["interpreter"]
-        if itp.get("api") == "codex":
-            labels = cloud_codex.reader(label_reader.LabelReader, itp)
-        else:
-            fallback = itp.get("fallback")
-            labels = label_reader.LabelReader(itp["url"], itp["model"], timeout=itp.get("timeout", 30), api=itp.get("api", "ollama"),
-                fallback=label_reader.LabelReader(fallback["url"], fallback["model"], timeout=fallback.get("timeout", 30)) if fallback else None)
+        labels = labels_of(cfg["interpreter"])
     conv = conversation.Conversation(cfg["state"], editor or conversation.Editor(cfg["state"]), build(), clock,
                                      previewer=preview.Previewer(worktree) if cfg["previewer"] else None, photos=photos, labels=labels)
     if hasattr(conv.editor, 'sync_settings'):

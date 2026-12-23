@@ -576,12 +576,16 @@ def session_cmd(args, clock=time.time):
     return admission.status(journal, clock), 0
 
 
-def sender_engine(state, clover, factory, clock):
+def sender_engine(state, clover, factory, clock, host=None):
     """#701 RETURN 2: the sender runs the SAME engine class as the production chat (hass/host.py -> BundleEngine), so a
     linked count's website word is left out of the till read-back exactly as on the chat side and its normal undo stays.
-    BundleEngine has no website write: the website word still goes out only through the chat edge's site path."""
+    BundleEngine has no website write: the website word still goes out only through the chat edge's site path.
+    `host`: the path of host.json, read again at each yes for how many changes one yes may cover. A window can outlast that setting."""
     from hass.clover.chat import BundleEngine
-    return BundleEngine(state, clover, factory, mike=("", ""), clock=lambda: clock(), attended=True)
+    engine = BundleEngine(state, clover, factory, mike=("", ""), clock=lambda: clock(), attended=True)
+    if host is not None:
+        engine.rows_now = lambda: _setup(host)[0].list_rows
+    return engine
 
 
 def _run_sender(args, clover, state, journal, clock):
@@ -593,7 +597,7 @@ def _run_sender(args, clover, state, journal, clock):
 
     def child(report):
         factory = dryrun.make_client_factory(clover, credential.load_token, dry_run=False)
-        engine = sender_engine(state, clover, factory, clock)
+        engine = sender_engine(state, clover, factory, clock, args.host)
         engine.journal.control_paths = journal.control_paths
         return sender.serve(engine.journal, engine, clover, args.minutes, clock, report)
 

@@ -3,7 +3,7 @@ kind B, new items, always added hidden, each with a price a person typed (their 
 kind C, hide items (showing one stays its own yes); kind N, a new name (`rename X to Y on the till` is a list of one);
 kind G, a category for an item that has none (`put X in Y on the till` is a list of one). A list never moves an item out of a category it has;
 kind M, that move, for one item by text only: two rows, first into the new category, then out of the old one, so a stop in between leaves it in both;
-kind K, new empty categories for those lists;
+kind K, new empty categories for those lists; kind R, another name for one category, by text only;
 kind D, shelf counts a person made, each with the moment he counted: an item sold since then is not written, it has to be counted again.
 
 A batch is ONE row in the write journal (`changes`, kind "batch") and one row per change in `batch_rows`, so every existing gate holds
@@ -39,12 +39,13 @@ KIND = "batch"
 MAX_ROWS = 25
 READ_AGAIN = (0, 1, 3)   # seconds before each try of a read-back: Clover's reads can lag a moment behind a write. Only reads are repeated.
 BY_WEIGHT = re.compile(r"(.+?)\s*(?:/|per|a)\s*(?:lb|pound)\.?", re.I)
-FIELDS = {"A": ("code", "sku"), "B": ("new",), "C": ("hidden",), "N": ("name",), "G": ("categories",), "M": ("categories",), "K": ("made",), "D": ("stock",)}
-LABELS = {"A": "barcode or SKU change", "B": "new item", "C": "hide change", "N": "name change", "G": "category change", "M": "move step", "K": "new category", "D": "count"}
+FIELDS = {"A": ("code", "sku"), "B": ("new",), "C": ("hidden",), "N": ("name",), "G": ("categories",), "M": ("categories",), "K": ("made",), "R": ("renamed",), "D": ("stock",)}
+LABELS = {"A": "barcode or SKU change", "B": "new item", "C": "hide change", "N": "name change", "G": "category change", "M": "move step", "K": "new category", "R": "category name change", "D": "count"}
 DOUBLES = ("new", "name", "sku", "code")   # what can end up on two items
+GROUPS = ("made", "renamed")   # rows about a category itself, not an item: looked at and read back in the list of categories
 MAKES = ("new", "made")   # rows that add something: there is no id and no value before
 GIVEN = {"name": "to", "categories": "category", "stock": "count"}   # the word a row of the input uses, where it is not the field
-WORDS = {"code": "barcode", "sku": "SKU", "hidden": "at the register", "name": "name", "new": "new item", "categories": "category", "made": "new category", "stock": "count"}
+WORDS = {"code": "barcode", "sku": "SKU", "hidden": "at the register", "name": "name", "new": "new item", "categories": "category", "made": "new category", "renamed": "category name", "stock": "count"}
 ASKED = {"code": {"id", "name", "code", "reads", "photo"}, "sku": {"id", "name", "sku", "category"},
          "hidden": {"id", "name", "hidden"}, "name": {"id", "name", "to"}, "categories": {"id", "name", "category"}, "stock": {"id", "name", "count", "counted"}, "new": {"name", "price", "category", "code", "reads", "photo"}}
 SKIPPED = {"gone": "it is not on the till any more", "changed": "it changed on the till after this list was made",
@@ -60,7 +61,9 @@ RISK = {"A": "I could replace what you type without noticing", "C": "I would sto
         "G": "if you put one of these in a category at the same moment, it is in both; I would stop and tell you which",
         "D": "if one of these is sold, or its count is changed in Clover, in the very second I write it, that is missing from the count",
         "M": "if you take it out of the new category in the very second I take it out of the old one, it is in none; one you add stays. I would stop and tell you",
-        "K": "if you make the same category at the same moment, the till has it twice; I look for that for a few seconds, then stop and tell you which"}   # in that one round trip
+        "K": "if you make the same category at the same moment, the till has it twice; I look for that for a few seconds, then stop and tell you which",
+        "R": "I could replace a name you give this category at the same moment without noticing, and if you make one with the new name, the till has it twice; "
+             "I look for that for a few seconds, then tell you"}   # in that one round trip
 
 
 class Moved(SessionEnded):
@@ -135,6 +138,8 @@ def _call(row):
     """The one till call of a row. A category is a link between two ids; its undo takes away that one link and nothing else."""
     if row["field"] == "made":
         return "POST", "/categories", row["after"]
+    if row["field"] == "renamed":
+        return "POST", f"/categories/{row['id']}", {"name": row["after"]}
     if row["field"] == "categories":
         return "POST", "/category_items" if len(_ids(row, "after")) > len(_ids(row, "before")) else UNLINK, {"elements": [{"category": {"id": row["category"]}, "item": {"id": row["id"]}}]}
     if row["field"] == "stock":
@@ -203,6 +208,23 @@ def _made(n, a, categories, rows):
     return {"id": None, "name": name, "field": "made", "before": "", "after": {"name": name}, "base": 0}
 
 
+def _group(row):
+    """The name of the category this row makes, or the one it gives it."""
+    return row["after"] if row["field"] == "renamed" else row["name"]
+
+
+def _renamed(group, name, categories, category_map):
+    """The one row that gives the category `group` (id, name) the name `name`. Its items stay in it: Clover links them by id."""
+    name = clean_name(name)
+    if name == group[1]:
+        raise d.DraftRefused(f"The category {voice.quote(name)} already has that name.")
+    if any(c[0] != group[0] and norm_name(c[1]) == norm_name(name) for c in categories):
+        raise d.DraftRefused(f"The till already has a category {voice.quote(name)}. Two with one name can't be told apart.")
+    if norm_name(group[1]) in map(norm_name, category_map.values()):
+        raise d.DraftRefused(f"I file new items under {voice.quote(group[1])} by its name, so that setting has to change first. Nothing was changed.")
+    return {"id": group[0], "name": group[1], "field": "renamed", "before": group[1], "after": name, "base": 0}
+
+
 def _move(item, category, categories):
     """The two rows that move `item` from its one category to `category`, a name on the till."""
     hits = [c for c in categories if norm_name(c[1]) == norm_name(category)]
@@ -245,7 +267,7 @@ def build(kind, asked, items, max_price_cents=MAX_PRICE_CENTS, categories=(), ma
     B: {"name", "price": "12.50" or "3.99 per lb" as a person typed it, "category"?, "code"?, "reads"?, "photo"?}; C: {"id", "name", "hidden": true};
     N: {"id", "name", "to"}; G: {"id", "name", "category": its name on the till}; K: {"name"}; D: {"id", "name", "count": 12, "counted": the moment, ISO with its zone}) and the till's items as just read, for G and K also its
     `categories` as (id, name). One row that is not certain refuses the whole list: it belongs on the choice page."""
-    if kind not in FIELDS or kind == "M":
+    if kind not in FIELDS or kind in ("M", "R"):
         raise d.DraftRefused("With a list I can only fill empty barcodes and SKUs, add hidden items, hide items, change names, fill in a category, make one, or set counts.")
     if not isinstance(asked, list) or not 1 <= len(asked) <= MAX_ROWS:
         raise d.DraftRefused(f"A list has 1 to {MAX_ROWS} rows.")
@@ -378,14 +400,19 @@ def _double(listed, rows):
     return next((r["name"] for r in rows if _taken(r, listed)), None)
 
 
+def _whole(elements):
+    """Each category with everything the till says about it (order, deleted, ...), to see any change between two reads."""
+    return {(str(c.get("id")), json.dumps(c, sort_keys=True)) for c in elements}
+
+
 def _pair(groups, row):
     """The till has another category with this row's name."""
-    return any(c[0] != row["id"] and norm_name(c[1]) == norm_name(row["name"]) for c in groups)
+    return any(c[0] != row["id"] and norm_name(c[1]) == norm_name(_group(row)) for c in groups)
 
 
 def _twin(groups, rows):
-    """The name of the first category this list made that the till has a second time, or None."""
-    return next((r["name"] for r in rows if r["field"] == "made" and r["id"] and _pair(groups, r)), None)
+    """The name of the first category this list made or renamed (`rows`: the ones sent) that the till has a second time, or None."""
+    return next((_group(r) for r in rows if _pair(groups, r)), None)
 
 
 def _moved(row, item):
@@ -468,19 +495,26 @@ def _spend(engine, db, code, entry, admitted, client, practice):
     if not practice:
         db.execute("UPDATE changes SET status='intent',day=? WHERE code=?", (engine._day(), code))
     db.executemany("INSERT INTO batch_rows VALUES(?,?,'waiting',NULL)", [(code, n) for n in range(len(entry["rows"]))])
-    stop, spent, seen, groups, cats, twin = None, False, None, (), None, None
+    stop, spent, seen, groups, whole, cats, twin, sent = None, False, None, (), set(), None, None, []   # sent: the category rows that went out, with their ids
+
+    def read_groups():
+        nonlocal groups, whole
+        raw = list(client.list_categories())
+        groups, whole = parse_categories(raw), _whole(raw)
 
     def look(row, last=False):
         """Raise Moved unless this row may still be sent. The last look, right before the write, ends with the whole till: that one read shows
         the item itself, every name and number another item has by now, and the rows written before. For a new category it is all categories."""
-        nonlocal seen, listed, groups, cats, twin
+        nonlocal seen, listed, cats, twin
         seen = why = None
         try:
-            if row["field"] == "made":
-                groups = parse_categories(client.list_categories())
-                cats = set(groups) if cats is None else cats   # as this list found them, and what it made since
-                twin = _twin(groups, entry["rows"])   # a double of an earlier row that no read showed until now
-                why = "pair" if twin else "there" if _pair(groups, row) else "edited" if set(groups) != cats else None
+            if row["field"] in GROUPS:
+                read_groups()
+                cats = set(whole) if cats is None else cats   # as this list found them, and what it made since
+                twin = _twin(groups, sent)   # a double of an earlier row that no read showed until now
+                name = dict(groups).get(row["id"]) if row["field"] == "renamed" else None
+                gone = row["field"] == "renamed" and name != row["before"] and ("changed" if name else "gone")
+                why = "pair" if twin else gone if gone else "there" if _pair(groups, row) else "edited" if whole != cats else None
                 last = False
             elif row["field"] != "new":
                 seen = parse_item(client.get_item(row["id"]))
@@ -520,7 +554,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 mark(n, "waiting")
                 stop = str(moved)
                 break
-            if row["id"]:
+            if row["id"] and row["field"] not in GROUPS:
                 known.setdefault(row["id"], []).append(seen)   # named in the report; only a further change is news
             mark(n, "skipped", str(moved))
             continue
@@ -537,11 +571,13 @@ def _spend(engine, db, code, entry, admitted, client, practice):
         try:
             if row["field"] in MAKES:
                 row = entry["rows"][n] = {**row, "id": _receipt(reply, {c[0] for c in groups} if row["field"] == "made" else {i.id for i in listed})}
+            if row["field"] in GROUPS:
+                sent.append(row)
             for wait in READ_AGAIN:
                 time.sleep(wait)
-                if row["field"] == "made":
-                    groups = parse_categories(client.list_categories())
-                    right, twin = (row["id"], row["name"]) in groups, twin or _twin(groups, entry["rows"])   # a later read may lag behind this one
+                if row["field"] in GROUPS:
+                    read_groups()
+                    right, twin = (row["id"], _group(row)) in groups, twin or _twin(groups, sent)   # a later read may lag behind this one
                 else:
                     raw = client.get_item(row["id"])
                     item = parse_item(raw)   # a missing `hidden` reads as showing there: that is no proof
@@ -552,8 +588,8 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 row = entry["rows"][n] = {**row, "clock": _clock(reply, row)}
             mark(n, "done" if right else "wrong")
             other = False
-            if row["field"] == "made":
-                cats.add((row["id"], row["name"]))
+            if row["field"] in GROUPS:
+                cats |= {c for c in whole if c[0] == row["id"]}   # a rename is alone on its list, so nothing is compared with these after it
             else:
                 known.setdefault(row["id"], [None]).append(item)
                 ours += [row] if right else []
@@ -566,15 +602,15 @@ def _spend(engine, db, code, entry, admitted, client, practice):
         if right and (not stop or stop == "edited" and row["field"] in DOUBLES):   # an edit stops the list, but not the looks for a double of this row
             try:
                 more = n + 1 < len(entry["rows"])   # somebody can work in Clover at the same time; there is no lock for that
-                if row["field"] == "made":
+                if row["field"] in GROUPS:
                     for wait in READ_AGAIN:   # a read can show ours and not yet the one somebody made in that same moment: one look proves nothing
                         time.sleep(wait)
-                        groups = parse_categories(client.list_categories())
-                        twin = twin or _twin(groups, entry["rows"])
+                        read_groups()
+                        twin = twin or _twin(groups, sent)
                         if twin:
                             break
-                        stop = "edited" if more and set(groups) - cats else stop
-                    stop = "pair" if twin else "edited" if more and set(groups) != cats else stop
+                        stop = "edited" if more and whole - cats else stop
+                    stop = "pair" if twin else "edited" if more and whole != cats else stop
                 else:
                     for wait in READ_AGAIN if row["field"] in DOUBLES else (0,):   # only these can end up on two items
                         time.sleep(wait)
@@ -644,6 +680,10 @@ def report(made, code):
             lines.append("I saw no double, but Clover can show one late. If you made a category just now too, please look at the list in Clover.")
     elif done and made["batch"] == "D" and not made["undo_of"] and not any(r.get("clock") is not None and r["before"] is not None for r in rows):
         lines.append("I can't undo this: the till had no count before, or did not say when it saved mine.")
+    elif done and made["batch"] == "R":
+        lines.append("I sent only the new name, so its items stay in it." + ("" if made["undo_of"] else f" To give it its old name back, say undo {code}."))
+        if made["stopped"] != "pair":
+            lines.append("I saw no double, but Clover can show one late. If you made or renamed a category just now too, please look at the list in Clover.")
     elif done and not made["undo_of"]:
         lines.append(f"To put the done rows back, say undo {code}.")
     if made["stopped"] != "twice" and any(o["status"] == "done" and r["field"] in DOUBLES and r["after"] for r, o in zip(rows, made["outcome"])):
@@ -656,6 +696,15 @@ def rename(engine, query, name, *, sender, chat):
     items = parse_items(engine._client().list_items())[0]
     item = resolve_exact(query, items)
     return offer(engine, build("N", [{"id": item.id, "name": item.name, "to": name}], items), sender=sender, chat=chat)
+
+
+def rename_category(engine, query, name, *, sender, chat):
+    """`rename category X to Y on the till`: (code, text) of a list of one, from the categories as they are now."""
+    categories = parse_categories(engine._client().list_categories())
+    hits = [c for c in categories if norm_name(c[1]) == norm_name(query)]
+    if len(hits) != 1:
+        raise d.DraftRefused(f"The till has {'two categories' if hits else 'no category'} with that name. Nothing was changed.")
+    return offer(engine, _entry("R", [_renamed(hits[0], name, categories, engine.config.category_map)]), sender=sender, chat=chat)
 
 
 def categorize(engine, query, category, *, sender, chat):
@@ -673,7 +722,21 @@ def undo(engine, code, *, sender, chat):
     with engine.journal.locked() as db:
         mine = db.execute("SELECT 1 FROM changes WHERE code=? AND sender=? AND chat=?", (code, sender, chat)).fetchone()
     made = result(engine, code) if mine else None
-    return None if made is None else offer(engine, build_undo(made, parse_items(engine._client().list_items())[0]), sender=sender, chat=chat)
+    if made is None:
+        return None
+    client = engine._client()
+    back = _name_back(made, parse_categories(client.list_categories()), engine.config.category_map) if made["batch"] == "R" else build_undo(made, parse_items(client.list_items())[0])
+    return offer(engine, back, sender=sender, chat=chat)
+
+
+def _name_back(made, categories, category_map):
+    """The old name again, for a category that still has the one we gave it."""
+    (row,), (o,) = made["rows"], made["outcome"] or [{"status": "waiting"}]
+    if made["undo_of"]:
+        raise d.DraftRefused("That was an undo. Rename it again to do it again.")
+    if o["status"] != "done" or (row["id"], row["after"]) not in categories:
+        raise d.DraftRefused("That category was not renamed, or its name was changed since. Nothing was changed.")
+    return _entry("R", [_renamed((row["id"], row["after"]), row["before"], categories, category_map)], undo_of=made["change_id"])
 
 
 def _back(made, now):

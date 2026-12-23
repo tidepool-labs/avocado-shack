@@ -1,0 +1,161 @@
+"""The private inventory board: every website item from photo to till, and what is wrong with it. One static page, rebuilt by a timer.
+
+    python3 -B hass/inventory_board.py --host host.json --site LIVE_SITE_CHECKOUT --problems problems.json --out inventory.html
+
+Reads the local catalog, the private links and reasons, the till cache and the live site's checkout. No network, no token, no change
+anywhere but the page. Never a price, a cost or a count. Each stage is worked out from those files, so nobody keeps a status by hand.
+
+``problems.json`` (kept by hand): {"class": {"cause": text, "fix": link or number, "test": text}, ...} and "items": {product id: [class]}
+for faults no file shows, such as a title the label does not support. A fault class without a fix is shown as "no fix filed".
+"""
+import argparse
+import html
+import json
+import os
+import sys
+import tempfile
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from PIL import Image
+
+from hass.clover import cache, reports
+
+STAGES = ("Photo", "Listing", "Linked", "Live", "Till")
+OK, WAIT, BAD = "ok", "wait", "bad"
+CLASSES = {  # faults the files show by themselves
+    "photo-missing": "The picture file is missing", "not-live": "On our list but not on the website", "live-old": "The website shows an older version",
+    "till-gone": "Linked, but the till item is gone", "till-hidden": "Linked, but hidden on the till",
+    "no-reason": "Not linked, and nobody said why", "barcode-twice": "The till has this barcode on two items",
+}
+
+
+def picture(path):
+    """'floating' (see-through background), 'old' (a photo with its own background) or None (no readable file)."""
+    try:
+        with Image.open(path) as im:
+            return "floating" if im.mode in ("RGBA", "LA") or "transparency" in im.info else "old"
+    except (OSError, ValueError):
+        return None
+
+
+def live_catalog(site):
+    """{product id: row} from the live checkout's catalog script, a JSON list behind ``const catalog=``."""
+    text = (Path(site) / "catalog-products.js").read_text("utf-8")
+    rows, _ = json.JSONDecoder().raw_decode(text, text.index("["))
+    return {r["id"]: r for r in rows}
+
+
+def rows(content, links, notes, till, live, photo, known):
+    """One row per active product: (id, name, [(state, words)] per stage, [fault classes])."""
+    codes = Counter(i.code for i in till.values() if i.code)
+    out = []
+    for p in sorted((p for p in content["products"] if p.get("status") == "active"), key=lambda p: p["id"]):
+        pid, faults, stage = p["id"], list(known.get(p["id"], [])), []
+        look = photo(p)
+        stage.append({"floating": (OK, "floating"), "old": (WAIT, "old picture")}.get(look, (BAD, "missing")))
+        if look is None:
+            faults.append("photo-missing")
+        stage.append((BAD, "needs a fix") if known.get(pid) else (OK, "listed"))
+        link, note = links.get(pid), notes.get(pid) or {}
+        cid = link.get("cloverId") if isinstance(link, dict) else note.get("cloverId") if note.get("why") == "shared" else None
+        if link:
+            stage.append((OK, "linked"))
+        elif note.get("why") in reports.WHY:
+            stage.append((WAIT if note["why"] == "ask" else OK, reports.WHY[note["why"]]))
+        else:
+            stage.append((WAIT, "not linked yet"))
+            faults.append("no-reason")
+        on = live.get(pid)
+        if on is None:
+            stage.append((BAD, "not on the website"))
+            faults.append("not-live")
+        elif any(on.get(k) != p.get(k) for k in ("name", "image", "description")):
+            stage.append((WAIT, "older version"))
+            faults.append("live-old")
+        else:
+            stage.append((OK, "on the website"))
+        item = till.get(cid)
+        if cid is None:
+            stage.append((WAIT, "not on the till" if note.get("why") == "not-on-till" else "unknown until linked"))
+        elif item is None:
+            stage.append((BAD, "till item is gone"))
+            faults.append("till-gone")
+        elif item.hidden:
+            stage.append((BAD, "hidden on the till"))
+            faults.append("till-hidden")
+        else:
+            stage.append((OK, "on the till, " + ("with barcode" if item.code else "no barcode")))
+            if item.code and codes[item.code] > 1:
+                faults.append("barcode-twice")
+        out.append((pid, p["name"], stage, faults))
+    return out
+
+
+CSS = """body{margin:0 auto;max-width:900px;padding:16px;background:#f7f2e7;color:#143c2d;font:16px/1.45 system-ui,sans-serif}h1{font-size:24px;margin:0}
+h2{font-size:19px;margin:26px 0 6px}p{margin:4px 0}table{border-collapse:collapse;width:100%}td,th{text-align:left;vertical-align:top;padding:7px 8px 7px 0;border-top:1px solid #d9d0bd}
+.ok{color:#1d6b45}.wait{color:#7a5200}.bad{color:#a32020;font-weight:600}article{padding:10px 0;border-top:1px solid #d9d0bd}article h3{font-size:16px;margin:0}
+article span{display:inline-block;margin-right:14px;font-size:14px}article span b{font-weight:600;color:#143c2d}"""
+
+
+def page(table, problems, as_of, now):
+    """The page as text. Every name goes through html.escape."""
+    esc, local = html.escape, lambda t: t.astimezone(ZoneInfo("America/Los_Angeles")).strftime("%a %b %-d, %-I:%M %p")
+    n = len(table)
+    done = [sum(r[2][k][0] == OK for r in table) for k in range(len(STAGES))]
+    faults = Counter(f for r in table for f in r[3])
+    heads = "".join(f"<tr><th>{s}</th><td>{d} of {n}</td></tr>" for s, d in zip(STAGES, done))
+    lines = []
+    for f, count in faults.most_common():
+        known = problems.get(f, {})
+        fix = known.get("fix")
+        who = ", ".join(r[0].rsplit("-", 1)[-1] for r in table if f in r[3])
+        lines.append(f"<tr><td><b>{esc(CLASSES.get(f) or known.get('title') or f)}</b><br>{count}: {esc(who if count <= 20 else who[:100] + ' ...')}</td>"
+                     f"<td>{esc(known.get('cause', 'Cause not known yet'))}</td>"
+                     f"<td class=\"{'ok' if fix else 'bad'}\">{esc(fix or 'no fix filed')}" + (f"<br>Test: {esc(known['test'])}" if known.get("test") else "") + "</td></tr>")
+    items = "".join(f"<article><h3>{esc(pid.rsplit('-', 1)[-1])} {esc(name)}</h3>" + "".join(
+        f'<span class="{state}"><b>{s}</b> {esc(words)}</span>' for s, (state, words) in zip(STAGES, stage)) + "</article>"
+        for pid, name, stage, _ in sorted(table, key=lambda r: (-sum(s == BAD for s, _ in r[2]), -len(r[3]), r[0])))
+    return (f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">'
+            f"<title>Avocado Shack inventory</title><style>{CSS}</style><h1>Avocado Shack inventory</h1>"
+            f"<p>{n} website items. Page made {local(now)}. Till read {local(as_of)}.</p><table>{heads}</table>"
+            f"<h2>What is wrong</h2>" + (f"<table><tr><th>Fault</th><th>Cause</th><th>Fix</th></tr>{''.join(lines)}</table>" if lines else "<p>Nothing.</p>")
+            + f"<h2>Every item</h2>{items}</html>\n")
+
+
+def build(state, worktree, clover, site, problems, now):
+    snapshot, _ = cache.read(state, cache.identity_of(clover))
+    if snapshot is None:
+        raise SystemExit("no till cache")
+    content, links = reports.read_inputs(state, worktree)
+    front = Path(worktree) / "storefront-mockup"
+    table = rows(content, links, reports.read_notes(state), {i.id: i for i in snapshot.items}, live_catalog(site),
+                 lambda p: picture(front / p["image"]), problems.get("items", {}))
+    return page(table, problems, snapshot.fetched_at, now), table
+
+
+def main(argv=None):
+    from hass import editor
+    from hass.clover import cli
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for name in ("--host", "--site", "--problems", "--out"):
+        ap.add_argument(name, required=True)
+    args = ap.parse_args(argv)
+    clover, state = cli._setup(args.host)
+    problems = json.loads(Path(args.problems).read_text("utf-8"))
+    text, table = build(state, editor._load(str(state))[2], clover, args.site, problems, datetime.now(timezone.utc))
+    out = Path(args.out)
+    fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=".board-")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, out)
+    print(json.dumps({"result": "ok", "items": len(table), "faults": sum(bool(r[3]) for r in table)}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

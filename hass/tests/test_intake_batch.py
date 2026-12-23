@@ -46,10 +46,19 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual([r["verdict"] for r in out["products"]], ["ask", "ask"])
         self.assertEqual(out["products"][1]["neighbours"], ["1.jpg"])
 
-    def test_the_same_words_in_another_order_are_one_product(self):
-        # Bug (rehearsal): two photos of one pancake mix, read with the words in another order, made two drafts.
+    def test_the_same_words_in_another_order_are_a_question(self):
+        # Bugs: two photos of one pancake mix made two drafts (rehearsal); then sorted words joined different products (review of #860).
         mix = {"name": "Complete Pancake & Waffle Mix", "brand": "Pearl", "size": "32 oz"}
-        self.assertEqual(len(self.run_({"1.jpg": ([], mix), "2.jpg": ([], {**mix, "name": "Pancake & Waffle Mix, Complete"})})["products"]), 1)
+        cases = [(mix, {**mix, "name": "Pancake & Waffle Mix, Complete"}),
+                 ({**mix, "name": "Chocolate milk"}, {**mix, "name": "Milk chocolate"}),
+                 ({**mix, "size": "12 x 6 oz"}, {**mix, "size": "6 x 12 oz"})]
+        for one, two in cases:
+            out = self.run_({"1.jpg": ([], one), "2.jpg": ([], two)})["products"]
+            self.assertEqual([(r["photos"], r["verdict"], r["draft"]) for r in out], [(["1.jpg"], "ask", None), (["2.jpg"], "ask", None)], two)
+            self.assertIn("one product, or two", out[0]["why"])
+            self.assertEqual(out[1]["neighbours"], ["1.jpg"])
+            out = self.run_({"1.jpg": ([JAM], one), "2.jpg": ([UNKNOWN], two)})["products"]   # two barcodes: two products, nothing lent
+            self.assertEqual([r["barcode"] for r in out], [[JAM.lstrip("0")], [UNKNOWN]])
 
     def test_the_same_name_in_another_size_is_another_product(self):
         self.assertEqual(len(self.run_({"1.jpg": ([], FRONT), "2.jpg": ([], {**FRONT, "size": "5 oz"})})["products"]), 2)
@@ -61,7 +70,7 @@ class IntakeTests(unittest.TestCase):
             out = self.run_({"1.jpg": ([], one), "2.jpg": ([], two)})["products"]
             self.assertEqual([r["photos"] for r in out], [["1.jpg"], ["2.jpg"]])
             self.assertEqual([(r["verdict"], r["draft"]) for r in out], [("ask", None)] * 2)
-            self.assertIn("two sizes", out[0]["why"])
+            self.assertIn("one product, or two", out[0]["why"])
             self.assertEqual(out[0]["neighbours"], ["2.jpg"])
         out = self.run_({"1.jpg": ([JAM], bare), "2.jpg": ([UNKNOWN], bare)})["products"]                      # two barcodes: never lent to each other
         self.assertEqual([(r["verdict"], r["barcode"], bool(r["draft"])) for r in out], [("linked", [JAM.lstrip("0")], True), ("ask", [UNKNOWN], False)])

@@ -9,7 +9,8 @@ host.json). Readings are kept in ``reads.json`` by picture, so a stopped run goe
 Rules, in this order:
   1. Photos belong together when they show the same barcode, or the same maker, name and size, all three read. Nothing else joins them: a
      photo with only a barcode, or only a front, is asked about with its neighbours in the folder, never joined by guess. The same maker
-     and name with a size that was not read may be one product or two sizes: that is asked, and only a product found by barcode is drafted.
+     and name with a size that was not read, or the same words in another order (12 x 6 oz and 6 x 12 oz, milk chocolate and chocolate
+     milk), may be one product or two: that is asked, and only a product found by barcode is drafted.
   2. A barcode with a right check digit on exactly one till item may link, and only if label and till name share a word. A till item with
      the same barcode twice, or a label that says something else, is a question.
   3. A name never links. It only lists till items to choose from.
@@ -66,7 +67,7 @@ def words(*texts):
 
 
 def same_words(text):
-    """The words of a label line in one order: a reader gives "Complete Pancake Mix" once and "Pancake Mix Complete" the next time."""
+    """The words of a label line without their order. Good for asking "is this the same?", never as proof: order can carry the meaning."""
     return " ".join(sorted(re.findall(r"\w+", norm_name(str(text or "")))))
 
 
@@ -84,7 +85,7 @@ def group(seen):
         s = seen[n]
         marks = [("code", c) for c in s["codes"]]
         lab = s["label"]
-        label = tuple(same_words(lab.get(k)) for k in ("brand", "name", "size"))
+        label = tuple(norm_name(str(lab.get(k) or "")) for k in ("brand", "name", "size"))
         if all(label):
             marks.append(("label", *label))
         for m in marks:
@@ -173,7 +174,7 @@ def run(looks, till, site, links, makers=()):
         by_name.setdefault((norm_name(p.get("displayBrand") or p.get("brand") or ""), norm_name(p["name"])), p["id"])
     known = {norm_name(m): m for m in makers}
     order, rows, groups = list(seen), [], group(seen)
-    named = {}   # (maker, name) -> [(first photo, size)] of every product with that name in this folder
+    named = {}   # words of (maker, name) -> {first photo: words of the sizes read} of every product with those words in this folder
     for members in groups:
         for lab in (seen[n]["label"] for n in members):
             if lab.get("brand") and lab.get("name"):
@@ -186,19 +187,20 @@ def run(looks, till, site, links, makers=()):
         already = listed.get(items[0].id) if say == "linked" else None
         already = already or by_name.get((norm_name(label.get("brand") or ""), norm_name(label.get("name") or "")))
         others = named.get((same_words(label.get("brand")), same_words(label.get("name"))), {})
-        unsized = [first for first, sizes in others.items() if first != members[0] and (sizes == {""} or others[members[0]] == {""})]
-        if unsized and say != "linked":
-            say, why = "ask", "another photo has the same name and a size is not readable: one product, or two sizes?"
+        own = others.get(members[0], set())
+        twins = [first for first, sizes in others.items() if first != members[0] and ("" in sizes | own or sizes & own)]   # not joined, so not proven the same
+        if twins and say != "linked":
+            say, why = "ask", "another photo has the same words in another order, or a size is not readable: one product, or two?"
         i, brand = order.index(members[0]), label.get("brand")
         maybe = [] if already else alike(label, site)
         draft = None
-        if label.get("name") and not already and not maybe and (say == "linked" or not unsized):
+        if label.get("name") and not already and not maybe and (say == "linked" or not twins):
             draft = {"name": label_reader.identity_text("name", label["name"], title=True), "maker": known.get(norm_name(brand or ""), brand),
                      "maker_known": norm_name(brand or "") in known, "size": label.get("size"), "category": label.get("category"), "photo": front,
                      "check": label.get("printed_claims", [])}
         rows.append({"photos": members, "name": label.get("name"), "brand": brand, "size": label.get("size"), "barcode": sorted(got),
                      "verdict": say, "why": why, "till": [{"id": t.id, "name": t.name} for t in items], "on_site": already, "maybe_on_site": maybe, "draft": draft,
-                     "neighbours": unsized or ([order[j] for j in (i - 1, i + len(members)) if 0 <= j < len(order) and order[j] not in members] if say == "ask" and not items else [])})
+                     "neighbours": twins or ([order[j] for j in (i - 1, i + len(members)) if 0 <= j < len(order) and order[j] not in members] if say == "ask" and not items else [])})
     return {"products": rows, "unusable": unusable}
 
 

@@ -236,7 +236,7 @@ def report(args, clock=_now):
 
 def link_review(args):
     """HASS-LINK: a list a person checked (links.reviewed). Without --confirm it only counts; with the printed code it writes the private
-    links and reasons, or with --undo takes that list back. Cache and local products only: no token, no network, no Clover write, and
+    links and reasons, or with --undo <code of an applied list> takes that list back. Cache and local products only: no token, no network, no Clover write, and
     no website word. Prints counts and the code, never a name."""
     from hass import editor
     from hass.clover import links, reports
@@ -244,11 +244,12 @@ def link_review(args):
     snapshot, _ = cache.read(state, cache.identity_of(clover))
     if snapshot is None:
         raise Stop({"result": "no-cache"})
-    if not args.file:
-        raise Stop({"result": "refused", "problem": "file"})
-    doc = json.loads(reports._read_regular(Path(args.file)))
+    if bool(args.file) == bool(args.undo):
+        raise Stop({"result": "refused", "problem": "file-or-undo"})
+    doc = json.loads(reports._read_regular(Path(args.file))) if args.file else None
     try:
-        out = links.review(state, doc, snapshot, *reports.read_inputs(state, editor._load(str(state))[2]), confirm=args.confirm, undo=args.undo)
+        content, _ = reports.read_inputs(state, editor._load(str(state))[2])
+        out = links.review(state, snapshot, content, doc, args.undo, args.confirm)
     except ValueError as exc:
         problem = str(exc)
         raise Stop({"result": "refused", "problem": problem if problem.startswith("link ") else "file"}) from None
@@ -463,7 +464,7 @@ def main(argv=None, *, transport=None, sleep=time.sleep, monotonic=time.monotoni
     p.add_argument("action", choices=("suggest", "review"))
     p.add_argument("--file")
     p.add_argument("--confirm")
-    p.add_argument("--undo", action="store_true")
+    p.add_argument("--undo")
     p.add_argument("--host", required=True)
     p = sub.add_parser("item")
     p.add_argument("--code")

@@ -100,7 +100,7 @@ class TillWriteStateBackupTests(NoNetwork, BackupTestCase):
     def test_c1_settled_gate_links_and_reports_round_trip(self):
         self.make_till()
         state = self.repo.state
-        extra = {"clover/gate/STOP", "clover/gate/FENCE", "clover/link-draft.json", "clover/link-notes.json",
+        extra = {"clover/gate/STOP", "clover/gate/FENCE", "clover/link-draft.json", "clover/link-notes.json", "clover/link-reviews.json",
                  "clover/reports/link-suggest.md", "clover/reports/pos-totals.json", "clover/reports/2026-11-02-pos.md",
                  "clover/reports/2026-11-02-stock.md", "clover/reports/2026-11-02-mismatch.md"}
         for folder in ("clover/gate", "clover/reports"):
@@ -113,6 +113,7 @@ class TillWriteStateBackupTests(NoNetwork, BackupTestCase):
         self.assertEqual(statebackup.create(state, self.bk), {"result": "refused", "problems": ["unknown entry: clover/other.lock"]})
         other.unlink()
         (state / "till-approvals.lock").touch(mode=0o600)
+        (state / "clover/links.lock").touch(mode=0o600)   # a link was made: the backup still runs and leaves the lock out
         (state / "clover/gate/STOP").write_bytes(b"do not archive")
         backup = self.backup_at()
         self.assertEqual({p for p in self.files(backup) if p.startswith("clover/")}, extra | set(TILL))

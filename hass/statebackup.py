@@ -56,6 +56,7 @@ SITE_REPORT = re.compile(r"clover/reports/(?:site-stock-totals\.json|stock-recon
 STORES = (DB, INBOX, TRANSCRIPT, CLOVER, JOURNAL, BUNDLES, REHEARSAL)
 LOCKS = {JOURNAL: "clover/journal.lock", BUNDLES: "clover/bundles.lock", REHEARSAL: "clover/rehearsal.lock"}
 SITE_LOCK = "clover/site-stock.lock"
+LINK_LOCK = "clover/links.lock"  # hass/clover/links.py: held by every link writer; never archived
 JOURNAL_SUFFIX = "-journal"  # sqlite's rollback journal beside a store, present only while a write is in flight (or after a crash)
 LOCK_WAIT = 5.0  # seconds create waits for a till store's flock (a write in flight) before answering `busy`
 BUNDLE = "content.bundle"  # FAV-07: git bundle of the writer worktree's HEAD == contentCommit
@@ -69,7 +70,7 @@ FILE_RE = re.compile(r"config\.json|conversation\.sqlite3|inbox\.sqlite3|transcr
                      r"|clover/(?:journal|bundles)\.sqlite3|clover/links\.json"
                      rf"|{RECEIPT}|{GATE_DIR}/(?:STOP|FENCE)"
                      rf"|{re.escape(REHEARSAL)}|{re.escape(SITE)}|{SITE_REPORT.pattern}"
-                     r"|clover/link-(?:draft|notes)\.json"
+                     r"|clover/link-(?:draft|notes|reviews)\.json"
                      rf"|{REPORT_DIR}/(?:link-suggest\.md|pos-totals\.json|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}-(?:stock|mismatch|pos)\.md)"
                      r"|(drafts|changes)/chg-[0-9A-Za-z_-]+\.json"
                      r"|screenshots/[0-9A-Za-z_-][0-9A-Za-z._-]*\.png"
@@ -198,7 +199,7 @@ def _scan(sdir: Path):
                 rel = f"{entry.name}/{sub.name}"
                 if sub.is_symlink(): bad.append(f"symlink: {rel}")
                 elif sub.is_file(follow_symlinks=False) and FILE_RE.fullmatch(rel): files.append(rel)
-                elif rel in LOCKS.values() or rel == SITE_LOCK:
+                elif rel in LOCKS.values() or rel in (SITE_LOCK, LINK_LOCK):
                     if not _private_lock(sub.stat(follow_symlinks=False)): bad.append(f"unsafe lock: {rel}")
                 elif rel in CLOVER_DIRS and sub.is_dir(follow_symlinks=False):
                     if rel == GATE_DIR and ((st := sub.stat(follow_symlinks=False)).st_uid != os.getuid()

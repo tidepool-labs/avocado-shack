@@ -124,6 +124,10 @@ def _read_regular(path):
 def read_inputs(state, worktree):
     """Only local products + private links. An absent link table means no links."""
     content = json.loads(_read_regular(Path(worktree) / "hass/content/products.json"))
+    return content, read_links(state)
+
+
+def read_links(state):
     folder = Path(state) / "clover"
     links = {}
     if cache._private_dir(folder, create=False):
@@ -138,7 +142,7 @@ def read_inputs(state, worktree):
             links = json.loads(path.read_text("utf-8"))
     if not isinstance(links, dict):
         raise ValueError("links")
-    return content, links
+    return links
 
 
 def read_notes(state):

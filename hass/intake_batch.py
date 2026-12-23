@@ -90,14 +90,17 @@ def group(seen):
 
 
 def candidates(label, till, limit=5):
-    """Till items that share words with the label, best first. Two shared words, or every word of a short till name."""
-    mine = words(label.get("brand"), label.get("name"))
+    """Till items that share words with the label, best first. Two shared words, or every word of a short till name. When some share the
+    brand, only those stay; when some of them share more than the brand, only those."""
+    brand, mine = words(label.get("brand")), words(label.get("brand"), label.get("name"))
     rows = []
     for t in till:
         theirs = words(t.name)
         both = len(mine & theirs)
         if theirs and (both >= 2 or both == len(theirs)):
             rows.append((-both / len(theirs), -both, t.name, t))
+    for closer in (lambda w: w & brand, lambda w: w & mine - brand):
+        rows = [r for r in rows if closer(words(r[2]))] or rows
     return [r[3] for r in sorted(rows, key=lambda r: r[:3])[:limit]]
 
 
@@ -151,6 +154,10 @@ def run(looks, till, site, links, makers=()):
             found = {key(c): c for c in [*one["codes"], one["label"].get("barcode")] if check_digit(c)}
             seen[name] = {"codes": set(found), "label": one["label"]}
         same.setdefault(one.get("sha"), name)
+    brands = {norm_name(s["label"].get("brand") or "") for s in seen.values()} - {""}
+    for s in seen.values():   # the back of a jar often shows the brand alone: that is not the product's name
+        if not s["label"].get("brand") and norm_name(s["label"].get("name") or "") in brands:
+            s["label"] = {**s["label"], "brand": s["label"]["name"], "name": None}
     listed = {v.get("cloverId"): p for p, v in links.items() if isinstance(v, dict)}
     by_name = {}
     for p in site:

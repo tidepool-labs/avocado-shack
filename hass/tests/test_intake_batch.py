@@ -60,6 +60,19 @@ class IntakeTests(unittest.TestCase):
                 self.assertEqual(row["verdict"], "ask")
                 self.assertIn(why, row["why"])
 
+    def test_a_brand_alone_on_the_back_is_not_a_product(self):
+        # Bug (rehearsal on 20 shop photos): the back of a bouillon jar became a second product named after its brand.
+        out = self.run_({"front.jpg": ([], {"name": "Chicken Base", "brand": "Better Than Bouillon"}), "back.jpg": ([UNKNOWN], {"name": "Better than bouillon"})})
+        back = out["products"][1]
+        self.assertEqual((back["verdict"], back["draft"], back["neighbours"]), ("ask", None, ["front.jpg"]))
+        self.assertIn("name is not readable", back["why"])
+
+    def test_suggestions_share_more_than_the_brand_when_they_can(self):
+        till = [T(str(i), n) for i, n in enumerate(("Cal Poly Hickory Bbq Sauce", "Cal Poly Chocolate", "Cal Poly Mustard", "Plain Bbq Sauce", "Organic Hickory"))]
+        names = lambda label: [t.name for t in intake.candidates(label, till)]  # noqa: E731
+        self.assertEqual(names({"name": "Sweet Hickory BBQ Sauce", "brand": "Cal Poly"}), ["Cal Poly Hickory Bbq Sauce"])
+        self.assertEqual(names({"name": "Olive Oil", "brand": "Cal Poly"}), ["Cal Poly Chocolate", "Cal Poly Mustard", "Cal Poly Hickory Bbq Sauce"])
+
     def test_not_on_the_till_needs_a_readable_barcode(self):
         self.assertEqual(self.one([UNKNOWN], {"name": "Dragonfruit", "brand": "Zed"})["verdict"], "not on the till")
 

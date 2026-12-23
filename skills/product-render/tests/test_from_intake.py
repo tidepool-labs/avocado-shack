@@ -44,7 +44,7 @@ class FromIntake(unittest.TestCase):
         if words.startswith("held"):
             raise render.Held("too small")
         fails = ["the goods are cut off by the photo"] if words.startswith("bad") else []
-        return self.webp, {"style": st["version"], "photo_sha256": render.sha(data), "picture_sha256": render.sha(self.webp), "fails": fails}
+        return self.webp, {"style": st["version"], "photo_sha256": render.sha(data), "picture_sha256": render.sha(self.webp), "fails": fails, "background": "busy" if "busy" in words else "plain"}
 
     def run_all(self, *products):
         (self.dir / "report.json").write_text(json.dumps({"products": list(products), "unusable": []}))
@@ -80,6 +80,18 @@ class FromIntake(unittest.TestCase):
         self.assertEqual(self.asked[2:], ["good a, taken again", "good b"])
         self.photos(a="bad now")                                      # its old picture must not stay behind
         self.assertEqual(len(self.run_all(*both)[2]), 1)
+
+    def test_a_changed_check_makes_the_picture_again_and_a_busy_photo_asks_for_a_look(self):
+        self.photos(a="good busy a")
+        _, page, _ = self.run_all(product("a.jpg"))
+        self.assertIn("look whether a part of the pack is missing", page)
+        self.assertIn("look whether a part of the pack is missing", self.run_all(product("a.jpg"))[1])      # also when it was made earlier
+        self.assertEqual(len(self.asked), 1)
+        with mock.patch.object(fi, "rules", lambda style: "tighter"):
+            self.run_all(product("a.jpg"))
+        self.assertEqual(len(self.asked), 2)
+        self.photos(a="good a")
+        self.assertNotIn("look whether a part", self.run_all(product("a.jpg"))[1])
 
     def test_only_drafts_get_a_picture_and_a_name_cannot_leave_the_folder(self):
         (self.dir / "secret.jpg").write_bytes(b"good secret")

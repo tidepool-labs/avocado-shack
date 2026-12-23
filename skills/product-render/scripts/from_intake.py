@@ -6,7 +6,7 @@
 question, waits. The front photo comes first, then the others. A product none of whose photos is good enough is listed with the reason for
 each one, so somebody can take a better photo. Nothing is published, linked or changed: the output is a private folder and a private page.
 
-A picture made earlier is kept as long as the photo and the style are the same, so a second run only does what is new.
+A picture made earlier is kept as long as the photo, the style and the checks are the same, so a second run only does what is new.
 Exit 0: every draft has a picture. Exit 1: some have none (the page says why). Exit 2: wrong use or a missing tool.
 """
 from __future__ import annotations
@@ -31,6 +31,11 @@ from PIL import Image  # noqa: E402
 
 CSS = ("body{font:16px/1.45 system-ui;margin:1rem auto;max-width:60rem;padding:0 1rem;background:%s;color:#222}article{margin:1.2rem 0;border-top:1px solid #d9d0bd;"
        "padding-top:.6rem}img{width:240px;height:240px;object-fit:contain;margin-right:1rem}h3{margin:.2rem 0}small{color:#555}")
+
+
+def rules(style):
+    """Changes whenever the look or a check changes, so no picture stays that today's checks would hold."""
+    return render.sha(b"".join(Path(p).read_bytes() for p in (style, HERE / "render.py", HERE / "checks.py")))
 
 
 def write(path, data):
@@ -64,8 +69,8 @@ def picture(product, inbox, out, st, model, cache):
         note_at, webp_at = out / f"{name}.json", out / f"{name}.webp"
         if note_at.exists() and webp_at.exists():
             old = json.loads(note_at.read_text("utf-8"))
-            if old.get("photo_sha256") == render.sha(data) and old.get("style") == st["version"] and old.get("picture_sha256") == render.sha(webp_at.read_bytes()):
-                return {"name": name, "photo": photo, "tried": tried}
+            if old.get("photo_sha256") == render.sha(data) and old.get("rules") == st["rules"] and old.get("picture_sha256") == render.sha(webp_at.read_bytes()):
+                return {"name": name, "photo": photo, "tried": tried, "busy": old.get("background") == "busy"}
         try:
             webp, note = render.render(data, st, model, cache)
         except (render.Held, OSError) as e:
@@ -75,8 +80,8 @@ def picture(product, inbox, out, st, model, cache):
             tried[photo] = "; ".join(note["fails"])
             continue
         write(webp_at, webp)
-        write(note_at, (json.dumps({"photo": photo, "result": "pass", **note}, indent=1, sort_keys=True) + "\n").encode())
-        return {"name": name, "photo": photo, "tried": tried}
+        write(note_at, (json.dumps({"photo": photo, "result": "pass", "rules": st["rules"], **note}, indent=1, sort_keys=True) + "\n").encode())
+        return {"name": name, "photo": photo, "tried": tried, "busy": note.get("background") == "busy"}
     for old in (out / f"{name}.webp", out / f"{name}.json"):
         old.unlink(missing_ok=True)      # made from a photo that is gone or no longer good enough
     return {"name": name, "photo": None, "tried": tried}
@@ -99,6 +104,8 @@ def page_text(done, out, st):
         img = f'<img alt="" src="{thumb((out / (d["name"] + ".webp")).read_bytes(), st["page_rgb"])}">' if d["photo"] else ""
         facts = [x for x in (draft.get("maker"), draft.get("size"), product["verdict"]) if x]
         todo = ([] if draft.get("maker_known") else ["The maker is new: read about them before the listing goes on."]) + ([f"Check these claims on the label: {', '.join(draft['check'])}."] if draft.get("check") else [])
+        if d.get("busy"):
+            todo.append("Cut out of a busy photo: look whether a part of the pack is missing.")
         why = [f"{p}: {w}" for p, w in d["tried"].items()]
         parts.append(f"<article>{img}<h3>{esc(draft['name'])}</h3><p>{esc(' | '.join(facts))}</p>" + "".join(f"<p>{esc(t)}</p>" for t in todo)
                      + (f"<p>Picture from {esc(d['photo'])}.</p>" if d["photo"] else "<p><b>No picture yet: a better photo is needed.</b></p>")
@@ -126,6 +133,7 @@ def main(argv=None):
         pass
     render.cv2.setNumThreads(1)
     st, out = render.load_style(args.style), Path(args.out)
+    st["rules"] = rules(args.style)
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     drafts = [p for p in json.loads(Path(args.report).read_text("utf-8"))["products"] if p.get("draft")]
     done = []

@@ -2,7 +2,7 @@
 
 **Status (HASS-CLOVER-2): READ-ONLY connection to the real store, built and fixture-tested; the operator turns it on after review and merge
 ("Go live: read-only", below).** Hass reads items and stock into a private cache and answers Mike's stock questions. It cannot change the till:
-the deployed chat has no write path, and the installed token is Inventory: Read only. HASS-CLOVER-3 adds an unconnected fixture-qualified engine; HASS-CLOVER-4 wiring and live enablement remain separately gated.
+the deployed chat has no write path. (The installed key was meant to be Inventory: Read only; on Dec 7 and 9 it made the approved TESTITEM changes, so it can write. Our own switches keep Hass read-only.) HASS-CLOVER-3 adds an unconnected fixture-qualified engine; HASS-CLOVER-4 wiring and live enablement remain separately gated.
 G decided on 2026-11-09 that Hass talks to Clover directly so that Mike (the owner) can make SKUs and manage inventory by text. This page is the
 design (the seven questions, one chosen answer each) and describes the code in `hass/clover/`. It builds on `reports/hass/SKILLS-SPEC.md`
 (5.2 asked these questions; the answers are mapped at the end) and `docs/hass/TASKMAP.md` (T26 "Price change", gated until Clover).
@@ -157,6 +157,24 @@ G's standing fleet rule is that no agent handles credentials; this design keeps 
   by it. So the file is owned by that service user, mode 600 (root can still read it; no other account can). If G wants a root-owned file, the alternative
   is a systemd `LoadCredential=` unit setting, which needs root and a decision from G; it is not chosen here.
 
+## Scope since 2026-12-22 (Graham)
+
+Graham, 2026-12-22: "I want Hass to have full read/write access to everything in clover", and a console where Mike "can see all of the store details and sales and
+everything". This section wins where older text below says "inventory only".
+
+* **Read everything:** items, stock, orders and sales, payments, customers, employees and shifts, the shop's settings. Orders and payments are read with GET only.
+* **Change everything that is not money:** items and all their fields, categories, labels, variants, modifiers, the tax rate on an item, stock, the discount list,
+  customers, employees, the shop's settings. Every change keeps section 4: preview, the owner's yes (one per change or per list), one try, read-back, undo.
+  Removing something stays "hide" or "switch off"; a permanent delete needs its own decision.
+* **Still out, until Graham decides separately: anything that moves money.** Taking, changing or refunding a payment, voids, stored cards, making, changing, discounting
+  or deleting an order, payment types, gift cards, subscriptions. The boxes *Orders: Write*, *Payments: Write* and *Ecommerce* are never ticked.
+* **Keys:** one more key with every Read box, one more with the Write boxes for Customers, Employees, Inventory and Merchant. Mike makes them; each goes into its own private
+  file under the credential rule above. The key for sales can't write, so a mistake in the sales code can't change an order.
+* **Where it shows:** the owner's private chat and a console behind a sign-in for Mike and Graham. The public pages never show a cost, a count, a sale, a customer or an
+  employee. Customer and employee details are never sent to a model; card details are never read.
+* **Nothing opens by this text.** The client still refuses every path that is not in its list. Each feature adds only its own paths, in its own reviewed PR, with a test that the
+  money paths stay refused.
+
 ## The seven answers in one line each
 
 1. **Auth and scopes:** Clover Platform REST v3 with a *merchant-generated API token* (one merchant, internal tool), Bearer header; the token permission page only has coarse Read/Write per data category, so READ = *Inventory: Read* and every write kind = *Inventory: Write* (nothing else ticked); sandbox first, production only after a go-live card.
@@ -198,7 +216,7 @@ the client's path allow-list), not by the token.
 | Set SKU | **Inventory: Write** | `POST /items/{id}` with `{"sku": "..."}` |
 | Hide / show (the only "remove") | **Inventory: Write** | `POST /items/{id}` with `{"hidden": true|false}` |
 
-Never ticked: Customers, Employees, Merchant, Orders, Payments, Ecommerce, or anything else. So even a stolen token could not read sales or customers or take a payment.
+On these two keys nothing else is ticked, so even a stolen one could not read sales or customers or take a payment. The two later keys are in "Scope since 2026-12-22"; Orders: Write, Payments: Write and Ecommerce are never ticked on any key.
 Because Write is one indivisible permission, the production rollout uses **two token files**: a *read* token (Inventory: Read only) first, and a second *write* token
 (Inventory: Read + Write) created only at the write go-live. Until the write file exists, Hass cannot change anything in the till however the code behaves.
 Clover answers **401 for both a bad token and a missing permission** (its 401 page says so), so a permission mistake looks like "the till refused the key".
@@ -316,7 +334,7 @@ negative or over $1,000.00 is refused with a plain sentence), checks `pantry` is
 * **Clover is the source of truth for price and stock.** The site never shows a price or a count; the live policy still refuses price words in site changes (`COMMERCE_WORDS`, the "prices" protected sentences, the
   interpreter's `PRICE_REPLY`). Clover messages are parsed by fixed patterns **before** the interpreter, so a price Mike types for the till never enters a site draft, an interpreter prompt or the audit; a site operation
   produced by a Clover draft carries only a product id and one of the three availability words (a test checks no price, count or SKU can ride along).
-* **No checkout, payment, refund, discount or order authority, ever.** The token has no Orders or Payments permission, the client's path allow-list has no such path, and the draft builders have no such kind. Adding one
+* **No checkout, payment, refund or order authority, ever, and no discount on an order.** No key has the Orders or Payments write permission, the client's path allow-list has no such path, and the draft builders have no such kind. Adding one
   would be a new design, a new card and a G decision.
 * **Data class `finance-local`.** Prices and counts are handled by local code only: no model writes a Clover reply or sees a Clover answer, and none of it is sent to a cloud model.
 
@@ -363,8 +381,8 @@ unchanged. "Got more honey in" with a linked product asks "How many came in?" (a
 * **When Clover is unreachable** (network down, 5xx after retries, 429 after retries, 401 after the token is revoked or expired): reads answer from the cache with the label above; **writes are refused** ("I can't reach the till, so nothing
   was changed") and a 401 is reported as a health problem to the operator by reason word only (the token is never mentioned). The site and the rest of Hass are unaffected.
 * **Privacy:** only the read endpoints above are ever called (HASS-CLOVER-2: the allow-list is exactly the merchant's basic record, items, item stocks and
-  categories; `/tags` was dropped; a test pins it) (the client refuses `/orders`, `/payments`, `/customers`, `/employees`, `/refunds`, anything else, any other method, any other host); sales and customer data are **never**
-  requested; nothing leaves the box except the HTTPS requests to the Clover host, and no model is involved (section 4). Logs carry the path template and the status number only. `status` shows counts of items, never prices.
+  categories; `/tags` was dropped; a test pins it) (the client refuses `/orders`, `/payments`, `/customers`, `/employees`, `/refunds`, anything else, any other method, any other host); sales and customer data are not
+  requested today ("Scope since 2026-12-22" says what may be added, one reviewed PR at a time); nothing leaves the box except the HTTPS requests to the Clover host, and no model is involved (section 4). Logs carry the path template and the status number only. `status` shows counts of items, never prices.
 
 ## 7. Rollout and who does what
 

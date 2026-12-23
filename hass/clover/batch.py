@@ -62,7 +62,7 @@ RISK = {"A": "I could replace what you type without noticing", "C": "I would sto
         "R": "I could replace a name you give this category at the same moment without noticing, and if you make one with the new name, the till has it twice; "
              "I look for that for a few seconds, then tell you",
         "L": "if you change its labels at the same moment, yours stay too; I would stop and tell you",
-        "T": "I could replace a tax setting you change at the same moment without noticing"}   # in that one round trip
+        "T": "if you give it a tax rate of its own at the same moment, yours stays too; I would stop and tell you"}   # in that one round trip
 
 
 class Moved(SessionEnded):

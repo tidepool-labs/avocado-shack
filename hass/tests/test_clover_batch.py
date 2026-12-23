@@ -1470,7 +1470,7 @@ class ItemTax(Lists):
                     self.assertEqual(intent, ("till", "tax", "plum jam", none))
                     text = desk.answer(intent, None, sender="mike", chat="private")
                     for said in ("Make 1 tax change on the till?", "This changes what customers pay at the register", "a question for your bookkeeper",
-                                 "I could replace a tax setting you change at the same moment"):
+                                 "if you give it a tax rate of its own at the same moment, yours stays too"):
                         self.assertIn(said, text)
                     self.assertEqual(self.writes(), [])
                     code = next(c for c, r in self.rows().items() if r["status"] == "draft" and c not in drafts)

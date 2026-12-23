@@ -66,7 +66,7 @@ Order of introduction: A, then B, then C. D and E stay one change per yes until 
    - B, new item: if somebody adds the same one in that moment, the till has two. The check after the write stops the list and names it; ours is still hidden, and Hass deletes nothing.
      Hass looks three times over about four seconds after every row with a new item, name, SKU or barcode, and again at every later row for all rows done. A double that
      Clover shows later than that is not found; the answer says so and asks the person to look.
-   - T, tax: as with N, a setting somebody changes in that moment can be replaced without notice.
+   - T, tax: nothing is lost. It is on or off, so somebody who changes it in that moment asked for the same. A tax rate of its own that somebody adds stays; the read-back stops and names the item.
    - L, label: nothing is lost. A label somebody changes in that moment stays changed, and the read-back stops and names the item.
    - R, category name: a name somebody gives the same category in that moment is replaced without notice, as with N. A category somebody makes with the new name is a double, as with K below.
    - K, new category: the same as a new item. The till then has two with one name, ours still empty; the check after the write stops the list and names it. A read can show ours

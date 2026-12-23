@@ -29,7 +29,17 @@ def raw(n, name, **over):
 class ListTill(NewItemTill):
     """The synthetic till, answering 404 for an item that is not there, as Clover does."""
 
+    lag = 0   # how many reads of the categories don't show a new one yet
+
     def __call__(self, req):
+        if req.url.split("?", 1)[0].endswith("/categories"):
+            self.seen.append(req)
+            have = self.__dict__.setdefault("groups", [{"id": "FAKECAT00001", "name": "Pantry"}])
+            if req.method == "POST":
+                have.append({"id": f"MADECAT{len(have):03d}", **json.loads(req.body)})
+                return Response(200, {}, json.dumps(have[-1]).encode())
+            self.lag -= (late := self.lag > 0 and len(have) > 1)
+            return Response(200, {}, json.dumps({"elements": have[:-1] if late else have}).encode())
         if "/category_items" in req.url:   # Clover's rule: the link is between the two ids; delete=true takes that link away
             self.seen.append(req)
             (link,) = json.loads(req.body)["elements"]
@@ -534,6 +544,61 @@ class Categories(Lists):
                 batch.build("G", rows, self.items(), categories=have)
 
 
+class NewCategories(Lists):
+    HAVE = (("FAKECAT00001", "Pantry"),)
+
+    def offered(self, *names):
+        return batch.offer(self.engine, batch.build("K", [{"name": n} for n in names], self.items(), categories=self.HAVE), sender="mike", chat="private")
+
+    def names(self):
+        return [c["name"] for c in self.till.__dict__.get("groups", [{"name": "Pantry"}])]
+
+    def test_made_empty_once_and_ready_for_a_category_list(self):
+        self.open()
+        code, text = self.offered("Cheese", "Jam and honey")
+        self.assertIn(f"{voice.quote('Cheese')}: new category {voice.quote('not on the till')} -> {voice.quote('empty, no items in it yet')}", text)
+        self.assertIn("Make 2 new categories on the till?", text)
+        self.assertEqual(self.names(), ["Pantry"])
+        self.assertIn("Rows on the list: 2. Done and read back: 2.", self.said(code))
+        self.assertEqual(self.names(), ["Pantry", "Cheese", "Jam and honey"])
+        self.assertEqual([json.loads(r.body) for r in self.till.seen if r.method != "GET"], [{"name": "Cheese"}, {"name": "Jam and honey"}])
+        with self.assertRaisesRegex(d.DraftRefused, "never delete a category"):
+            self.engine.undo(code, sender="mike", chat="private")
+
+    def test_made_by_hand_meanwhile_is_skipped(self):
+        self.open()
+        code = self.offered("Cheese", "Eggs")[0]
+        self.till.groups = [{"id": "FAKECAT00001", "name": "Pantry"}, {"id": "FAKECAT00002", "name": "CHEESE"}]
+        self.assertIn("Skipped, the till has that category now: Cheese.", self.said(code))
+        self.assertEqual(self.names(), ["Pantry", "CHEESE", "Eggs"])
+
+    def test_a_read_that_lags_is_repeated_and_a_lost_answer_is_unclear(self):
+        for lose, lag, want in ((False, 2, (["done"], None, "applied")), (False, 9, (["wrong"], "wrong", "failed")), (True, 0, (["sent"], "unclear", "uncertain"))):
+            with self.subTest(lose=lose, lag=lag):
+                self.setUp()
+                self.open()
+                real = self.till
+
+                def transport(req):
+                    reply = real(req)   # noqa: B023
+                    if req.method == "POST":
+                        real.lag = lag   # noqa: B023
+                        if lose:   # noqa: B023
+                            raise OSError("the answer got lost")
+                    return reply
+                self.engine = self.make(transport=transport)
+                code = self.offered("Cheese")[0]
+                self.yes(code)
+                self.assertEqual(self.outcome(code), want)
+                self.assertEqual(self.names(), ["Pantry", "Cheese"])   # sent once, whatever happened
+
+    def test_what_is_refused(self):
+        for rows, why in (([{"name": "pantry"}], "already has the category"), ([{"name": "Eggs"}, {"name": "EGGS"}], "on this list twice"),
+                          ([{"name": "Eggs", "price": "1"}], "not one new category"), (["Eggs"], "not one new category")):
+            with self.subTest(why=why), self.assertRaisesRegex(d.DraftRefused, why):
+                batch.build("K", rows, self.items(), categories=self.HAVE)
+
+
 class NewItems(Lists):
     FIG = {"name": "Fig jam 8 oz", "price": "12.50", "category": "pantry", "code": "850019701012", "reads": ["850019701012"] * 2, "photo": PHOTO}
     TEA = {"name": "Mint tea", "price": "4"}
@@ -698,7 +763,10 @@ class Rehearsal(CliCase):
         self.assertEqual((out / got["barcodes"]).stat().st_mode & 0o777, 0o600)
         source.write_text(json.dumps({"kind": "G", "rows": [{"id": r["id"], "name": r["name"], "category": "Jam and honey"} for r in rows]}))
         code, got, _ = self.run_cli("batch", "rehearse", "--file", str(source), "--out", str(out))
-        self.assertEqual((code, got["wouldSend"], got["categoriesNotSeen"]), (0, 3, ["Jam and honey"]), got)   # the person makes it in Clover first
+        self.assertEqual((code, got["wouldSend"], got["categoriesNotSeen"]), (0, 3, ["Jam and honey"]), got)   # a kind K list makes it first
+        source.write_text(json.dumps({"kind": "K", "rows": [{"name": "Jam and honey"}]}))
+        code, got, _ = self.run_cli("batch", "rehearse", "--file", str(source), "--out", str(out))
+        self.assertEqual((code, got["wouldSend"]), (0, 1), got)
 
 
 class Practice(Lists):

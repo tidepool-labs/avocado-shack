@@ -485,7 +485,7 @@ def batch_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic):
         engine.journal.control_paths = admission.control_paths(host.load_host(args.host).get("release"))
         till = _client(clover, _token(clover), transport, sleep, monotonic)
         made = batch.build(kind, asked, mapper.parse_items(till.list_items())[0], clover.max_price_cents,
-                           mapper.parse_categories(till.list_categories()) if kind == "G" else ())
+                           mapper.parse_categories(till.list_categories()) if kind in ("G", "K") else ())
         code, _ = batch.offer(engine, made, sender=owner[0], chat=owner[1])
     except cl.CloverError as exc:
         return {"result": "failed", "read": _status_class(exc)}, 1

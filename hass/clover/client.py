@@ -275,7 +275,7 @@ def check_write(method, path, payload):
     barcode never travels with a price or any other field); PUT /item_stocks/{id} with only `quantity`;
     POST /category_items whose every link names BOTH a category id and an item id (Clover reads a link call with one side
     missing as "remove ALL links on the other side"); POST /category_items?delete=true with exactly ONE such link (batch.py: the undo of a
-    category Hass filled in; it takes the item out of that one category and deletes neither); and DELETE of exactly one
+    category Hass filled in; it takes the item out of that one category and deletes neither); POST /categories with only a name; and DELETE of exactly one
     item, /items/{id} with no body (the bulk `?itemIds=` form can't match the path)."""
     if method == "DELETE":
         if not re.fullmatch(rf"/items/{ID}", path) or payload is not None:
@@ -291,6 +291,9 @@ def check_write(method, path, payload):
             raise CloverRefused("write field not allowed")
     elif method == "PUT" and re.fullmatch(rf"/item_stocks/{ID}", path):
         if set(payload) != {"quantity"}:
+            raise CloverRefused("write field not allowed")
+    elif method == "POST" and path == "/categories":
+        if set(payload) != {"name"} or not isinstance(payload["name"], str) or not payload["name"].strip():
             raise CloverRefused("write field not allowed")
     elif method == "POST" and path in ("/category_items", UNLINK):
         links = payload.get("elements")

@@ -233,11 +233,6 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
                         self.assertEqual(len([r for r in self.till.seen if r.method != "GET"]), writes)
                         self.assertEqual({k: self.item(iid)[k] for k in edit}, edit)
                         self.assertEqual(self.journal()[-1]["status"], "failed")
-            self.item(iid).update(start)
-            self.new_day()
-            _, code = self.draft(text)
-            with self.cut_in(iid, {"price": 555}, look=2):
-                self.assertIn("Done, and I read the till back", self.yes(code)[0])   # the accepted limit
         self.item(iid).update(start)
         for text, edit in (("change price of Heirloom tomatoes to 5.00", {"price": 555}), ("hide Heirloom tomatoes on the till", {"hidden": True})):
             with self.subTest(text=text):   # the same last look, and the same sentence, for every change of one item and its undo
@@ -276,6 +271,41 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
                         with self.cut_in(iid, sold, look=look):
                             self.assertIn("The till changed" if look == 1 else "Done, and I read the till back", self.yes(code)[0])
                         self.assertEqual(self.item(iid)["itemStock"]["quantity"], sold["itemStock"]["quantity"] if look == 1 else 40 if undo else wrote)
+
+    def test_an_edit_in_the_round_trip_after_the_last_look_is_replaced(self):
+        """The accepted limit, forward and undo: the yes writes what its preview named, over the same field somebody saved in that moment; the read-back
+        shows our value, the preview said so before the yes, and a field we do not write keeps their edit."""
+        iid = "FAKEITEM00005"
+        start = {"price": 399, "priceType": "PER_UNIT", "unitName": "lb", "hidden": False, "sku": "OLD-1", "name": self.item(iid)["name"]}
+        each, pound = {"price": 200, "priceType": "FIXED"}, {"price": 450, "priceType": "PER_UNIT", "unitName": "lb"}
+        for text, ours, edits in (("sell Heirloom tomatoes each at 2.00", each, ({"price": 555}, {"priceType": "VARIABLE"}, {"price": 555, "priceType": "PER_UNIT", "unitName": "oz"})),
+                                  ("sell Heirloom tomatoes by the pound at 4.50", pound, ({"price": 555}, {"price": 555, "priceType": "FIXED"})),   # the same unit: a plain price
+                                  ("change price of Heirloom tomatoes to 5.00", {"price": 500}, ({"price": 555},)),
+                                  ("hide Heirloom tomatoes on the till", {"hidden": True}, ({"hidden": True}, {"hidden": False}))):
+            for undo in (False, True):
+                for edit in edits:
+                    with self.subTest(text=text, undo=undo, edit=edit):
+                        self.item(iid).update(start)
+                        self.new_day()
+                        reply, code = self.draft(text)
+                        if undo:
+                            self.assertIn("Done, and I read the till back", self.yes(code)[0])
+                            self.say(f"undo {code}")
+                            reply = self.replies()[0]
+                            code = re.search(r"Reply yes ([0-9a-f]{8})", reply)[1]
+                        self.assertIn("in the very second I write, theirs is replaced", reply)
+                        writes = len([r for r in self.till.seen if r.method != "GET"])
+                        with self.cut_in(iid, {**edit, "code": "4011"}, look=2):
+                            answer = self.yes(code)[0]
+                        sent = [json.loads(r.body) for r in self.till.seen if r.method != "GET"][writes:]
+                        want = {k: start[k] for k in ours} if undo else ours
+                        self.assertEqual(len(sent), 1)
+                        self.assertEqual({k: sent[0].get(k) for k in want}, want)
+                        now = self.item(iid)
+                        self.assertEqual({k: now[k] for k in sent[0]}, sent[0])
+                        self.assertEqual(now["code"], "4011")
+                        self.assertIn("Done, and I read the till back", answer)
+                        self.assertEqual(self.journal()[-1]["status"], "applied")
 
     def test_no_answer_at_the_last_look_sends_nothing(self):
         _, code = self.draft("sell Hass avocado by the pound at 3.99")

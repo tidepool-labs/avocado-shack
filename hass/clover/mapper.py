@@ -133,10 +133,16 @@ def _names(raw, key):
     return tuple(sorted({_text(e, "name", 100) for e in els if isinstance(e, dict) and _text(e, "name", 100)})) if isinstance(els, list) else ()
 
 
+def whole_list(block):
+    """The elements of a list inside another record, or None when it may not be all of them. Clover cuts such a list off after 100 without a
+    word and it can't be paged (https://docs.clover.com/docs/paginating-elements); any field but `elements` and `href` could say there is more."""
+    els = block.get("elements") if isinstance(block, dict) and set(block) <= {"elements", "href"} else None
+    return els if isinstance(els, list) and len(els) < 100 else None
+
+
 def _links(raw, key):
-    block = raw.get(key)
-    els = block.get("elements") if isinstance(block, dict) else None
-    if not isinstance(els, list) or not all(isinstance(e, dict) and isinstance(e.get("id"), str) and e["id"] and _text(e, "name", 100) for e in els):
+    els = whole_list(raw.get(key))
+    if els is None or not all(isinstance(e, dict) and isinstance(e.get("id"), str) and e["id"] and _text(e, "name", 100) for e in els):
         return None
     return tuple(sorted(e["id"] for e in els))
 

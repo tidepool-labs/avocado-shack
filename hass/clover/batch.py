@@ -482,7 +482,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 last = False
             elif row["field"] != "new":
                 seen = parse_item(client.get_item(row["id"]))
-                why = _moved(row, seen) or (None if _fits(client, row) else "renamed")
+                why = _moved(row, seen)
             if last and not why:
                 listed = parse_items(client.list_items())[0]
                 twin = _double(listed, ours)   # as above, of an item: first, whatever this read says about the current row
@@ -490,6 +490,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                     seen = next((i for i in listed if i.id == row["id"]), None)
                     why = "twice" if twin else _moved(row, seen)
             why = why or ("twice" if twin else "taken" if _taken(row, listed) else "edited" if _edited(listed, known) else None)
+            why = why or (None if _fits(client, row) else "renamed")   # after the whole till: a wrong target is worse than an edit of the item, which a link never overwrites
         except CloverNotFound:
             why = "gone"
         except Exception:  # noqa: BLE001 - not readable now

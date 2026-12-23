@@ -61,6 +61,7 @@ Order of introduction: A, then B, then C. D and E stay one change per yes until 
    - C, hide: nothing is lost; the other person asked for the same state.
    - N, name: a name somebody saves on the same item in that moment is replaced without a warning.
    - M, move: a category somebody adds in that moment stays. But when somebody takes the item out of the category it goes to, in the round trip of the second step, Hass takes it out of the other one and it is in none (forward and undo). The read-back shows it, the answer names the item, and `put X in Y on the till` puts it back in one.
+   - G, M (first step) and L read the name of the category or label last, after the whole till, so that nothing goes into a renamed one. For the item itself that adds this one small read to the open round trip; these rows only add a link, so an edit of the item in that time stays, and the read-back stops the list and names it.
    - G, category: nothing is lost. If somebody puts the same item in another category in that moment, it is in both; the read-back stops the list and names it.
    - B, new item: if somebody adds the same one in that moment, the till has two. The check after the write stops the list and names it; ours is still hidden, and Hass deletes nothing.
      Hass looks three times over about four seconds after every row with a new item, name, SKU or barcode, and again at every later row for all rows done. A double that

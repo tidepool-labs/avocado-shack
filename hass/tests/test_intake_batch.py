@@ -46,8 +46,25 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual([r["verdict"] for r in out["products"]], ["ask", "ask"])
         self.assertEqual(out["products"][1]["neighbours"], ["1.jpg"])
 
+    def test_the_same_words_in_another_order_are_one_product(self):
+        # Bug (rehearsal): two photos of one pancake mix, read with the words in another order, made two drafts.
+        mix = {"name": "Complete Pancake & Waffle Mix", "brand": "Pearl", "size": "32 oz"}
+        self.assertEqual(len(self.run_({"1.jpg": ([], mix), "2.jpg": ([], {**mix, "name": "Pancake & Waffle Mix, Complete"})})["products"]), 1)
+
     def test_the_same_name_in_another_size_is_another_product(self):
         self.assertEqual(len(self.run_({"1.jpg": ([], FRONT), "2.jpg": ([], {**FRONT, "size": "5 oz"})})["products"]), 2)
+
+    def test_a_size_nobody_could_read_joins_nothing(self):
+        # Bug (review of #860): two missing sizes counted as the same size, so two pack sizes became one product.
+        bare = {k: v for k, v in FRONT.items() if k != "size"}
+        for one, two in ((bare, bare), (FRONT, bare), (bare, FRONT)):
+            out = self.run_({"1.jpg": ([], one), "2.jpg": ([], two)})["products"]
+            self.assertEqual([r["photos"] for r in out], [["1.jpg"], ["2.jpg"]])
+            self.assertEqual([(r["verdict"], r["draft"]) for r in out], [("ask", None)] * 2)
+            self.assertIn("two sizes", out[0]["why"])
+            self.assertEqual(out[0]["neighbours"], ["2.jpg"])
+        out = self.run_({"1.jpg": ([JAM], bare), "2.jpg": ([UNKNOWN], bare)})["products"]                      # two barcodes: never lent to each other
+        self.assertEqual([(r["verdict"], r["barcode"], bool(r["draft"])) for r in out], [("linked", [JAM.lstrip("0")], True), ("ask", [UNKNOWN], False)])
 
     def test_questions_instead_of_guesses(self):
         for codes, label, why in [([TEA], {"name": "Green tea", "brand": "X"}, "more than one item"),
@@ -164,6 +181,24 @@ class LookTests(unittest.TestCase):
         bad.write_bytes(b"x")
         out = intake.run([self.look(bad, {}, Reader({}))], TILL, [], {})
         self.assertIn("JPEG", out["unusable"][0]["why"])
+
+    def test_one_run_at_a_time_for_a_work_folder_and_for_a_page(self):
+        page = self.dir / "intake.html"
+        for name in ("a", "b"):
+            (self.dir / name).mkdir()
+        with intake.only_run(self.dir / "a", page):
+            for work, out in ((self.dir / "a", self.dir / "other.html"), (self.dir / "b", page)):
+                with self.assertRaisesRegex(SystemExit, "another intake run"), intake.only_run(work, out):
+                    self.fail("a second run got in")
+        with intake.only_run(self.dir / "a", page):   # free again
+            pass
+
+    def test_what_it_writes_is_private_in_any_folder(self):
+        self.dir.chmod(0o755)
+        for _ in range(2):   # new, and over an older readable file
+            intake.write(self.dir / "intake.html", "x")
+            self.assertEqual((self.dir / "intake.html").stat().st_mode & 0o777, 0o600)
+            (self.dir / "intake.html").chmod(0o644)
 
     def test_folder_order_and_what_is_left_alone(self):
         for name in ("IMG_10.jpg", "IMG_2.JPG", "note.txt", "._IMG_2.jpg"):

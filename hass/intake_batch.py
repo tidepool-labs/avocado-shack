@@ -7,8 +7,9 @@ its metadata (place, phone) first; only that copy is scanned here and read by Ha
 host.json). Readings are kept in ``reads.json`` by picture, so a stopped run goes on where it was and a photo is never read twice.
 
 Rules, in this order:
-  1. Photos belong together when they show the same barcode, or the same maker, name and size. Nothing else joins them: a photo with only
-     a barcode, or only a front, is asked about with its neighbours in the folder, never joined by guess.
+  1. Photos belong together when they show the same barcode, or the same maker, name and size, all three read. Nothing else joins them: a
+     photo with only a barcode, or only a front, is asked about with its neighbours in the folder, never joined by guess. The same maker
+     and name with a size that was not read may be one product or two sizes: that is asked, and only a product found by barcode is drafted.
   2. A barcode with a right check digit on exactly one till item may link, and only if label and till name share a word. A till item with
      the same barcode twice, or a label that says something else, is a question.
   3. A name never links. It only lists till items to choose from.
@@ -18,6 +19,7 @@ Verdicts: ``linked`` | ``ask`` | ``not on the till``. A product without a readab
 """
 import argparse
 import base64
+import fcntl
 import hashlib
 import html
 import io
@@ -26,6 +28,7 @@ import os
 import re
 import sys
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -62,6 +65,11 @@ def words(*texts):
     return {w for w in out if w not in SMALL and len(w) > 1}
 
 
+def same_words(text):
+    """The words of a label line in one order: a reader gives "Complete Pancake Mix" once and "Pancake Mix Complete" the next time."""
+    return " ".join(sorted(re.findall(r"\w+", norm_name(str(text or "")))))
+
+
 def group(seen):
     """[[photo names]] that show one product, in folder order. ``seen``: {photo: {"codes": set, "label": dict}}."""
     names, parent = list(seen), {n: n for n in seen}
@@ -76,8 +84,9 @@ def group(seen):
         s = seen[n]
         marks = [("code", c) for c in s["codes"]]
         lab = s["label"]
-        if lab.get("name") and lab.get("brand"):
-            marks.append(("label", "|".join(norm_name(lab.get(k) or "") for k in ("brand", "name", "size"))))
+        label = tuple(same_words(lab.get(k)) for k in ("brand", "name", "size"))
+        if all(label):
+            marks.append(("label", *label))
         for m in marks:
             if m in first:
                 parent[root(n)] = root(first[m])
@@ -163,24 +172,33 @@ def run(looks, till, site, links, makers=()):
     for p in site:
         by_name.setdefault((norm_name(p.get("displayBrand") or p.get("brand") or ""), norm_name(p["name"])), p["id"])
     known = {norm_name(m): m for m in makers}
-    order, rows = list(seen), []
-    for members in group(seen):
+    order, rows, groups = list(seen), [], group(seen)
+    named = {}   # (maker, name) -> [(first photo, size)] of every product with that name in this folder
+    for members in groups:
+        for lab in (seen[n]["label"] for n in members):
+            if lab.get("brand") and lab.get("name"):
+                named.setdefault((same_words(lab["brand"]), same_words(lab["name"])), {}).setdefault(members[0], set()).add(same_words(lab.get("size")))
+    for members in groups:
         front = max(members, key=lambda n: (bool(seen[n]["label"].get("name")) + bool(seen[n]["label"].get("brand")), len(seen[n]["label"])))
         label = seen[front]["label"]
         got = set().union(*(seen[n]["codes"] for n in members))
         say, why, items = verdict(got, label, till, links)
         already = listed.get(items[0].id) if say == "linked" else None
         already = already or by_name.get((norm_name(label.get("brand") or ""), norm_name(label.get("name") or "")))
+        others = named.get((same_words(label.get("brand")), same_words(label.get("name"))), {})
+        unsized = [first for first, sizes in others.items() if first != members[0] and (sizes == {""} or others[members[0]] == {""})]
+        if unsized and say != "linked":
+            say, why = "ask", "another photo has the same name and a size is not readable: one product, or two sizes?"
         i, brand = order.index(members[0]), label.get("brand")
         maybe = [] if already else alike(label, site)
         draft = None
-        if label.get("name") and not already and not maybe:
+        if label.get("name") and not already and not maybe and (say == "linked" or not unsized):
             draft = {"name": label_reader.identity_text("name", label["name"], title=True), "maker": known.get(norm_name(brand or ""), brand),
                      "maker_known": norm_name(brand or "") in known, "size": label.get("size"), "category": label.get("category"), "photo": front,
                      "check": label.get("printed_claims", [])}
         rows.append({"photos": members, "name": label.get("name"), "brand": brand, "size": label.get("size"), "barcode": sorted(got),
                      "verdict": say, "why": why, "till": [{"id": t.id, "name": t.name} for t in items], "on_site": already, "maybe_on_site": maybe, "draft": draft,
-                     "neighbours": [order[j] for j in (i - 1, i + len(members)) if 0 <= j < len(order) and order[j] not in members] if say == "ask" and not items else []})
+                     "neighbours": unsized or ([order[j] for j in (i - 1, i + len(members)) if 0 <= j < len(order) and order[j] not in members] if say == "ask" and not items else [])})
     return {"products": rows, "unusable": unusable}
 
 
@@ -257,7 +275,7 @@ def page(out, looks, now):
         if r["till"]: notes.append("Till: " + "; ".join(t["name"] for t in r["till"]) + ".")
         if r["on_site"]: notes.append(f"Already on the website ({r['on_site']}).")
         if r["maybe_on_site"]: notes.append("Is it one of these on the website? " + "; ".join(p["name"] for p in r["maybe_on_site"]) + ".")
-        if r["neighbours"]: notes.append("Photos next to it: " + ", ".join(r["neighbours"]) + ".")
+        if r["neighbours"]: notes.append("Look at: " + ", ".join(r["neighbours"]) + ".")
         if r["draft"]:
             d = r["draft"]
             notes.append(f"Draft: {d['name']}" + (f", {d['size']}" if d["size"] else "") + (f". Maker {d['maker']}" + ("" if d["maker_known"] else " (new)") if d["maker"] else ". Maker not readable") + ".")
@@ -275,11 +293,29 @@ def page(out, looks, now):
             + "".join(parts) + "</html>\n")
 
 
-def write(path, text, mode=0o600):
+@contextmanager
+def only_run(work, page):
+    """One run at a time for this work folder and for this page: two would each keep half of the readings."""
+    held = []
+    try:
+        for path in (Path(work) / "run.lock", Path(page).with_name(f".{Path(page).name}.lock")):
+            held.append(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600))
+            try:
+                fcntl.flock(held[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit("another intake run is using this folder or page; wait for it") from None
+        yield
+    finally:
+        for fd in held:
+            os.close(fd)
+
+
+def write(path, text):
+    """Whole file or nothing, readable by this user only, wherever it is."""
     fd, tmp = tempfile.mkstemp(dir=Path(path).parent, prefix=".intake-")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(text)
-    os.chmod(tmp, mode)
+    os.chmod(tmp, 0o600)
     os.replace(tmp, path)
 
 
@@ -298,19 +334,20 @@ def main(argv=None):
     content, links = reports.read_inputs(state, editor._load(str(state))[2])
     work = Path(args.work)
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
-    kept = work / "reads.json"
-    reads = json.loads(kept.read_text("utf-8")) if kept.exists() else {}
-    reader = host.labels_of(host.load_host(args.host)["interpreter"], OneProductReader)
-    looks = []
-    for path, name in photos_in(args.inbox):
-        before = len(reads)
-        looks.append(look(path, name, reads, reader, CATEGORIES))
-        if len(reads) > before:
-            write(kept, json.dumps(reads))
-    out = run(looks, snapshot.items, [p for p in content["products"] if p.get("status") == "active"], links,
-              [m["name"] for m in content.get("makers", {}).values() if isinstance(m, dict) and m.get("name")])
-    write(work / "report.json", json.dumps(out, indent=1, ensure_ascii=False))
-    write(args.page, page(out, looks, datetime.now(ZoneInfo("America/Los_Angeles"))), 0o644)
+    with only_run(work, args.page):
+        kept = work / "reads.json"
+        reads = json.loads(kept.read_text("utf-8")) if kept.exists() else {}
+        reader = host.labels_of(host.load_host(args.host)["interpreter"], OneProductReader)
+        looks = []
+        for path, name in photos_in(args.inbox):
+            before = len(reads)
+            looks.append(look(path, name, reads, reader, CATEGORIES))
+            if len(reads) > before:
+                write(kept, json.dumps(reads))
+        out = run(looks, snapshot.items, [p for p in content["products"] if p.get("status") == "active"], links,
+                  [m["name"] for m in content.get("makers", {}).values() if isinstance(m, dict) and m.get("name")])
+        write(work / "report.json", json.dumps(out, indent=1, ensure_ascii=False))
+        write(args.page, page(out, looks, datetime.now(ZoneInfo("America/Los_Angeles"))))
     print(json.dumps({"photos": len(looks), "not used": len(out["unusable"]), **{say: sum(r["verdict"] == say for r in out["products"]) for say, _ in TITLES}}))
     return 0
 

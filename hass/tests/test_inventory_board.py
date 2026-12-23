@@ -4,7 +4,7 @@ Fixtures only. Run: python3 -m unittest discover -s hass/tests -p 'test_inventor
 import json
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace as Item
 
@@ -48,6 +48,26 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(self.one(note={"why": "not-on-till"}), (["ok", "ok", "ok", "ok", "wait"], []))
         self.assertEqual(self.one(note={"why": "shared", "cloverId": "T1"}, items=till(T1={}))[0][4], "ok")
         self.assertEqual(self.one(note={"why": "ask", "cloverId": "T1"}, items=till(T1={}))[0][2:], ["wait", "ok", "wait"])   # a guess is not a till state
+
+    def test_the_photo_intake_shows_how_far_it_is_and_when_it_stands(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            put = lambda **kw: (work / "progress.json").write_text(json.dumps({"photos": 300, "done": 120, "waiting": 0, "state": "reading", "at": T.isoformat(), **kw}))  # noqa: E731
+            self.assertEqual(board.intake(work, T), [])                                                              # no run, no section
+            put()
+            self.assertEqual(board.intake(work, T), [("wait", "120 of 300 photos looked at")])
+            put(at=(T - timedelta(minutes=31)).isoformat(), waiting=4)
+            self.assertEqual([s for s, _ in board.intake(work, T)], ["wait", "bad"])
+            self.assertIn("4 waiting", board.intake(work, T)[0][1])
+            put(done=300, state="finished", at=(T - timedelta(days=2)).isoformat())                                   # finished long ago is fine
+            (work / "report.json").write_text(json.dumps({"products": [{"verdict": "linked"}, {"verdict": "ask"}, {"verdict": "ask"}], "unusable": []}))
+            got = board.intake(work, T)
+            self.assertEqual([s for s, _ in got], ["ok", "ok"])
+            self.assertIn("3 products in the last report: 1 found on the till, 2 questions, 0 not", got[1][1])
+            self.assertIn("300 of 300 photos", board.page([], {}, T, T, got))
+            self.assertNotIn("New photos", board.page([], {}, T, T))
+            (work / "progress.json").write_text("{")
+            self.assertEqual(board.intake(work, T)[0][0], "bad")
 
     def test_page_escapes_names_shows_missing_fixes_and_never_a_price_or_count(self):
         table = board.rows({"products": [P("p-001", "<b>Jam & Co</b>")]}, {"p-001": {"cloverId": "T1"}}, {}, till(T1={}), {}, lambda _: "old", {})

@@ -1,12 +1,14 @@
 """The private inventory board: every website item from photo to till, and what is wrong with it. One static page, rebuilt by a timer.
 
     python3 -B hass/inventory_board.py --host host.json --site LIVE_SITE_CHECKOUT --problems problems.json --out inventory.html
+        [--intake WORK_FOLDER]
 
 Reads the local catalog, the private links and reasons, the till cache and the live site's checkout. No network, no token, no change
 anywhere but the page. Never a price, a cost or a count. Each stage is worked out from those files, so nobody keeps a status by hand.
 
 ``problems.json`` (kept by hand): {"class": {"cause": text, "fix": link or number, "test": text}, ...} and "items": {product id: [class]}
 for faults no file shows, such as a title the label does not support. A fault class without a fix is shown as "no fix filed".
+``--intake``: the work folder of hass/intake_batch.py. Its progress.json and report.json say how far the new photos are.
 """
 import argparse
 import html
@@ -15,7 +17,7 @@ import os
 import sys
 import tempfile
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -48,6 +50,26 @@ def live_catalog(site):
     text = (Path(site) / "catalog-products.js").read_text("utf-8")
     rows, _ = json.JSONDecoder().raw_decode(text, text.index("["))
     return {r["id"]: r for r in rows}
+
+
+def intake(work, now):
+    """[(state, words)] about the new photos, or [] when there is no run. A run that says "reading" but has not moved for half an hour stands."""
+    try:
+        at = json.loads((Path(work) / "progress.json").read_text("utf-8"))
+        photos, done, waiting, seen = int(at["photos"]), int(at["done"]), int(at["waiting"]), datetime.fromisoformat(at["at"])
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, KeyError, TypeError):
+        return [(BAD, "The progress file of the photo intake is not readable")]
+    out = [(OK if done == photos else WAIT, f"{done} of {photos} photos looked at" + (f", {waiting} waiting for the next run" if waiting else ""))]
+    if at.get("state") != "finished" and now - seen > timedelta(minutes=30):
+        out.append((BAD, "It has not moved for more than half an hour"))
+    try:
+        said = Counter(p["verdict"] for p in json.loads((Path(work) / "report.json").read_text("utf-8"))["products"])
+        out.append((OK, f"{sum(said.values())} products in the last report: {said['linked']} found on the till, {said['ask']} questions, {said['not on the till']} not on the till yet"))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass   # no report before the first run ends
+    return out
 
 
 def rows(content, links, notes, till, live, photo, known):
@@ -102,7 +124,7 @@ h2{font-size:19px;margin:26px 0 6px}p{margin:4px 0}table{border-collapse:collaps
 article span{display:inline-block;margin-right:14px;font-size:14px}article span b{font-weight:600;color:#143c2d}"""
 
 
-def page(table, problems, as_of, now):
+def page(table, problems, as_of, now, photos=()):
     """The page as text. Every name goes through html.escape."""
     esc, local = html.escape, lambda t: t.astimezone(ZoneInfo("America/Los_Angeles")).strftime("%a %b %-d, %-I:%M %p")
     n = len(table)
@@ -123,11 +145,12 @@ def page(table, problems, as_of, now):
     return (f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">'
             f"<title>Avocado Shack inventory</title><style>{CSS}</style><h1>Avocado Shack inventory</h1>"
             f"<p>{n} website items. Page made {local(now)}. Till read {local(as_of)}.</p><table>{heads}</table>"
-            f"<h2>What is wrong</h2>" + (f"<table><tr><th>Fault</th><th>Cause</th><th>Fix</th></tr>{''.join(lines)}</table>" if lines else "<p>Nothing.</p>")
+            + ("<h2>New photos</h2>" + "".join(f'<p class="{state}">{esc(words)}</p>' for state, words in photos) if photos else "")
+            + "<h2>What is wrong</h2>" + (f"<table><tr><th>Fault</th><th>Cause</th><th>Fix</th></tr>{''.join(lines)}</table>" if lines else "<p>Nothing.</p>")
             + f"<h2>Every item</h2>{items}</html>\n")
 
 
-def build(state, worktree, clover, site, problems, now):
+def build(state, worktree, clover, site, problems, now, work=None):
     snapshot, _ = cache.read(state, cache.identity_of(clover))
     if snapshot is None:
         raise SystemExit("no till cache")
@@ -135,7 +158,7 @@ def build(state, worktree, clover, site, problems, now):
     front = Path(worktree) / "storefront-mockup"
     table = rows(content, links, reports.read_notes(state), {i.id: i for i in snapshot.items}, live_catalog(site),
                  lambda p: picture(front / p["image"]), problems.get("items", {}))
-    return page(table, problems, snapshot.fetched_at, now), table
+    return page(table, problems, snapshot.fetched_at, now, intake(work, now) if work else ()), table
 
 
 def main(argv=None):
@@ -144,10 +167,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ("--host", "--site", "--problems", "--out"):
         ap.add_argument(name, required=True)
+    ap.add_argument("--intake")
     args = ap.parse_args(argv)
     clover, state = cli._setup(args.host)
     problems = json.loads(Path(args.problems).read_text("utf-8"))
-    text, table = build(state, editor._load(str(state))[2], clover, args.site, problems, datetime.now(timezone.utc))
+    text, table = build(state, editor._load(str(state))[2], clover, args.site, problems, datetime.now(timezone.utc), args.intake)
     out = Path(args.out)
     fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=".board-")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:

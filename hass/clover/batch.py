@@ -53,7 +53,7 @@ RISK = {"A": "I could replace what you type without noticing", "C": "I would sto
         "B": "if you add the same item at the same moment, the till has it twice; I would stop and tell you which",
         "G": "if you put one of these in a category at the same moment, it is in both; I would stop and tell you which",
         "M": "if you change its categories at the same moment, yours stay too; I would stop and tell you",
-        "K": "if you make the same category at the same moment, the till has it twice; I would stop and tell you which"}   # in that one round trip
+        "K": "if you make the same category at the same moment, the till has it twice; I look for that for a few seconds, then stop and tell you which"}   # in that one round trip
 
 
 class Moved(SessionEnded):
@@ -330,6 +330,11 @@ def _pair(groups, row):
     return any(c[0] != row["id"] and norm_name(c[1]) == norm_name(row["name"]) for c in groups)
 
 
+def _twin(groups, rows):
+    """The name of the first category this list made that the till has a second time, or None."""
+    return next((r["name"] for r in rows if r["field"] == "made" and r["id"] and _pair(groups, r)), None)
+
+
 def _moved(row, item):
     if item is None:
         return "gone"
@@ -399,18 +404,19 @@ def _spend(engine, db, code, entry, admitted, client, practice):
     if not practice:
         db.execute("UPDATE changes SET status='intent',day=? WHERE code=?", (engine._day(), code))
     db.executemany("INSERT INTO batch_rows VALUES(?,?,'waiting',NULL)", [(code, n) for n in range(len(entry["rows"]))])
-    stop, spent, seen, groups, cats = None, False, None, (), None
+    stop, spent, seen, groups, cats, twin = None, False, None, (), None, None
 
     def look(row, last=False):
         """Raise Moved unless this row may still be sent. The last look, right before the write, ends with the whole till: that one read shows
         the item itself, every name and number another item has by now, and the rows written before. For a new category it is all categories."""
-        nonlocal seen, listed, groups, cats
+        nonlocal seen, listed, groups, cats, twin
         seen = why = None
         try:
             if row["field"] == "made":
                 groups = parse_categories(client.list_categories())
                 cats = set(groups) if cats is None else cats   # as this list found them, and what it made since
-                why = "there" if _pair(groups, row) else "edited" if set(groups) != cats else None
+                twin = _twin(groups, entry["rows"])   # a double of an earlier row that no read showed until now
+                why = "pair" if twin else "there" if _pair(groups, row) else "edited" if set(groups) != cats else None
                 last = False
             elif row["field"] != "new":
                 seen = parse_item(client.get_item(row["id"]))
@@ -492,8 +498,13 @@ def _spend(engine, db, code, entry, admitted, client, practice):
             try:
                 more = n + 1 < len(entry["rows"])   # somebody can work in Clover at the same time; there is no lock for that
                 if row["field"] == "made":
-                    groups = parse_categories(client.list_categories())
-                    stop = "pair" if _pair(groups, row) else "edited" if more and set(groups) != cats else None
+                    for wait in READ_AGAIN:   # a read can show ours and not yet the one somebody made in that same moment: one look proves nothing
+                        time.sleep(wait)
+                        groups = parse_categories(client.list_categories())
+                        twin = _twin(groups, entry["rows"])
+                        if twin or more and set(groups) - cats:
+                            break
+                    stop = "pair" if twin else "edited" if more and set(groups) != cats else None
                 else:
                     listed = parse_items(client.list_items())[0]
                     stop = "twice" if _taken(row, listed) else "edited" if more and _edited(listed, known) else None
@@ -504,7 +515,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
     states = [tuple(r) for r in db.execute("SELECT status, why FROM batch_rows WHERE code=? ORDER BY n", (code,))]
     words = {s for s, _ in states}
     status = ("dry-run" if practice and not stop else "uncertain" if "sent" in words else "failed" if stop or not words & {"done"} else "applied")
-    engine.journal.settle(db, code, status, {**entry, "stopped": stop, "outcome": [{"status": s, "why": w} for s, w in states]})
+    engine.journal.settle(db, code, status, {**entry, "stopped": stop, "twin": twin, "outcome": [{"status": s, "why": w} for s, w in states]})
     return status
 
 
@@ -536,7 +547,9 @@ def report(made, code):
     lines += [f"Skipped, {SKIPPED[why]}: {names((s, why))}." for s, why in by if s == "skipped"]
     if made["stopped"]:
         lines.append(f"{STOPPED[made['stopped']]}, so I stopped there.")
-    if made["stopped"] in ("twice", "pair"):   # found right after its own write, so it is the last one done
+    if made["stopped"] == "pair":
+        lines.append(f"Please look at {voice.quote(made['twin'])} on the till: there are two now.")
+    if made["stopped"] == "twice":   # found right after its own write, so it is the last one done
         lines.append(f"Please look at {names(('done', None), last=True)} on the till: there are two now.")
     if ("wrong", None) in by:
         lines.append(f"Does not show the approved value: {names(('wrong', None))}.")
@@ -550,6 +563,8 @@ def report(made, code):
         lines.append(f"They are hidden at the register. If some are shown later, undo {code} hides them again; I never delete an item.")
     elif done and made["batch"] == "K":
         lines.append("They are empty until items go in. I never delete a category; you can do that in Clover.")
+        if made["stopped"] != "pair":
+            lines.append("I saw no double, but Clover can show one late. If you made a category just now too, please look at the list in Clover.")
     elif done and not made["undo_of"]:
         lines.append(f"To put the done rows back, say undo {code}.")
     return "\n".join(lines)

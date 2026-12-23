@@ -940,6 +940,37 @@ class NewCategories(Lists):
                 self.assertEqual("The till now has two categories with one name, so I stopped there." in text, when == "write")
                 self.assertEqual("Please look at Cheese on the till: there are two now." in text, when == "write")
 
+    def test_a_double_that_the_reads_show_late(self):
+        """Somebody makes CHEESE while our Cheese is on its way. Ours shows at once; theirs is missing from the first `hidden` reads after it."""
+        cheese = {"id": "FAKECAT00002", "name": "CHEESE"}
+        for names, hidden, outcome in ((("Cheese",), 1, (["done"], "pair", "failed")), (("Cheese",), 3, (["done"], "pair", "failed")),
+                                       (("Cheese", "Eggs"), 3, (["done", "waiting"], "pair", "failed")),
+                                       (("Cheese", "Eggs"), 4, (["done", "waiting"], "pair", "failed")),    # the first look for Eggs
+                                       (("Cheese", "Eggs"), 5, (["done", "waiting"], "pair", "failed")),    # the last look before Eggs is sent
+                                       (("Cheese", "Eggs"), 6, (["done", "done"], "pair", "failed")),       # after Eggs: the double is still Cheese
+                                       (("Cheese",), 99, (["done"], None, "applied"))):                     # no read shows it: said, not claimed
+            with self.subTest(names=names, hidden=hidden):
+                self.setUp()
+                self.open()
+                real, reads = self.till, []
+
+                def transport(req):
+                    path = req.url.split("?", 1)[0]
+                    if req.method == "POST" and path.endswith("/categories") and cheese not in real.__dict__.setdefault("groups", [{"id": "FAKECAT00001", "name": "Pantry"}]):   # noqa: B023
+                        real.groups.append(cheese)   # noqa: B023
+                    reply = real(req)   # noqa: B023
+                    if req.method == "GET" and path.endswith("/categories") and cheese in real.__dict__.get("groups", ()):   # noqa: B023
+                        reads.append(1)   # noqa: B023
+                        if len(reads) <= hidden:   # noqa: B023
+                            return Response(200, {}, json.dumps({"elements": [g for g in real.groups if g != cheese]}).encode())   # noqa: B023
+                    return reply
+                self.engine = self.make(transport=transport)
+                code = self.offered(*names)[0]
+                text = self.said(code)
+                self.assertEqual(self.outcome(code), outcome)
+                self.assertEqual("Please look at Cheese on the till: there are two now." in text, hidden != 99)
+                self.assertEqual("I saw no double, but Clover can show one late." in text, hidden == 99)
+
     def test_a_read_that_lags_is_repeated_and_a_lost_answer_is_unclear(self):
         for lose, lag, want in ((False, 2, (["done"], None, "applied")), (False, 9, (["wrong"], "wrong", "failed")), (True, 0, (["sent"], "unclear", "uncertain"))):
             with self.subTest(lose=lose, lag=lag):

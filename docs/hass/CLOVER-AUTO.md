@@ -61,7 +61,9 @@ Order of introduction: A, then B, then C. D and E stay one change per yes until 
    - M, move: nothing is lost. A category somebody adds in that moment stays, and the read-back stops the move and names the item.
    - G, category: nothing is lost. If somebody puts the same item in another category in that moment, it is in both; the read-back stops the list and names it.
    - B, new item: if somebody adds the same one in that moment, the till has two. The check after the write stops the list and names it; ours is still hidden, and Hass deletes nothing.
-   - K, new category: the same as a new item. The till then has two with one name, ours still empty; the check after the write stops the list and names it.
+   - K, new category: the same as a new item. The till then has two with one name, ours still empty; the check after the write stops the list and names it. A read can show ours
+     and not yet the other one, so Hass looks three times over about four seconds, and again at every later row for all it made. A double that Clover shows
+     later than that is not found; the answer says so and asks the person to look.
 
    The approval text and the page say so for their own kind, the go-live question to the owner says so, and `test_a_save_while_the_write_is_on_its_way` and `test_the_one_round_trip_per_kind` pin it.
 

@@ -249,6 +249,18 @@ class LookTests(unittest.TestCase):
         self.assertEqual(rows((None, [], a, same), ("8 oz", [], "Fig jam", far), (None, [], b, same)), [["0"], ["1"], ["2"]])         # not one after the other
         # 0 and 3 are one product by barcode; 3 brings its size along, so the 16 oz shot next to 0 stays out
         self.assertEqual(rows((None, [JAM], a, same), ("16 oz", [], b, same), ("9 oz", [], "Fig jam", far), ("8 oz", [JAM], a, far)), [["0", "3"], ["1"], ["2"]])
+        # 0 and 3 are one row by their words but show two barcodes, which is a question; the shot next to 0 stays out of it
+        self.assertEqual(rows(("8 oz", [JAM], a, same), (None, [], b, same), ("9 oz", [], "Fig jam", far), ("8 oz", [UNKNOWN], a, far)), [["0", "3"], ["1"], ["2"]])
+
+    def test_a_photo_that_is_not_usable_ends_a_run_of_shots(self):
+        shot = lambda n, name: {"photo": n, "sha": n, "codes": [], "label": {**FRONT, "name": name, "size": None}, "face": "0" * 64}  # noqa: E731
+        a, c = shot("1.jpg", "Boysenberry preserves"), shot("3.jpg", "Preserves, boysenberry")
+        shelf = {**shot("2.jpg", "Shelf"), "label": {"several": True}}
+        between = {"nothing": [], "waits": [{"photo": "2.jpg", "why": "still being copied", "waits": "copy"}],
+                   "does not open": [{"photo": "2.jpg", "why": "the file does not open"}], "a shelf": [shelf], "a copy": [{**a, "photo": "2.jpg"}]}
+        got = {k: [r["photos"] for r in intake.run([a, *b, c], TILL, [], {})["products"]] for k, b in between.items()}
+        self.assertEqual(got.pop("nothing"), [["1.jpg", "3.jpg"]])
+        self.assertEqual(got, dict.fromkeys(got, [["1.jpg"], ["3.jpg"]]))
 
     def test_readings_of_the_earlier_version_are_taken_over_once(self):
         work = self.dir / "work"

@@ -97,7 +97,7 @@ def burst(a, b):
 
 
 def group(seen):
-    """[[photo names]] that show one product, in folder order. ``seen``: {photo: {"codes": set, "label": dict}}."""
+    """[[photo names]] that show one product, in folder order. ``seen``: {photo: {"codes": set, "label": dict, "at": place in the folder}}."""
     names, parent = list(seen), {n: n for n in seen}
 
     def root(n):
@@ -118,9 +118,10 @@ def group(seen):
                 parent[root(n)] = root(first[m])
             else:
                 first[m] = n
-    runs = []      # shots taken one after the other; a look-alike further away in the folder is not a burst
+    runs = []      # shots taken one after the other. A photo between them that waits or can't be used ends the run: it may show something else
     for n in names:
-        if runs and burst(seen[runs[-1][-1]], seen[n]):
+        last = seen[runs[-1][-1]] if runs else None
+        if last and seen[n]["at"] == last["at"] + 1 and burst(last, seen[n]):
             runs[-1].append(n)
         else:
             runs.append([n])
@@ -129,8 +130,8 @@ def group(seen):
         roots = {root(n) for n in shots}
         joined = [n for n in names if root(n) in roots]
         sizes = {norm_name(str(seen[n]["label"].get("size") or "")) for n in joined} - {""}
-        with_code = {root(n) for n in joined if seen[n]["codes"]}      # two groups never share a barcode: they would be one already
-        if len(roots) > 1 and len(sizes) < 2 and len(with_code) < 2:
+        codes = set().union(*(seen[n]["codes"] for n in joined))
+        if len(roots) > 1 and len(sizes) < 2 and len(codes) < 2:
             for r in roots - {root(shots[0])}:
                 parent[r] = root(shots[0])
     out = {}
@@ -192,7 +193,7 @@ def run(looks, till, site, links, makers=()):
     """One row per product, plus photos that could not be used. ``looks``: one dict per photo in folder order, from ``look`` below.
     ``till`` items need id, name, code, hidden; ``site`` is the product list; ``makers`` the maker names on the site."""
     seen, unusable, same = {}, [], {}
-    for one in looks:
+    for at, one in enumerate(looks):
         name = one["photo"]
         if one.get("why"):
             unusable.append({"photo": name, "why": one["why"]})
@@ -202,7 +203,7 @@ def run(looks, till, site, links, makers=()):
             unusable.append({"photo": name, "why": "several products in one photo; take one photo per product, front first, then the barcode side"})
         else:
             found = {key(c): c for c in [*one["codes"], one["label"].get("barcode")] if check_digit(c)}
-            seen[name] = {"codes": set(found), "label": one["label"], "face": one.get("face")}
+            seen[name] = {"codes": set(found), "label": one["label"], "face": one.get("face"), "at": at}
         same.setdefault(one.get("sha"), name)
     brands = {norm_name(s["label"].get("brand") or "") for s in seen.values()} - {""}
     for s in seen.values():   # the back of a jar often shows the brand alone: that is not the product's name

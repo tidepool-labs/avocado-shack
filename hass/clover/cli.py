@@ -456,7 +456,10 @@ def batch_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic):
             snapshot, _ = cache.read(state, cache.identity_of(clover))
             if snapshot is None:
                 raise Stop({"result": "no-cache"})
-            made = batch.build(kind, asked, snapshot.items, clover.max_price_cents)
+            known = {n for i in snapshot.items for n in i.categories}   # the cache has no category ids, and only the names in use
+            named = {r["category"] for r in asked if kind == "G" and isinstance(r, dict) and isinstance(r.get("category"), str)}
+            unseen = sorted(n for n in named if mapper.norm_name(n) not in {mapper.norm_name(k) for k in known})
+            made = batch.build(kind, asked, snapshot.items, clover.max_price_cents, [("REHEARSAL", n) for n in sorted(known | set(unseen))])
             with tempfile.TemporaryDirectory() as tmp:
                 engine = dryrun.DryRunEngine(tmp, replace(clover, daily_write_cap=max(clover.daily_write_cap, batch.MAX_ROWS)),
                                              lambda token: dryrun.DryRunWriteClient(batch.CachedTill(snapshot.items)), read_loader=lambda path: None,
@@ -468,7 +471,7 @@ def batch_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic):
             page = _batch_page(args, f"till-list-rehearsal-{code}.html", batch.page(
                 made, None, ran["outcome"], f"Rehearsal with the till as read at {as_of}. Nothing was sent, and this page can't be approved.", photos))
             return {"result": "rehearsed", "rows": len(made["rows"]), "wouldSend": sum(o["status"] == "practiced" for o in ran["outcome"]),
-                    "dailyCap": clover.daily_write_cap, "asOf": as_of, "page": page}, 0
+                    "dailyCap": clover.daily_write_cap, "asOf": as_of, "page": page, **({"categoriesNotSeen": unseen} if kind == "G" else {})}, 0
         try:
             people = conversation.load_settings(str(state))
         except conversation.ConfigError:
@@ -480,8 +483,9 @@ def batch_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic):
         owner = min(keys), people["gChat"] if args.owner == "g" else people["ownerChat"]
         engine = BundleEngine(state, clover, None, mike=owner, attended=True)
         engine.journal.control_paths = admission.control_paths(host.load_host(args.host).get("release"))
-        items = mapper.parse_items(_client(clover, _token(clover), transport, sleep, monotonic).list_items())[0]
-        made = batch.build(kind, asked, items, clover.max_price_cents)
+        till = _client(clover, _token(clover), transport, sleep, monotonic)
+        made = batch.build(kind, asked, mapper.parse_items(till.list_items())[0], clover.max_price_cents,
+                           mapper.parse_categories(till.list_categories()) if kind == "G" else ())
         code, _ = batch.offer(engine, made, sender=owner[0], chat=owner[1])
     except cl.CloverError as exc:
         return {"result": "failed", "read": _status_class(exc)}, 1

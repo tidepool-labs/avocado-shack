@@ -175,6 +175,12 @@ def parse_items(elements):
     return items, skipped
 
 
+def parse_categories(elements):
+    """[(id, name)] of the till's categories; one without a usable id or name is left out."""
+    return [(raw["id"], _text(raw, "name", 100)) for raw in elements
+            if isinstance(raw.get("id"), str) and re.fullmatch(r"[A-Za-z0-9]{1,32}", raw["id"]) and _text(raw, "name", 100)]
+
+
 # ---------------------------------------------------------------------------------------------------------- site side
 @dataclass(frozen=True)
 class SiteProduct:

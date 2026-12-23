@@ -30,6 +30,14 @@ class ListTill(NewItemTill):
     """The synthetic till, answering 404 for an item that is not there, as Clover does."""
 
     def __call__(self, req):
+        if "/category_items" in req.url:   # Clover's rule: the link is between the two ids; delete=true takes that link away
+            self.seen.append(req)
+            (link,) = json.loads(req.body)["elements"]
+            item = self.items[link["item"]["id"]]
+            had = [c for c in item.get("categories", {}).get("elements", []) if c["id"] != link["category"]["id"]]
+            item["categories"] = {"elements": had if req.url.endswith("?delete=true") else [*had, {"id": link["category"]["id"], "name": "Pantry"}]}
+            item["modifiedTime"] += 1
+            return Response(200, {}, req.body)
         tail = req.url.split("?", 1)[0].rsplit("/items/", 1)
         if len(tail) == 2 and tail[1] not in self.items:
             return Response(404, {}, b"{}")
@@ -464,6 +472,68 @@ class HideAndRename(Lists):
             self.assertIn(why, voiced(got.exception))
 
 
+class Categories(Lists):
+    HAVE = (("FAKECAT00001", "Pantry"),)
+
+    def pantry(self, *names):
+        return batch.build("G", [{"id": self.ids[n], "name": n, "category": "pantry"} for n in names], self.items(), categories=self.HAVE)
+
+    def held(self, name):
+        return [c["name"] for c in self.till.items[self.ids[name]].get("categories", {}).get("elements", [])]
+
+    def test_fill_a_list_and_take_only_our_links_away(self):
+        self.open()
+        code, text = batch.offer(self.engine, self.pantry("Plum jam", "Rye loaf", "Fig bar"), sender="mike", chat="private")
+        self.assertIn(f"{voice.quote('Plum jam')}: category {voice.quote('none')} -> {voice.quote('Pantry')}", text)
+        self.assertIn("Rows on the list: 3. Done and read back: 3.", self.said(code))
+        self.assertEqual([self.held(n) for n in self.ids], [["Pantry"]] * 3 + [[]])
+        self.till.items[self.ids["Fig bar"]]["categories"]["elements"].append({"id": "FAKECAT00002", "name": "Snacks"})   # somebody added a second one since
+        back, text = self.engine.undo(code, sender="mike", chat="private")
+        self.assertIn("Left alone, changed since: " + voice.quote("Fig bar"), text)
+        self.assertIn("Done and read back: 2.", self.said(back))
+        self.assertEqual([self.held(n) for n in self.ids], [[], [], ["Pantry", "Snacks"], []])
+        sent = [(r.url.partition("/FAKEMERCH0001")[2], json.loads(r.body)["elements"]) for r in self.till.seen if r.method != "GET"]
+        self.assertEqual(sent, [(path, [{"category": {"id": "FAKECAT00001"}, "item": {"id": self.ids[n]}}]) for path, names in (
+            ("/category_items", ("Plum jam", "Rye loaf", "Fig bar")), ("/category_items?delete=true", ("Plum jam", "Rye loaf"))) for n in names])
+
+    def test_by_text(self):
+        self.open()
+        self.till.items[self.ids["Fig bar"]]["name"] = "Beans in a jar"   # the last "in" is the one that counts
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        intent = desk.first("Put beans in a jar in Pantry on the till.", "mike", "private")
+        self.assertEqual(intent, ("till", "category", "beans in a jar", "Pantry"))
+        self.assertIn("Pantry", desk.answer(intent, None, sender="mike", chat="private"))
+        self.assertIn("Done and read back: 1.", self.said(next(c for c, r in self.rows().items() if r["status"] == "draft")))
+        self.assertEqual(self.held("Fig bar"), ["Pantry"])
+        self.assertIn("no category with that name", desk.answer(("till", "category", "rye loaf", "Bread"), None, sender="mike", chat="private"))
+        self.assertIn("Only the owner", desk.answer(("till", "category", "rye loaf", "Pantry"), None, sender="other", chat="private"))
+
+    def test_a_category_given_meanwhile_is_never_doubled(self):
+        self.open()
+        snacks = {"categories": {"elements": [{"id": "FAKECAT00002", "name": "Snacks"}]}}
+        for look, status, stop in ((0, "skipped", None), (1, "skipped", None), (2, "wrong", "wrong")):   # before our first look, after it, after the last one
+            with self.subTest(look=look):
+                self.setUp()
+                self.open()
+                jam = self.ids["Plum jam"]
+                code = batch.offer(self.engine, self.pantry("Plum jam", "Rye loaf"), sender="mike", chat="private")[0]
+                act = lambda: self.till.items[jam].update(snacks, modifiedTime=99)   # noqa: B023, E731
+                self.after_look(jam, look, act) if look else act()
+                self.yes(code)
+                self.assertEqual((self.outcome(code)[0][0], self.outcome(code)[1]), (status, stop))
+                self.assertIn("Snacks", self.held("Plum jam"))   # theirs stays in every case
+
+    def test_what_is_refused(self):
+        self.till.items[self.ids["Rye loaf"]]["categories"] = {"elements": [{"id": "FAKECAT00001", "name": "Pantry"}]}
+        jam = {"id": self.ids["Plum jam"], "name": "Plum jam", "category": "Pantry"}
+        twice = (*self.HAVE, ("FAKECAT00009", "PANTRY"))
+        for rows, have, why in (([{**jam, "id": self.ids["Rye loaf"], "name": "Rye loaf"}], self.HAVE, "already has a category, and I never replace one"),
+                                ([jam, jam], self.HAVE, "already has a category|on this list twice"), ([jam], (), "no category"), ([jam], twice, "two categories"),
+                                ([{**jam, "category": ["Pantry"]}], self.HAVE, "no category"), ([{**jam, "price": "1"}], self.HAVE, "not one category change")):
+            with self.subTest(why=why), self.assertRaisesRegex(d.DraftRefused, why):
+                batch.build("G", rows, self.items(), categories=have)
+
+
 class NewItems(Lists):
     FIG = {"name": "Fig jam 8 oz", "price": "12.50", "category": "pantry", "code": "850019701012", "reads": ["850019701012"] * 2, "photo": PHOTO}
     TEA = {"name": "Mint tea", "price": "4"}
@@ -626,6 +696,9 @@ class Rehearsal(CliCase):
         self.assertEqual((code, got["barcodes"]), (0, "till-list-ab12cd34-barcodes.json"), got)
         self.assertEqual(json.loads((out / got["barcodes"]).read_text()), {"kind": "A", "rows": [{"id": "MADE00001", **{k: v for k, v in new[0].items() if k != "price"}}]})
         self.assertEqual((out / got["barcodes"]).stat().st_mode & 0o777, 0o600)
+        source.write_text(json.dumps({"kind": "G", "rows": [{"id": r["id"], "name": r["name"], "category": "Jam and honey"} for r in rows]}))
+        code, got, _ = self.run_cli("batch", "rehearse", "--file", str(source), "--out", str(out))
+        self.assertEqual((code, got["wouldSend"], got["categoriesNotSeen"]), (0, 3, ["Jam and honey"]), got)   # the person makes it in Clover first
 
 
 class Practice(Lists):

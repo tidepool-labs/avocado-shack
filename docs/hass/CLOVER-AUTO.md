@@ -1,6 +1,6 @@
 # New items and changes into Clover, in batches
 
-Status: kind A (barcode and SKU), new items (kind B), hiding (kind C) and names (kind N) are built and off; the other kinds are a design. Nothing here writes to Clover until the owner approves this exact process and the write go-live in CLOVER.md is done. [CLOVER.md](CLOVER.md) stays the rule book; where this page asks for something it does not allow today, the section "What would have to change" says so.
+Status: kind A (barcode and SKU), new items (kind B), hiding (kind C), names (kind N) and categories (kind G) are built and off; the other kinds are a design. Nothing here writes to Clover until the owner approves this exact process and the write go-live in CLOVER.md is done. [CLOVER.md](CLOVER.md) stays the rule book; where this page asks for something it does not allow today, the section "What would have to change" says so.
 
 ## The idea
 
@@ -23,9 +23,10 @@ What always waits for a person: every write to Clover.
 | Kind | What it changes | Where the value comes from | Undo |
 |---|---|---|---|
 | A. Barcode and SKU | `code` where it is empty; `sku` where it is empty | barcode: read from the photo twice, with a valid check digit; SKU: Hass's own scheme | put back the empty value, only if nobody changed it since |
-| B. New items | a new item, **hidden**, with name, price and SKU. Its barcode follows in a kind A list made from the result, because a barcode never travels with a price; categories are not built yet | name and size from the label; **price typed by a person** | hide it again if it was shown (never delete) |
+| B. New items | a new item, **hidden**, with name, price and SKU. Its barcode follows in a kind A list made from the result, because a barcode never travels with a price, and its category in a kind G list | name and size from the label; **price typed by a person** | hide it again if it was shown (never delete) |
 | C. Hide | `hidden` only, and only from showing to hidden; showing an item stays its own yes | a person's list | show it again |
 | N. Names | `name` only; never a name another till item has | a person's list, or `rename X to Y on the till` | the old name |
+| G. Categories | an item's category, only when it has none; the category must exist on the till | a person's list, or `put X in Y on the till` | take the item out of that one category again; the item and the category stay |
 | D. Counts | the stock count | a person's shelf count, never a guess from a photo | the old count, unless something was sold since |
 | E. Prices | `price` | **typed by a person**, never read from a photo or a website | the old price, unless it was changed since |
 
@@ -70,7 +71,7 @@ Prices, first counts, anything with two candidates, showing an item at the regis
 ## Using the lists
 
 The input is a private JSON file (mode 600): `{"kind": "A", "rows": [...]}`. A row is `{"id", "name", "code", "reads": [two readings], "photo": path}` or
-`{"id", "name", "sku": true, "category"}`; for kind C `{"id", "name", "hidden": true}`; for kind N `{"id", "name", "to"}`; for kind B `{"name", "price": "12.50", "category", "code", "reads", "photo"}` (a price can also be `"3.99 per lb"`), where the last four may be missing and a row without a price is refused. `id` and `name` are the till's. One row that is not certain refuses the whole list.
+`{"id", "name", "sku": true, "category"}`; for kind C `{"id", "name", "hidden": true}`; for kind N `{"id", "name", "to"}`; for kind G `{"id", "name", "category": "its name on the till"}`; for kind B `{"name", "price": "12.50", "category", "code", "reads", "photo"}` (a price can also be `"3.99 per lb"`), where the last four may be missing and a row without a price is refused. `id` and `name` are the till's. One row that is not certain refuses the whole list.
 
 ```text
 python3 -B hass/clover/cli.py batch rehearse --file rows.json --out DIR --host host.json   # cached till, no key, nothing sent

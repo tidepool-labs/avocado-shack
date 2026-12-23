@@ -2,15 +2,20 @@
 
     python3 -B hass/intake_batch.py --host host.json --inbox PHOTOS --work PRIVATE_DIR --page intake.html
 
-Needs Pillow and zxing-cpp (a venv of its own; the Hass services do not import this file). Every photo is turned upright and copied without
+Needs Pillow and zxing-cpp, and pillow-heif for iPhone photos (a venv of its own; the Hass services do not import this file). Every photo is turned upright and copied without
 its metadata (place, phone) first; only that copy is scanned here and read by Hass's own label reader (hass/label_reader.py, the route in
-host.json). Readings are kept in ``reads.json`` by picture, so a stopped run goes on where it was and a photo is never read twice.
+host.json). Each reading is kept in ``reads/`` by picture, so a stopped run goes on where it was and a photo is never read twice.
+
+Made for hundreds of photos without anybody watching: ``progress.json`` in the work folder says how far it is; a file that is still being
+copied waits; after five failed readings in a row it stops asking. Exit 0: every photo was looked at. Exit 75: some still wait, run it
+again later (a service with a restart does that). The page is written both times.
 
 Rules, in this order:
   1. Photos belong together when they show the same barcode, or the same maker, name and size, all three read. Nothing else joins them: a
      photo with only a barcode, or only a front, is asked about with its neighbours in the folder, never joined by guess. The same maker
      and name with a size that was not read, or the same words in another order (12 x 6 oz and 6 x 12 oz, milk chocolate and chocolate
-     milk), may be one product or two: that is asked, and only a product found by barcode is drafted.
+     milk), may be one product or two: that is asked, and only a product found by barcode is drafted. One exception: two nearly identical
+     pictures (a burst) with the same words and nothing that speaks against it are one product.
   2. A barcode with a right check digit on exactly one till item may link, and only if label and till name share a word. A till item with
      the same barcode twice, or a label that says something else, is a question.
   3. A name never links. It only lists till items to choose from.
@@ -29,6 +34,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -43,6 +49,8 @@ from hass.clover.mapper import norm_name
 
 PICTURES = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif")
 MAX_BYTES, LONG_SIDE = 60_000_000, 2048
+SETTLED, GIVE_UP = 60, 5   # seconds a file must be left alone before it is read; failed readings in a row before the run stops asking
+NEARLY = 64   # of 256 bits: a second shot with the hand moved a little differs by 41 (51 at most), two different shop photos by 103 or more
 
 SMALL = frozenset("a an and the of in with for by from oz fl lb lbs g kg ml l ct pack organic fresh local natural original large small medium".split())
 
@@ -71,8 +79,25 @@ def same_words(text):
     return " ".join(sorted(re.findall(r"\w+", norm_name(str(text or "")))))
 
 
+def face(im):
+    """The look of a picture in 256 bits: is each of 16 x 16 spots lighter than the one to its right?"""
+    px = list(im.convert("L").resize((17, 16), Image.Resampling.BOX).getdata())
+    return f"{sum((px[y * 17 + x] > px[y * 17 + x + 1]) << (y * 16 + x) for y in range(16) for x in range(16)):064x}"
+
+
+def burst(a, b):
+    """Two shots of one product: nearly the same picture, the same words, and no barcode or size that says otherwise."""
+    if not a.get("face") or not b.get("face") or (int(a["face"], 16) ^ int(b["face"], 16)).bit_count() > NEARLY:
+        return False
+    la, lb = a["label"], b["label"]
+    if not all(la.get(k) and same_words(la.get(k)) == same_words(lb.get(k)) for k in ("brand", "name")):
+        return False
+    sizes = {norm_name(str(x.get("size") or "")) for x in (la, lb)} - {""}
+    return len(sizes) < 2 and not (a["codes"] and b["codes"] and not a["codes"] & b["codes"])
+
+
 def group(seen):
-    """[[photo names]] that show one product, in folder order. ``seen``: {photo: {"codes": set, "label": dict}}."""
+    """[[photo names]] that show one product, in folder order. ``seen``: {photo: {"codes": set, "label": dict, "at": place in the folder}}."""
     names, parent = list(seen), {n: n for n in seen}
 
     def root(n):
@@ -93,6 +118,22 @@ def group(seen):
                 parent[root(n)] = root(first[m])
             else:
                 first[m] = n
+    runs = []      # shots taken one after the other. A photo between them that waits or can't be used ends the run: it may show something else
+    for n in names:
+        last = seen[runs[-1][-1]] if runs else None
+        if last and seen[n]["at"] == last["at"] + 1 and burst(last, seen[n]):
+            runs[-1].append(n)
+        else:
+            runs.append([n])
+    for shots in runs:
+        # All of a run or nothing. With two sizes or two barcodes in it, the shot that shows neither could belong to either product.
+        roots = {root(n) for n in shots}
+        joined = [n for n in names if root(n) in roots]
+        sizes = {norm_name(str(seen[n]["label"].get("size") or "")) for n in joined} - {""}
+        codes = set().union(*(seen[n]["codes"] for n in joined))
+        if len(roots) > 1 and len(sizes) < 2 and len(codes) < 2:
+            for r in roots - {root(shots[0])}:
+                parent[r] = root(shots[0])
     out = {}
     for n in names:
         out.setdefault(root(n), []).append(n)
@@ -152,7 +193,7 @@ def run(looks, till, site, links, makers=()):
     """One row per product, plus photos that could not be used. ``looks``: one dict per photo in folder order, from ``look`` below.
     ``till`` items need id, name, code, hidden; ``site`` is the product list; ``makers`` the maker names on the site."""
     seen, unusable, same = {}, [], {}
-    for one in looks:
+    for at, one in enumerate(looks):
         name = one["photo"]
         if one.get("why"):
             unusable.append({"photo": name, "why": one["why"]})
@@ -162,7 +203,7 @@ def run(looks, till, site, links, makers=()):
             unusable.append({"photo": name, "why": "several products in one photo; take one photo per product, front first, then the barcode side"})
         else:
             found = {key(c): c for c in [*one["codes"], one["label"].get("barcode")] if check_digit(c)}
-            seen[name] = {"codes": set(found), "label": one["label"]}
+            seen[name] = {"codes": set(found), "label": one["label"], "face": one.get("face"), "at": at}
         same.setdefault(one.get("sha"), name)
     brands = {norm_name(s["label"].get("brand") or "") for s in seen.values()} - {""}
     for s in seen.values():   # the back of a jar often shows the brand alone: that is not the product's name
@@ -214,6 +255,16 @@ class OneProductReader(label_reader.LabelReader):
         return {**label_reader.keep(result, categories), **({"several": True} if result.get("several") is True else {})}
 
 
+def open_heic():
+    """Let Pillow open iPhone photos. Without the add-on such a photo is reported with what to do, like any file that does not open."""
+    try:
+        import pillow_heif
+    except ImportError:
+        return False
+    pillow_heif.register_heif_opener()
+    return True
+
+
 def upright(path):
     """The picture turned the right way, as pixels only: whatever else the file said (place, time, phone) stays behind."""
     with Image.open(path) as im:
@@ -237,21 +288,55 @@ def scan(im):
     return sorted(out)
 
 
+def kept_reads(work):
+    """{sha: reading}. An earlier version kept all of them in one reads.json: what is in there is taken over once and never asked again."""
+    kept = Path(work) / "reads"
+    kept.mkdir(mode=0o700, exist_ok=True)
+    try:
+        old = json.loads((Path(work) / "reads.json").read_text("utf-8"))
+    except FileNotFoundError:
+        old = {}
+    for sha, one in old.items():
+        if not (kept / f"{sha}.json").exists():
+            write(kept / f"{sha}.json", json.dumps(one))
+    return {p.stem: json.loads(p.read_text("utf-8")) for p in kept.glob("*.json")}
+
+
 def look(path, name, reads, reader, categories, scanner=scan):
-    """One photo -> {"photo", "sha", "codes", "label"} or {"photo", "why"}. A failed reading is not kept, so the next run asks again."""
-    if path.stat().st_size > MAX_BYTES:
+    """One photo -> {"photo", "sha", "codes", "label"} or {"photo", "why"}, with "waits" when the next run has to look again. A failed reading
+    is not kept. Without a ``reader`` only kept readings count."""
+    info = path.stat()
+    if info.st_size > MAX_BYTES:
         return {"photo": name, "why": "the file is too large"}
+    if 0 <= time.time() - info.st_ctime < SETTLED:      # every write moves this one; a copy can keep the photo's own old date in the other
+        return {"photo": name, "why": "still being copied; the next run reads it", "waits": "copy"}
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
     if sha not in reads:
+        if reader is None:
+            return {"photo": name, "why": "not read yet; the reader was not answering, the next run goes on", "waits": "reader"}
         try:
             im = upright(path)
         except (OSError, ValueError, Image.DecompressionBombError):
             return {"photo": name, "why": "the file does not open; export it from Photos as JPEG"}
         label = reader.read(jpeg(im, LONG_SIDE, 90), categories)
         if reader.last_error:
-            return {"photo": name, "why": f"not read yet ({reader.last_error}); run it again"}
-        reads[sha] = {"codes": scanner(im), "label": label, "thumb": base64.b64encode(jpeg(im, 320, 70)).decode("ascii")}
+            return {"photo": name, "why": f"not read yet ({reader.last_error}); the next run asks again", "waits": "reader"}
+        reads[sha] = {"codes": scanner(im), "label": label, "face": face(im), "thumb": base64.b64encode(jpeg(im, 320, 70)).decode("ascii")}
     return {"photo": name, "sha": sha, **reads[sha]}
+
+
+def look_all(photos, reads, reader, categories, keep, tell, scanner=scan):
+    """Every photo once. ``keep(sha)`` saves a new reading at once; ``tell(done, waiting)`` reports after each photo."""
+    looks, failed = [], 0
+    for path, name in photos:
+        before = len(reads)
+        one = look(path, name, reads, reader if failed < GIVE_UP else None, categories, scanner)
+        if len(reads) > before:
+            keep(one["sha"])
+        failed = failed + 1 if one.get("waits") == "reader" else 0 if len(reads) > before else failed
+        looks.append(one)
+        tell(len(looks), sum("waits" in x for x in looks))
+    return looks
 
 
 def photos_in(inbox):
@@ -329,6 +414,7 @@ def main(argv=None):
     for name in ("--host", "--inbox", "--work", "--page"):
         ap.add_argument(name, required=True)
     args = ap.parse_args(argv)
+    open_heic()
     clover, state = cli._setup(args.host)
     snapshot, _ = cache.read(state, cache.identity_of(clover))
     if snapshot is None:
@@ -337,21 +423,23 @@ def main(argv=None):
     work = Path(args.work)
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     with only_run(work, args.page):
-        kept = work / "reads.json"
-        reads = json.loads(kept.read_text("utf-8")) if kept.exists() else {}
+        reads = kept_reads(work)
         reader = host.labels_of(host.load_host(args.host)["interpreter"], OneProductReader)
-        looks = []
-        for path, name in photos_in(args.inbox):
-            before = len(reads)
-            looks.append(look(path, name, reads, reader, CATEGORIES))
-            if len(reads) > before:
-                write(kept, json.dumps(reads))
+        photos = photos_in(args.inbox)
+
+        def tell(done, waiting, state="reading"):
+            write(work / "progress.json", json.dumps({"photos": len(photos), "done": done - waiting, "waiting": waiting, "state": state,
+                                                      "at": datetime.now(ZoneInfo("America/Los_Angeles")).isoformat(timespec="seconds")}))
+        tell(0, 0)
+        looks = look_all(photos, reads, reader, CATEGORIES, lambda sha: write(work / "reads" / f"{sha}.json", json.dumps(reads[sha])), tell)
         out = run(looks, snapshot.items, [p for p in content["products"] if p.get("status") == "active"], links,
                   [m["name"] for m in content.get("makers", {}).values() if isinstance(m, dict) and m.get("name")])
         write(work / "report.json", json.dumps(out, indent=1, ensure_ascii=False))
         write(args.page, page(out, looks, datetime.now(ZoneInfo("America/Los_Angeles"))))
-    print(json.dumps({"photos": len(looks), "not used": len(out["unusable"]), **{say: sum(r["verdict"] == say for r in out["products"]) for say, _ in TITLES}}))
-    return 0
+        waiting = sum("waits" in x for x in looks)
+        tell(len(looks), waiting, "waiting" if waiting else "finished")
+    print(json.dumps({"photos": len(looks), "waiting": waiting, "not used": len(out["unusable"]) - waiting, **{say: sum(r["verdict"] == say for r in out["products"]) for say, _ in TITLES}}))
+    return 75 if waiting else 0
 
 
 if __name__ == "__main__":

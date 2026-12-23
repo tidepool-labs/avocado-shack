@@ -105,7 +105,7 @@ class OwnerCheck(unittest.TestCase):
         chat, _ = self.chat(MILK, settings=CHECK)
         disposition, said = self.say(chat, TWO, base.JAR)
         self.assertEqual(disposition, "proposed", said)
-        self.assertIn("Please check the label against the package before you say yes.", "\n".join(said))
+        self.assertIn("Please check the label against the package, and that no part is missing, before you say yes.", "\n".join(said))
         self.assertEqual(chat.commits(), 0)  # nothing before the yes
         self.say(chat, "yes " + self.card(chat)["code"])
         self.assertEqual(self.picture(chat, self.product(chat, "Whole milk")), self.unconfirmed)
@@ -151,8 +151,8 @@ class OwnerCheck(unittest.TestCase):
         self.assertEqual(disposition, "proposed", said)
         code = self.card(chat)["code"]
         self.assertEqual("\n".join(said).splitlines(), [
-            "Picture: styled from your photo. I couldn't verify all the print. "
-            "Please check the label against the package before you say yes.",
+            "Picture: styled from your photo. I couldn't verify all of it. "
+            "Please check the label against the package, and that no part is missing, before you say yes.",
             item_card_caption(chat, code)])
         self.assertEqual(chat.out.sent[-1]["attachments"], [str(shot)])
         self.assertEqual(chat.commits(), 0)
@@ -185,8 +185,8 @@ class OwnerCheck(unittest.TestCase):
         disposition, said = self.say(chat, "again " + code)
         self.assertEqual(disposition, "proposed", said)
         self.assertEqual("\n".join(said).splitlines(), [
-            "Picture: styled from your photo. I couldn't verify all the print. "
-            "Please check the label against the package before you say yes.",
+            "Picture: styled from your photo. I couldn't verify all of it. "
+            "Please check the label against the package, and that no part is missing, before you say yes.",
             item_card_caption(chat, code)])
         (card,) = chat.cards
         self.assertEqual(chat.store.receipt_for(card["outbox_id"])["state"], "confirmed")

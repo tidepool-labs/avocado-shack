@@ -19,6 +19,12 @@ From the repository root, with the Python and the model from Set-up. JPEG, PNG o
 
 Each photo gives `OUT/<name>.webp` and `OUT/<name>.json` (style version, hashes of photo, model and picture, every measurement). Exit 0: all passed. Exit 1: at least one was held; its `.json` says why (`fails`) and there is no picture; an older one of that name is removed. Exit 2: wrong use or the model is missing.
 
+For a whole photo drop that `hass/intake_batch.py` has read (its `report.json`): one picture per draft, from the first of its photos that passes.
+
+    python3 -B skills/product-render/scripts/from_intake.py --report WORK/report.json --inbox PHOTOS --out OUT --page pictures.html
+
+The page shows each draft with its picture, or the reason for every photo that was held. A second run makes only what is new. Exit 1: some drafts have no picture yet. With `pillow-heif` installed it opens iPhone photos too. Nothing is published; the gate below still applies.
+
 Release only through the gate:
 
     python3 -B skills/product-render/scripts/release.py --pictures OUT [--into FOLDER]
@@ -73,7 +79,7 @@ The skill measures how plain the background is (`plain` in the `.json`: studio p
 
 ## Tests
 
-    python3 -B -m unittest discover -s skills/product-render/tests     # pictures; needs numpy and opencv, not run in CI
+    python3 -B -m unittest discover -s skills/product-render/tests     # pictures and photo drops; needs numpy and opencv, not run in CI
     python3 -B -m unittest tests/test_product_render_release.py          # the release gate; runs in CI
 
 Each picture test makes one fault (changed print, changed colour, visible box, added shadow, missing part, busy background, goods cut off by the photo) and expects the matching check to find it.

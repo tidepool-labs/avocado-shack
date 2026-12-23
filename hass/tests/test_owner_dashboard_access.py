@@ -473,8 +473,8 @@ class PrivateResponses(unittest.TestCase):
     def test_every_response_is_no_store_private_and_self_contained(self):
         with till_state((NOW, every_status_rows())) as state:
             till = views.TillSource(state, IDENTITY)
-            pages = [ask(till=till), ask(path="/inventory", till=till)]
-        self.assertEqual([p.status for p in pages], [200, 200])
+            pages = [ask(till=till), ask(path="/inventory", till=till), ask(path="/sells", till=till), ask(path="/item", query=(("key", "FX-FIVE"),), till=till)]
+        self.assertEqual([p.status for p in pages], [200] * 4)
         responses = [views.DENIED, views.NOT_ALLOWED, views.NOT_FOUND, views.BAD_REQUEST, views.FAILED] + pages
         for response in responses:
             with self.subTest(outcome=response.outcome, size=len(response.body)):
@@ -515,6 +515,8 @@ class ReadsChangeNothing(unittest.TestCase):
                 self.assertEqual(ask(query=(("period", key),), till=till).status, 200)
                 self.assertEqual(ask(path="/inventory", query=(("period", key), ("q", "fixture"), ("sort", "count")),
                                      till=till).status, 200)
+                self.assertEqual(ask(path="/sells", query=(("period", key),), till=till).status, 200)
+                self.assertEqual(ask(path="/item", query=(("period", key), ("key", "FX-NEG")), till=till).status, 200)
             self.assertIn(b"Till snapshot (the till could not be reached on the last try)", ask(till=till).body)
             ask("HEAD", till=till)
             ask("POST", till=till)

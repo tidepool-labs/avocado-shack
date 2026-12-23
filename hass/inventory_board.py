@@ -1,18 +1,22 @@
 """The private inventory board: every website item from photo to till, and what is wrong with it. One static page, rebuilt by a timer.
 
     python3 -B hass/inventory_board.py --host host.json --site LIVE_SITE_CHECKOUT --problems problems.json --out inventory.html
-        [--intake WORK_FOLDER]
+        [--intake WORK_FOLDER] [--pictures CHECKED.json]
 
 Reads the local catalog, the private links and reasons, the till cache and the live site's checkout. No network, no token, no change
 anywhere but the page. Never a price, a cost or a count. Each stage is worked out from those files, so nobody keeps a status by hand.
 
 ``problems.json`` (kept by hand): {"class": {"cause": text, "fix": link or number, "test": text}, ...} and "items": {product id: [class]}
 for faults no file shows, such as a title the label does not support. A fault class without a fix is shown as "no fix filed".
+``--pictures``: {"pictures": {file name: sha256}} of the pictures that passed the checks of skills/product-render and were looked at. Only
+such a file counts as floating, and only with these very bytes. Without the record a picture with a bare rim is "not checked yet".
 ``--intake``: the work folder of hass/intake_batch.py. Its progress.json and report.json say how far the new photos are.
 """
 import argparse
 import fcntl
+import hashlib
 import html
+import io
 import json
 import os
 import sys
@@ -38,11 +42,13 @@ CLASSES = {  # faults the files show by themselves
 }
 
 
-def picture(path):
-    """'floating' (laid on the page, its outer rim is the page colour, at full size and as phones show it), 'old' (its own background shows
-    as a box) or None (no readable file). Measured, because a see-through file can still hold a full background."""
+def picture(path, checked=frozenset()):
+    """'old' (its own background reaches the rim, at full size or as phones show it: a box), 'floating' (bare rim, and these very bytes are
+    in ``checked``), 'unchecked' (bare rim only: a frame in the page colour round a photo box has that too, and a white carton looks like
+    such a box, so the picture alone cannot prove it) or None (no readable file)."""
     try:
-        with Image.open(path) as im:
+        data = Path(path).read_bytes()
+        with Image.open(io.BytesIO(data)) as im:
             im = im.convert("RGBA")
     except (OSError, ValueError):
         return None
@@ -53,7 +59,7 @@ def picture(path):
         for box in ((0, 0, w, b), (0, h - b, w, h), (0, 0, b, h), (w - b, 0, w, h)):
             if any(max(abs(low - want), abs(high - want)) > 2 for (low, high), want in zip(seen.crop(box).getextrema(), PAGE)):
                 return "old"
-    return "floating"
+    return "floating" if hashlib.sha256(data).hexdigest() in checked else "unchecked"
 
 
 def same_file(ours, live):
@@ -98,7 +104,7 @@ def rows(content, links, notes, till, live, photo, known, same):
     for p in sorted((p for p in content["products"] if p.get("status") == "active"), key=lambda p: p["id"]):
         pid, faults, stage = p["id"], list(known.get(p["id"], [])), []
         look = photo(p)
-        stage.append({"floating": (OK, "floating"), "old": (WAIT, "old picture")}.get(look, (BAD, "missing")))
+        stage.append({"floating": (OK, "floating"), "unchecked": (WAIT, "not checked yet"), "old": (WAIT, "old picture")}.get(look, (BAD, "missing")))
         if look is None:
             faults.append("photo-missing")
         stage.append((BAD, "needs a fix") if known.get(pid) else (OK, "listed"))
@@ -171,14 +177,21 @@ def page(table, problems, as_of, now, photos=()):
             + f"<h2>Every item</h2>{items}</html>\n")
 
 
-def build(state, worktree, clover, site, problems, now, work=None):
+def checked_pictures(path):
+    """The sha256 of every checked picture. No record yet: nothing is checked. An unreadable record stops the run, it is never "nothing"."""
+    if not path or not Path(path).exists():
+        return frozenset()
+    return frozenset(json.loads(Path(path).read_text("utf-8"))["pictures"].values())
+
+
+def build(state, worktree, clover, site, problems, now, work=None, checked=frozenset()):
     snapshot, _ = cache.read(state, cache.identity_of(clover))
     if snapshot is None:
         raise SystemExit("no till cache")
     content, links = reports.read_inputs(state, worktree)
     front = Path(worktree) / "storefront-mockup"
     table = rows(content, links, reports.read_notes(state), {i.id: i for i in snapshot.items}, live_catalog(site),
-                 lambda p: picture(front / p["image"]), problems.get("items", {}), lambda p: same_file(front / p["image"], Path(site) / p["image"]))
+                 lambda p: picture(front / p["image"], checked), problems.get("items", {}), lambda p: same_file(front / p["image"], Path(site) / p["image"]))
     return page(table, problems, snapshot.fetched_at, now, intake(work, now) if work else ()), table
 
 
@@ -189,13 +202,14 @@ def main(argv=None):
     for name in ("--host", "--site", "--problems", "--out"):
         ap.add_argument(name, required=True)
     ap.add_argument("--intake")
+    ap.add_argument("--pictures")
     args = ap.parse_args(argv)
     out = Path(args.out)
     with open(out.parent / f".{out.name}.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)      # from the first reading to the write: a slow older run must not land on a newer page
         clover, state = cli._setup(args.host)
         problems = json.loads(Path(args.problems).read_text("utf-8"))
-        text, table = build(state, editor._load(str(state))[2], clover, args.site, problems, datetime.now(timezone.utc), args.intake)
+        text, table = build(state, editor._load(str(state))[2], clover, args.site, problems, datetime.now(timezone.utc), args.intake, checked_pictures(args.pictures))
         fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=".board-")
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)

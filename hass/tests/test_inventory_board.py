@@ -2,6 +2,7 @@
 Fixtures only. Run: python3 -m unittest discover -s hass/tests -p 'test_inventory_board.py' -v
 """
 import contextlib
+import hashlib
 import io
 import json
 import tempfile
@@ -46,6 +47,7 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(self.one(link="T2", items=items)[1], ["barcode-twice"])
         self.assertEqual(self.one(link="T2", items=till(T2={}), live={"p-001": P("p-001", "Old name")})[1], ["live-old"])
         self.assertEqual(self.one(link="T2", items=till(T2={}), same=False), (["ok", "ok", "ok", "wait", "ok"], ["live-old"]))   # same name, other picture
+        self.assertEqual(self.one(look="unchecked", link="T2", items=till(T2={}))[0][0], "wait")
         self.assertEqual(self.one(look="old", link="T2", items=till(T2={}))[0][0], "wait")
 
     def test_a_reason_counts_but_a_missing_one_is_a_fault(self):
@@ -128,9 +130,23 @@ class BoardTests(unittest.TestCase):
                 im.paste(goods, (100, 100))
                 im.save(d / f"{name}.webp", lossless=True)
                 im.convert("RGB").save(d / f"{name}.png")
-            got = {n: board.picture(d / n) for n in ("clear.webp", "page.webp", "page.png", "white.webp", "white.png", "ivory.webp", "none.webp")}
-            self.assertEqual(got, {"clear.webp": "floating", "page.webp": "floating", "page.png": "floating",       # see-through or painted, both float
-                                   "white.webp": "old", "white.png": "old", "ivory.webp": "old", "none.webp": None})  # an alpha channel alone proves nothing
+            framed = Image.new("RGB", (400, 400), board.PAGE)                       # a page-coloured frame round a photo with its own white ground
+            framed.paste(Image.new("RGB", (340, 340), (255, 255, 255)), (30, 30))
+            framed.paste(goods.convert("RGB"), (100, 100))
+            framed.save(d / "framed.png")
+            sha = lambda n: hashlib.sha256((d / n).read_bytes()).hexdigest()  # noqa: E731
+            names = ("clear.webp", "page.webp", "page.png", "framed.png", "white.webp", "white.png", "ivory.webp", "none.webp")
+            (d / "checked.json").write_text(json.dumps({"pictures": {n: sha(n) for n in ("clear.webp", "page.png", "white.png")}}))
+            checked = board.checked_pictures(d / "checked.json")
+            self.assertEqual({n: board.picture(d / n, checked) for n in names},
+                             {"clear.webp": "floating", "page.png": "floating",                  # see-through or painted, checked: both float
+                              "page.webp": "unchecked", "framed.png": "unchecked",               # a bare rim alone is no proof
+                              "white.webp": "old", "white.png": "old", "ivory.webp": "old", "none.webp": None})   # a box stays a box, listed or not
+            self.assertEqual(board.picture(d / "clear.webp"), "unchecked")                       # no record, no claim
+            self.assertEqual(board.checked_pictures(d / "none.json"), frozenset())
+            (d / "checked.json").write_text("{")
+            with self.assertRaises(ValueError):
+                board.checked_pictures(d / "checked.json")
             (d / "twin.png").write_bytes((d / "page.png").read_bytes())
             self.assertEqual([board.same_file(d / "page.png", d / n) for n in ("twin.png", "white.png", "none.png")], [True, False, False])
             (d / "catalog-products.js").write_text("const catalog=" + json.dumps([P("p-001")]) + ";\nlet more = [1];")

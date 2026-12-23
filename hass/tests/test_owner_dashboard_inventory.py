@@ -269,7 +269,7 @@ def text(fragment):
 
 def listed(body):
     """(name, [cell text...]) for each table row of an inventory page."""
-    return [(unescape(name), [text(c) for c in CELL.findall(cells)]) for name, cells in ROW.findall(body.decode())]
+    return [(text(name), [text(c) for c in CELL.findall(cells)]) for name, cells in ROW.findall(body.decode())]
 
 
 def walk(state, query=(), now=LATER):
@@ -289,6 +289,71 @@ def walk(state, query=(), now=LATER):
 def section(body, start, end):
     page = body.decode()
     return page[page.index(start):page.index(end, page.index(start))]
+
+
+class SellsAndItemPages(unittest.TestCase):
+    """AGE-7674: what left the counts, worked out by hand from four reads half an hour apart, and one item in full."""
+    OLD = NOW - timedelta(days=30)
+    COUNTS = {"FX-JAM": ("10", "8", "9", "5"),            # 2 out, 1 in, 4 out -> 6 went out
+              "FX-HAM": ("-1", "-1.5", "-1.5", "-3.25"),   # 0.5 + 1.75 -> 2.25 lb
+              "FX-TEA": ("3", "3", "4", "4"),              # only a delivery -> nothing went out
+              "FX-NEW": ("9", "7", "6", "1"),              # edited at the last read -> not counted
+              "FX-NIL": (None,) * 4}
+
+    def pulls(self):
+        about = {"FX-JAM": {"sku": "J-1", "code": "000000000017", "price_cents": 1250, "categories": ("Pantry",)},
+                 "FX-HAM": {"price_cents": 1999, "price_type": "PER_UNIT", "unit_name": "lb"}, "FX-NEW": {"modified": NOW}}
+        names = {"FX-JAM": "Jam & <b>co</b>", "FX-HAM": "Ham", "FX-TEA": "Tea", "FX-NEW": "New cheese", "FX-NIL": "Gift card"}
+        return [(NOW - timedelta(minutes=30 * (3 - n)), [item(k, names[k], c[n], **{"modified": self.OLD, **about.get(k, {})}) for k, c in self.COUNTS.items()])
+                for n in range(4)]
+
+    def test_what_went_out_most_first_and_nothing_just_missing(self):
+        with till_state(*self.pulls()) as state:
+            for key in ("today", "all"):
+                with self.subTest(period=key):
+                    body = get(state, "/sells", (("period", key),)).body.decode()
+                    rows = [[text(c) for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", r)] for r in re.findall(r"<tr><td.*?</tr>", body)]
+                    self.assertEqual(rows, [["1", "Jam & <b>co</b>", "6", "2 h"], ["2", "Ham", "2.25 lb", "2 h"]])   # 90 minutes, rounded
+                    self.assertIn("<summary>Nothing went out: 1</summary><ul><li>Tea</li></ul>", body)
+                    self.assertIn("<summary>Not counted: 2</summary><ul><li>Gift card: the till keeps no count</li>"
+                                  "<li>New cheese: the item was edited on the till in this period</li></ul>", body)
+                    self.assertIn("includes stock edits; not sales", body)
+                    self.assertNotIn("<b>", body)
+            self.assertIs(get(state, "/sells", (("sort", "count"),)), views.BAD_REQUEST)
+
+    def test_no_reads_or_old_counts_say_so(self):
+        with till_state(*self.pulls()) as state:
+            self.assertIn("Not available: till counts not quoted.", get(state, "/sells", now=NOW + timedelta(hours=25)).body.decode())
+        with till_state() as state:
+            self.assertNotIn("<table", get(state, "/sells").body.decode())
+            self.assertIs(get(state, "/item", (("key", "FX-JAM"),)), views.BAD_REQUEST)
+
+    def test_one_item_in_full(self):
+        with till_state(*self.pulls()) as state:
+            facts = lambda key: dict((text(a), text(b)) for a, b in re.findall(  # noqa: E731
+                r"<dt>(.*?)</dt><dd>(.*?)</dd>", get(state, "/item", (("key", key), ("period", "week"))).body.decode()))
+            self.assertEqual(facts("FX-JAM"), {
+                "Price": "$12.50", "Count": "5 Low", "On the till": "Shown", "SKU": "J-1", "Barcode": "000000000017", "Category": "Pantry",
+                "Last edited on the till": "2026-11-02 12:00 Pacific", "Went out, today": "6 counted over 2 h", "Went out, this week": "6 counted over 2 h",
+                "Went out, this month": "6 counted over 2 h"})
+            ham, new = facts("FX-HAM"), facts("FX-NEW")
+            self.assertEqual((ham["Price"], ham["Count"], ham["SKU"], ham["Went out, today"]), ("$19.99 / lb", "-3.25 lb Out", "none", "2.25 lb counted over 2 h"))
+            self.assertEqual(new["Went out, today"], "not counted")
+            self.assertIn("A count below zero is not the shelf count", get(state, "/item", (("key", "FX-HAM"),)).body.decode())
+            self.assertNotIn("below zero", get(state, "/item", (("key", "FX-JAM"),)).body.decode())
+            self.assertIn("Below zero: 1. ", get(state).body.decode())
+            for query in ((), (("key", ""),), (("key", "NOPE"),), (("key", "Ham"),), (("key", "FX-JAM"), ("key", "FX-HAM")), (("key", "x" * 81),)):
+                with self.subTest(query=query):
+                    self.assertIs(get(state, "/item", query), views.BAD_REQUEST)
+
+    def test_every_link_on_the_pages_leads_to_a_page(self):
+        with till_state(*self.pulls()) as state:
+            for path in ("/sells", "/inventory", "/item"):
+                query = (("key", "FX-JAM"),) if path == "/item" else ()
+                for href in re.findall(r'href="([^"]*)"', get(state, path, query).body.decode()):
+                    target, _, asked = unescape(href).partition("?")
+                    with self.subTest(page=path, href=href):
+                        self.assertEqual(get(state, {"": path, "./": "/"}.get(target, "/" + target), parse_qsl(asked)).status, 200)
 
 
 class InventoryPages(unittest.TestCase):
@@ -346,7 +411,7 @@ class InventoryPages(unittest.TestCase):
         with till_state((NOW, every_status_rows())) as state:
             cards = {section(get(state, query=(("period", k),)).body, 'id="inventory-heading"', "<p><a href=")
                      for k in periods.KEYS}
-            tables = {section(get(state, "/inventory", (("period", k),)).body, "<table>", "</table>") for k in periods.KEYS}
+            tables = {text(section(get(state, "/inventory", (("period", k),)).body, "<table", "</table>")) for k in periods.KEYS}
         self.assertEqual((len(cards), len(tables)), (1, 1))
 
     def test_expired_counts_are_withheld_on_the_card_and_the_list(self):

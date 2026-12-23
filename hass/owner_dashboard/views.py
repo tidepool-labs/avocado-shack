@@ -18,6 +18,9 @@ for each panel whose source is not qualified) and the inventory list (search, fi
 period selector is carried from page to page; inventory is a current snapshot and never changes with it. Pages are the
 templates in templates/ filled with escaped text; the one stylesheet, static/dashboard.css, is inlined and allowed by
 its hash in the content policy, so a page needs nothing from anywhere else.
+
+AGE-7674: "What sells" (movement.py: what left the till's own counts in the chosen period, never called a sale) and one page
+per item with everything the till says about it. On a phone the item list keeps name, count, status and price; the rest is there.
 """
 from base64 import b64encode
 from dataclasses import dataclass, field, replace
@@ -27,16 +30,17 @@ from pathlib import Path
 from string import Template
 from urllib.parse import urlencode
 
+from hass.clover import cache
 from hass.clover.mapper import format_money, norm_name
 
 from . import OFF
-from . import access, inventory, periods
+from . import access, inventory, movement, periods
 
 _HERE = Path(__file__).resolve().parent
 CSS = (_HERE / "static" / "dashboard.css").read_text(encoding="utf-8")
 STYLE_HASH = "'sha256-" + b64encode(sha256(CSS.encode("utf-8")).digest()).decode("ascii") + "'"
 _TEMPLATES = {name: Template((_HERE / "templates" / f"{name}.html").read_text(encoding="utf-8"))
-              for name in ("overview", "inventory")}
+              for name in ("overview", "inventory", "sells", "item")}
 
 PRIVATE_HEADERS = (
     ("Cache-Control", "no-store, private, max-age=0"),
@@ -96,6 +100,12 @@ class TillSource:
 
     def snapshot(self, now):
         return inventory.load(self.state, self.identity, now)
+
+    def moves(self, view, now, *keys):
+        """The Movement of `view`'s items over each period of `keys`, from one read of the history; All time starts at the first read the cache still has."""
+        history = cache.history(self.state, self.identity)
+        first = min((taken for taken, _ in history), default=None)
+        return [movement.observed(view, history, periods.bounds(key, now, first).current) for key in keys]
 
 
 class _BadParameter(ValueError):
@@ -174,7 +184,9 @@ _PANELS = (("Sales", "Not available: no qualified sales source. The till cache h
            ("Website", "Not available yet."),
            ("Hass activity", "Not available yet."))
 _ALERT_ROWS = 10           # per alert list on the overview; the inventory page lists every row
-_PAGES = (("/", "Overview", "./"), ("/inventory", "Inventory", "inventory"))   # relative links, so a mount prefix works
+_PAGES = (("/", "Overview", "./"), ("/sells", "What sells", "sells"), ("/inventory", "Inventory", "inventory"))   # relative links, so a mount prefix works
+_BELOW_ZERO = ("A count below zero is not the shelf count: each sale takes one off, and the starting count was never typed in. "
+               "\"Out\" says nothing about the shelf there.")
 _UNIVERSAL_NOTE = "Hidden and unavailable items never raise an alert; they stay in the full list."
 
 
@@ -279,6 +291,8 @@ def _inventory_card(view, key):
                          + "</ul>")
             parts += [_alert_list("Out of stock", out, key, "out"), _alert_list("Low", low, key, "low"),
                       _alert_list("No count", missing, key), f'<p class="note">{_UNIVERSAL_NOTE}</p>']
+            if below := sum(i.on_hand is not None and i.on_hand < 0 for i in view.items):
+                parts.append(f'<p class="note">Below zero: {below}. {escape(_BELOW_ZERO)}</p>')
         else:
             parts.append(f'<ul class="tally"><li>Items listed<strong>{len(view.items)}</strong></li></ul>')
         parts.append(f'<p class="note">{escape(view.note)}</p>')
@@ -319,9 +333,13 @@ def _filters(key, chosen, categories):
             + '<div><button type="submit">Show items</button></div></form>')
 
 
-def _row(item):
+def _item_link(item, key):
+    return f'<a href="{_href("item", [("period", key), ("key", item.key)])}">{escape(item.name)}</a>'
+
+
+def _row(item, key):
     category = escape(", ".join(item.categories)) if item.categories else '<span class="muted">none</span>'
-    return (f'<tr><th scope="row">{escape(item.name)}</th><td>{escape(item.sku or "")}</td>'
+    return (f'<tr><th scope="row">{_item_link(item, key)}</th><td>{escape(item.sku or "")}</td>'
             f'<td>{escape(item.barcode or "")}</td><td>{category}</td><td class="num">{_count(item)}</td>'
             f'<td><span class="st st-{item.count_state}">{_STATUS[item.count_state]}</span></td>'
             f"<td>{_SHOWN[item.visibility]}</td><td class=\"num\">{_price(item)}</td></tr>")
@@ -344,8 +362,8 @@ def _table(page, listed, filtered, keep):
     if page.number < page.pages:
         pager.append(f'<a href="{_href("", keep + [("page", str(page.number + 1))])}" rel="next">Next page</a>')
     return (f'<div class="table-scroll" role="region" aria-labelledby="items-caption" tabindex="0">'
-            f'<table><caption id="items-caption">Items {first} to {last} of {page.total}{scope}</caption>'
-            f'<thead><tr>{head}</tr></thead>\n<tbody>\n' + "\n".join(_row(i) for i in page.rows) + "\n</tbody></table></div>\n"
+            f'<table class="items"><caption id="items-caption">Items {first} to {last} of {page.total}{scope}</caption>'
+            f'<thead><tr>{head}</tr></thead>\n<tbody>\n' + "\n".join(_row(i, dict(keep)["period"]) for i in page.rows) + "\n</tbody></table></div>\n"
             f'<nav class="pager" aria-label="Item pages">{" ".join(pager)}</nav>')
 
 
@@ -384,10 +402,76 @@ def _inventory_list(grant, params, sources, now):
     return _page("Inventory", page_html)
 
 
+def _hours(cov):
+    return round(sum((s.end - s.start).total_seconds() for s in cov.spans) / 3600)
+
+
+_LEFT_OUT = {"no-count-now": "the till keeps no count", "item-changed": "the item was edited on the till in this period",
+             "no-comparable-pair": "no two readings close enough together"}
+
+
+def _names(title, pairs):
+    """A closed list of (item name, reason or None): every item that is not in the table, so none just disappears."""
+    if not pairs:
+        return ""
+    rows = "".join(f"<li>{escape(name)}{': ' + escape(why) if why else ''}</li>" for name, why in pairs)
+    return f"<details><summary>{escape(title)}: {len(pairs)}</summary><ul>{rows}</ul></details>"
+
+
+def _sells(grant, params, sources, now):
+    """What left the till's counts in the period, most first. The proxy keeps its own label: it includes count edits and is never a sale."""
+    access.require(grant)
+    key = _period(params)
+    view = _snapshot(sources, now)
+    moves = None if view is None or view.state != "shown" else sources["till"].moves(view, now, key)[0]
+    if moves is None or moves.state != "shown":
+        body = (_detail(view) or "<p>Nothing to show.</p>") if moves is None else f"<p>Not available: {escape(moves.reason)}.</p>"
+    else:
+        items = {i.key: i for i in view.items}
+        gone = sorted((r for r in moves.rows if r.decrease > 0), key=lambda r: (-r.decrease, norm_name(r.name), r.key))
+        rows = "\n".join(f'<tr><td class="num">{n}</td><th scope="row">{_item_link(items[r.key], key)}</th>'
+                         f'<td class="num">{_number(r.decrease)}{" " + escape(r.unit) if r.unit else ""}</td><td class="num">{_hours(r.coverage)} h</td></tr>'
+                         for n, r in enumerate(gone, 1))
+        head = "".join(f'<th scope="col">{c}</th>' for c in ("", "Item", "Went out", "Counted over"))
+        table = (f'<table class="sells"><caption>{len(gone)} items</caption><thead><tr>{head}</tr></thead>\n<tbody>\n{rows}\n</tbody></table>'
+                 if gone else "<p>No count went down in this period.</p>")
+        body = "\n".join(p for p in (table, _names("Nothing went out", [(r.name, None) for r in moves.rows if r.decrease == 0]),
+                                     _names("Not counted", [(name, _LEFT_OUT[why]) for _, name, why in moves.excluded])) if p)
+    return _page("What sells", _TEMPLATES["sells"].substitute(_nav("/sells", key, now), status=escape(_status(view)),
+                                                              label=escape(movement.LABEL), body=body))
+
+
+def _item_page(grant, params, sources, now):
+    """Everything the till says about one item, and what left its count today, this week and this month."""
+    access.require(grant)
+    key, wanted = _period(params), _text(params.get("key"))
+    view = _snapshot(sources, now)
+    item = None if view is None else next((i for i in view.items if i.key == wanted), None)
+    if item is None:
+        raise _BadParameter("no such item")
+    none = '<span class="muted">none</span>'
+    changed = f"{item.modified.astimezone(periods.PACIFIC):%Y-%m-%d %H:%M} Pacific" if item.modified else '<span class="muted">unknown</span>'
+    facts = [("Price", _price(item)), ("Count", f'{_count(item)} <span class="st st-{item.count_state}">{_STATUS[item.count_state]}</span>'),
+             ("On the till", _SHOWN[item.visibility]), ("SKU", escape(item.sku or "") or none), ("Barcode", escape(item.barcode or "") or none),
+             ("Category", escape(", ".join(item.categories)) or none), ("Last edited on the till", changed)]
+    recent = ("today", "week", "month")
+    for k, moved in zip(recent, sources["till"].moves(replace(view, items=(item,)), now, *recent)):
+        rows = moved.rows
+        facts.append((f"Went out, {_LABEL[k].lower()}", f"{_number(rows[0].decrease)}{' ' + escape(rows[0].unit) if rows[0].unit else ''} "
+                      f'<span class="muted">counted over {_hours(rows[0].coverage)} h</span>' if rows else '<span class="muted">not counted</span>'))
+    below = f'<p class="note">{escape(_BELOW_ZERO)}</p>' if item.on_hand is not None and item.on_hand < 0 else ""
+    body = _TEMPLATES["item"].substitute(_nav("/item", key, now, [("key", item.key)]), name=escape(item.name), status=escape(_status(view)),
+                                         facts="".join(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in facts),
+                                         detail=_detail(view), below=below, label=escape(movement.LABEL))
+    return _page(item.name, body)
+
+
 # path -> (handler, accepted parameter names). Every handler takes the Grant first and calls access.require on it.
 ROUTES = {
     "/": (_overview, frozenset({"period"})),
     "/inventory": (_inventory_list, _INVENTORY_PARAMS),
+    "/sells": (_sells, frozenset({"period"})),
+    "/item": (_item_page, frozenset({"period", "key"})),
 }
 
 

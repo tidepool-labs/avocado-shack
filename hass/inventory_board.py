@@ -11,6 +11,7 @@ for faults no file shows, such as a title the label does not support. A fault cl
 ``--intake``: the work folder of hass/intake_batch.py. Its progress.json and report.json say how far the new photos are.
 """
 import argparse
+import fcntl
 import html
 import json
 import os
@@ -27,6 +28,7 @@ from PIL import Image
 
 from hass.clover import cache, reports
 
+PAGE = (247, 242, 231)   # the website's page colour, --gallery-paper
 STAGES = ("Photo", "Listing", "Linked", "Live", "Till")
 OK, WAIT, BAD = "ok", "wait", "bad"
 CLASSES = {  # faults the files show by themselves
@@ -37,12 +39,29 @@ CLASSES = {  # faults the files show by themselves
 
 
 def picture(path):
-    """'floating' (see-through background), 'old' (a photo with its own background) or None (no readable file)."""
+    """'floating' (laid on the page, its outer rim is the page colour, at full size and as phones show it), 'old' (its own background shows
+    as a box) or None (no readable file). Measured, because a see-through file can still hold a full background."""
     try:
         with Image.open(path) as im:
-            return "floating" if im.mode in ("RGBA", "LA") or "transparency" in im.info else "old"
+            im = im.convert("RGBA")
     except (OSError, ValueError):
         return None
+    im = Image.alpha_composite(Image.new("RGBA", im.size, (*PAGE, 255)), im).convert("RGB")
+    for width in (im.width, 430, 390, 180):
+        seen = im if width == im.width else im.resize((width, max(1, round(im.height * width / im.width))), Image.Resampling.BOX)
+        (w, h), b = seen.size, max(1, round(.02 * width))
+        for box in ((0, 0, w, b), (0, h - b, w, h), (0, 0, b, h), (w - b, 0, w, h)):
+            if any(max(abs(low - want), abs(high - want)) > 2 for (low, high), want in zip(seen.crop(box).getextrema(), PAGE)):
+                return "old"
+    return "floating"
+
+
+def same_file(ours, live):
+    """True when the website has the very same picture file. A new picture may keep the old name."""
+    try:
+        return Path(ours).read_bytes() == Path(live).read_bytes()
+    except OSError:
+        return False
 
 
 def live_catalog(site):
@@ -72,7 +91,7 @@ def intake(work, now):
     return out
 
 
-def rows(content, links, notes, till, live, photo, known):
+def rows(content, links, notes, till, live, photo, known, same):
     """One row per active product: (id, name, [(state, words)] per stage, [fault classes])."""
     codes = Counter(i.code for i in till.values() if i.code)
     out = []
@@ -96,7 +115,7 @@ def rows(content, links, notes, till, live, photo, known):
         if on is None:
             stage.append((BAD, "not on the website"))
             faults.append("not-live")
-        elif any(on.get(k) != p.get(k) for k in ("name", "image", "description")):
+        elif any(on.get(k) != p.get(k) for k in ("name", "image", "description")) or (look is not None and not same(p)):
             stage.append((WAIT, "older version"))
             faults.append("live-old")
         else:
@@ -139,9 +158,11 @@ def page(table, problems, as_of, now, photos=()):
         lines.append(f"<tr><td><b>{esc(CLASSES.get(f) or known.get('title') or f)}</b><br>{count}: {esc(who if count <= 20 else who[:100] + ' ...')}</td>"
                      f"<td>{esc(known.get('cause', 'Cause not known yet'))}</td>"
                      f"<td class=\"{'ok' if fix else 'bad'}\">{esc(fix or 'no fix filed')}" + (f"<br>Test: {esc(known['test'])}" if known.get("test") else "") + "</td></tr>")
+    title = lambda f: CLASSES.get(f) or problems.get(f, {}).get("title") or f  # noqa: E731
     items = "".join(f"<article><h3>{esc(pid.rsplit('-', 1)[-1])} {esc(name)}</h3>" + "".join(
-        f'<span class="{state}"><b>{s}</b> {esc(words)}</span>' for s, (state, words) in zip(STAGES, stage)) + "</article>"
-        for pid, name, stage, _ in sorted(table, key=lambda r: (-sum(s == BAD for s, _ in r[2]), -len(r[3]), r[0])))
+        f'<span class="{state}"><b>{s}</b> {esc(words)}</span>' for s, (state, words) in zip(STAGES, stage))
+        + (f'<p class="wait">Wrong: {esc("; ".join(title(f) for f in wrong))}</p>' if wrong else "") + "</article>"
+        for pid, name, stage, wrong in sorted(table, key=lambda r: (-sum(s == BAD for s, _ in r[2]), -len(r[3]), r[0])))
     return (f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">'
             f"<title>Avocado Shack inventory</title><style>{CSS}</style><h1>Avocado Shack inventory</h1>"
             f"<p>{n} website items. Page made {local(now)}. Till read {local(as_of)}.</p><table>{heads}</table>"
@@ -157,7 +178,7 @@ def build(state, worktree, clover, site, problems, now, work=None):
     content, links = reports.read_inputs(state, worktree)
     front = Path(worktree) / "storefront-mockup"
     table = rows(content, links, reports.read_notes(state), {i.id: i for i in snapshot.items}, live_catalog(site),
-                 lambda p: picture(front / p["image"]), problems.get("items", {}))
+                 lambda p: picture(front / p["image"]), problems.get("items", {}), lambda p: same_file(front / p["image"], Path(site) / p["image"]))
     return page(table, problems, snapshot.fetched_at, now, intake(work, now) if work else ()), table
 
 
@@ -169,14 +190,16 @@ def main(argv=None):
         ap.add_argument(name, required=True)
     ap.add_argument("--intake")
     args = ap.parse_args(argv)
-    clover, state = cli._setup(args.host)
-    problems = json.loads(Path(args.problems).read_text("utf-8"))
-    text, table = build(state, editor._load(str(state))[2], clover, args.site, problems, datetime.now(timezone.utc), args.intake)
     out = Path(args.out)
-    fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=".board-")
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text)
-    os.replace(tmp, out)
+    with open(out.parent / f".{out.name}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)      # from the first reading to the write: a slow older run must not land on a newer page
+        clover, state = cli._setup(args.host)
+        problems = json.loads(Path(args.problems).read_text("utf-8"))
+        text, table = build(state, editor._load(str(state))[2], clover, args.site, problems, datetime.now(timezone.utc), args.intake)
+        fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=".board-")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, out)
     print(json.dumps({"result": "ok", "items": len(table), "faults": sum(bool(r[3]) for r in table)}))
     return 0
 

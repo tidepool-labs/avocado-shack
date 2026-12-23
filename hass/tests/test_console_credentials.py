@@ -100,16 +100,39 @@ class SigningIn(Case):
         self.store.sign_out(MIKE)
         self.assertIsNone(self.store.confirm(got.pending, got.code, NOW)[0])
 
-    def test_a_password_changed_during_the_slow_check_lets_nobody_in(self):
-        phone, slow = self.signed_in(), cc._slow
+    def during(self, act, password=GOOD, now=NOW):
+        """The Try for a password when `act` happens while the slow check runs."""
+        slow = cc._slow
 
-        def meanwhile(password, salt):
-            got = slow(password, salt)
+        def meanwhile(given, salt):
+            got = slow(given, salt)
             with mock.patch.object(cc, "_slow", slow):
-                self.store.set_password(phone, OTHER, NOW)
+                act()
             return got
         with mock.patch.object(cc, "_slow", meanwhile):
-            self.assertFalse(self.works())
+            return self.store.password(MIKE, password, now)
+
+    def test_something_newer_during_the_slow_check_wins(self):
+        for what in ("sign out", "sign out, plain store", "new link used", "new password"):
+            with self.subTest(what=what):
+                self.setUp()
+                phone = self.signed_in()
+                link = self.store.new_link(MIKE, NOW)
+                act = {"sign out": lambda: self.store.sign_out(MIKE), "sign out, plain store": lambda: console_store.Store(self.state).sign_out(MIKE),   # noqa: B023
+                       "new link used": lambda: self.store.redeem(link, NOW), "new password": lambda: self.store.set_password(phone, OTHER, NOW)}[what]   # noqa: B023
+                self.assertEqual(self.during(act), cc.Try())
+
+    def test_both_kinds_of_store_do_the_same_to_codes_and_locks(self):
+        plain = console_store.Store(self.state)
+        self.signed_in()
+        got = self.store.password(MIKE, GOOD, NOW)
+        plain.sign_out(MIKE)
+        self.assertIsNone(self.store.confirm(got.pending, got.code, NOW)[0])
+        for _ in range(5):
+            self.store.password(MIKE, "wrong guess", NOW)
+        self.assertFalse(self.works())
+        plain.redeem(plain.new_link(MIKE, NOW), NOW)
+        self.assertTrue(self.works())
 
 
 class Locks(Case):
@@ -141,6 +164,25 @@ class Locks(Case):
         bad = f"{(int(got.code) + 1) % 10**6:06d}"
         self.assertEqual([self.store.confirm(got.pending, bad, NOW)[1] for _ in range(2)], [False, True])
         self.assertFalse(self.works())
+
+    def test_a_sign_in_does_not_wipe_the_day(self):
+        self.signed_in()
+        self.wrong(5)
+        later = NOW + 16 * MINUTE
+        got = self.store.password(MIKE, GOOD, later)
+        self.assertIsNotNone(self.store.confirm(got.pending, got.code, later)[0])
+        self.assertEqual(self.wrong(5, later), [False] * 4 + [True])
+        self.assertFalse(self.works(NOW + timedelta(days=30)))   # ten in a day: until he uses a new link
+
+    def test_a_right_try_takes_back_only_its_own_lock(self):
+        """His right password is the fifth try and locks for a moment. While it is checked, a wrong code locks too: that lock stays."""
+        self.signed_in()
+        got = self.store.password(MIKE, GOOD, NOW)
+        self.wrong(4)
+        bad = f"{(int(got.code) + 1) % 10**6:06d}"
+        SigningIn.during(self, lambda: self.store.confirm(got.pending, bad, NOW))
+        self.assertFalse(self.works())
+        self.assertTrue(self.works(NOW + 15 * MINUTE))
 
     def test_the_right_one_as_the_fifth_try_is_right(self):
         self.signed_in()

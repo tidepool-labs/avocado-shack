@@ -15,7 +15,7 @@ import secrets
 import unicodedata
 from dataclasses import dataclass, field
 
-from hass.console_store import SCHEMA, SECRET, Store, _hash, _safe
+from hass.console_store import SECRET, Store, _hash, _safe
 
 SHORTEST, LONGEST = 12, 200
 CODE_MINUTES, CODE_TRIES = 5, 3
@@ -62,12 +62,7 @@ def _slow(password, salt):
 
 
 class Credentials(Store):
-    SCHEMA = SCHEMA + """
-CREATE TABLE IF NOT EXISTS passwords(who TEXT PRIMARY KEY, salt BLOB NOT NULL, hash BLOB NOT NULL, made INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS wrong(id INTEGER PRIMARY KEY, who TEXT NOT NULL, at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS locks(who TEXT PRIMARY KEY, until INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS codes(hash TEXT PRIMARY KEY, who TEXT NOT NULL, code TEXT NOT NULL, made INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0);
-"""
+    """The tables, and what a new link and a sign-out do to them, are the Store's: both classes open the same file."""
 
     def __repr__(self):
         return "Credentials()"
@@ -86,18 +81,20 @@ CREATE TABLE IF NOT EXISTS codes(hash TEXT PRIMARY KEY, who TEXT NOT NULL, code 
                 return False
             db.execute("INSERT OR REPLACE INTO passwords VALUES(?,?,?,?)", (row[0], salt, kept, at))
             db.execute("DELETE FROM sessions WHERE who=? AND hash<>?", (row[0], _hash(session)))
-            db.execute("UPDATE codes SET used=1 WHERE who=?", row)
+            self._turn(db, row[0])
             db.execute("UPDATE links SET used=1 WHERE who=?", row)
         return True
 
     def password(self, who, password, now):
         """The Try for a password somebody typed. The try is written down as wrong BEFORE the slow check and taken back when it was right,
-        so many guesses at the same moment count like guesses one after the other."""
+        so many guesses at the same moment count like guesses one after the other. A sign-out, a new link or a new password while the slow
+        check runs is newer than this try: it then changes nothing any more."""
         given = password if isinstance(password, str) and len(password) <= LONGEST else ""
-        at, row, mine, locked = int(now.timestamp()), None, None, False
+        at, row, mine, locked, turn = int(now.timestamp()), None, None, False, None
         if isinstance(who, str) and who and _safe(self._path):
             with self._change() as db:
                 row = db.execute("SELECT salt, hash FROM passwords WHERE who=?", (who,)).fetchone()
+                turn = db.execute("SELECT n FROM turns WHERE who=?", (who,)).fetchone()
                 if row and not self._locked(db, who, at):
                     mine, locked = self._wrong(db, who, at)
         right = hmac.compare_digest(_slow(given, row[0] if row else b"nobody's salt..."), row[1] if row else bytes(32))
@@ -105,11 +102,10 @@ CREATE TABLE IF NOT EXISTS codes(hash TEXT PRIMARY KEY, who TEXT NOT NULL, code 
             return Try(locked=locked)
         pending, code = secrets.token_urlsafe(32), f"{secrets.randbelow(10**6):06d}"
         with self._change() as db:
-            if db.execute("SELECT hash FROM passwords WHERE who=?", (who,)).fetchone() != (row[1],):   # changed while we were checking the old one
+            if db.execute("SELECT n FROM turns WHERE who=?", (who,)).fetchone() != turn:
                 return Try(locked=locked)
             db.execute("DELETE FROM wrong WHERE id=?", (mine,))
-            if locked:   # it was right after all
-                db.execute("DELETE FROM locks WHERE who=?", (who,))
+            db.execute("DELETE FROM locks WHERE who=? AND by=?", (who, mine))   # right after all; a lock another try set since stays
             db.execute("DELETE FROM codes WHERE made<=?", (at - 3600,))
             if db.execute("SELECT count(*) FROM codes WHERE who=?", (who,)).fetchone()[0] >= CODES_AN_HOUR:
                 return Try()
@@ -131,7 +127,7 @@ CREATE TABLE IF NOT EXISTS codes(hash TEXT PRIMARY KEY, who TEXT NOT NULL, code 
                 db.execute("UPDATE codes SET tries=tries+1 WHERE hash=?", (_hash(pending),))
                 return None, self._wrong(db, row[0], at)[1]
             db.execute("UPDATE codes SET used=1 WHERE hash=?", (_hash(pending),))
-            db.execute("DELETE FROM wrong WHERE who=?", row[:1])
+            db.execute("UPDATE wrong SET fresh=0 WHERE who=?", row[:1])   # the quarter of an hour starts anew, the day does not
             return self._sign_in(db, row[0], at), False
 
     @staticmethod
@@ -148,16 +144,8 @@ CREATE TABLE IF NOT EXISTS codes(hash TEXT PRIMARY KEY, who TEXT NOT NULL, code 
         """(the row of this wrong try, whether it locks his password)."""
         mine = db.execute("INSERT INTO wrong(who,at) VALUES(?,?)", (who, at)).lastrowid
         db.execute("DELETE FROM wrong WHERE at<=?", (at - DAY,))
-        day, lately = db.execute("SELECT count(*), coalesce(sum(at>?),0) FROM wrong WHERE who=?", (at - WITHIN, who)).fetchone()
+        day, lately = db.execute("SELECT count(*), coalesce(sum(at>? AND fresh),0) FROM wrong WHERE who=?", (at - WITHIN, who)).fetchone()
         until = FOR_GOOD if day >= WRONG_A_DAY else at + LOCK if lately >= WRONG else None
         if until is not None:
-            db.execute("INSERT INTO locks VALUES(?,?) ON CONFLICT(who) DO UPDATE SET until=max(until,excluded.until)", (who, until))
+            db.execute("INSERT INTO locks VALUES(?,?,?) ON CONFLICT(who) DO UPDATE SET until=max(until,excluded.until), by=excluded.by", (who, until, mine))
         return mine, until is not None
-
-    def _invited(self, db, who):
-        """A new invite was used: he has his phone, so what a stranger's guesses locked is open again."""
-        db.execute("DELETE FROM wrong WHERE who=?", (who,))
-        db.execute("DELETE FROM locks WHERE who=?", (who,))
-
-    def _signed_out(self, db, who):
-        db.execute("UPDATE codes SET used=1 WHERE who=?", (who,))

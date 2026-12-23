@@ -26,6 +26,11 @@ SECRET = re.compile(r"[A-Za-z0-9_-]{43}")   # token_urlsafe(32): 256 random bits
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS links(hash TEXT PRIMARY KEY, who TEXT NOT NULL, made INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, who TEXT NOT NULL, made INTEGER NOT NULL, until INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS passwords(who TEXT PRIMARY KEY, salt BLOB NOT NULL, hash BLOB NOT NULL, made INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS wrong(id INTEGER PRIMARY KEY AUTOINCREMENT, who TEXT NOT NULL, at INTEGER NOT NULL, fresh INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS locks(who TEXT PRIMARY KEY, until INTEGER NOT NULL, by INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS codes(hash TEXT PRIMARY KEY, who TEXT NOT NULL, code TEXT NOT NULL, made INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS turns(who TEXT PRIMARY KEY, n INTEGER NOT NULL);
 """
 
 
@@ -58,8 +63,6 @@ def _safe(path):
 
 
 class Store:
-    SCHEMA = SCHEMA   # console_credentials.py adds its own tables to the same file
-
     def __init__(self, state):
         self._path = path_for(state)
 
@@ -75,7 +78,7 @@ class Store:
             if not _safe(self._path):
                 raise StoreUnsafe("unsafe")
         with closing(sqlite3.connect(self._path, isolation_level=None, timeout=10)) as db:
-            db.executescript(self.SCHEMA)
+            db.executescript(SCHEMA)
             db.execute("BEGIN IMMEDIATE")
             try:
                 yield db
@@ -108,7 +111,9 @@ class Store:
             if row is None:
                 return None
             db.execute("UPDATE links SET used=1 WHERE hash=?", (_hash(secret),))
-            self._invited(db, row[0])
+            self._turn(db, row[0])   # he has his phone: what a stranger's guesses at his password locked is open again
+            db.execute("DELETE FROM wrong WHERE who=?", row)
+            db.execute("DELETE FROM locks WHERE who=?", row)
             return self._sign_in(db, row[0], at)
 
     @staticmethod
@@ -119,11 +124,11 @@ class Store:
         db.execute("DELETE FROM sessions WHERE who=? AND hash NOT IN (SELECT hash FROM sessions WHERE who=? ORDER BY made DESC, rowid DESC LIMIT ?)", (who, who, PHONES))
         return session, lasts
 
-    def _invited(self, db, who):
-        """A link of `who` was just used; in the same transaction."""
-
-    def _signed_out(self, db, who):
-        """`who` signs out everywhere; in the same transaction."""
+    @staticmethod
+    def _turn(db, who):
+        """Something newer happened: a password check that began before it (console_credentials.py) may not finish into a code any more."""
+        db.execute("INSERT INTO turns VALUES(?,1) ON CONFLICT(who) DO UPDATE SET n=n+1", (who,))
+        db.execute("UPDATE codes SET used=1 WHERE who=?", (who,))
 
     def session(self, secret, now):
         """(who, until) of a signed-in phone, else None. Reads only."""
@@ -139,5 +144,5 @@ class Store:
             return 0
         with self._change() as db:
             db.execute("UPDATE links SET used=1 WHERE who=?", (who,))
-            self._signed_out(db, who)
+            self._turn(db, who)
             return db.execute("DELETE FROM sessions WHERE who=?", (who,)).rowcount

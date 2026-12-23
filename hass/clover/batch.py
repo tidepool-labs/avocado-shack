@@ -137,7 +137,7 @@ def _call(row):
     if row["field"] == "made":
         return "POST", "/categories", row["after"]
     if row["field"] == "categories":
-        return "POST", "/category_items" if len(row["ids"]["after"]) > len(row["ids"]["before"]) else UNLINK, {"elements": [{"category": {"id": row["category"]}, "item": {"id": row["id"]}}]}
+        return "POST", "/category_items" if len(_ids(row, "after")) > len(_ids(row, "before")) else UNLINK, {"elements": [{"category": {"id": row["category"]}, "item": {"id": row["id"]}}]}
     if row["field"] == "stock":
         return "PUT", f"/item_stocks/{row['id']}", {"quantity": d._number(Decimal(row["after"]))}
     return ("POST", "/items", row["after"]) if row["field"] == "new" else ("POST", f"/items/{row['id']}", {row["field"]: row["after"]})
@@ -724,7 +724,7 @@ def build_undo(made, items):
             left.append(r["name"])
         else:
             rows.append({"id": item.id, "name": item.name, "field": r["field"], "before": r["after"], "after": r["before"], "base": _base(item, r["field"]),
-                         **({"category": r["category"], "ids": {"before": r["ids"]["after"], "after": r["ids"]["before"]}} if "category" in r else {})})
+                         **({"category": r["category"], "ids": {"before": list(_ids(r, "after")), "after": list(_ids(r, "before"))}} if "category" in r else {})})
     if not rows:
         raise d.DraftRefused("Those items are hidden already, and I never delete one, so there is nothing to undo." if made["batch"] == "B" and not left else
                              "There is nothing in that list I can undo.")

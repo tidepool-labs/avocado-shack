@@ -487,13 +487,12 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 why = _moved(row, seen)
             if last and not why:
                 listed = parse_items(client.list_items())[0]
+                twin = _double(listed, ours)   # as above, of an item: first, whatever this read says about the current row
                 if row["field"] != "new":
                     seen = next((i for i in listed if i.id == row["id"]), None)
-                    why = _moved(row, seen)
+                    why = "twice" if twin else _moved(row, seen)
             if row["field"] == "taxed" and not why and _taxed(client.get_tax(row["id"])) is not row["before"]:
                 why = "changed"
-            if row["field"] not in GROUPS and not why:
-                twin = _double(listed, ours)   # as above, of an item
             why = why or ("twice" if twin else "taken" if _taken(row, listed) else "edited" if _edited(listed, known) else None)
         except CloverNotFound:
             why = "gone"
@@ -647,7 +646,7 @@ def report(made, code):
         if made["stopped"] != "pair":
             lines.append("I saw no double, but Clover can show one late. If you made a category just now too, please look at the list in Clover.")
     elif done and made["batch"] == "R":
-        lines.append("Its items are still in it." + ("" if made["undo_of"] else f" To give it its old name back, say undo {code}."))
+        lines.append("I sent only the new name, so its items stay in it." + ("" if made["undo_of"] else f" To give it its old name back, say undo {code}."))
         if made["stopped"] != "pair":
             lines.append("I saw no double, but Clover can show one late. If you made or renamed a category just now too, please look at the list in Clover.")
     elif done and not made["undo_of"]:

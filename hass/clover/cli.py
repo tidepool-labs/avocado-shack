@@ -429,22 +429,30 @@ def link_suggest(args):
             "asOf": cache._iso(snapshot.fetched_at)}, 0
 
 
-def _batch_input(args):
-    """(kind, rows with each photo as its sha256, {sha256: data URI for the page}) from the private --file {"kind", "rows"}."""
-    import base64
-    import hashlib
+def _batch_rows(args):
+    """(kind, rows without the struck ones) of the private --file, photos still as paths."""
     from hass.clover import reports
     try:
         doc = json.loads(reports._read_regular(Path(args.file)))
         strike = {int(n) for n in args.strike.split(",")} if args.strike else set()
-        rows, photos = [dict(r) for n, r in enumerate(doc["rows"], 1) if n not in strike], {}
+        return doc["kind"], [dict(r) for n, r in enumerate(doc["rows"], 1) if n not in strike]
+    except (OSError, ValueError, TypeError, KeyError, cache.CacheUnsafe):
+        raise Stop({"result": "refused", "problem": "file"}) from None
+
+
+def _batch_input(args):
+    """(kind, rows with each photo as its sha256, {sha256: data URI for the page}) from the private --file {"kind", "rows"}."""
+    import base64
+    import hashlib
+    (kind, rows), photos = _batch_rows(args), {}
+    try:
         for row in rows:
             if "photo" in row:
                 data = Path(row["photo"]).read_bytes()
                 row["photo"] = hashlib.sha256(data).hexdigest()
                 photos[row["photo"]] = f"data:image/{'png' if data[:4] == bytes.fromhex('89504e47') else 'jpeg'};base64,{base64.b64encode(data).decode()}"
-        return doc["kind"], rows, photos
-    except (OSError, ValueError, TypeError, KeyError, cache.CacheUnsafe):
+        return kind, rows, photos
+    except (OSError, ValueError, TypeError):
         raise Stop({"result": "refused", "problem": "file"}) from None
 
 
@@ -475,14 +483,20 @@ def batch_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic):
         for o in made["outcome"]:
             tally[o["status"]] = tally.get(o["status"], 0) + 1
         page = _batch_page(args, f"till-list-{args.code}.html", batch.page(made, args.code, made["outcome"], "What happened, row by row."))
-        return {"result": "ok", "journal": made["journal"], "stopped": made.get("stopped"), "rows": tally, "page": page}, 0
+        out = {"result": "ok", "journal": made["journal"], "stopped": made.get("stopped"), "rows": tally, "page": page}
+        if args.file and (rows := batch.barcodes(made, _batch_rows(args)[1])):   # new items: their barcodes as the next list, ready for `offer`
+            out["barcodes"] = _batch_page(args, f"till-list-{args.code}-barcodes.json", json.dumps({"kind": "A", "rows": rows}, indent=1))
+        return out, 0
     kind, asked, photos = _batch_input(args)
     try:
         if args.action == "rehearse":
             snapshot, _ = cache.read(state, cache.identity_of(clover))
             if snapshot is None:
                 raise Stop({"result": "no-cache"})
-            made = batch.build(kind, asked, snapshot.items)
+            known = {n for i in snapshot.items for n in i.categories}   # the cache has no category ids, and only the names in use
+            named = {r["category"] for r in asked if kind == "G" and isinstance(r, dict) and isinstance(r.get("category"), str)}
+            unseen = sorted(n for n in named if mapper.norm_name(n) not in {mapper.norm_name(k) for k in known})
+            made = batch.build(kind, asked, mapper.parse_items(batch.CachedTill(snapshot.items).list_items())[0], clover.max_price_cents, [("REHEARSAL", n) for n in sorted(known | set(unseen))])
             with tempfile.TemporaryDirectory() as tmp:
                 engine = dryrun.DryRunEngine(tmp, replace(clover, daily_write_cap=max(clover.daily_write_cap, batch.MAX_ROWS)),
                                              lambda token: dryrun.DryRunWriteClient(batch.CachedTill(snapshot.items)), read_loader=lambda path: None,
@@ -494,7 +508,7 @@ def batch_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic):
             page = _batch_page(args, f"till-list-rehearsal-{code}.html", batch.page(
                 made, None, ran["outcome"], f"Rehearsal with the till as read at {as_of}. Nothing was sent, and this page can't be approved.", photos))
             return {"result": "rehearsed", "rows": len(made["rows"]), "wouldSend": sum(o["status"] == "practiced" for o in ran["outcome"]),
-                    "dailyCap": clover.daily_write_cap, "asOf": as_of, "page": page}, 0
+                    "dailyCap": clover.daily_write_cap, "asOf": as_of, "page": page, **({"categoriesNotSeen": unseen} if kind == "G" else {})}, 0
         try:
             people = conversation.load_settings(str(state))
         except conversation.ConfigError:
@@ -506,8 +520,9 @@ def batch_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic):
         owner = min(keys), people["gChat"] if args.owner == "g" else people["ownerChat"]
         engine = BundleEngine(state, clover, None, mike=owner, attended=True)
         engine.journal.control_paths = admission.control_paths(host.load_host(args.host).get("release"))
-        items = mapper.parse_items(_client(clover, _token(clover), transport, sleep, monotonic).list_items())[0]
-        made = batch.build(kind, asked, items)
+        till = _client(clover, _token(clover), transport, sleep, monotonic)
+        made = batch.build(kind, asked, mapper.parse_items(till.list_items())[0], clover.max_price_cents,
+                           mapper.parse_categories(till.list_categories()) if kind == "G" else ())
         code, _ = batch.offer(engine, made, sender=owner[0], chat=owner[1])
     except cl.CloverError as exc:
         return {"result": "failed", "read": _status_class(exc)}, 1

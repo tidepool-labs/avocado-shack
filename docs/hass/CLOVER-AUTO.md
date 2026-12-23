@@ -1,6 +1,6 @@
 # New items and changes into Clover, in batches
 
-Status: kind A (barcode and SKU), new items (kind B), hiding (kind C), names (kind N), categories (kind G), moving one item (kind M) and new categories (kind K) are built and off; the other kinds are a design. Nothing here writes to Clover until the owner approves this exact process and the write go-live in CLOVER.md is done. [CLOVER.md](CLOVER.md) stays the rule book; where this page asks for something it does not allow today, the section "What would have to change" says so.
+Status: kind A (barcode and SKU), new items (kind B), hiding (kind C), names (kind N), categories (kind G), moving one item (kind M), new categories (kind K) and counts (kind D) are built and off; the other kinds are a design. Nothing here writes to Clover until the owner approves this exact process and the write go-live in CLOVER.md is done. [CLOVER.md](CLOVER.md) stays the rule book; where this page asks for something it does not allow today, the section "What would have to change" says so.
 
 ## The idea
 
@@ -26,14 +26,16 @@ What always waits for a person: every write to Clover.
 | B. New items | a new item, **hidden**, with name, price and SKU. Its barcode follows in a kind A list made from the result, because a barcode never travels with a price, and its category in a kind G list | name and size from the label; **price typed by a person** | hide it again if it was shown (never delete) |
 | C. Hide | `hidden` only, and only from showing to hidden; showing an item stays its own yes | a person's list | show it again |
 | N. Names | `name` only; never a name another till item has | a person's list, or `rename X to Y on the till` | the old name |
-| G. Categories | an item's category, only when the till says in full that it has none (an answer without its categories is no proof; they are compared by id, not by name); the category must exist on the till | a person's list, or `put X in Y on the till` | take the item out of that one category again; the item and the category stay |
+| G. Categories | an item's category, only when the till says in full that it has none (an answer without its categories is no proof; they are compared by id, not by name); the category must exist on the till, and still have the name the owner approved when the item goes in (G, M and L: Clover links by id) | a person's list, or `put X in Y on the till` | take the item out of that one category again; the item and the category stay |
 | M. Move | one item from its one category to another, by text only: `put X in Y on the till` when it is in one already. Two steps, first in, then out; a stop in between leaves it in both. Gate 7 says when it can end in none | a person's words | the same two steps back, or only the first one's |
 | K. New categories | an empty category, by name; never a second one with a name the till has | a person's list | none: Hass never deletes a category. An empty one changes no item, and a person can delete it in Clover |
 | R. Category name | another name for one category, by text only: `rename category X to Y on the till`. Its items stay in it: Clover links them by id. Never a name another category has. Any change of a category between the two looks stops it, its order or deleted mark too; which items are in it is not read, a rename can't change that | a person's words | the old name back, when it still has ours |
-| D. Counts | the stock count | a person's shelf count, never a guess from a photo | the old count, unless something was sold since |
+| L. Label | one label (Clover's API: tag) on one item or off it, by text only: `label X as Y on the till`, `take the label Y off X on the till`. Only a label the till has; its other labels stay. Refused when the till does not say in full which it has | a person's words | the reverse, when its labels are still ours |
+| D. Counts | the stock count, and nothing on the website | a person's shelf count with the moment he counted, never a guess from a photo. An item sold or counted after that moment is refused on the list, and skipped and named if it happens before its row is sent | the old count, unless the count changed since; none for an item the till did not count before |
 | E. Prices | `price` | **typed by a person**, never read from a photo or a website | the old price, unless it was changed since |
 
-Order of introduction: A, then B, then C. D and E stay one change per yes until the first three have run cleanly for a month.
+Order of introduction: A, then B, then C. E stays one change per yes until the first three have run cleanly for a month. D may be a list from the start (captain's ruling of
+2026-12-23): a row sold since it was counted is refused or skipped, and an undo puts the old count back.
 
 ## Rules every batch follows
 
@@ -60,10 +62,13 @@ Order of introduction: A, then B, then C. D and E stay one change per yes until 
    - C, hide: nothing is lost; the other person asked for the same state.
    - N, name: a name somebody saves on the same item in that moment is replaced without a warning.
    - M, move: a category somebody adds in that moment stays. But when somebody takes the item out of the category it goes to, in the round trip of the second step, Hass takes it out of the other one and it is in none (forward and undo). The read-back shows it, the answer names the item, and `put X in Y on the till` puts it back in one.
+   - G, M (first step) and L read the name of the category or label last, after the whole till, so that nothing goes into a renamed one. For the item itself that adds this one small read to the open round trip; these rows only add a link, so an edit of the item in that time stays, and the read-back stops the list and names it.
+   - D, counts: a sale, or a count changed in Clover, is missing from the count. Up to the last look it stops that row.
    - G, category: nothing is lost. If somebody puts the same item in another category in that moment, it is in both; the read-back stops the list and names it.
    - B, new item: if somebody adds the same one in that moment, the till has two. The check after the write stops the list and names it; ours is still hidden, and Hass deletes nothing.
      Hass looks three times over about four seconds after every row with a new item, name, SKU or barcode, and again at every later row for all rows done. A double that
      Clover shows later than that is not found; the answer says so and asks the person to look.
+   - L, label: nothing is lost. A label somebody changes in that moment stays changed, and the read-back stops and names the item.
    - R, category name: a name somebody gives the same category in that moment is replaced without notice, as with N. A category somebody makes with the new name is a double, as with K below.
    - K, new category: the same as a new item. The till then has two with one name, ours still empty; the check after the write stops the list and names it. A read can show ours
      and not yet the other one, so Hass looks three times over about four seconds, and again at every later row for all it made. A double that Clover shows
@@ -73,7 +78,7 @@ Order of introduction: A, then B, then C. D and E stay one change per yes until 
 
 ## Undo
 
-`undo <batch code>` prepares the reverse batch from the journal: the values before, row by row. It is a batch like any other, with its own page and its own yes. A row that someone changed after the batch is left alone and listed. A new item is hidden, not removed. A first count on an item that had none cannot be undone; the page says so before the yes.
+`undo <batch code>` prepares the reverse batch from the journal: the values before, row by row. It is a batch like any other, with its own page and its own yes. A row that no longer holds the batch's value is left alone and listed; the undo shows the value now and after, so a value somebody typed again himself is seen before the yes. A new item is hidden, not removed. A first count on an item that had none cannot be undone; the page says so before the yes.
 
 ## What stays attended, always
 
@@ -82,6 +87,7 @@ Prices, first counts, anything with two candidates, showing an item at the regis
 ## What changed in CLOVER.md for kind A
 
 - **Barcodes.** Hass writes `code` in one case: an empty barcode field, filled with a barcode read from the shop's own photo.
+- **Off for now:** Graham chose a yes for every single change (2026-12-23). A list with more than `clover.listRows` changes (1 by default) is refused when it is offered and again at the yes.
 - **One yes, several rows.** The admission is bound to the whole list and spent row by row.
 - **The daily cap** counts rows. It stays 20 by default; the operator sets `dailyWriteCap` to 25 for a batch day.
 

@@ -506,10 +506,11 @@ def batch_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic):
             known = {n for i in snapshot.items for n in i.categories}   # the cache has no category ids, and only the names in use
             named = {r["category"] for r in asked if kind == "G" and isinstance(r, dict) and isinstance(r.get("category"), str)}
             unseen = sorted(n for n in named if mapper.norm_name(n) not in {mapper.norm_name(k) for k in known})
-            made = batch.build(kind, asked, mapper.parse_items(batch.CachedTill(snapshot.items).list_items())[0], clover.max_price_cents, [("REHEARSAL", n) for n in sorted(known | set(unseen))])
+            till = batch.CachedTill(snapshot.items, unseen)
+            made = batch.build(kind, asked, mapper.parse_items(till.list_items())[0], clover.max_price_cents, mapper.parse_categories(till.list_categories()), clover.max_stock)
             with tempfile.TemporaryDirectory() as tmp:
-                engine = dryrun.DryRunEngine(tmp, replace(clover, daily_write_cap=max(clover.daily_write_cap, batch.MAX_ROWS)),
-                                             lambda token: dryrun.DryRunWriteClient(batch.CachedTill(snapshot.items)), read_loader=lambda path: None,
+                engine = dryrun.DryRunEngine(tmp, replace(clover, daily_write_cap=max(clover.daily_write_cap, batch.MAX_ROWS), list_rows=batch.MAX_ROWS),
+                                             lambda token: dryrun.DryRunWriteClient(till), read_loader=lambda path: None,
                                              mike=("rehearsal", "rehearsal"))
                 code, _ = batch.offer(engine, made, sender="rehearsal", chat="rehearsal")
                 engine.handle("yes " + code, sender="rehearsal", chat="rehearsal")
@@ -532,7 +533,7 @@ def batch_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic):
         engine.journal.control_paths = admission.control_paths(host.load_host(args.host).get("release"))
         till = _client(clover, _token(clover), transport, sleep, monotonic)
         made = batch.build(kind, asked, mapper.parse_items(till.list_items())[0], clover.max_price_cents,
-                           mapper.parse_categories(till.list_categories()) if kind in ("G", "K") else ())
+                           mapper.parse_categories(till.list_categories()) if kind in ("G", "K") else (), clover.max_stock)
         code, _ = batch.offer(engine, made, sender=owner[0], chat=owner[1])
     except cl.CloverError as exc:
         return {"result": "failed", "read": _status_class(exc)}, 1
@@ -576,12 +577,16 @@ def session_cmd(args, clock=time.time):
     return admission.status(journal, clock), 0
 
 
-def sender_engine(state, clover, factory, clock):
+def sender_engine(state, clover, factory, clock, host=None):
     """#701 RETURN 2: the sender runs the SAME engine class as the production chat (hass/host.py -> BundleEngine), so a
     linked count's website word is left out of the till read-back exactly as on the chat side and its normal undo stays.
-    BundleEngine has no website write: the website word still goes out only through the chat edge's site path."""
+    BundleEngine has no website write: the website word still goes out only through the chat edge's site path.
+    `host`: the path of host.json, read again at each yes for how many changes one yes may cover. A window can outlast that setting."""
     from hass.clover.chat import BundleEngine
-    return BundleEngine(state, clover, factory, mike=("", ""), clock=lambda: clock(), attended=True)
+    engine = BundleEngine(state, clover, factory, mike=("", ""), clock=lambda: clock(), attended=True)
+    if host is not None:
+        engine.rows_now = lambda: _setup(host)[0].list_rows
+    return engine
 
 
 def _run_sender(args, clover, state, journal, clock):
@@ -593,7 +598,7 @@ def _run_sender(args, clover, state, journal, clock):
 
     def child(report):
         factory = dryrun.make_client_factory(clover, credential.load_token, dry_run=False)
-        engine = sender_engine(state, clover, factory, clock)
+        engine = sender_engine(state, clover, factory, clock, args.host)
         engine.journal.control_paths = journal.control_paths
         return sender.serve(engine.journal, engine, clover, args.minutes, clock, report)
 

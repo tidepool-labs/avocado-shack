@@ -337,17 +337,17 @@ class IdentitySwitchTests(CliCase):
 
 
 class AllowListTests(CliCase):
-    """The hard rule: only the merchant's basic record, items, item stocks and categories can ever be asked for."""
+    """The hard rule: only the merchant's basic record, items, item stocks, categories and item labels can ever be asked for."""
 
-    def test_the_allow_list_is_exactly_the_four_read_families(self):
-        self.assertEqual(cl.READ_PATH_TEXT, ("", "/items", rf"/items/{cl.ID}", "/item_stocks", rf"/item_stocks/{cl.ID}", "/categories"))
+    def test_the_allow_list_is_exactly_the_five_read_families(self):
+        self.assertEqual(cl.READ_PATH_TEXT, ("", "/items", rf"/items/{cl.ID}", "/item_stocks", rf"/item_stocks/{cl.ID}", "/categories", "/tags"))
         self.assertEqual(cl.READ_METHODS, frozenset({"GET"}))
         for pattern in cl.READ_PATH_TEXT:
             for word in FORBIDDEN:
                 self.assertNotIn(word, pattern)
         client = cl.CloverClient(MID, Token(FAKE_TOKEN), ReplayTransport({}), "production")
         for path in ("/orders", "/orders/A1", "/payments", "/customers", "/customers/A1", "/employees", "/employees/A1/shifts", "/refunds",
-                     "/credits", "/cash_events", "/devices", "/tenders", "/discounts", "/line_items", "/opportunities", "/tags", "/properties",
+                     "/credits", "/cash_events", "/devices", "/tenders", "/discounts", "/line_items", "/opportunities", "/tags/A1", "/tags/A1/items", "/properties",
                      "/address", "/items/A1/orders", "/item_stocks/A1/history", "/categories/A1/items", "/v3/merchants/OTHER0001/items"):
             with self.subTest(path=path), self.assertRaises(cl.CloverRefused):
                 client.build("GET", path, {})

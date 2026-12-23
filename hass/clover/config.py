@@ -13,7 +13,7 @@ from hass.clover.mapper import CATEGORIES, MAX_PRICE_CENTS
 
 KEYS = {"environment", "merchantId", "tokenFile", "liveApproved", "dailyWriteCap", "priceConfirmPct", "maxPriceCents",
         "lowStockThreshold", "maxStock", "categoryMap", "writeTokenFile", "writes", "siteStock", "siteStockWords", "writeMode",
-        "singleKeyTestitem", "salesTokenFile"}
+        "singleKeyTestitem", "salesTokenFile", "listRows"}
 REQUIRED = ("environment", "merchantId", "tokenFile")
 
 
@@ -45,6 +45,8 @@ class CloverConfig:
     write_mode: str | None = None
     single_key_testitem: bool = False
     sales_token_file: str = ""         # the key that may read orders (sales.SalesClient). It can't write; without it no sale is ever read
+
+    list_rows: int = 1                 # how many changes one yes may cover. 1: each change its own yes (the owner's choice of 2026-12-23)
 
     @property
     def effective_write_token_file(self):
@@ -93,6 +95,7 @@ def from_settings(raw):
         "maxPriceCents": _int(raw.get("maxPriceCents", MAX_PRICE_CENTS), 1, 10_000_000),
         "lowStockThreshold": _int(raw.get("lowStockThreshold", 5), 0, 100_000),
         "maxStock": _int(raw.get("maxStock", 100_000), 1, 10_000_000),
+        "listRows": _int(raw.get("listRows", 1), 1, 25),
         "categoryMap": isinstance(cmap, dict) and all(k in CATEGORIES and isinstance(v, str) and 0 < len(v) <= 100 for k, v in cmap.items()),
     }
     bad += [k for k, ok in checks.items() if not ok and k not in bad and (k in raw or k in REQUIRED)]
@@ -102,7 +105,7 @@ def from_settings(raw):
                         raw.get("maxPriceCents", MAX_PRICE_CENTS), raw.get("lowStockThreshold", 5), raw.get("maxStock", 100_000), dict(cmap),
                         raw.get("liveApproved", False), raw.get("writeTokenFile", ""), raw.get("writes", False),
                         raw.get("siteStock", "off"), raw.get("siteStockWords", "words"), raw.get("writeMode"),
-                        raw.get("singleKeyTestitem", False), raw.get("salesTokenFile", ""))
+                        raw.get("singleKeyTestitem", False), raw.get("salesTokenFile", ""), raw.get("listRows", 1))
     if cfg.single_key_testitem and (not cfg.writes_allowed or "writeTokenFile" in raw):
         raise ConfigProblem(["singleKeyTestitem"])
     write_key = cfg.effective_write_token_file   # the shared key in singleKeyTestitem mode

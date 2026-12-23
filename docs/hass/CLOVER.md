@@ -165,7 +165,8 @@ everything". This section wins where older text below says "inventory only".
 * **Read everything:** items, stock, orders and sales, payments, customers, employees and shifts, the shop's settings. Orders and payments are read with GET only.
 * **Change everything that is not money:** items and all their fields, categories, labels, variants, modifiers, the tax rate on an item, stock, the discount list,
   customers, employees, the shop's settings. Every change keeps section 4: preview, the owner's yes for that one change, one try, read-back, undo.
-  One yes for a whole list (CLOVER-AUTO.md) is not decided: Graham answers that on the go-live card, and until then every change has its own yes.
+  One yes for a whole list (CLOVER-AUTO.md) is off: Graham chose a yes for every single change (2026-12-23). `clover.listRows` says how many changes one yes may
+  cover; it is 1 unless host.json says otherwise, and only Graham's own later yes raises it. Lowered while a till window is open, it counts from the next yes on; raised, from the next window. Moving an item is one change in two steps. An undo is never blocked by it.
   Removing something stays "hide" or "switch off"; a permanent delete needs its own decision.
 * **Still out, until Graham decides separately: anything that moves money.** Taking, changing or refunding a payment, voids, stored cards, making, changing, discounting
   or deleting an order, payment types, gift cards, subscriptions. The boxes *Orders: Write*, *Payments: Write* and *Ecommerce* are never ticked.
@@ -209,7 +210,7 @@ the client's path allow-list), not by the token.
 
 | Need | Clover permission to tick | Endpoints (all under `/v3/merchants/{mId}`) |
 |---|---|---|
-| Read items, stock, categories | **Inventory: Read** only | `GET /items` (`expand=itemStock,categories,tags`, `limit` up to 1000, `offset`, `filter=modifiedTime>=ms`, `filter=sku=...`), `GET /items/{id}`, `GET /item_stocks` (paged), `GET /item_stocks/{id}`, `GET /categories` |
+| Read items, stock, categories | **Inventory: Read** only | `GET /items` (`expand=itemStock,categories,tags`, `limit` up to 1000, `offset`, `filter=modifiedTime>=ms`, `filter=sku=...`), `GET /items/{id}`, `GET /item_stocks` (paged), `GET /item_stocks/{id}`, `GET /categories`, `GET /tags` (item labels, only when a label change is asked for) |
 | The merchant's basic record (`check` only) | Merchant: Read (**not** ticked; see below) | `GET /v3/merchants/{mId}` (no expand). With an Inventory-only token Clover may answer 401/403: `check` then shows `"merchant": "4xx"` and still passes on the items read |
 | Create item | **Inventory: Write** | `POST /items` (required: `name`, `price` in cents), then `POST /category_items` to file it |
 | Set price | **Inventory: Write** | `POST /items/{id}` with `{"price": cents}` |

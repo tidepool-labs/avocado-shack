@@ -93,6 +93,7 @@ class Response:
 
 class CloverClient:
     """Reads items and stock. `token` is a credential.Token; `transport` is the injected HTTP layer."""
+    _paths = READ_PATHS   # sales.SalesClient has its own list instead of this one, never on top of it
 
     def __init__(self, merchant_id, token, transport, environment="sandbox", *, page_size=PAGE_SIZE, max_retries=3,
                  min_interval=0.25, sleep=time.sleep, monotonic=time.monotonic):
@@ -175,9 +176,9 @@ class CloverClient:
         """The Request for an allowed read, or CloverRefused. Public so tests can prove what is refused."""
         if method not in READ_METHODS:
             raise CloverRefused("method not allowed")
-        if not any(p.fullmatch(path) for p in READ_PATHS):
+        if not any(p.fullmatch(path) for p in self._paths):
             raise CloverRefused("path not allowed")
-        qs = urlencode(query, safe=">=,")  # modifiedTime>=123 and expand=a,b stay readable; everything else is escaped
+        qs = urlencode(query, doseq=True, safe=">=,")  # modifiedTime>=123 and expand=a,b stay readable; everything else is escaped
         url = f"{HOSTS[self.environment]}/v3/merchants/{self._merchant}{path}" + (f"?{qs}" if qs else "")
         headers = SecretHeaders({"Authorization": self._token.authorization(), "Accept": "application/json", "User-Agent": USER_AGENT})
         return Request("GET", url, headers)
@@ -265,6 +266,7 @@ class CloverClient:
 # AGE-2237 (Clover item-safety research, sections 3.1 and 8): a write carries ONLY the fields it changes. Clover's own sample
 # update body also sets defaultTaxRates and isRevenue, so a copied body would silently change tax and revenue; server-set
 # fields (id, modifiedTime, deleted, stockCount, itemStock) are never written. Hass writes no cost, tax or revenue field at all.
+UNLINK = "/category_items?delete=true"
 ITEM_WRITE_FIELDS = frozenset({"name", "price", "priceType", "unitName", "sku", "hidden", "available", "autoManage"})
 
 
@@ -273,7 +275,8 @@ def check_write(method, path, payload):
     POST /items or /items/{id} with only ITEM_WRITE_FIELDS; POST /items/{id} with `code` ALONE, a retail barcode or "" (batch.py: a
     barcode never travels with a price or any other field); PUT /item_stocks/{id} with only `quantity`;
     POST /category_items whose every link names BOTH a category id and an item id (Clover reads a link call with one side
-    missing as "remove ALL links on the other side", and the `?delete=true` form is never built); and DELETE of exactly one
+    missing as "remove ALL links on the other side"); POST /category_items?delete=true with exactly ONE such link (batch.py: the undo of a
+    category Hass filled in; it takes the item out of that one category and deletes neither); and DELETE of exactly one
     item, /items/{id} with no body (the bulk `?itemIds=` form can't match the path)."""
     if method == "DELETE":
         if not re.fullmatch(rf"/items/{ID}", path) or payload is not None:
@@ -290,13 +293,15 @@ def check_write(method, path, payload):
     elif method == "PUT" and re.fullmatch(rf"/item_stocks/{ID}", path):
         if set(payload) != {"quantity"}:
             raise CloverRefused("write field not allowed")
-    elif method == "POST" and path == "/category_items":
+    elif method == "POST" and path in ("/category_items", UNLINK):
         links = payload.get("elements")
         if set(payload) != {"elements"} or not isinstance(links, list) or not links or not all(
                 isinstance(e, dict) and set(e) == {"category", "item"}
                 and all(isinstance(e[k], dict) and set(e[k]) == {"id"} and isinstance(e[k]["id"], str)
                         and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", e[k]["id"]) for k in ("category", "item")) for e in links):
             raise CloverRefused("a link call must name both a category and an item")
+        if path == UNLINK and len(links) != 1:
+            raise CloverRefused("only one category link at a time can be taken away")
     else:
         raise CloverRefused("write path not allowed")
 

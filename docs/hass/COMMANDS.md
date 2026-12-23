@@ -87,6 +87,8 @@ Only when the till is connected for changes (a Clover write setup; without one H
 - `change price of Sunshine olive oil to 14.00` — Draft: `Price: $12.50 -> $14.00 each (+12.0%)`. One yes, even for a big change. Never on the website.
 - `sell Navel oranges by the pound at 3.99`, `sell Navel oranges each at 1.25` — Draft: `Change how ... is sold? Now: $1.50 each, After: $3.99 per lb`. The price and the way it is sold change together, and `undo` puts both back. Already sold that way: only the price changes.
 - `hide Sunshine olive oil on the till`, `show Sunshine olive oil on the till` — Draft to hide or show the item on the till. Nothing is ever deleted.
+- `rename Sunshine olive oil to Sunshine olive oil 500 ml on the till` — Draft to change the item's name on the till. The website name stays as it is.
+- `put Sunshine olive oil in Pantry on the till` — Draft to put an item that has no category in one the till already has.
 - `yes <code>` / `no <code>` — `yes` makes the change, reads the item back from the till and replies `Done, and I read the till back: ...`; `no` drops it.
 - `undo <code>` — Drafts the change back (its own yes); it refuses when the item changed again since.
 

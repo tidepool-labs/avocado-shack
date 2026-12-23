@@ -57,7 +57,7 @@ Two pages, both behind the gate and both read only. Proof: V02 page journey in
 - The period selector is carried between pages but never changes the inventory. Expired (over 24 h) or unknown-age
   counts are withheld on both pages; another till's cache shows nothing at all.
 - **What sells** (`/sells`, AGE-7674): what left the till's own counts in the chosen period, most first, from `movement.py`. It
-  carries that module's label (count edits are in it, it is not sales) and, per item, over how many hours it could be counted.
+  carries that module's label (count edits are in it, it is not sales), says that a sale rung up without picking the item is missing, and, per item, over how many hours it could be counted.
   Items where nothing went out and items that could not be counted are listed below the table with the reason.
 - **One item** (`/item?key=`): price, count, SKU, barcode, category, visibility, last edit, and what went out today, this week and
   this month. An unknown item is the fixed 400. A count below zero is explained: no starting count was ever typed in.

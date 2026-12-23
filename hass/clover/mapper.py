@@ -115,6 +115,7 @@ class CloverItem:
     available: bool
     modified_time: int          # ms since the epoch
     auto_manage: bool = False   # AGE-2237: Clover turns `available` on/off by stock when true; a take-off saves it and turns it off
+    selling_known: bool = False  # the till itself named its price type, and the unit when sold by one: `price_type` may be a default, which proves nothing
     category_ids: "tuple | None" = None   # every category link by id; None when the till's answer left them out or was not whole: no proof of "none"
     removal_flags_known: bool = False  # display defaults and the read-only cache cannot prove a removal or its undo
 
@@ -170,6 +171,7 @@ def parse_item(raw):
         stock_modified=_int(stock_obj, "modifiedTime") if stock_obj else None,
         hidden=raw.get("hidden") is True, available=raw.get("available") is not False,
         modified_time=_int(raw, "modifiedTime") or 0, auto_manage=raw.get("autoManage") is True,
+        selling_known=raw.get("priceType") in PRICE_TYPES and (price_type != "PER_UNIT" or bool(_text(raw, "unitName", 30))),
         category_ids=_links(raw),
         removal_flags_known=all(type(raw.get(k)) is bool for k in ("hidden", "available", "autoManage")))
 

@@ -971,6 +971,27 @@ class NewCategories(Lists):
                 self.assertEqual("Please look at Cheese on the till: there are two now." in text, hidden != 99)
                 self.assertEqual("I saw no double, but Clover can show one late." in text, hidden == 99)
 
+    def test_a_double_that_only_one_read_shows(self):
+        """Reads can also go back: whichever one shows it, the read-back or a look, stops the list."""
+        cheese = {"id": "FAKECAT00002", "name": "CHEESE"}
+        for shows in (1, 2, 3, 4):
+            with self.subTest(shows=shows):
+                self.setUp()
+                self.open()
+                real, reads = self.till, []
+
+                def transport(req):
+                    reply = real(req)   # noqa: B023
+                    if req.url.split("?", 1)[0].endswith("/categories") and (reads or req.method == "POST"):   # noqa: B023
+                        reads.append(1)   # noqa: B023
+                        if len(reads) == shows + 1:   # noqa: B023
+                            return Response(200, {}, json.dumps({"elements": [*real.groups, cheese]}).encode())   # noqa: B023
+                    return reply
+                self.engine = self.make(transport=transport)
+                code = self.offered("Cheese")[0]
+                self.assertIn("Please look at Cheese on the till: there are two now.", self.said(code))
+                self.assertEqual(self.outcome(code), (["done"], "pair", "failed"))
+
     def test_a_read_that_lags_is_repeated_and_a_lost_answer_is_unclear(self):
         for lose, lag, want in ((False, 2, (["done"], None, "applied")), (False, 9, (["wrong"], "wrong", "failed")), (True, 0, (["sent"], "unclear", "uncertain"))):
             with self.subTest(lose=lose, lag=lag):

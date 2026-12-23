@@ -8,20 +8,27 @@ go-live yes. `off` takes exactly those back out, whatever else changed in the fi
 copy back would undo the release too. Without --apply it only says what would change. No key file is opened (lstat only), nothing is sent to
 Clover, and the output is field names and fixed words, never a value or a path. The worker reads host.json when it starts, so restart it after.
 
+--apply runs from the installed runtime only, and holds both locks under which host.json is rewritten: the one of `host.py mode` and
+`demo-lock`, and the one of a runtime release (hass/runtime_release.py). When either is taken it answers "busy" and changes nothing.
+
 `on` needs FENCE in place (no till session can be open), a private write key file that is not the read key, and no single-key trial. Even then
 nothing can change on the till: that takes an attended session and the owner's yes for each change or list (hass/clover/admission.py).
 """
 import argparse
+import contextlib
+import fcntl
 import json
 import os
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 
-from hass import host  # noqa: E402
+from hass import editor, host  # noqa: E402
 from hass.clover import admission, credential  # noqa: E402
 from hass.clover.config import ConfigProblem, from_settings  # noqa: E402
 from hass.clover.journal import Journal  # noqa: E402
@@ -74,9 +81,37 @@ def _create(path, data):
         os.fsync(fh.fileno())
 
 
+@contextlib.contextmanager
+def _release_lock():
+    """The lock hass/runtime_release.py holds for a whole release: in the Git folder of the runtime, which is this checkout."""
+    git = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--absolute-git-dir"], capture_output=True, text=True)
+    if git.returncode:
+        raise Refused("not-the-runtime")
+    with open(Path(git.stdout.strip()) / "runtime-release.lock", "a+b", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
 def run(args):
     path = Path(args.host)
-    raw, before = host._private_json(path), path.read_bytes()
+    if not args.apply:
+        return _switch(args, path)
+    host._private_json(path)   # an unsafe host is refused before a lock is made beside it
+    if host.runtime_problem(host.load_host(path), ROOT):
+        raise Refused("not-the-runtime")
+    with editor._writer_lock(path.resolve().parent) as mine, _release_lock() as release:
+        if not (mine and release):
+            raise Refused("busy")
+        return _switch(args, path)
+
+
+def _switch(args, path):
+    before = path.read_bytes()   # before parsing: an edit by hand in between shows as a difference below
+    raw = host._private_json(path)
     new = switched(raw, args.action, getattr(args, "write_token_file", ""), getattr(args, "cap", 5))
     changed = [f for f in FIELDS if new["clover"].get(f) != raw["clover"].get(f)]
     if not args.apply or not changed:

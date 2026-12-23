@@ -1595,6 +1595,14 @@ class ItemTax(Lists):
             return reply
         self.engine = self.make(transport=transport)
 
+    def test_rates_that_can_be_cut_off_prove_nothing(self):
+        usual = {"id": "FAKETAX00001", "name": "Sales tax", "isDefault": True}
+        for rates in ({"elements": [], "next": "?offset=1"}, {"elements": [usual], "count": 2}, {"elements": [usual] * 100}):
+            for on in (True, False):
+                with self.subTest(rates=len(rates["elements"]), on=on):
+                    self.assertIsNone(batch._taxed({"defaultTaxRates": on, "taxRates": rates}))
+        self.assertEqual([batch._taxed({"defaultTaxRates": on, "taxRates": {"elements": [], "href": "x"}}) for on in (True, False)], [True, False])
+
     def test_off_and_on_by_text_and_back(self):
         for listed in ([], [self.USUAL]):   # Clover may list the usual rate on the item, or not
             for sentence, none, after in (("Charge no tax on plum jam on the till.", "no ", False), ("charge the usual tax on Plum jam on the till", None, True),

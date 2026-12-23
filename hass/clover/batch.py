@@ -31,7 +31,7 @@ from hass import voice
 from hass.clover import admission, drafts as d, sku as skumod
 from hass.clover.client import LABEL, UNLABEL, UNLINK, CloverNotFound, SessionEnded
 from hass.clover.mapper import (CATEGORIES, MAX_PRICE_CENTS, MapError, barcode, cents_from_text, clean_name, create_payload, format_money, norm_name,
-                                parse_categories, parse_item, parse_items, resolve_exact)
+                                parse_categories, parse_item, parse_items, resolve_exact, whole_list)
 
 KIND = "batch"
 MAX_ROWS = 25
@@ -90,9 +90,8 @@ def _on(item, field):
 
 def _taxed(raw):
     """True: the till's usual tax and no other. False: no tax at all. None: a rate of its own, or the till did not say it in full: no proof of either."""
-    rates = raw.get("taxRates")
-    rates = rates.get("elements") if isinstance(rates, dict) else None
-    if type(raw.get("defaultTaxRates")) is not bool or not isinstance(rates, list):
+    rates = whole_list(raw.get("taxRates"))
+    if type(raw.get("defaultTaxRates")) is not bool or rates is None:
         return None
     if raw["defaultTaxRates"]:
         return True if all(isinstance(r, dict) and r.get("isDefault") is True for r in rates) else None   # the usual rate can be listed here as well

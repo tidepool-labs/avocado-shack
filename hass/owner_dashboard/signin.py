@@ -320,8 +320,8 @@ def _front(request, form, now, config, store, sources, people, tell):
         return FIRST
     try:
         response = page(_Visit(request, form, now, store, people, tell, grant and grant.entitlement.principal))
-        if signed_in and page is look and access.authorize(request, config, sign_in, now) is None:
-            return FIRST
+        if signed_in and response.body and access.authorize(request, config, sign_in, now) is None:
+            return FIRST   # whatever has something of his on it, also the answer to a form; signed out while it was made
         return response
     except _Bad:
         return views.BAD_REQUEST

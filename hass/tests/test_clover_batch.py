@@ -2235,8 +2235,8 @@ class ItemChoices(Lists):
                 self.assertEqual(self.on(), before)
                 self.put("FAKESET00002", "FAKESET00001")   # for the second sentence
 
-    def test_only_the_set_the_owner_saw_goes_on(self):
-        """Its name, a price, a new or missing choice, the rule for the cashier, or the whole set gone: seen up to the last read before the write."""
+    def changes(self):
+        """What somebody can do to the set in Clover."""
         def renamed():
             self.slicing["name"] = "Kitchen"
 
@@ -2260,16 +2260,40 @@ class ItemChoices(Lists):
 
         def gone():
             self.till.sets.remove(self.slicing)
+        return renamed, dearer, one_more, off, rule, asks, cut, gone
+
+    def test_only_the_set_the_owner_saw_goes_on(self):
+        """Its name, a price, a new or missing choice, the rule for the cashier, or the whole set gone: seen up to the last read before the write."""
         for way in ("on", "undo off"):
-            for act in (renamed, dearer, one_more, off, rule, asks, cut, gone):
+            for k in range(len(self.changes())):
                 for n in (0, 1, "last"):   # before the yes; after the first look; after the item's own last read
-                    with self.subTest(way=way, act=act.__name__, n=n):
+                    with self.subTest(way=way, k=k, n=n):
                         self.setUp()
+                        act = self.changes()[k]
                         code = self.waiting(way)
                         self.at_read("/modifier_groups", 1, act) if n == 1 else self.at_read("expand=modifierGroups", 2, act) if n else act()
                         text = self.said(code)
                         self.assertEqual((self.writes(), self.outcome(code)[0], self.on()), ([], ["skipped"], ["Gift wrap"]))
                         self.assertIn("has another name on the till now, or offers something else, or is gone: Rye loaf.", text)
+
+    def test_the_set_changes_in_the_open_round_trip(self):
+        """After the last look nothing can stop it, so the read-back has to see it: never "done", and the owner reads how to take it off."""
+        for way in ("on", "undo off"):
+            for k in range(len(self.changes()) - 1):   # a set that is gone can't be linked
+                self.setUp()
+                act = self.changes()[k]
+                with self.subTest(way=way, act=act.__name__):
+                    code = self.waiting(way)
+                    self.before_write(1, act)
+                    text = self.said(code)
+                    self.assertEqual((len(self.writes()), self.outcome(code)), (1, (["wrong"], "wrong", "failed")))
+                    self.assertIn("Does not show the approved value: Rye loaf.", text)
+                    self.assertIn("take the choices Slicing off Rye loaf on the till", text)
+        self.setUp()
+        code = self.waiting("off")   # to take a set off, what it offers does not matter
+        self.before_write(1, self.changes()[1])
+        self.said(code)
+        self.assertEqual(self.outcome(code), (["done"], None, "applied"))
 
     def test_somebody_else_changes_the_item(self):
         """Another set on it, seen at either look: nothing goes out. In the one round trip after them it stays, and the read-back stops."""

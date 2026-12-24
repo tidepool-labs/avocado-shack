@@ -74,7 +74,7 @@ RISK = {"A": "I could replace what you type without noticing", "C": "I would sto
              "I look for that for a few seconds, then tell you",
         "L": "if you change its labels at the same moment, yours stay too; I would stop and tell you",
         "T": "if you give it a tax rate of its own at the same moment, yours stays too; I would stop and tell you",
-        "O": "if you change what can be picked or its price at the same moment, the item gets it as you changed it; a set you add to the item or take off stays that way, and I would stop and tell you"}   # in that one round trip
+        "O": "if you change what can be picked or its price at the same moment, the item gets it as you changed it; a set you add to the item or take off stays that way. I would stop and tell you"}   # in that one round trip
 
 
 class Moved(SessionEnded):
@@ -700,7 +700,8 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                     raw = client.get_item(row["id"])
                     item = parse_item(raw)   # a missing `hidden` reads as showing there: that is no proof
                     right = item.id == row["id"] and _shows(item, row) and (row["field"] != "hidden" or type(raw.get("hidden")) is bool) and (
-                        row["field"] not in ALONE or _alone(client, row, "after")[1])
+                        row["field"] not in ALONE or _alone(client, row, "after")[1]) and (
+                        row["field"] != "choices" or _fits(client, row))   # on the item, and still what was approved: a price in it can change in the open round trip
                 if right:
                     break
             if row["field"] == "stock" and right:   # the undo needs it: a sale and a new count can end at our number again
@@ -791,6 +792,9 @@ def report(made, code):
     if made["batch"] == "M" and made["outcome"] and made["outcome"][-1]["status"] in ("wrong", "sent"):   # the step out of the old one
         again = f"put {rows[-1]['name']} in {rows[-1]['after']} on the till"
         lines.append(f"It may be in no category now. Please look; to put it in one, say {voice.quote(again)}.")
+    if made["batch"] == "O" and rows[0]["offered"] and made["outcome"] and made["outcome"][0]["status"] in ("wrong", "sent"):
+        off = f"take the choices {rows[0]['set']} off {rows[0]['name']} on the till"
+        lines.append(f"The register may offer {voice.quote(rows[0]['set'])} with it now, with other choices or prices than you approved. Please look; to stop that, say {voice.quote(off)}, with the name the set has now.")
     if done and made["batch"] == "B":
         lines.append(f"They are hidden at the register. If some are shown later, undo {code} hides them again; I never delete an item.")
     elif done and made["batch"] == "K":

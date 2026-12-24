@@ -71,7 +71,7 @@ Order of introduction: A, then B, then C. E stays one change per yes until the f
      Hass looks three times over about four seconds after every row with a new item, name, SKU or barcode, and again at every later row for all rows done. A double that
      Clover shows later than that is not found; the answer says so and asks the person to look.
    - T, tax: nothing is lost. It is on or off, so somebody who changes it in that moment asked for the same. A tax rate of its own that somebody adds stays; the read-back stops and names the item.
-   - O, choices: nothing is lost. If somebody changes a choice or its price in that moment, the item gets the set as he changed it, on every item that has it. A set he adds to the item or takes off stays that way; the read-back stops and names the item.
+   - O, choices: nothing is lost. If somebody changes a choice or its price in that moment, the item gets the set as he changed it, on every item that has it. The read-back reads the set again too: anything else than what was approved, or not said in full, is not "done"; it names the item and gives the sentence that takes the set off again. A set he adds to the item or takes off stays that way; the read-back stops and names the item.
    - L, label: nothing is lost. A label somebody changes in that moment stays changed, and the read-back stops and names the item.
    - R, category name: a name somebody gives the same category in that moment is replaced without notice, as with N. A category somebody makes with the new name is a double, as with K below.
    - K, new category: the same as a new item. The till then has two with one name, ours still empty; the check after the write stops the list and names it. A read can show ours

@@ -144,12 +144,20 @@ def _signed_in(visit, got, where):
     return _go(where, _set(COOKIE, *got), _set(DEVICE, device, DEVICE_SECONDS), _set(WAITING, "", 0), outcome="signed-in")
 
 
-def _ask_code(visit, got):
+def _send_code(visit):
+    """The `send` the store calls with a new code while nobody else can make one."""
+    return lambda who, code: visit.text(who, f"Your code for the Avocado Shack console is {code}. It works for 5 minutes. If you are not signing in right now, "
+                                             "somebody else tried: don't give it to anyone.", until=visit.store.ends(visit.now, CODE_SECONDS))
+
+
+def _ask_code(got):
     """On to the page for the six digits, with a secret that fits the code that was texted, or one that fits nothing."""
-    if got.pending and not visit.text(visit.store.whose(got.pending), f"Your code for the Avocado Shack console is {got.code}. It works for 5 minutes. If you are not signing in right now, "
-                                                                           "somebody else tried: don't give it to anyone.", until=visit.store.ends(visit.now, CODE_SECONDS)):
-        visit.store.unsent(got.pending)
     return _go("code", _set(WAITING, got.pending or secrets.token_urlsafe(32), CODE_SECONDS))
+
+
+def not_checked():
+    """What a wrong password gives, for a try that nobody looked at: too many at the moment (hass/console_server.py)."""
+    return _go("code", _set(WAITING, secrets.token_urlsafe(32), CODE_SECONDS))
 
 
 def _locked(visit, who):
@@ -186,19 +194,19 @@ def _use_link(visit):
 
 
 def _use_passkey(visit):
-    session, more = visit.store.sign_in(*map(_unb64, visit.fields("id", "client", "data", "signature")), _cookie(visit.request, DEVICE), visit.now)
+    session, more = visit.store.sign_in(*map(_unb64, visit.fields("id", "client", "data", "signature")), _cookie(visit.request, DEVICE), visit.now, _send_code(visit))
     if session is not None:
         return _go("./", _set(COOKIE, *session), outcome="signed-in")
-    return _ask_code(visit, more) if more.pending else UNKNOWN
+    return _ask_code(more) if more.pending else UNKNOWN
 
 
 def _use_password(visit):
     name, password = visit.fields("name", "password")
     who = visit.people.get(name.strip().casefold())
-    got = visit.store.password(who, password, visit.now)
+    got = visit.store.password(who, password, visit.now, _send_code(visit))
     if got.locked and not got.pending:
         _locked(visit, who)
-    return _ask_code(visit, got)
+    return _ask_code(got)
 
 
 def _code_page(visit, wrong=False):

@@ -100,10 +100,10 @@ class Passkeys(Credentials):
             db.execute("INSERT INTO passkeys(id,who,key,count,made) VALUES(?,?,?,?,?)", (made[0], who, made[1], made[2], at))
         return True
 
-    def sign_in(self, passkey, client, data, signature, device, now):
+    def sign_in(self, passkey, client, data, signature, device, now, send=None):
         """((session secret, seconds it lasts) or None, Try) for a signed challenge. On a device of his we remember: the session. On any
         other: a Try with the code for his phone, to go on with confirm(). Refused: (None, Try()). The name the browser may send along is
-        not looked at: it is not signed, and whose passkey it is stands in our file."""
+        not looked at: it is not signed, and whose passkey it is stands in our file. `send`: see _code_and_text."""
         refused, at = (None, Try()), int(now.timestamp())
         if not _bytes(passkey, client, data, signature) or not _safe(self._path):
             return refused
@@ -116,7 +116,7 @@ class Passkeys(Credentials):
             ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), row[0]).verify(signature, data + hashlib.sha256(client).digest(), ec.ECDSA(SHA256()))
         except (InvalidSignature, ValueError):
             return refused
-        with self._change() as db:
+        with self._code_and_text(send) as (db, made):
             now_is = db.execute("SELECT key, who, (SELECT n FROM turns WHERE turns.who=passkeys.who), count FROM passkeys WHERE id=?", (passkey,)).fetchone()
             if now_is is None or now_is[:3] != row or not self._answers(db, client, "webauthn.get", "in", at):   # taken away, or signed out everywhere, since
                 return refused
@@ -127,7 +127,7 @@ class Passkeys(Credentials):
             if isinstance(device, str) and SECRET.fullmatch(device) and db.execute(
                     "SELECT 1 FROM devices WHERE hash=? AND who=? AND made>?", (_hash(device), who, at - DEVICE_DAYS * 86_400)).fetchone():
                 return self._sign_in(db, who, at), Try()
-            return None, self._send_code(db, who, at)
+            return None, self._new_code(db, made, who, at)
 
     # his devices and passkeys
 

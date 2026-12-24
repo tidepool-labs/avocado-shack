@@ -24,6 +24,7 @@ from urllib.parse import urlencode
 from hass import console_credentials, console_passkeys, console_server as server, console_store, conversation, voice
 from hass.owner_dashboard import views
 from hass.tests.owner_dashboard_fixtures import IDENTITY, NOW, every_status_rows, till_state
+from hass.tests.test_console_passkeys import Phone
 
 MIKE, GRAHAM = "iMessage;-;mike@shop.example", "iMessage;-;graham@shop.example"
 HOST, PASSWORD = "shop.example", "plum jam on rye bread"
@@ -71,6 +72,9 @@ class OverTheSocket(Case):
         cheap = mock.patch.dict(console_credentials.COST, n=2)
         cheap.start()
         self.addCleanup(cheap.stop)
+        quick = mock.patch.object(server, "ANSWER", 0)   # no waiting in the tests that are not about it
+        quick.start()
+        self.addCleanup(quick.stop)
         self.texts = server.Texts(self.state)
         self.server = server.Server(0, server.Console(self.state, IDENTITY, self.texts.tell, lambda: NOW))
         thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01})
@@ -231,6 +235,10 @@ class OverTheSocket(Case):
         self.assertEqual(self.server._places._value, server.VISITORS)
         return time.monotonic() - began
 
+    def lines(self):
+        """Where a form waits for its turn: the passwords in one of their own."""
+        return self.server.console._forms, self.server.console._passwords
+
     def test_forms_that_wait_too_long_do_nothing_and_give_their_places_back(self):
         """Another process keeps the sign-in file, or the form before keeps its turn: every visitor's time ends there too, and later nothing of his happens."""
         self.post("/admin/new-password", self.phone(), password=PASSWORD)
@@ -238,7 +246,7 @@ class OverTheSocket(Case):
         with closing(sqlite3.connect(self.store._path, isolation_level=None)) as busy:
             for why in ("file", "turn"):
                 with self.subTest(why):
-                    busy.execute("BEGIN EXCLUSIVE") if why == "file" else self.server.console._forms.acquire()
+                    busy.execute("BEGIN EXCLUSIVE") if why == "file" else [line.acquire() for line in self.lines()]
                     ended = []
 
                     def visit(path, form):
@@ -253,7 +261,7 @@ class OverTheSocket(Case):
                         for one in visits:
                             one.join()
                     self.places_back()   # while it is still kept
-                    busy.execute("COMMIT") if why == "file" else self.server.console._forms.release()
+                    busy.execute("COMMIT") if why == "file" else [line.release() for line in self.lines()]
                     self.assertEqual(len(ended), 6)
                     self.assertNotIn(303, ended)
                     self.assertEqual(len(self.outbox()), texts)
@@ -296,7 +304,7 @@ class OverTheSocket(Case):
                             return front(*args, **more)
                         one = threading.Thread(target=lambda: answers.append(self.post(path, **(form or {"t": link}))))   # noqa: B023
                         if when == "in the queue":
-                            with self.server.console._forms, mock.patch.object(server, "settings", seen):
+                            with self.lines()[0], self.lines()[1], mock.patch.object(server, "settings", seen):
                                 one.start()
                                 self.assertTrue(read.wait(20))
                                 self.set({**BLOCK, **change})
@@ -413,6 +421,98 @@ class OverTheSocket(Case):
         code = re.search(r"is ([0-9]{6})\.", self.outbox()[-1][1])[1]
         self.assertEqual(code, calls[1].code)
         self.assertEqual(self.post("/admin/code", self.cookies(answers[0]), code=code)[0], 303)
+
+    def test_the_last_text_has_the_code_that_works_whichever_way_it_was_asked_for(self):
+        """A password and a passkey on a new device at the same moment. They wait in different lines, so only the store can keep code and text together."""
+        phone, session = Phone(origin=BLOCK["site"]), self.store.redeem(self.store.new_link(MIKE, NOW), NOW)[0]
+        self.assertTrue(self.store.add(session, *phone.make(self.store.new_passkey(session, NOW)[0]), NOW))
+        self.store.set_password(session, PASSWORD, NOW)
+        passkey = {k: console_passkeys._b64(v) for k, v in zip(("id", "client", "data", "signature"), phone.answer(self.store.challenge(NOW)))}
+        ways = {"password": ("/admin/password", {"name": "mike", "password": PASSWORD}), "passkey": ("/admin/passkey", passkey)}
+        real = self.texts.tell
+        for first, second in (("password", "passkey"), ("passkey", "password")):
+            with self.subTest(first=first):
+                answers, overtaken, told = [], threading.Event(), []
+
+                def ask(way):
+                    path, form = ways[way]
+                    answers.append((way, self.post(path, **form)))   # noqa: B023
+                other = threading.Thread(target=ask, args=(second,))
+
+                def tell(*text, **more):
+                    told.append(text)   # noqa: B023
+                    if len(told) == 1:   # noqa: B023 - the first code is kept and its text not yet on its way: now the other one may overtake, if anything lets him
+                        other.start()   # noqa: B023
+                        overtaken.wait(1)   # noqa: B023
+                        real(*text, **more)
+                    else:
+                        real(*text, **more)
+                        overtaken.set()   # noqa: B023
+                with mock.patch.object(self.server.console, "tell", tell):
+                    ask(first)
+                    other.join()
+                code = re.search(r"is ([0-9]{6})\.", self.outbox()[-1][1])[1]
+                got = dict(answers)
+                self.assertEqual((len(told), got[first][0], got[second][0]), (2, 303, 303))
+                self.assertEqual(self.post("/admin/code", self.cookies(got[second]), code=code)[1]["Location"], "./")
+            passkey.update({k: console_passkeys._b64(v) for k, v in zip(("id", "client", "data", "signature"), phone.answer(self.store.challenge(NOW)))})   # each works once
+
+    def test_the_time_of_an_answer_says_nothing(self):
+        """No such name, a wrong password, a right one, a locked one: each answer comes at a full ANSWER after its turn began."""
+        self.post("/admin/new-password", self.phone(), password=PASSWORD)
+        real, waits, work = time.sleep, [], iter((0.0, 0.05, 0.31, 0.02))
+        checked = console_passkeys.Passkeys.password
+
+        def slow(store, *args):   # as if the work behind each took a different time
+            real(next(work))
+            return checked(store, *args)
+        with mock.patch.object(server, "ANSWER", 0.3), mock.patch.object(console_passkeys.Passkeys, "password", slow), \
+                mock.patch.object(server.time, "sleep", side_effect=lambda s: (waits.append(s), real(s))):
+            took = []
+            for name, password in (("nobody", "x"), ("mike", "x"), ("mike", PASSWORD), ("graham", "x")):
+                began = time.monotonic()
+                self.assertEqual(self.post("/admin/password", name=name, password=password)[0], 303)
+                took.append(time.monotonic() - began)
+        self.assertEqual(len(waits), 4)
+        self.assertTrue(all(t >= 0.3 for t in took) and took[2] >= 0.6, took)   # the third took longer than one: then it is two
+
+    def test_a_crowd_at_the_password_keeps_nobody_else_out(self):
+        self.post("/admin/new-password", self.phone(), password=PASSWORD)
+        link, checked, hold, answers = self.store.new_link(MIKE, NOW), [], threading.Event(), []
+
+        def slow(store, *args):
+            checked.append(args[0])
+            hold.wait(20)
+            return console_credentials.Try()
+        with mock.patch.object(console_passkeys.Passkeys, "password", slow):
+            crowd = [threading.Thread(target=lambda: answers.append(self.post("/admin/password", name="mike", password="x"))) for _ in range(server.TRIES_AT_ONCE)]
+            for one in crowd:
+                one.start()
+            deadline = time.monotonic() + 20
+            while self.server.console._at_once._value and time.monotonic() < deadline:
+                time.sleep(0.01)
+            more = self.post("/admin/password", name="mike", password=PASSWORD)   # one on top: answered at once, looked at by nobody
+            got = self.post("/admin/sign-in", t=link)   # and the link works while they all wait
+            self.assertEqual((more[0], more[1]["Location"], got[0], len(checked)), (303, "code", 303, 1))
+            hold.set()
+            for one in crowd:
+                one.join()
+        self.assertEqual({(a[0], a[1]["Location"], a[2], re.sub("=[^;]{43};", "=;", a[1]["Set-Cookie"])) for a in [*answers, more]},
+                         {(303, "code", b"", "__Host-code=; Path=/; Max-Age=300; Secure; HttpOnly; SameSite=Lax")})
+        self.assertEqual(self.server.console._at_once._value, server.TRIES_AT_ONCE)
+
+    def test_only_so_many_passwords_are_looked_at(self):
+        self.post("/admin/new-password", self.phone(), password=PASSWORD)
+        texts = len(self.outbox())
+        with mock.patch.object(server, "TRIES", 3), mock.patch.object(console_passkeys.Passkeys, "password", autospec=True, side_effect=console_passkeys.Passkeys.password) as looked:
+            for name in ("a", "b", "c"):
+                self.post("/admin/password", name=name, password="x")
+            self.assertEqual(self.post("/admin/password", name="mike", password=PASSWORD)[0], 303)
+            self.assertEqual((looked.call_count, len(self.outbox())), (3, texts))   # also a right one: nobody looked
+            self.assertEqual(self.post("/admin/sign-in", t=self.store.new_link(MIKE, NOW))[0], 303)
+            self.server.console._tries = type(self.server.console._tries)(t - server.TRIES_IN for t in self.server.console._tries)   # five minutes later
+            self.post("/admin/password", name="mike", password=PASSWORD)
+            self.assertEqual((looked.call_count, len(self.outbox())), (4, texts + 1))
 
     def test_no_page_waits_for_the_outbox(self):
         self.post("/admin/new-password", self.phone(), password=PASSWORD)

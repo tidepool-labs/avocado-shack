@@ -153,7 +153,19 @@ class Store:
         if not _safe(self._path):
             return 0
         with self._change() as db:
-            db.execute("UPDATE links SET used=1 WHERE who=?", (who,))
-            self._turn(db, who)
-            db.execute("DELETE FROM devices WHERE who=?", (who,))
-            return db.execute("DELETE FROM sessions WHERE who=?", (who,)).rowcount
+            return self._end(db, who)
+
+    def _end(self, db, who):
+        db.execute("UPDATE links SET used=1 WHERE who=?", (who,))
+        self._turn(db, who)
+        db.execute("DELETE FROM devices WHERE who=?", (who,))
+        return db.execute("DELETE FROM sessions WHERE who=?", (who,)).rowcount
+
+    def shut(self, act, who=None):
+        """Signs `who` out as above, or everybody (None), and does `act`, which changes the settings, in the same step. Nobody can sign in meanwhile: what was
+        kept before is ended here, and what comes after sees the new settings. Returns how many phones were signed in."""
+        with self._change() as db:
+            everybody = db.execute("SELECT who FROM links UNION SELECT who FROM sessions UNION SELECT who FROM codes UNION SELECT who FROM devices UNION SELECT who FROM passwords").fetchall()
+            ended = sum(self._end(db, one) for one in ([who] if who else [row[0] for row in everybody]))
+            act()
+            return ended

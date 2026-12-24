@@ -3,6 +3,11 @@
 settings every page is the same fixed refusal.
 
     python3 -B hass/console_server.py serve --host host.json      python3 -B hass/console_server.py check --host host.json
+    python3 -B hass/console_server.py off --host host.json        python3 -B hass/console_server.py out --name mike --host host.json
+
+`off` switches the console off, `out` takes one person out of it. Both change the settings while they are alone with the sign-in file, so no sign-in
+can be kept between the last look at the settings and the change, and both end every session, link, code and remembered device of those concerned.
+Editing the file by hand also counts from the next look on, but it ends nothing and has no such lock: use the commands.
 
 It listens on 127.0.0.1 only. The website is plain files and can't check a sign-in, so one day the path /admin alone is passed on to here; that is
 Graham's own step. What a visitor sees is decided by hass/owner_dashboard/signin.py; this file carries requests to it and texts to the outbox.
@@ -42,7 +47,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hass import console_passkeys, conversation, host, voice  # noqa: E402
+from hass import console_passkeys, console_store, conversation, editor, host, voice  # noqa: E402
 from hass.clover import cache  # noqa: E402
 from hass.clover.config import from_settings  # noqa: E402
 from hass.owner_dashboard import DashboardConfig, signin, views  # noqa: E402
@@ -81,6 +86,27 @@ def settings(state):
             or len(set(people.values())) != len(people):
         raise Off("people")
     return site, port, people
+
+
+def shut(state, name=None):
+    """Off for everybody, or the person `name` taken out; everything of theirs ends in the same step. Returns how many phones were signed in, or Off."""
+    path = Path(state) / "config.json"
+    chat = settings(state)[2].get(name) if name else None
+    if name and chat is None:
+        raise Off("people")
+
+    def change():
+        try:
+            doc = json.loads(conversation._config_bytes(state).decode("utf-8"))
+            block = doc["settings"]["console"]
+            if name is None:
+                block["on"] = False
+            elif block["people"].pop(name) != chat or not block["people"]:   # the last one: that is `off`
+                raise Off("people")
+        except (conversation.ConfigError, AttributeError, KeyError, TypeError, ValueError):
+            raise Off("settings") from None
+        editor._write_json(path, doc)
+    return console_store.Store(state).shut(change, chat)
 
 
 class Texts:
@@ -266,11 +292,17 @@ class Server(ThreadingHTTPServer):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="hass/console_server.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("serve", "check"))
+    ap.add_argument("cmd", choices=("serve", "check", "off", "out"))
+    ap.add_argument("--name")
     ap.add_argument("--host", required=True)
     args = ap.parse_args(argv)
     try:
         cfg = host.load_host(args.host)
+        if (args.cmd == "out") != bool(args.name):
+            raise Off("name")
+        if args.cmd in ("off", "out"):
+            print(json.dumps({"result": "ok", "signedOut": shut(cfg["state"], args.name)}))
+            return 0
         if cfg.get("clover") is None:
             raise Off("clover")
         _, port, people = settings(cfg["state"])

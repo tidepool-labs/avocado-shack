@@ -14,7 +14,7 @@ from hass.tests.test_conversation import ConversationTestCase, GROUP
 MIKE, GRAHAM, OTHER = "mike@shop.example", "graham@shop.example", "other@shop.example"
 MCHAT, GCHAT = f"iMessage;-;{MIKE}", f"iMessage;-;{GRAHAM}"
 SITE = "https://shop.example"
-START = f"{SITE}/admin/sign-in?t="
+START = f"{SITE}/admin/link#"
 
 
 class Words(ConversationTestCase):

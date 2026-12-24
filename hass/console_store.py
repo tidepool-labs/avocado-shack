@@ -67,10 +67,14 @@ def _safe(path):
 
 
 class Store:
-    def __init__(self, state, wait=None):
+    def __init__(self, state, wait=None, people=None):
         """`wait` (the small server gives it) says how many seconds this visitor has left, or raises when he may not go on. It is asked before every wait for
-        the file, and in a change once more right before it is kept: what it stops there never happened."""
-        self._path, self._wait = path_for(state), wait or (lambda: 10)
+        the file, and in a change once more right before it is kept: what it stops there never happened.
+        `people`: only for these is anybody signed in, sent a code or remembered. Somebody who was taken out keeps his passkey for later, but can't use it."""
+        self._path, self._wait, self._people = path_for(state), wait or (lambda: 10), people
+
+    def _may(self, who):
+        return self._people is None or who in self._people
 
     def __repr__(self):
         return "Store()"
@@ -122,7 +126,7 @@ class Store:
         at = int(now.timestamp())
         with self._change() as db:
             row = db.execute("SELECT who FROM links WHERE hash=? AND used=0 AND made<=? AND made>?", (_hash(secret), at, at - LINK_MINUTES * 60)).fetchone()
-            if row is None:
+            if row is None or not self._may(row[0]):
                 return None
             db.execute("UPDATE links SET used=1 WHERE hash=?", (_hash(secret),))
             self._turn(db, row[0])   # he has his phone: what a stranger's guesses at his password locked is open again
@@ -150,7 +154,7 @@ class Store:
             return None
         with closing(sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=min(5, self._wait()))) as db:
             row = db.execute("SELECT who, until FROM sessions WHERE hash=? AND until>?", (_hash(secret), int(now.timestamp()))).fetchone()
-        return row and (row[0], datetime.fromtimestamp(row[1], timezone.utc))
+        return (row[0], datetime.fromtimestamp(row[1], timezone.utc)) if row and self._may(row[0]) else None
 
     def sign_out(self, who):
         """Every phone and every open link of this owner ends now, and no device of his is remembered: a passkey then needs a code again.

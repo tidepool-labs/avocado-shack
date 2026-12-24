@@ -5,14 +5,16 @@ touched. The store (hass/console_passkeys.py) and `tell`, which texts one owner,
 imports no writer. `people` maps the name somebody types, in small letters, to an owner.
 
 - The first time, Hass texts a link. Opening it shows a button and changes nothing: Messages opens links on its own to draw a preview. The page is
-  the same for any link. Pressing the button spends the link, signs the phone in and goes to his own page, to make a passkey or a password.
+  the same for any link: its secret stands behind the #, which a browser keeps to itself, so it is in no server's log on the way here. Pressing the
+  button sends it in the form, spends the link, signs the phone in and goes to his own page, to make a passkey or a password.
 - Later: Face ID or a fingerprint, or the name and password. On a device we don't remember, six digits by text as well.
 - A wrong name, a wrong password, a locked one: the visitor always gets the page that asks for the six digits, and there the same sentence.
   `tell` must only put the text in a queue: a page that waits for a right password's text to go out would be slower, and say so.
 - The cookies are random secrets, not identities: `verify` asks the store whose session it is, on every request. They are for this one host
-  (`__Host-`), only over https, not readable by scripts, and not sent along when another site posts here. A post must also come from our own page.
-- Whether that person may look is still decided by access.authorize: enrolled, not revoked, session not over.
-- One small script, for the passkey only, in the page itself and allowed by its hash. It sends nothing; it fills in the form. All links are
+  (`__Host-`), only over https, not readable by scripts, and not sent along when another site posts here. A post must also say that it comes from our own
+  address (Origin). A browser says so only when the page lets it, so pages with a form have the referrer policy `same-origin`.
+- Whether that person may look is still decided by access.authorize: enrolled, not revoked, session not over. It is asked again when the page is made.
+- Two small scripts, for the link and for the passkey, in the page itself and allowed by their hash. They send nothing; they fill in the form. All links are
   relative, so the whole console can live under a path of the website.
 """
 import secrets
@@ -28,9 +30,19 @@ from . import OFF, access, periods, views
 COOKIE, DEVICE, WAITING = "__Host-console", "__Host-device", "__Host-code"
 DEVICE_SECONDS, CODE_SECONDS = 365 * 86_400, 300
 _MAX = 6000   # no field of ours is this long: a passkey's answer is the longest
-SCRIPT = (Path(__file__).resolve().parent / "static" / "passkey.js").read_text(encoding="utf-8")
-SCRIPT_HEADERS = tuple((name, value.replace("style-src", f"script-src 'sha256-{b64encode(sha256(SCRIPT.encode('utf-8')).digest()).decode('ascii')}'; style-src")
-                        if name == "Content-Security-Policy" else value) for name, value in views.PRIVATE_HEADERS)
+PASSKEY, LINK = ((Path(__file__).resolve().parent / "static" / name).read_text(encoding="utf-8") for name in ("passkey.js", "link.js"))
+
+
+def _headers(script=None):
+    """The headers of a page of ours, which may run only this script. `same-origin`: with `no-referrer` a browser says `Origin: null` with our own forms."""
+    more = {"Referrer-Policy": "same-origin"}
+    if script:
+        allowed = b64encode(sha256(script.encode("utf-8")).digest()).decode("ascii")
+        more["Content-Security-Policy"] = dict(views.PRIVATE_HEADERS)["Content-Security-Policy"].replace("style-src", f"script-src 'sha256-{allowed}'; style-src")
+    return tuple((name, more.get(name, value)) for name, value in views.PRIVATE_HEADERS)
+
+
+HEADERS = {script: _headers(script) for script in (None, PASSKEY, LINK)}
 WEAK = {"short": "That password is too short. Take at least 12 characters: three or four words are good.", "long": "That password is too long.",
         "common": "That password is too easy to guess. Three or four words of your own are good."}
 AGAIN = '<p><a href="sign-in">Try again</a></p>'
@@ -101,9 +113,9 @@ def _go(where, *cookies, outcome="shown"):
     return views.Response(303, b"", outcome, views.PRIVATE_HEADERS + (("Location", where), *cookies))
 
 
-def _show(title, body, status=200, outcome="shown", script=False):
-    page = views._page(title, body + (f"<script>{SCRIPT}</script>" if script else ""))
-    return views.Response(status, page, outcome, SCRIPT_HEADERS if script else views.PRIVATE_HEADERS)
+def _show(title, body, status=200, outcome="shown", script=None):
+    page = views._page(title, body + (f"<script>{script}</script>" if script else ""))
+    return views.Response(status, page, outcome, HEADERS[script])
 
 
 def _b64(raw):
@@ -152,17 +164,18 @@ def _passkey_form(action, challenge, label, **more):
 
 
 def _sign_in_page(visit):
-    if visit.request.query:
-        secret = visit.request.query[0][1] if len(visit.request.query) == 1 and visit.request.query[0][0] == "t" else ""
-        if not isinstance(secret, str) or not 0 < len(secret) <= 200:
-            return SPENT
-        return _show("Sign in", f'<h1>Avocado Shack</h1><form class="filters" method="post" action="sign-in"><input type="hidden" name="t" value="{escape(secret)}">'
-                                '<button type="submit">Open the console</button></form><p>This phone stays signed in for 30 days. Only press it on your own phone.</p>')
     return _show("Sign in", "<h1>Avocado Shack</h1>" + _passkey_form("passkey", visit.store.challenge(visit.now), "Sign in with Face ID or fingerprint")
                  + '<details><summary>Use a password</summary><form class="filters" method="post" action="password"><label for="name">Your first name</label>'
                    '<input id="name" name="name" autocomplete="username" required maxlength="80"><label for="password">Password</label>'
                    '<input id="password" name="password" type="password" autocomplete="current-password" required maxlength="200"><button type="submit">Sign in</button></form></details>'
-                   "<p>First time here, or a new phone? Text the word console to Hass. He sends you a link.</p>", script=True)
+                   "<p>First time here, or a new phone? Text the word console to Hass. He sends you a link.</p>", script=PASSKEY)
+
+
+def _link_page(visit):
+    """The same for everybody: only the browser knows the secret, and the script puts it in the form."""
+    return _show("Sign in", '<h1>Avocado Shack</h1><form class="filters" id="link" method="post" action="sign-in" hidden><input type="hidden" name="t">'
+                            '<button type="submit">Open the console</button><p>This phone stays signed in for 30 days. Only press it on your own phone.</p></form>'
+                            '<p id="link-note">Open the link from Hass in your messages once more. No link, or an old one? Text the word console to Hass.</p>', script=LINK)
 
 
 def _use_link(visit):
@@ -225,7 +238,7 @@ def _account(visit, note=""):
                    '<form class="filters" method="post" action="new-password"><label for="password">New password, at least 12 characters</label>'
                    '<input id="password" name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="200"><button type="submit">Save the password</button></form></section>'
                    '<section class="card"><h2>Sign out everywhere</h2><p>Signs out every phone and computer, this one too.</p>'
-                   '<form class="filters" method="post" action="sign-out"><button type="submit">Sign out everywhere</button></form></section>', 400 if note else 200, script=True)
+                   '<form class="filters" method="post" action="sign-out"><button type="submit">Sign out everywhere</button></form></section>', 400 if note else 200, script=PASSKEY)
 
 
 def _new_passkey(visit):
@@ -261,6 +274,7 @@ def _sign_out(visit):
 # path -> (for looking, for a post, whether an owner must be signed in)
 PAGES = {
     "/sign-in": (_sign_in_page, _use_link, False),
+    "/link": (_link_page, None, False),
     "/passkey": (None, _use_passkey, False),
     "/password": (None, _use_password, False),
     "/code": (_code_page, _use_code, False),
@@ -284,24 +298,31 @@ def _front(request, form, now, config, store, sources, people, tell):
     sign_in = LinkSignIn(store, lambda: now)
     if request.path not in PAGES:
         response = views.handle(request, now=now, config=config, sign_in=sign_in, sources=sources)
+        if response.outcome == "shown" and access.authorize(request, config, sign_in, now) is None:
+            return FIRST   # signed out while the till was being read
         return FIRST if response.outcome == "denied" and request.method in views.METHODS else response
     look, post, signed_in = PAGES[request.path]
     if request.method in views.METHODS:
         page = look
+        if request.query:   # none of these pages takes one, and a secret must not come this way
+            return views.BAD_REQUEST
     elif request.method != "POST":
         return views.NOT_ALLOWED
     else:
         page = post
-        sites = [value for name, value in request.headers if name.lower() == "sec-fetch-site"]
-        if sites not in ([], ["same-origin"]):   # another page, also one of a neighbour address, sent this form; an old browser says nothing
-            return views.BAD_REQUEST
+        said = {wanted: [value for name, value in request.headers if name.lower() == wanted] for wanted in ("origin", "sec-fetch-site")}
+        if said["origin"] != [store.origin] or said["sec-fetch-site"] not in ([], ["same-origin"]):   # another page sent this form, also one of a neighbour
+            return views.BAD_REQUEST                                                                 # address; or a browser that does not say from where
     if page is None:
         return views.NOT_FOUND
     grant = access.authorize(request, config, sign_in, now)
     if signed_in and grant is None:
         return FIRST
     try:
-        return page(_Visit(request, form, now, store, people, tell, grant and grant.entitlement.principal))
+        response = page(_Visit(request, form, now, store, people, tell, grant and grant.entitlement.principal))
+        if signed_in and page is look and access.authorize(request, config, sign_in, now) is None:
+            return FIRST
+        return response
     except _Bad:
         return views.BAD_REQUEST
     except Exception:   # the store can't be used: nobody is signed in, nothing is shown

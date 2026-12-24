@@ -81,7 +81,7 @@ class Credentials(Store):
         at = int(now.timestamp())
         with self._change() as db:
             row = db.execute("SELECT who FROM sessions WHERE hash=? AND until>?", (_hash(session), at)).fetchone()
-            if row is None:
+            if row is None or not self._may(row[0]):
                 return False
             db.execute("INSERT OR REPLACE INTO passwords VALUES(?,?,?,?)", (row[0], salt, kept, at))
             db.execute("DELETE FROM sessions WHERE who=? AND hash<>?", (row[0], _hash(session)))
@@ -130,7 +130,7 @@ class Credentials(Store):
         with self._change() as db:
             row = db.execute("SELECT who, code FROM codes WHERE hash=? AND used=0 AND tries<? AND made<=? AND made>?",
                              (_hash(pending), CODE_TRIES, at, at - CODE_MINUTES * 60)).fetchone()
-            if row is None:
+            if row is None or not self._may(row[0]):
                 return None, False
             if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code) or not hmac.compare_digest(row[1], self._code(pending, code)):
                 db.execute("UPDATE codes SET tries=tries+1 WHERE hash=?", (_hash(pending),))

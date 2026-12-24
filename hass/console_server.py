@@ -187,7 +187,7 @@ class Console:
         try:
             left()
             got = signin.front(views.Request(method, path, query, headers), form, now=self.clock(), config=config,
-                               store=console_passkeys.Passkeys(self.state, site, left), sources=self.sources, people=people, tell=tell)
+                               store=console_passkeys.Passkeys(self.state, site, left, config.owners), sources=self.sources, people=people, tell=tell)
             left()   # signin makes a page of every error, also of these two
             return got
         except Off:
@@ -241,8 +241,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(got.body)
 
     def _form(self):
-        length = self.headers.get_all("Content-Length") or []
-        if self.headers.get("Transfer-Encoding") or len(length) != 1 or not re.fullmatch(r"[0-9]{1,6}", length[0]) or int(length[0]) > MAX_FORM \
+        length, kind, coded = (self.headers.get_all(name) or [] for name in ("Content-Length", "Content-Type", "Content-Encoding"))
+        if self.headers.get_all("Transfer-Encoding") or coded or len(kind) != 1 or len(length) != 1 or not re.fullmatch(r"[0-9]{1,6}", length[0]) or int(length[0]) > MAX_FORM \
                 or self.headers.get_content_type() != FORM:
             raise ValueError("form")
         form = self.rfile.read(int(length[0]))

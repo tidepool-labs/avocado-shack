@@ -51,8 +51,8 @@ def _bytes(*values):
 class Passkeys(Credentials):
     """`origin` is the website's own address, like https://shop.example: a passkey made for it works nowhere else."""
 
-    def __init__(self, state, origin, wait=None):
-        super().__init__(state, wait)
+    def __init__(self, state, origin, wait=None, people=None):
+        super().__init__(state, wait, people)
         parts = urlsplit(origin)
         if parts.scheme != "https" or not parts.hostname or origin != f"https://{parts.netloc}" or parts.username is not None:
             raise ValueError("origin")
@@ -110,7 +110,7 @@ class Passkeys(Credentials):
         with closing(sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=min(5, self._wait()))) as db:
             row = db.execute("SELECT key, who, (SELECT n FROM turns WHERE turns.who=passkeys.who) FROM passkeys WHERE id=?", (passkey,)).fetchone()
         count = self._checked(data)
-        if row is None or count is None or len(data) > 37 and not data[32] & EXTRA:
+        if row is None or not self._may(row[1]) or count is None or len(data) > 37 and not data[32] & EXTRA:
             return refused
         try:
             ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), row[0]).verify(signature, data + hashlib.sha256(client).digest(), ec.ECDSA(SHA256()))
@@ -164,10 +164,9 @@ class Passkeys(Credentials):
     def _known(self, session):
         return isinstance(session, str) and SECRET.fullmatch(session) is not None and _safe(self._path)
 
-    @staticmethod
-    def _who(db, session, at):
+    def _who(self, db, session, at):
         row = db.execute("SELECT who FROM sessions WHERE hash=? AND until>?", (_hash(session), at)).fetchone()
-        return row and row[0]
+        return row[0] if row and self._may(row[0]) else None
 
     @staticmethod
     def _key(db):

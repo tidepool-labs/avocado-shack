@@ -99,12 +99,14 @@ def collect(conv):
 def put(db, chat, words, at, until=None, reply_to=None, checked=False):
     """A text into the outbox. `until`: when the link or code in it stops working; from then on it is not sent any more. With an end, or `checked`, it
     goes through hand_over. The caller has the transaction."""
-    row = db.execute("INSERT INTO outbox(chat, text, attachments, created_at, reply_to) VALUES(?,?,'[]',?,?)", (chat, plain(words), at.isoformat(), reply_to)).lastrowid
     if until or checked:
-        db.execute("CREATE TABLE IF NOT EXISTS console_text(outbox_id INTEGER PRIMARY KEY, until TEXT)")   # not there while the console was never used
+        db.execute("CREATE TABLE IF NOT EXISTS console_text(outbox_id INTEGER PRIMARY KEY, until TEXT NOT NULL)")   # not there while the console was never used; '': no end
         # a number that is free again is given to the next text, which can be any reply of Hass's: whoever deletes a row, this goes with it
         db.execute("CREATE TRIGGER IF NOT EXISTS console_text_gone AFTER DELETE ON outbox BEGIN DELETE FROM console_text WHERE outbox_id=OLD.id; END")
-        db.execute("INSERT INTO console_text(outbox_id, until) VALUES(?,?)", (row, until and until.isoformat()))
+        db.execute("DELETE FROM console_text WHERE outbox_id NOT IN (SELECT id FROM outbox)")   # from before there was the trigger
+    row = db.execute("INSERT INTO outbox(chat, text, attachments, created_at, reply_to) VALUES(?,?,'[]',?,?)", (chat, plain(words), at.isoformat(), reply_to)).lastrowid
+    if until or checked:
+        db.execute("INSERT INTO console_text(outbox_id, until) VALUES(?,?)", (row, until.isoformat() if until else ""))
 
 
 def _found(db, row_id):
@@ -164,7 +166,7 @@ def clean_copy(path):
         with closing(sqlite3.connect(path)) as db, db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='console_text'").fetchone():
                 db.execute("PRAGMA secure_delete=ON")
-                db.execute("UPDATE outbox SET text=? WHERE id IN (SELECT outbox_id FROM console_text WHERE until IS NOT NULL)", (SENT,))
+                db.execute("UPDATE outbox SET text=? WHERE id IN (SELECT outbox_id FROM console_text WHERE until<>'')", (SENT,))
         return True
     except sqlite3.DatabaseError:
         return False

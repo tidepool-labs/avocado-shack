@@ -533,7 +533,7 @@ class OverTheSocket(Case):
             busy.execute("COMMIT")
         self.assertIn("Your code", self.outbox()[-1][1])
         with closing(sqlite3.connect(self.state / "conversation.sqlite3")) as db:   # the code has its end, the text about the new password has none
-            [(until, text)] = db.execute("SELECT until, text FROM console_text JOIN outbox ON id=outbox_id WHERE until IS NOT NULL").fetchall()
+            [(until, text)] = db.execute("SELECT until, text FROM console_text JOIN outbox ON id=outbox_id WHERE until<>''").fetchall()
         # from the moment the code was made, which is before the slow check, not from when the text was written
         self.assertEqual(datetime.fromisoformat(until), NOW + timedelta(minutes=5))
         pending = self.cookies(got)["Cookie"].partition("=")[2]

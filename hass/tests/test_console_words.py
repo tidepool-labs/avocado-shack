@@ -194,7 +194,7 @@ class Words(ConversationTestCase):
         console_words.drop(self.repo.state, MCHAT, "Your password was changed.")
         self.assertEqual(self.replies(), ["Your code is 123456.", "Your password was changed."])
         self.assertEqual((self.replies(), self.left()), ([], []))
-        self.assertEqual([row["until"] for row in self.conv.db.execute("SELECT until FROM console_text")], [until.isoformat(), None])
+        self.assertEqual([row["until"] for row in self.conv.db.execute("SELECT until FROM console_text")], [until.isoformat(), ""])
 
     def test_he_sends_nothing_a_broken_console_could_want(self):
         """To a stranger, too long, not a text at all, a way to another file: thrown away. The good one behind them goes on."""
@@ -258,6 +258,19 @@ class Words(ConversationTestCase):
         self.now += timedelta(hours=1)
         [said] = self.replies()
         self.assertTrue(said.endswith("Hello."), said)
+
+    def test_a_file_from_before(self):
+        """The table as #900 made it: without the trigger, with a link that waits and with a marker whose text is gone."""
+        until = (self.now + timedelta(minutes=10)).isoformat()
+        self.conv.db.execute("CREATE TABLE console_text(outbox_id INTEGER PRIMARY KEY, until TEXT NOT NULL)")
+        self.conv.db.execute("INSERT INTO outbox(id, chat, text, attachments, created_at) VALUES(1,?,'the old link','[]',?)", (MCHAT, self.now.isoformat()))
+        self.conv.db.execute("INSERT INTO console_text VALUES(1,?),(2,?)", (until, until))
+        self.store.new_link(MIKE, self.now)
+        console_words.drop(self.repo.state, MCHAT, "Your password was changed.")
+        console_words.drop(self.repo.state, MCHAT, "Your code is 123456.", until=self.now + timedelta(minutes=5))
+        self.assertEqual(self.replies(), ["the old link", "Your password was changed.", "Your code is 123456."])
+        self.assertEqual((self.replies(), self.left()), ([], []))
+        self.assertEqual([row["text"] for row in self.conv.db.execute("SELECT text FROM outbox ORDER BY id")], [console_words.SENT, "Your password was changed.", console_words.SENT])
 
     def test_off_and_out_wait_for_a_text_that_is_just_going_out(self):
         """Hass has seen that Mike may get it. Whoever switches him off now is done only when the text is gone, never before."""

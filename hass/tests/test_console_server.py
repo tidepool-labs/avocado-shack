@@ -3,6 +3,7 @@ Run: python3 -B -m unittest hass.tests.test_console_server
 
 Believable bugs caught: a console that opens without its switch; a text to a chat Hass does not know; a switch or a removed person that only counts after
 a restart; another host name let in; a form read without a limit, or for a page that takes none; one slow visitor or a crowd that shuts the owners out;
+a form that waited and still counts after its time, or after the console was switched off;
 a page that waits for the text of a right password; a code in the transcript or a secret in the log.
 """
 import http.client
@@ -210,6 +211,93 @@ class OverTheSocket(Case):
             time.sleep(0.01)
         self.assertEqual(self.server._places._value, server.VISITORS)
         self.assertEqual(self.post("/admin/sign-in", t=link)[0], 303)   # the half form did not use it up
+
+    def places_back(self):
+        """Seconds until every place is free again."""
+        began = time.monotonic()
+        while self.server._places._value < server.VISITORS and time.monotonic() - began < 30:
+            time.sleep(0.01)
+        self.assertEqual(self.server._places._value, server.VISITORS)
+        return time.monotonic() - began
+
+    def test_forms_that_wait_too_long_do_nothing_and_give_their_places_back(self):
+        """Another process keeps the sign-in file, or the form before keeps its turn: every visitor's time ends there too, and later nothing of his happens."""
+        self.post("/admin/new-password", self.phone(), password=PASSWORD)
+        link, texts = self.store.new_link(MIKE, NOW), len(self.outbox())
+        with closing(sqlite3.connect(self.store._path, isolation_level=None)) as busy:
+            for why in ("file", "turn"):
+                with self.subTest(why):
+                    busy.execute("BEGIN EXCLUSIVE") if why == "file" else self.server.console._forms.acquire()
+                    ended = []
+
+                    def visit(path, form):
+                        try:
+                            ended.append(self.post(path, **form)[0])
+                        except (OSError, http.client.HTTPException):
+                            ended.append("hung up")
+                    with mock.patch.object(server, "SECONDS", 1):
+                        visits = [threading.Thread(target=visit, args=a) for a in [("/admin/sign-in", {"t": link}), ("/admin/password", {"name": "mike", "password": PASSWORD})] * 3]
+                        for one in visits:
+                            one.start()
+                        for one in visits:
+                            one.join()
+                    self.places_back()   # while it is still kept
+                    busy.execute("COMMIT") if why == "file" else self.server.console._forms.release()
+                    self.assertEqual(len(ended), 6)
+                    self.assertNotIn(303, ended)
+                    self.assertEqual(len(self.outbox()), texts)
+        self.assertEqual(self.post("/admin/sign-in", t=link)[0], 303)   # nobody used it up
+
+    def test_what_is_too_late_or_no_longer_allowed_is_not_kept(self):
+        """The time ends, or the settings change, inside the very step that spends a link or makes a code."""
+        self.post("/admin/new-password", self.phone(), password=PASSWORD)
+        for end in (TimeoutError, server.Off):
+            answers = iter([5, end()])   # before the wait for the file; right before it is kept
+
+            def left():
+                got = next(answers)   # noqa: B023
+                if isinstance(got, Exception):
+                    raise got
+                return got
+            link = self.store.new_link(MIKE, NOW)
+            with self.subTest(end.__name__), self.assertRaises(end):
+                console_passkeys.Passkeys(self.state, BLOCK["site"], left).redeem(link, NOW)
+            self.assertIsNotNone(self.store.redeem(link, NOW))
+
+    def test_switched_off_or_taken_out_while_a_form_waits(self):
+        phone = self.phone()
+        self.post("/admin/new-password", phone, password=PASSWORD)
+        texts, real, front, link = len(self.outbox()), server.settings, server.signin.front, self.store.new_link(MIKE, NOW)
+        for change in ({"on": False}, {"people": {"graham": GRAHAM}}):
+            for path, form in (("/admin/sign-in", None), ("/admin/password", {"name": "mike", "password": PASSWORD})):
+                for when in ("in the queue", "after his turn came"):
+                    with self.subTest(change=change, path=path, when=when):
+                        self.set(BLOCK)
+                        read, answers = threading.Event(), []
+
+                        def seen(state):
+                            got = real(state)
+                            read.set()   # noqa: B023
+                            return got
+
+                        def late(*args, **more):
+                            self.set({**BLOCK, **change})   # noqa: B023
+                            return front(*args, **more)
+                        one = threading.Thread(target=lambda: answers.append(self.post(path, **(form or {"t": link}))))   # noqa: B023
+                        if when == "in the queue":
+                            with self.server.console._forms, mock.patch.object(server, "settings", seen):
+                                one.start()
+                                self.assertTrue(read.wait(20))
+                                self.set({**BLOCK, **change})
+                            one.join()
+                        else:
+                            with mock.patch.object(server.signin, "front", late):
+                                one.start()
+                                one.join()
+                        self.assertEqual((answers[0][0], answers[0][2]), (server.views.DENIED.status, server.views.DENIED.body))
+                        self.assertIsNone(answers[0][1]["Set-Cookie"])
+                        self.assertEqual(len(self.outbox()), texts)
+        self.assertIsNotNone(self.store.redeem(link, NOW))   # none of them used it up
 
     def test_two_sign_ins_at_once_the_last_text_has_the_code_that_works(self):
         self.post("/admin/new-password", self.phone(), password=PASSWORD)

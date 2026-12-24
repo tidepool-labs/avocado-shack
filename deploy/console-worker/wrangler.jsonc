@@ -13,5 +13,10 @@
   ],
   "vars": { "SITE": "https://theavocadoman.com" },
   "vpc_services": [{ "binding": "CONSOLE", "service_id": "GRAHAM-PUTS-THE-ID-HERE" }],
+  // For one visitor in a minute, at one Cloudflare location: pages, and forms among them. An owner who signs in needs about five.
+  "ratelimits": [
+    { "name": "PAGES", "namespace_id": "81491", "simple": { "limit": 120, "period": 60 } },
+    { "name": "FORMS", "namespace_id": "81492", "simple": { "limit": 15, "period": 60 } }
+  ],
   "observability": { "enabled": false }
 }

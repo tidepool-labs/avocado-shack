@@ -5,7 +5,8 @@ Believable bugs caught: a link for somebody else, into a group, or for an edited
 Hass while it is off; a link in the transcript or in what the model gets; a link that signs the other owner in; a sign-out that stops working just
 when the console was switched off.
 """
-from datetime import timedelta
+import sqlite3
+from datetime import datetime, timedelta
 from unittest import mock
 
 from hass import console_passkeys, console_server, console_store, console_words, conversation, transcript, voice
@@ -176,6 +177,39 @@ class Words(ConversationTestCase):
         self.now += timedelta(hours=5)
         self.assertIn("You are signed out", self.replies()[0])
         self.assertIn(b"You are signed out", self.file())
+
+    def test_the_text_ends_when_the_link_does(self):
+        """Not a second later: also when making the link took a while, and between two whole seconds."""
+        self.now = self.now.replace(microsecond=900_000)
+        began, real = self.now, console_store._hash
+
+        def slow(secret):   # inside new_link
+            self.now = began + timedelta(seconds=40)
+            return real(secret)
+        with mock.patch.object(console_store, "_hash", slow):
+            self.say("console", sender=MIKE, chat=MCHAT)
+        [secret] = [r[0].rsplit(START, 1)[1] for r in self.conv.db.execute("SELECT text FROM outbox")]
+        end = datetime.fromisoformat(self.conv.db.execute("SELECT until FROM console_text").fetchone()[0])
+        self.assertEqual(end, began.replace(microsecond=0) + timedelta(minutes=10))
+        self.now = end
+        self.assertIsNone(self.store.redeem(secret, self.now))
+        self.assertIn(console_words.LATE, self.replies()[0])
+        self.now = end - timedelta(seconds=1)
+        self.assertIsNotNone(self.store.redeem(secret, self.now))
+
+    def test_sent_and_wiped_is_one_write(self):
+        """When it fails, the text is not marked as sent, so it is looked at again: never sent and kept."""
+        self.say("console", sender=MIKE, chat=MCHAT)
+        self.conv.db.execute(f"CREATE TRIGGER broken BEFORE UPDATE ON outbox WHEN NEW.text = '{console_words.SENT}' BEGIN SELECT RAISE(ABORT, 'disk'); END")
+        self.assertRaises(sqlite3.DatabaseError, self.replies)
+        [(text, sent)] = self.conv.db.execute("SELECT text, sent_at FROM outbox").fetchall()
+        self.assertEqual((START in text, sent), (True, None))
+        self.conv.db.execute("DROP TRIGGER broken")
+        self.conv = self.open()   # started again, later
+        self.now += timedelta(hours=1)
+        self.assertIn(console_words.LATE, self.replies()[-1])
+        [(text, sent)] = self.conv.db.execute("SELECT text, sent_at FROM outbox").fetchall()
+        self.assertEqual((text, sent is None), (console_words.SENT, False))
 
     def test_a_pasted_link_loses_its_secret_first(self):
         secret, said = self.link(), []

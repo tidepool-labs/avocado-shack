@@ -10,7 +10,7 @@ import re
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from hass import console_store
 from hass.voice import plain
@@ -25,12 +25,12 @@ BROKEN = "I couldn't do that for the console right now. Please try again in a fe
 
 # a text with a link or a code in it, on its way
 
-def put(db, chat, words, at, minutes=None, reply_to=None):
-    """A text into the outbox. `minutes`: how long the link or code in it works; later it is not sent any more. The caller has the transaction."""
+def put(db, chat, words, at, until=None, reply_to=None):
+    """A text into the outbox. `until`: when the link or code in it stops working; from then on it is not sent any more. The caller has the transaction."""
     row = db.execute("INSERT INTO outbox(chat, text, attachments, created_at, reply_to) VALUES(?,?,'[]',?,?)", (chat, plain(words), at.isoformat(), reply_to)).lastrowid
-    if minutes:
+    if until:
         db.execute("CREATE TABLE IF NOT EXISTS console_text(outbox_id INTEGER PRIMARY KEY, until TEXT NOT NULL)")   # not there while the console was never used
-        db.execute("INSERT INTO console_text(outbox_id, until) VALUES(?,?)", (row, (at + timedelta(minutes=minutes)).isoformat()))
+        db.execute("INSERT INTO console_text(outbox_id, until) VALUES(?,?)", (row, until.isoformat()))
 
 
 def _until(db, row_id):
@@ -45,11 +45,13 @@ def text_now(db, row, now):
     return LATE if until and until <= now else row["text"]
 
 
-def went(db, row_id):
-    """It is sent: the link or code in it is not kept."""
+def went(db, row_id, at):
+    """It is sent, at `at`. The link or code in it goes in the same write: one that is marked as sent is never looked at again."""
     if _until(db, row_id):
         db.execute("PRAGMA secure_delete=ON")   # overwritten in the file, not only given free
-        db.execute("UPDATE outbox SET text=? WHERE id=?", (SENT, row_id))
+        db.execute("UPDATE outbox SET sent_at=?, text=? WHERE id=?", (at, SENT, row_id))
+    else:
+        db.execute("UPDATE outbox SET sent_at=? WHERE id=?", (at, row_id))
 
 
 def clean_copy(path):
@@ -93,7 +95,7 @@ def take(conv, msg):
         on = msg.chat in people.values()
     except console_server.Off:
         on = False
-    minutes = None
+    now, until = conv._now(), None
     try:
         if word in OUT:
             if not on and not console_store._safe(console_store.path_for(conv.sdir)):
@@ -104,17 +106,17 @@ def take(conv, msg):
             return None
         else:
             def still():   # also looked at right before the link is kept: switched off or taken out while we waited for the file, there is none
-                now = console_server.settings(conv.sdir)
-                if now[0] != site or msg.chat not in now[2].values():
+                there = console_server.settings(conv.sdir)
+                if there[0] != site or msg.chat not in there[2].values():
                     raise console_server.Off("changed")
                 return 10
-            link = f"{site}{console_server.MOUNT}/link#{console_store.Store(conv.sdir, still).new_link(msg.chat, conv._now())}"
+            link = f"{site}{console_server.MOUNT}/link#{console_store.Store(conv.sdir, still).new_link(msg.chat, now)}"
             text, done = f"Here is your way into the console. It works once, for ten minutes. It is only for you, so please don't pass it on.\n{link}", "console-link"
-            minutes = console_store.LINK_MINUTES
+            until = store.ends(now, console_store.LINK_MINUTES * 60)
     except console_store.TooMany:
         text, done = OFTEN, "console-often"
     except Exception:  # noqa: BLE001 - the store can't be used; its words are not for the owner
         text, done = BROKEN, "console-failed"
-    put(conv.db, msg.chat, text, conv._now(), minutes, conv._answering)
+    put(conv.db, msg.chat, text, now, until, conv._answering)
     conv._record(msg, done, owner=conv._is_owner(msg))
     return done

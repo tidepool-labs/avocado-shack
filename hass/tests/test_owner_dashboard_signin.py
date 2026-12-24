@@ -387,8 +387,8 @@ class Backup(BackupTestCase):
         block = {"on": True, "site": SITE, "port": 8471, "people": {"mike": "iMessage;-;mike@shop.example"}}
         self.set_settings({**json.loads((self.repo.state / "config.json").read_text())["settings"], "console": block})
         with self.conv.db:
-            console_words.put(self.conv.db, "chat", "Here it is: link-canary", self.now, 10)
-            console_words.put(self.conv.db, "chat", "Your code is code-canary", self.now, 5)
+            console_words.put(self.conv.db, "chat", "Here it is: link-canary", self.now, self.now + 10 * MINUTE)
+            console_words.put(self.conv.db, "chat", "Your code is code-canary", self.now, self.now + 5 * MINUTE)
             console_words.put(self.conv.db, "chat", "You are signed out, words-canary", self.now)
         backup = self.backup()
         copy = (backup / "conversation.sqlite3").read_bytes()

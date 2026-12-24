@@ -120,14 +120,16 @@ class TillRemove(NoNetwork):
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
         os.chmod(self.state, 0o700)
-        token = self.state / "fake-write"
-        token.write_text(FAKE_TOKEN)
-        token.chmod(0o600)
+        for name in ("fake-read", "fake-write"):
+            token = self.state / name
+            token.write_text(FAKE_TOKEN)
+            token.chmod(0o600)
         self.block = {"environment": "sandbox", "merchantId": "FAKEMERCH0001", "tokenFile": str(self.state / "fake-read"),
-                      "writeTokenFile": str(token), "writes": True, "liveApproved": True}
+                      "writeTokenFile": str(self.state / "fake-write"), "writes": True, "liveApproved": True}
         self.till = RemovalTill(items=[KOMBUCHA, SHOP_ITEM])
         engine = chat.BundleEngine(self.state, from_settings(self.block),
-                                   lambda t: CloverWriteClient("FAKEMERCH0001", t, self.till, min_interval=0), mike=OWNER)
+                                   lambda t, check=None: CloverWriteClient("FAKEMERCH0001", t, self.till,
+                                                                            min_interval=0, check=check), mike=OWNER)
         self.desk = chat.TillDesk(str(self.state), self.block, engine=engine)
 
     def ask(self, text):

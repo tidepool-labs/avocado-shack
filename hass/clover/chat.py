@@ -17,8 +17,8 @@ from decimal import Decimal
 
 from hass import voice
 from hass.clover import batch, cache, drafts as d, links as linkmod, reads, reports
-from hass.clover.apply import ApplyEngine
-from hass.clover.client import CloverNotFound
+from hass.clover.apply import NOT_OWNER, ApplyEngine
+from hass.clover.client import CloverNotFound, SessionEnded
 from hass.clover.config import from_settings
 from hass.clover.mapper import (CATEGORIES, MapError, NotExact, ambiguous_reply, cents_from_text, format_money, norm_name, parse_item, parse_items,
                                 parse_site_product, resolve_exact)
@@ -43,9 +43,11 @@ TILL_WRITES = (("received", re.compile(r"(?:we )?received (?P<n>\d+(?:\.\d+)?) (
                ("delete", re.compile(r"(?:delete|remove) (?P<q>.+?) (?:from|off) the till (?:permanently|for good|forever)", re.I)),
                ("delete", re.compile(r"permanently (?:delete|remove) (?P<q>.+?) (?:from|off) the till", re.I)),
                ("take_off", re.compile(r"(?:take|remove) (?P<q>.+?) (?:off|from) the till", re.I)))
+COUNTS = re.compile(r"\s*counts? on the till\s*:(.+)", re.I | re.S)   # AGE-7674: many in one message, also one per line
 CODED, SITE_OPS = re.compile(r"(yes|no|undo) ([0-9a-f]{8})"), frozenset({"product.set_availability", "product.clear_availability"})
+NEXT = re.compile(r"(?:show me )?(?:the )?next till change")   # AGE-7674: the prepared changes, one yes each
 HOW = "I change the till only with a few fixed sentences, like " + voice.quote("set Sunshine olive oil to 7") + ". Say help to see them all."
-NOT_OWNER = "I only change the till for the owner, in his own chat. Nothing was changed."
+
 TILL_DOWN, SITE_UNKNOWN = "I can't reach the till, so nothing was changed.", "I couldn't check the website for that item, so nothing was prepared."
 NOT_DONE = {"failed": "I sent that to the till, but when I read it back it did not show the change. I stopped there; nothing else was changed.",
             "uncertain": "I couldn't tell whether the till took that change. I won't send it again; please check that item on the till."}
@@ -64,6 +66,7 @@ HELP = "Till (each needs your yes and its code): " + "; ".join(map(voice.quote, 
     "put Sunshine olive oil in Pantry on the till", "rename category Snacks to Chips and nuts on the till",
     "label Sunshine olive oil as Local on the till", "take the label Local off Sunshine olive oil on the till",
     "charge no tax on Sunshine olive oil on the till", "charge tax on Blue mug on the till",
+    "count on the till: Sunshine olive oil 7", "next till change",
     "take Sunshine olive oil off the till",
     "delete Sunshine olive oil from the till permanently", "undo <code>"))) + "." \
        + " Website links (owner only): " + "; ".join(map(voice.quote, ("link all <code>", "link Sunshine olive oil to <SKU>", "unlink Sunshine olive oil",
@@ -77,36 +80,43 @@ STOCK_NO = "That stock code is not waiting for you, so nothing was changed."
 class BundleEngine(ApplyEngine):
     """HASS-CLOVER-4: CLOVER-3's engine plus a website word riding on a count (to 0, or up from 0): never a till field, never read back."""
 
-    def offer(self, draft, *, sender, chat, image_sha256=None):
+    def offer(self, draft, *, sender, chat, image_sha256=None, preview_session=None):
         if (sender, chat) not in self.owners or ";+;" in chat or any(o.get("op") not in SITE_OPS for o in draft.site_ops):
             raise d.DraftRefused(NOT_OWNER)
         if draft.kind == "set_hidden":   # wording only (not hashed): drafts.build_set_hidden states the 'before' backwards
             w = ("showing", "hidden")
             draft = replace(draft, lines=(draft.lines[0], f"  On the till: {w[draft.before['hidden']]} -> {w[draft.after['hidden']]}", *draft.lines[2:]))
-        return self._offer(draft, sender, chat, image_sha256)
+        return self._offer(draft, sender, chat, image_sha256, preview_session)
 
     _matches = staticmethod(lambda entry, raw: ApplyEngine._matches({**entry, "after": {k: v for k, v in entry["after"].items() if k != "site"}}, raw))
 
     def undo(self, code, *, sender, chat, site=lambda item_id: None):
+        if (sender, chat) not in self.owners or ";+;" in chat:
+            raise d.DraftRefused(NOT_OWNER)
         if (back := batch.undo(self, code, sender=sender, chat=chat)) is not None:   # a list: the reverse list, its own code and yes
             return back
         with self.journal.locked() as db:   # CLOVER-3's undo, given the linked website product so its word goes back too
             row = db.execute("SELECT result FROM changes WHERE code=? AND status='applied' AND sender=? AND chat=?", (code, sender, chat)).fetchone()
             if not row:
                 raise d.DraftRefused("That code is not a till change I made, so there is nothing to undo.")
+            sess = self._gate(db, code)
             e = json.loads(row[0])
-            current = None if e["kind"] == "delete_item" else parse_item(self._client().get_item(e["result_item_id"]))
-            try:
-                draft = d.build_undo(e, current, self.config, site_product=site(e["result_item_id"]))
-            except d.DraftRefused as exc:
-                if e["kind"] == "set_stock" and e["before"].get("stock") is None and (made := db.execute(
+        preview_session = sess["id"] if sess else None
+        current = None if e["kind"] == "delete_item" else parse_item(self._preview_client(preview_session, undo=code).get_item(e["result_item_id"]))
+        try:
+            draft = d.build_undo(e, current, self.config, site_product=site(e["result_item_id"]))
+        except d.DraftRefused as exc:
+            if e["kind"] == "set_stock" and e["before"].get("stock") is None:
+                with self.journal.reading() as db:
+                    made = db.execute(
                         "SELECT code FROM changes WHERE status='applied' AND sender=? AND chat=? AND json_extract(result,'$.kind')='create_item'"
-                        " AND json_extract(result,'$.result_item_id')=?", (sender, chat, e["result_item_id"])).fetchone()):
+                        " AND json_extract(result,'$.result_item_id')=?", (sender, chat, e["result_item_id"])).fetchone()
+                if made:
                     raise d.DraftRefused(f"{exc} To take this new item off the register, say undo {made[0]}.") from None
-                if e["kind"] != "create_item":
-                    raise
-                draft = self._take_off(e, current)
-        return self.offer(draft, sender=sender, chat=chat)
+            if e["kind"] != "create_item":
+                raise
+            draft = self._take_off(e, current)
+        return self.offer(draft, sender=sender, chat=chat, preview_session=preview_session)
 
     def _take_off(self, entry, current):
         """The one-step reverse of a new item whose count (or name) changed after it was created: hide exactly the item this create
@@ -194,10 +204,14 @@ class TillDesk:
         return "TillDesk(read-only)"
 
     def first(self, text, sender, chat):
-        """Till words before the commands: (yes|no|undo, code) of this sender's till change here, or `show <item> on the till`, a till rename or a till category, a label, the tax of an item."""
+        """Till words before the commands: (yes|no|undo, code) of this sender's till change here, or `show <item> on the till`, a till rename or a till category, a label, the tax of an item or counts."""
         t = _clean(text) if self.engine is not None else ""
         if t.startswith(("show ", "rename ", "change the name of ", "put ", "label ", "take the label ", "remove the label ", "charge ")) and t.endswith(" on the till"):
             return self._till_write(text)
+        if self.engine is not None and (m := COUNTS.fullmatch(text or "")):
+            return ("till", "counts", m[1].strip(), None)
+        if self.engine is not None and NEXT.fullmatch(t):
+            return ("till", "next", None, None)
         if m := CODED.fullmatch(t):
             with self.engine.journal.locked() as db:
                 return (m[1], m[2]) if db.execute("SELECT 1 FROM changes WHERE code=? AND sender=? AND chat=?", (m[2], sender, chat)).fetchone() else None
@@ -294,13 +308,14 @@ class TillDesk:
             return "I couldn't compare the till with the website. Nothing changed."
 
     def answer(self, intent, now, *, sender=None, chat=None, worktree=None):
-        """The reply text for a parsed intent at `now` (timezone-aware). Till names and SKUs are quoted (shown as the till has them)."""
+        """The reply text for a parsed intent at `now` (timezone-aware). Till names and SKUs are quoted (shown as the till has them).
+        For counts `now` is when the owner sent them, as ISO text, or None when that is not known."""
         if intent[0] == "write":
             return WRITE_REPLY if self.engine is None else HOW
         if intent[0] == "link":
             return voice.till(self._link(intent[1:], sender, chat, worktree))
         if intent[0] in ("till", "no", "undo", "yes"):
-            return voice.till(self._change(intent, sender, chat, worktree))
+            return voice.till(self._change(intent, sender, chat, worktree, now))
         snapshot, reachable = self._snapshot()
         if snapshot is None:
             return NEVER_READ if reachable else DOWN_NO_DATA
@@ -366,26 +381,42 @@ class TillDesk:
             return "I couldn't record that just now, so nothing was changed. Please try again in a minute."
         return "Okay, those website stock words will go up with the next till reads." if yes else "Okay, I've dropped those website stock words. Nothing was changed on the website."
 
-    def _change(self, intent, sender, chat, worktree):
+    def _change(self, intent, sender, chat, worktree, now=None):
         if intent[0] == "yes":   # only while paused; the real yes is `approve`
             return f"Changes are paused, so I haven't changed the till. Say resume changes, then reply yes {intent[1]}."
         if intent[0] == "no":
             self.drop(intent[1], sender, chat)
             return "Okay, I've cancelled that. Nothing changed on the till."
         try:
+            if self.engine is None:
+                return WRITE_REPLY
             if intent[0] == "undo":
                 return self.engine.undo(intent[1], sender=sender, chat=chat, site=lambda iid: self._site(iid, worktree))[1]
+            if intent[1] == "counts":
+                return batch.counts(self.engine, intent[2], now, sender=sender, chat=chat)[1]
+            if intent[1] == "next":
+                return batch.next_prepared(self.engine, self._prepared(), sender=sender, chat=chat)[1]
             if one := {"rename": batch.rename, "category_name": batch.rename_category, "label": batch.label, "unlabel": batch.unlabel, "tax": batch.tax, "category": batch.categorize}.get(intent[1]):
                 return one(self.engine, *intent[2:], sender=sender, chat=chat)[1]
-            return self.engine.offer(self._draft(*intent[1:], worktree), sender=sender, chat=chat)[1]
-        except MapError as exc:   # DraftRefused, NotExact, a bad price and SITE_UNKNOWN are plain sentences for the owner
+            preview_session = self.engine._preview_start(sender, chat)
+            client = self.engine._preview_client(preview_session)
+            return self.engine.offer(self._draft(client, intent[1], intent[2], intent[3], worktree),
+                                     sender=sender, chat=chat, preview_session=preview_session)[1]
+        except (MapError, SessionEnded) as exc:   # these errors are plain sentences for the owner
             return str(exc)
         except Exception:  # noqa: BLE001 - the till could not be read or the token is not usable: nothing is drafted
             return TILL_DOWN
 
-    def _draft(self, kind, query, value, worktree):
+    def _prepared(self):
+        """The prepared changes, or none when there is no private, whole file."""
+        try:
+            return json.loads(reports._read_regular(f"{self.state}/{batch.PREPARED}"))["lists"]
+        except (OSError, ValueError, KeyError, TypeError, cache.CacheUnsafe):
+            return []
+
+    def _draft(self, client, kind, query, value, worktree):
         """The drafts.py draft for one fixed sentence, from the till as it is now (a live read, never the cache)."""
-        client, cfg = self.engine._client(), self.config
+        cfg = self.config
         if kind == "new_counted":
             fields = re.fullmatch(r"([^,]+),\s*\$?([0-9]+\.[0-9]{2}),\s*stock ([0-9]+)", query, re.I)
             if not fields:

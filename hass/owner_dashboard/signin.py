@@ -1,23 +1,39 @@
-"""The owners' sign-in for the dashboard (AGE-8149): a link that works once, then a cookie on that phone. Built, off: nothing mounts it.
+"""The owners' sign-in for the dashboard (AGE-8149): their pages at the console's own address. Built, off: nothing mounts it.
 
-`front()` is `views.handle()` with one more page, SIGN_IN. While the dashboard is switched off that page is the same fixed denial as
-everything else, and no store is touched. The store of links and sessions (hass/console_store.py) is handed in: this package still
-writes nothing itself and imports no writer.
+`front()` is `views.handle()` with the pages below. While the dashboard is switched off everything is the same fixed denial, and no store is
+touched. The store (hass/console_passkeys.py) and `tell`, which texts one owner, are handed in: this package still writes nothing itself and
+imports no writer. `people` maps the name somebody types, in small letters, to an owner.
 
-- Opening the link shows a button and changes nothing. Messages and other apps open links on their own to draw a preview; that must
-  not use the link up. The page is the same for any link, right or wrong, so it tells a stranger nothing.
-- Pressing the button (POST) spends the link and sets the cookie. A link that is wrong, used or too old gets one fixed page.
-- The cookie is a random secret, not an identity: `verify` asks the store whose session it is, on every request. It is for this one
-  host (`__Host-`), only over https, not readable by scripts, and not sent along when another site posts here.
+- The first time, Hass texts a link. Opening it shows a button and changes nothing: Messages opens links on its own to draw a preview. The page is
+  the same for any link. Pressing the button spends the link, signs the phone in and goes to his own page, to make a passkey or a password.
+- Later: Face ID or a fingerprint, or the name and password. On a device we don't remember, six digits by text as well.
+- A wrong name, a wrong password, a locked one: the visitor always gets the page that asks for the six digits, and there the same sentence.
+  `tell` must only put the text in a queue: a page that waits for a right password's text to go out would be slower, and say so.
+- The cookies are random secrets, not identities: `verify` asks the store whose session it is, on every request. They are for this one host
+  (`__Host-`), only over https, not readable by scripts, and not sent along when another site posts here. A post must also come from our own page.
 - Whether that person may look is still decided by access.authorize: enrolled, not revoked, session not over.
+- One small script, for the passkey only, in the page itself and allowed by its hash. It sends nothing; it fills in the form. All links are
+  relative, so the whole console can live under a path of the website.
 """
+import secrets
+from base64 import b64encode, urlsafe_b64decode, urlsafe_b64encode
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from hashlib import sha256
 from html import escape
+from pathlib import Path
 
-from . import OFF, access, views
+from . import OFF, access, periods, views
 
-SIGN_IN = "/sign-in"
-COOKIE = "__Host-console"
-_MAX = 200   # no link or cookie of ours is this long
+COOKIE, DEVICE, WAITING = "__Host-console", "__Host-device", "__Host-code"
+DEVICE_SECONDS, CODE_SECONDS = 365 * 86_400, 300
+_MAX = 6000   # no field of ours is this long: a passkey's answer is the longest
+SCRIPT = (Path(__file__).resolve().parent / "static" / "passkey.js").read_text(encoding="utf-8")
+SCRIPT_HEADERS = tuple((name, value.replace("style-src", f"script-src 'sha256-{b64encode(sha256(SCRIPT.encode('utf-8')).digest()).decode('ascii')}'; style-src")
+                        if name == "Content-Security-Policy" else value) for name, value in views.PRIVATE_HEADERS)
+WEAK = {"short": "That password is too short. Take at least 12 characters: three or four words are good.", "long": "That password is too long.",
+        "common": "That password is too easy to guess. Three or four words of your own are good."}
+AGAIN = '<p><a href="sign-in">Try again</a></p>'
 
 
 class LinkSignIn:
@@ -30,52 +46,263 @@ class LinkSignIn:
         return "LinkSignIn()"
 
     def verify(self, request):
-        found = _cookies(request.headers)
-        got = self.store.session(found[0], self.clock()) if len(found) == 1 else None   # two of them: somebody planted one
+        got = self.store.session(_cookie(request, COOKIE), self.clock())
         return access.Session(*got) if got else None
 
 
-def _cookies(headers):
+@dataclass(frozen=True)
+class _Visit:
+    request: views.Request
+    form: tuple = field(repr=False)
+    now: datetime
+    store: object
+    people: dict = field(repr=False)
+    tell: object
+    who: str | None = field(repr=False)   # the owner the gate let through, else None
+
+    @property
+    def session(self):
+        return _cookie(self.request, COOKIE)
+
+    def fields(self, *names):
+        """The values of a form that has exactly these fields, once each; else a _Bad."""
+        given = dict(self.form)
+        if len(self.form) != len(names) or set(given) != set(names) or not all(isinstance(v, str) and len(v) <= _MAX for v in given.values()):
+            raise _Bad()
+        return [given[n] for n in names]
+
+    def text(self, who, words):
+        """Text an owner. When that fails the page goes on as always: otherwise it would tell a visitor that his password was right."""
+        try:
+            self.tell(who, words)
+        except Exception:   # noqa: BLE001 - the page that asks for the code says what to do when none comes
+            pass
+
+
+class _Bad(ValueError):
+    pass
+
+
+def _cookies(headers, wanted=COOKIE):
     return [value.strip() for name, line in headers if name.lower() == "cookie" for key, _, value in (part.partition("=") for part in line.split(";"))
-            if key.strip() == COOKIE]
+            if key.strip() == wanted]
 
 
-def _one(pairs):
-    """The link's secret from exactly one pair ("t", secret), else None."""
-    return pairs[0][1] if len(pairs) == 1 and pairs[0][0] == "t" and isinstance(pairs[0][1], str) and 0 < len(pairs[0][1]) <= _MAX else None
+def _cookie(request, name):
+    found = _cookies(request.headers, name)
+    return found[0] if len(found) == 1 else None   # two of them: somebody planted one
 
 
-SPENT = views.Response(403, views._page("Link not valid", "<h1>That link doesn't work any more.</h1><p>It works once, for ten minutes. "
-                                                         "Text Hass: console. You get a new one.</p>"), "denied")
+def _set(name, value, seconds):
+    return "Set-Cookie", f"{name}={value}; Path=/; Max-Age={seconds}; Secure; HttpOnly; SameSite=Lax"
 
 
-def _button(secret):
-    return views.Response(200, views._page("Sign in", f'<h1>Avocado Shack</h1><form class="filters" method="post" action="{SIGN_IN}">'
-                                                      f'<input type="hidden" name="t" value="{escape(secret)}"><button type="submit">Open the console</button></form>'
-                                                      "<p>This phone stays signed in for 30 days. Only press it on your own phone.</p>"), "shown")
+def _go(where, *cookies, outcome="shown"):
+    return views.Response(303, b"", outcome, views.PRIVATE_HEADERS + (("Location", where), *cookies))
 
 
-def front(request, form=(), *, now, config=OFF, store=None, sources=None):
-    """The Response to `request`; `form` is the (name, value) pairs of a posted form, read by the host only for a POST to SIGN_IN."""
-    if request.path != SIGN_IN:
-        return views.handle(request, now=now, config=config, sign_in=access.NO_SIGN_IN if store is None else LinkSignIn(store, lambda: now), sources=sources)
-    response = _sign_in(request, form, now, config, store)
-    return views.replace(response, body=b"") if request.method == "HEAD" else response
+def _show(title, body, status=200, outcome="shown", script=False):
+    page = views._page(title, body + (f"<script>{SCRIPT}</script>" if script else ""))
+    return views.Response(status, page, outcome, SCRIPT_HEADERS if script else views.PRIVATE_HEADERS)
 
 
-def _sign_in(request, form, now, config, store):
-    if store is None or not config.switched_on():
-        return views.DENIED
-    if request.method in views.METHODS:
-        secret = _one(request.query)
-        return SPENT if secret is None else _button(secret)
-    if request.method != "POST":
-        return views.NOT_ALLOWED
+def _b64(raw):
+    return urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _unb64(text):
     try:
-        got = store.redeem(_one(form), now)
-    except Exception:   # the store can't be used: nobody is signed in
+        return urlsafe_b64decode(text.encode("ascii") + b"=" * (-len(text) % 4))
+    except ValueError:
+        raise _Bad() from None
+
+
+FIRST = _go("sign-in", outcome="denied")   # nobody is signed in here
+SPENT = _show("Link not valid", "<h1>That link doesn't work any more.</h1><p>It works once, for ten minutes. Text the word console to Hass for a new one.</p>", 403, "denied")
+UNKNOWN = _show("Not signed in", f"<h1>That didn't work.</h1><p>This passkey isn't one of ours, or the page was open for more than five minutes.</p>{AGAIN}"
+                                 "<p>No passkey here yet? Use your password, or text the word console to Hass. He sends you a link.</p>", 403, "denied")
+
+
+# signing in
+
+def _signed_in(visit, got, where):
+    """The cookies of a new session. This device is remembered from now on: next time his passkey is enough here."""
+    device = visit.store.remember(got[0], visit.now)
+    return _go(where, _set(COOKIE, *got), _set(DEVICE, device, DEVICE_SECONDS), _set(WAITING, "", 0), outcome="signed-in")
+
+
+def _ask_code(visit, got):
+    """On to the page for the six digits, with a secret that fits the code that was texted, or one that fits nothing."""
+    if got.pending:
+        visit.text(visit.store.whose(got.pending), f"Your code for the Avocado Shack console is {got.code}. It works for 5 minutes. If you are not signing in right now, "
+                                                   "somebody else tried: don't give it to anyone.")
+    return _go("code", _set(WAITING, got.pending or secrets.token_urlsafe(32), CODE_SECONDS))
+
+
+def _locked(visit, who):
+    visit.text(who, "Somebody typed a wrong password or code for your Avocado Shack console too often, so your password is locked for a while. Face ID and the devices you are signed in on still work. "
+                    "Was it you? Text me: console. You get a new link.")
+
+
+def _passkey_form(action, challenge, label, **more):
+    data = "".join(f' data-{k}="{escape(v)}"' for k, v in {"challenge": _b64(challenge), **more}.items())
+    names = ("client", "data") if more else ("id", "client", "data", "signature")
+    return (f'<form class="filters" id="passkey" method="post" action="{action}"{data}>' + "".join(f'<input type="hidden" name="{n}">' for n in names)
+            + f'<button type="submit">{label}</button></form><p id="passkey-note" hidden>That didn\'t work. Try again, or use a password.</p>')
+
+
+def _sign_in_page(visit):
+    if visit.request.query:
+        secret = visit.request.query[0][1] if len(visit.request.query) == 1 and visit.request.query[0][0] == "t" else ""
+        if not isinstance(secret, str) or not 0 < len(secret) <= 200:
+            return SPENT
+        return _show("Sign in", f'<h1>Avocado Shack</h1><form class="filters" method="post" action="sign-in"><input type="hidden" name="t" value="{escape(secret)}">'
+                                '<button type="submit">Open the console</button></form><p>This phone stays signed in for 30 days. Only press it on your own phone.</p>')
+    return _show("Sign in", "<h1>Avocado Shack</h1>" + _passkey_form("passkey", visit.store.challenge(visit.now), "Sign in with Face ID or fingerprint")
+                 + '<details><summary>Use a password</summary><form class="filters" method="post" action="password"><label for="name">Your first name</label>'
+                   '<input id="name" name="name" autocomplete="username" required maxlength="80"><label for="password">Password</label>'
+                   '<input id="password" name="password" type="password" autocomplete="current-password" required maxlength="200"><button type="submit">Sign in</button></form></details>'
+                   "<p>First time here, or a new phone? Text the word console to Hass. He sends you a link.</p>", script=True)
+
+
+def _use_link(visit):
+    secret, = visit.fields("t")
+    got = visit.store.redeem(secret, visit.now)
+    return SPENT if got is None else _signed_in(visit, got, "account")
+
+
+def _use_passkey(visit):
+    session, more = visit.store.sign_in(*map(_unb64, visit.fields("id", "client", "data", "signature")), _cookie(visit.request, DEVICE), visit.now)
+    if session is not None:
+        return _go("./", _set(COOKIE, *session), outcome="signed-in")
+    return _ask_code(visit, more) if more.pending else UNKNOWN
+
+
+def _use_password(visit):
+    name, password = visit.fields("name", "password")
+    who = visit.people.get(name.strip().casefold())
+    got = visit.store.password(who, password, visit.now)
+    if got.locked and not got.pending:
+        _locked(visit, who)
+    return _ask_code(visit, got)
+
+
+def _code_page(visit, wrong=False):
+    if _cookie(visit.request, WAITING) is None:
+        return FIRST
+    return _show("Your code", "<h1>Your code</h1>" + ("<p><strong>That didn't work.</strong> A code works once, for five minutes and three tries.</p>" if wrong else "")
+                 + "<p>If what you gave was right, Hass is texting you six digits now.</p>"
+                   '<form class="filters" method="post" action="code"><label for="code">Six digits</label><input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" required maxlength="12">'
+                   f'<button type="submit">Sign in</button></form><p>No text after a minute? Then the name or password wasn\'t right, or it is locked for a while.</p>{AGAIN}',
+                 403 if wrong else 200, "denied" if wrong else "shown")
+
+
+def _use_code(visit):
+    code, = visit.fields("code")
+    pending = _cookie(visit.request, WAITING)
+    who = visit.store.whose(pending)
+    got, locked = visit.store.confirm(pending, "".join(code.split()), visit.now)
+    if locked:
+        _locked(visit, who)
+    return _code_page(visit, wrong=True) if got is None else _signed_in(visit, got, "./")
+
+
+# his own page
+
+def _day(moment):
+    return "never" if moment is None else f"{moment.astimezone(periods.PACIFIC):%B %-d, %Y}"
+
+
+def _account(visit, note=""):
+    challenge, person, has = visit.store.new_passkey(visit.session, visit.now)
+    name = next((n for n, who in visit.people.items() if who == visit.who), "owner").title()
+    rows = "".join(f'<li>Made {_day(made)}, last used {_day(used)}<form class="filters" method="post" action="remove-passkey"><input type="hidden" name="id" value="{_b64(i)}">'
+                   '<button type="submit">Remove</button></form></li>' for i, made, used in visit.store.mine(visit.session, visit.now))
+    return _show("How you sign in", f'<h1>How you sign in, {escape(name)}</h1><p><a href="./">Go to the shop\'s numbers</a></p>' + (f"<p><strong>{escape(note)}</strong></p>" if note else "")
+                 + '<section class="card"><h2>Face ID or fingerprint</h2><p>The easiest way. Your face or finger never leaves your phone.</p>'
+                 + _passkey_form("new-passkey", challenge, "Set it up on this device", person=_b64(person), name=name, has=" ".join(map(_b64, has))) + f"<ul>{rows}</ul></section>"
+                 + '<section class="card"><h2>Password</h2><p>For a device without Face ID or fingerprint. Each time you sign in with it, Hass also texts you six digits. A new password signs your other devices out.</p>'
+                   '<form class="filters" method="post" action="new-password"><label for="password">New password, at least 12 characters</label>'
+                   '<input id="password" name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="200"><button type="submit">Save the password</button></form></section>'
+                   '<section class="card"><h2>Sign out everywhere</h2><p>Signs out every phone and computer, this one too.</p>'
+                   '<form class="filters" method="post" action="sign-out"><button type="submit">Sign out everywhere</button></form></section>', 400 if note else 200, script=True)
+
+
+def _new_passkey(visit):
+    if not visit.store.add(visit.session, *map(_unb64, visit.fields("client", "data")), visit.now):
+        return _account(visit, "That didn't work. Please try once more.")
+    visit.text(visit.who, "Face ID or a fingerprint was just set up for your Avocado Shack console. If that wasn't you, text me: sign out everywhere.")
+    return _go("account")
+
+
+def _remove_passkey(visit):
+    visit.store.remove(visit.session, _unb64(*visit.fields("id")), visit.now)
+    return _go("account")
+
+
+def _new_password(visit):
+    password, = visit.fields("password")
+    try:
+        saved = visit.store.set_password(visit.session, password, visit.now)
+    except ValueError as weak:
+        return _account(visit, WEAK.get(str(weak), WEAK["common"]))
+    if not saved:
+        return FIRST
+    visit.text(visit.who, "The password of your Avocado Shack console was just changed. If that wasn't you, text me: sign out everywhere.")
+    return _go("account", _set(DEVICE, visit.store.remember(visit.session, visit.now), DEVICE_SECONDS))
+
+
+def _sign_out(visit):
+    visit.fields()
+    visit.store.sign_out(visit.who)
+    return _go("sign-in", *(_set(name, "", 0) for name in (COOKIE, DEVICE, WAITING)))
+
+
+# path -> (for looking, for a post, whether an owner must be signed in)
+PAGES = {
+    "/sign-in": (_sign_in_page, _use_link, False),
+    "/passkey": (None, _use_passkey, False),
+    "/password": (None, _use_password, False),
+    "/code": (_code_page, _use_code, False),
+    "/account": (_account, None, True),
+    "/new-passkey": (None, _new_passkey, True),
+    "/remove-passkey": (None, _remove_passkey, True),
+    "/new-password": (None, _new_password, True),
+    "/sign-out": (None, _sign_out, True),
+}
+
+
+def front(request, form=(), *, now, config=OFF, store=None, sources=None, people=None, tell=None):
+    """The Response to `request`; `form` is the (name, value) pairs of a posted form, read by the host only for a POST to one of PAGES."""
+    response = _front(request, tuple(form), now, config, store, sources, people or {}, tell)
+    return replace(response, body=b"") if request.method == "HEAD" else response
+
+
+def _front(request, form, now, config, store, sources, people, tell):
+    if store is None or tell is None or not config.switched_on():
+        return views.DENIED
+    sign_in = LinkSignIn(store, lambda: now)
+    if request.path not in PAGES:
+        response = views.handle(request, now=now, config=config, sign_in=sign_in, sources=sources)
+        return FIRST if response.outcome == "denied" and request.method in views.METHODS else response
+    look, post, signed_in = PAGES[request.path]
+    if request.method in views.METHODS:
+        page = look
+    elif request.method != "POST":
+        return views.NOT_ALLOWED
+    else:
+        page = post
+        sites = [value for name, value in request.headers if name.lower() == "sec-fetch-site"]
+        if sites not in ([], ["same-origin"]):   # another page, also one of a neighbour address, sent this form; an old browser says nothing
+            return views.BAD_REQUEST
+    if page is None:
+        return views.NOT_FOUND
+    grant = access.authorize(request, config, sign_in, now)
+    if signed_in and grant is None:
+        return FIRST
+    try:
+        return page(_Visit(request, form, now, store, people, tell, grant and grant.entitlement.principal))
+    except _Bad:
+        return views.BAD_REQUEST
+    except Exception:   # the store can't be used: nobody is signed in, nothing is shown
         return views.FAILED
-    if got is None:
-        return SPENT
-    cookie = f"{COOKIE}={got[0]}; Path=/; Max-Age={got[1]}; Secure; HttpOnly; SameSite=Lax"
-    return views.Response(303, b"", "signed-in", views.PRIVATE_HEADERS + (("Location", "/"), ("Set-Cookie", cookie)))

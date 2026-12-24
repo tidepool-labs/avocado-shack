@@ -49,6 +49,9 @@ env:
   # SKILLS-PIC-2: the image library the house-style picture code needs (hass/newitem_render.py). One exact
   # version here and in docs/hass/PILLOW-HOST.md (the host install); change both together.
   PILLOW_VERSION: "13.0.0"
+  # Checks the signature of an owner's passkey (hass/console_passkeys.py). The versions of the host's own Ubuntu 24.04
+  # packages python3-cryptography and python3-cffi-backend; pycparser only comes along with cffi.
+  CRYPTOGRAPHY: "cryptography==41.0.7 cffi==1.16.0 pycparser==2.21"
   # Hass shard jobs on the full tier. The suite is ~1150 s of measured module time (hass/tests/ci_weights.json),
   # so 4 shards are ~290 s each; 4 shards + quick + site are 6 concurrent hosted jobs (the free
   # public-repo limit is 20). Retune with the repo variable HASS_SHARD_JOBS (1-8) without a code change.
@@ -86,10 +89,10 @@ jobs:
         continue-on-error: true
         run: python3 tools/check_public_tree.py
 
-      - name: Install pinned Pillow (per job, no shared files)
+      - name: Install pinned Pillow and cryptography (per job, no shared files)
         run: |
           dir="$RUNNER_TEMP/pillow"
-          python3 -m pip install --quiet --disable-pip-version-check --no-input --only-binary=:all: --target "$dir" "Pillow==$PILLOW_VERSION"
+          python3 -m pip install --quiet --disable-pip-version-check --no-input --only-binary=:all: --target "$dir" "Pillow==$PILLOW_VERSION" $CRYPTOGRAPHY
           echo "PYTHONPATH=$dir" >> "$GITHUB_ENV"
 
       # The whole directory: test_live_selftest_parse_depth.py and test_mac_setup_listener.py sat beside the Pillow
@@ -209,10 +212,10 @@ jobs:
           path: ${{ runner.temp }}/apt-debs
           key: apt-debs-v1-${{ steps.apt-debs.outputs.key }}
 
-      - name: Install pinned Pillow (per job, no shared files)
+      - name: Install pinned Pillow and cryptography (per job, no shared files)
         run: |
           dir="$RUNNER_TEMP/pillow"
-          python3 -m pip install --quiet --disable-pip-version-check --no-input --only-binary=:all: --target "$dir" "Pillow==$PILLOW_VERSION"
+          python3 -m pip install --quiet --disable-pip-version-check --no-input --only-binary=:all: --target "$dir" "Pillow==$PILLOW_VERSION" $CRYPTOGRAPHY
           echo "PYTHONPATH=$dir" >> "$GITHUB_ENV"
 
       # Three timing-packed unittest processes share the existing hosted job (4 cores), not additional runner slots.

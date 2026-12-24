@@ -46,6 +46,11 @@ boundary test fails any PR that makes the storefront, the site generator, the pu
 `hass/owner_dashboard/signin.py` is the sign-in for the gate above, and `hass/console_store.py` keeps its links and sessions. Nothing
 mounts them, nothing makes a link yet, and no owner is enrolled. Turning it on, and making the console reachable, is Graham's decision.
 
+- The pages: `/sign-in` (the link's button; or Face ID, or a name and password), `/code` (the six digits), `/account` (his passkeys, a new password, sign out everywhere).
+  All links in them are relative, so the console can live under a path of the website; the server must send `/admin` on to `/admin/`.
+- A visitor who gives a wrong name or password gets the same pages as with a right one. The host hands over `tell`, which texts one owner and must only queue the text.
+  An owner is texted his code, a lock, a new passkey and a new password.
+- One script, `static/passkey.js`, in the page and allowed by its hash. It fills in the form and talks to nobody. A form is taken only from our own page.
 - An owner texts Hass `console` (to build) and gets a link in his own private chat. It works once, for 10 minutes, and ends every earlier
   link of his. At most 5 links an hour.
 - Opening the link only shows a button, because Messages opens links by itself to draw a preview. Pressing the button spends the link and
@@ -55,11 +60,16 @@ mounts them, nothing makes a link yet, and no owner is enrolled. Turning it on, 
 - Every request asks the store and then the owner gate, so signing out, revoking an owner or switching the dashboard off works at once.
 - Who holds an owner's unlocked, signed-in phone can read the console, as he can approve changes by text today.
 
-Graham decided on 2026-12-23 that the console becomes a page of the website with sign-in credentials for Mike and him. First part, built and used by nothing yet:
+Graham decided on 2026-12-23 that the console becomes a page of the website with sign-in credentials for Mike and him. First part:
 `hass/console_credentials.py`, a password of the owner's own. He sets it on a phone the link signed in. On another device he gives the password and then six digits that
 Hass texts him (5 minutes, 3 tries, at most 5 codes an hour). Setting a new one signs his other devices out. Five wrong tries in 15 minutes lock his password for 15
 minutes, ten in a day until he uses a new link (signing in in between resets neither); phones that are signed in stay signed in, so a stranger can't shut him out. At least 12 characters; common ones are
-refused. The file keeps scrypt hashes only. A refusal never says why. Passkeys (Face ID), the pages and the texts are next, each in its own review.
+refused. The file keeps scrypt hashes only. A refusal never says why.
+
+Second part: `hass/console_passkeys.py`, passkeys (Face ID, fingerprint). A phone the link signed in makes one; the secret half stays in the phone, the store has the
+public half. On a device we remember (5 per owner, a year) the passkey alone signs in; on any other one the six digits are needed too. "Sign out everywhere" and a new password forget the devices,
+so the next sign-in asks for the digits again. The passkeys themselves stay until their owner removes them (10 per owner). A locked password does not lock them. A passkey works only for the
+website's own address, so moving the site to another address means new passkeys. Signatures are checked with the host's Ubuntu package `python3-cryptography`.
 
 ## Pages (T009)
 

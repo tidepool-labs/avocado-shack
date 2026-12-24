@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS wrong(id INTEGER PRIMARY KEY AUTOINCREMENT, who TEXT 
 CREATE TABLE IF NOT EXISTS locks(who TEXT PRIMARY KEY, until INTEGER NOT NULL, by INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS codes(hash TEXT PRIMARY KEY, who TEXT NOT NULL, code TEXT NOT NULL, made INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS turns(who TEXT PRIMARY KEY, n INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS passkeys(id BLOB PRIMARY KEY, who TEXT NOT NULL, key BLOB NOT NULL, count INTEGER NOT NULL, made INTEGER NOT NULL, used INTEGER);
+CREATE TABLE IF NOT EXISTS devices(hash TEXT PRIMARY KEY, who TEXT NOT NULL, made INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS seal(one INTEGER PRIMARY KEY CHECK(one=1), key BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS spent(hash TEXT PRIMARY KEY, at INTEGER NOT NULL);
 """
 
 
@@ -139,10 +143,12 @@ class Store:
         return row and (row[0], datetime.fromtimestamp(row[1], timezone.utc))
 
     def sign_out(self, who):
-        """Every phone and every open link of this owner ends now. Returns how many phones were signed in."""
+        """Every phone and every open link of this owner ends now, and no device of his is remembered: a passkey then needs a code again.
+        Returns how many phones were signed in."""
         if not _safe(self._path):
             return 0
         with self._change() as db:
             db.execute("UPDATE links SET used=1 WHERE who=?", (who,))
             self._turn(db, who)
+            db.execute("DELETE FROM devices WHERE who=?", (who,))
             return db.execute("DELETE FROM sessions WHERE who=?", (who,)).rowcount

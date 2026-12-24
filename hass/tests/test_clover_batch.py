@@ -4,17 +4,19 @@ Synthetic till, fake token files, sockets patched (the admission harness). Run: 
 """
 import html
 import json
+import re
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
 from unittest import mock
 
-from hass import voice
-from hass.clover import admission, batch, cache, chat, cli, drafts as d, dryrun
+from hass import statebackup, voice
+from hass.clover import admission, batch, cache, chat, cli, credential, drafts as d, dryrun
 from hass.clover.chat import BundleEngine
-from hass.clover.client import CloverRefused, CloverWriteClient, Response, check_write
+from hass.clover.client import CloverRefused, CloverWriteClient, Response, SessionEnded, check_write
 from hass.clover.config import ConfigProblem, from_settings
 from hass.clover.mapper import barcode, parse_items
+from hass.clover.transport import UrllibTransport
 from hass.tests.test_clover_admission import Admitted, voiced
 from hass.tests.test_clover_cli import CliCase
 from hass.tests.test_clover_client import NoNetwork
@@ -90,6 +92,7 @@ class ListTill(NewItemTill):
 class Lists(Admitted):
     def setUp(self):
         super().setUp()
+        self.write_token("fake-read")
         waits = mock.patch.object(batch, "READ_AGAIN", (0, 0, 0))
         waits.start()
         self.addCleanup(waits.stop)
@@ -436,6 +439,27 @@ class OneAtATime(Lists):
         self.said(back)
         self.assertEqual(self.outcome(back)[0], ["done", "done"])
 
+    def test_two_counts_in_one_message_never_share_a_yes(self):
+        """Not when he sends them, and not with a list from before the setting changed. One count goes through."""
+        sent, text = Counts.AT, "counts on the till: Plum jam 7; Rye loaf 11"
+        self.open()
+
+        def says(text):
+            desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+            return voice.plain(desk.answer(desk.first(text, "mike", "private"), sent, sender="mike", chat="private"))
+        self.assertIn("Make 2 counts on the till?", says(text))
+        old = next(iter(self.rows()))
+        self.engine = self.make(cfg=self.one())
+        self.assertIn("Each till change needs its own yes", self.said(old))
+        self.till.items[self.ids["Old tea"]]["itemStock"] = {"quantity": 1, "modifiedTime": 4_000_000_000_000}   # sold since
+        for text in (text, "counts on the till: Plum jam 7; Unknown item 11", "counts on the till:\nPlum jam 7\nOld tea 3", "count on the till: Plum jam 7, Rye loaf 12", "counts on the till: Plum jam 7; Fig bar"):
+            with self.subTest(text=text):   # an unknown one, a stale one, one that is right already, one without a number: still two that he sent
+                self.assertIn("Each count needs its own yes, so send them one at a time, like: count on the till: Plum jam 7. Nothing was changed.", says(text))
+        self.assertEqual((list(self.rows()), self.writes()), ([old], []))
+        self.assertIn("  1. Plum jam: count ", says("count on the till: Plum jam 7"))
+        self.said(next(c for c in self.rows() if c != old))
+        self.assertEqual((len(self.writes()), self.till.items[self.ids["Plum jam"]]["itemStock"]["quantity"]), (1, 7))
+
     def test_a_window_that_is_open_already_asks_for_the_limit_at_the_yes(self):
         """The sender started with 25 and keeps running. The setting is lowered, or can't be read, between the question and the yes. A higher one waits for the next window."""
         for now, status in ((lambda: 1, "draft"), (lambda: 1 / 0, "draft"), (lambda: 2, "applied"), (lambda: 25, "applied")):
@@ -468,6 +492,287 @@ class OneAtATime(Lists):
         for bad in (0, 26, True, "5", None):
             with self.subTest(bad=bad), self.assertRaisesRegex(ConfigProblem, "listRows"):
                 from_settings({**self.settings, "listRows": bad})
+
+
+class NextTillChange(Lists):
+    """`next till change`. Believable bugs caught: a change he said no to that keeps coming back; one that comes back after its undo; one stale row
+    that blocks the rest; a prepared value written over what the till has now; a stranger who asks."""
+    LISTS = [{"kind": "C", "rows": [{"name": "Fig bar", "hidden": True}]}, {"kind": "N", "rows": [{"name": "Plum jam", "to": "Damson jam"}, {"name": "Rye loaf", "to": "Rye bread"}]}]
+
+    def setUp(self):
+        super().setUp()
+        self.engine = self.make(cfg=from_settings({k: v for k, v in self.settings.items() if k != "listRows"}))
+        self.queue([{**p, "rows": [{**r, "id": self.ids[r["name"]]} for r in p["rows"]]} for p in self.LISTS])
+        self.open()
+
+    def queue(self, lists):
+        (self.state / batch.PREPARED).write_text(json.dumps({"lists": lists}))
+
+    def next(self, sender="mike", private_chat="private"):
+        """(code or None, the answer) as the chat gives it."""
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        intent = desk.first("Next till change.", sender, private_chat)
+        self.assertEqual(intent, ("till", "next", None, None))
+        text = voice.plain(desk.answer(intent, None, sender=sender, chat=private_chat))
+        found = re.search(r"yes ([0-9a-f]{8})", text)
+        return found and found[1], text
+
+    def test_preview_is_inert_outside_the_owner_window(self):
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        for state in ("stranger", "group", "closed", "expired"):
+            with self.subTest(state=state):
+                if state == "closed":
+                    self.assertEqual(admission.close_session(self.engine.journal, self.clock)["result"], "ok")
+                if state == "expired":
+                    self.open(minutes=1)
+                    self.clock.now += 61
+                owner = "other" if state == "stranger" else "mike"
+                private = "private;+;other" if state == "group" else "private"
+                self.till.seen.clear()
+                expected = "Only the owner" if state in ("stranger", "group") else "session is not open"
+                self.assertIn(expected, self.next(owner, private)[1])
+                counts = desk.first("count on the till: Fig bar 7", owner, private)
+                self.assertIn(expected, voice.plain(desk.answer(counts, Counts.AT, sender=owner, chat=private)))
+                self.assertEqual(self.till.seen, [])
+                self.assertEqual(self.rows(), {})
+
+    def test_preview_uses_only_read_authority(self):
+        with (mock.patch("hass.clover.apply.load_token", wraps=credential.load_token) as read,
+              mock.patch("hass.clover.apply.load_write_token", side_effect=AssertionError("preview tried the write loader")) as write):
+            code, text = self.next()
+        self.assertTrue(code, text)
+        read.assert_called_once_with(self.engine.config.token_file)
+        write.assert_not_called()
+        self.assertTrue(self.till.seen)
+        self.assertEqual(self.writes(), [])
+        session = self.engine._preview_start("mike", "private")
+        with self.assertRaisesRegex(SessionEnded, "a till preview cannot send"):
+            self.engine._preview_client(session).write("POST", f"/items/{self.ids['Fig bar']}", {"hidden": True})
+        self.assertEqual(self.writes(), [])
+
+    def test_sibling_drafts_and_undo_refuse_before_reading_when_closed(self):
+        applied, _ = self.next()
+        self.said(applied)
+        maker = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        owner = {"sender": "mike", "chat": "private"}
+        single = "change the price of Plum jam to 4.70"
+        preview = voice.plain(maker.answer(maker.parse(single), Counts.AT, **owner))
+        match = re.search(r"yes ([0-9a-f]{8})", preview)
+        if match is None:
+            self.fail(preview)
+        single_code = match[1]
+        self.assertEqual(self.yes(single_code), "applied")
+        self.assertEqual(admission.close_session(self.engine.journal, self.clock)["result"], "ok")
+        for query in (
+            "rename Plum jam to Damson jam on the till", "rename category Pantry to Bread on the till",
+            "label Plum jam as Local on the till", "take the label Local off Plum jam on the till",
+            "put Plum jam in Pantry on the till", "charge no tax on Plum jam on the till", single, f"undo {applied}", f"undo {single_code}",
+        ):
+            with self.subTest(query=query):
+                self.till.seen.clear()
+                intent = maker.first(query, **owner) or maker.parse(query)
+                self.assertIsNotNone(intent)
+                text = voice.plain(maker.answer(intent, Counts.AT, **owner))
+                self.assertEqual(len(self.till.seen), 0)
+                self.assertIn("session is not open", text)
+
+    def test_inflight_preview_does_not_cross_into_the_next_window(self):
+        real = self.engine._preview_client
+
+        def change_window(*a, **kw):
+            client = real(*a, **kw)
+            self.assertEqual(admission.close_session(self.engine.journal, self.clock)["result"], "ok")
+            self.clock.now += 1
+            self.open()
+            return client
+
+        with mock.patch.object(self.engine, "_preview_client", change_window):
+            code, answer = self.next()
+        self.assertIsNone(code)
+        self.assertIn("session changed while I was reading", answer)
+        self.assertEqual(self.till.seen, [])
+        self.assertEqual(self.rows(), {})
+        self.assertTrue(self.next()[0])
+
+    def test_preview_reads_recheck_at_each_request_boundary(self):
+        from urllib.parse import urlsplit
+
+        for command, edge in (("next", "close"), ("counts", "stop"), ("next", "categories"),
+                              ("next", "page"), ("counts", "page"), ("counts", "retry")):
+            with self.subTest(command=command, edge=edge):
+                self.setUp()
+                case = self
+                sent = []
+                original = self.engine.factory
+
+                class Transport:
+                    def __call__(self, request):
+                        return self.send_checked(request, lambda: None)
+
+                    def send_checked(self, request, before):
+                        # Simulate the connection being up; no request byte has left yet.
+                        if (not sent and edge in ("close", "stop")) or len(sent) == 1:
+                            if edge == "close":
+                                admission.close_session(case.engine.journal, case.clock)
+                            else:
+                                admission.assert_stop(case.engine.journal)
+                        before()
+                        sent.append(urlsplit(request.url).path.rsplit("/", 1)[1])
+                        if edge == "retry" and len(sent) == 1:
+                            return Response(503)
+                        if edge == "page" and len(sent) > 1:
+                            return Response(200, {}, b'{"elements":[]}')
+                        return case.till(request)
+
+                def factory(token, check=None):
+                    client = original(token, check=check)
+                    client._transport, client._sleep = Transport(), lambda _: None
+                    if edge == "page":
+                        client._page_size = 4  # ListTill returns all four on its first item page.
+                    return client
+
+                self.engine.factory = factory
+                desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+                intent = ("till", "next", None, None) if command == "next" else desk.first("count on the till: Fig bar 7", "mike", "private")
+                reply = voice.plain(desk.answer(intent, Counts.AT, sender="mike", chat="private"))
+                self.assertEqual(sent, [] if edge in ("close", "stop") else ["items"])
+                self.assertIn("session is not open", reply)
+                self.assertEqual(self.rows(), {})
+
+    def test_preview_stop_after_native_connect_hands_over_no_request(self):
+        conn = mock.Mock()
+        conn.connect.side_effect = lambda: admission.assert_stop(self.engine.journal)
+        transport = UrllibTransport()
+        self.engine = self.make(transport=transport)
+        with mock.patch.object(transport, "_connection", return_value=conn):
+            code, reply = self.next()
+        self.assertIsNone(code)
+        self.assertIn("session is not open", reply)
+        conn.connect.assert_called_once_with()
+        conn.request.assert_not_called()
+        conn.close.assert_called_once_with()
+        self.assertEqual(self.rows(), {})
+
+    def test_one_after_the_other_in_order(self):
+        for name, left in (("Fig bar", "2 more are prepared. For the next one say: next till change."), ("Plum jam", "1 more is prepared."), ("Rye loaf", "This is the last prepared one.")):
+            code, text = self.next()
+            self.assertIn(f"  1. {name}: ", text)
+            self.assertNotIn("  2. ", text)
+            self.assertIn(left, text)
+            self.said(code)
+            self.assertEqual(self.outcome(code)[0], ["done"])
+        self.assertEqual(self.next(), (None, "There is no prepared till change left."))
+        self.assertEqual(len(self.writes()), 3)
+
+    def test_asking_again_shows_the_same_one(self):
+        self.assertEqual(self.next(), self.next())
+        self.assertEqual(self.writes(), [])
+
+    def test_a_no_and_an_undo_do_not_come_back(self):
+        code, _ = self.next()
+        chat.TillDesk(self.state, self.settings, engine=self.engine).answer(("no", code), None, sender="mike", chat="private")
+        code, text = self.next()
+        self.assertIn("Plum jam", text)
+        self.said(code)
+        self.said(self.engine.undo(code, sender="mike", chat="private")[0])
+        self.assertIn("Rye loaf", self.next()[1])
+
+    def test_an_answer_blocks_a_competing_prepared_code_before_admission(self):
+        for decision in ("no", "yes and undo"):
+            with self.subTest(decision=decision):
+                self.setUp()
+                item = self.till.items[self.ids["Fig bar"]]
+                before = item["modifiedTime"]
+                first, _ = self.next()
+                item["modifiedTime"] = before + 2
+                competing, _ = self.next()
+                self.assertTrue(competing)
+                self.assertNotEqual(first, competing)
+                if decision == "no":
+                    chat.TillDesk(self.state, self.settings, engine=self.engine).answer(("no", first), None, sender="mike", chat="private")
+                else:
+                    # Model a later read showing the first snapshot again. Apply and undo advance its time to the competing draft's base.
+                    item["modifiedTime"] = before
+                    self.assertEqual(self.yes(first), "applied")
+                    undo, _ = self.engine.undo(first, sender="mike", chat="private")
+                    self.assertEqual(self.yes(undo), "applied")
+                self.assertFalse(item["hidden"])
+                self.assertEqual(item["modifiedTime"], before + 2)
+                requests = len(self.till.seen)
+                self.assertIn("That prepared change has its answer already", voice.plain(self.said(competing)))
+                self.assertEqual(len(self.till.seen), requests)
+                self.assertNotIn(competing, self.rows("admissions"))
+                self.assertIn("  1. Plum jam: ", self.next()[1])
+
+    def test_a_stale_unsent_preview_does_not_consume_the_prepared_row(self):
+        first, _ = self.next()
+        self.till.items[self.ids["Fig bar"]]["modifiedTime"] += 1
+        current, _ = self.next()
+        self.assertTrue(current)
+        self.assertNotEqual(first, current)
+        self.assertEqual(self.yes(first), "failed")
+        self.assertEqual(self.outcome(first)[0], ["skipped"])
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.next()[0], current)
+        self.assertEqual(self.yes(current), "applied")
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_another_change_of_the_same_item_is_another_change(self):
+        """A no to one name says nothing about another name, and what he did himself, or took back, says nothing about a prepared change."""
+        plum = {"id": self.ids["Plum jam"], "name": "Plum jam"}
+        self.queue([{"kind": "N", "rows": [{**plum, "to": "Damson jam"}]}])
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        desk.answer(("no", self.next()[0]), None, sender="mike", chat="private")
+        mine = batch.rename(self.engine, "plum jam", "Sloe jam", sender="mike", chat="private")[0]
+        self.said(mine)
+        self.said(self.engine.undo(mine, sender="mike", chat="private")[0])
+        desk.answer(("no", batch.rename(self.engine, "plum jam", "Quince jam", sender="mike", chat="private")[0]), None, sender="mike", chat="private")
+        self.queue([{"kind": "N", "rows": [{**plum, "to": "Damson jam"}, {**plum, "to": "Quince jam"}]}])
+        code, text = self.next()
+        self.assertIn("Plum jam: name Plum jam -> Quince jam", text)
+        self.assertIn("This is the last prepared one.", text)
+        self.said(code)
+        self.assertEqual(self.outcome(code)[0], ["done"])
+
+    def test_an_answer_while_the_till_is_read_counts(self):
+        """Two requests at once. While the second reads the till, he says no, or yes and then undo, to the first; the item changed too, so the second makes another code."""
+        for how in ("no", "yes and undo"):
+            with self.subTest(how=how):
+                self.setUp()
+                first, real, once = self.next()[0], self.engine._preview_client, []
+
+                def meanwhile(*a, **kw):
+                    if not once:
+                        once.append(1)
+                        if how == "no":   # noqa: B023
+                            chat.TillDesk(self.state, self.settings, engine=self.engine).answer(("no", first), None, sender="mike", chat="private")   # noqa: B023
+                        else:
+                            self.said(first)   # noqa: B023
+                            self.said(self.engine.undo(first, sender="mike", chat="private")[0])   # noqa: B023
+                        self.till.items[self.ids["Fig bar"]]["modifiedTime"] += 1000
+                    return real(*a, **kw)   # noqa: B023
+                with mock.patch.object(self.engine, "_preview_client", meanwhile):
+                    text = self.next()[1]
+                self.assertIn("  1. Plum jam: ", text)
+                self.assertIn("1 more is prepared.", text)
+
+    def test_what_no_longer_fits_is_counted_and_left_out(self):
+        self.till.items[self.ids["Fig bar"]]["hidden"] = True   # Mike hid it himself
+        self.till.items[self.ids["Plum jam"]]["name"] = "Plum jam 8 oz"
+        code, text = self.next()
+        self.assertIn("  1. Rye loaf: ", text)
+        self.assertIn("2 prepared changes do not fit the till any more, so I leave them out.", text)
+        self.said(code)
+        self.assertEqual(self.next()[1], "There is no prepared till change left.\n2 prepared changes do not fit the till any more, so I leave them out.")
+
+    def test_nobody_else_and_no_file(self):
+        self.assertIn("Only the owner", self.next("other")[1])
+        for odd in ("{", "[]", "{}"):
+            (self.state / batch.PREPARED).write_text(odd)
+            self.assertEqual(self.next()[1], "There is no prepared till change left.")
+        (self.state / batch.PREPARED).unlink()
+        self.assertEqual(self.next()[1], "There is no prepared till change left.")
+        self.assertEqual(self.writes(), [])
 
 
 class WhatMayBeOnAList(Lists):
@@ -1807,6 +2112,23 @@ class ItemTax(Lists):
                     self.said(code)
                     self.assertEqual((self.outcome(code), len(self.writes())), (outcome, writes))
 
+    def test_the_preview_and_its_undo_only_read_and_only_in_the_window(self):
+        owner = {"sender": "mike", "chat": "private"}
+        self.open()
+        asks = [lambda: batch.tax(self.engine, "plum jam", "no ", **owner)]
+        for _ in range(2):   # the change, then its undo
+            with mock.patch("hass.clover.apply.load_write_token", side_effect=AssertionError("preview tried the write loader")):
+                code = asks[-1]()[0]
+            self.said(code)
+            asks.append(lambda code=code: self.engine.undo(code, **owner))
+        self.assertEqual(len(self.writes()), 2)
+        self.assertEqual(admission.close_session(self.engine.journal, self.clock)["result"], "ok")
+        self.till.seen.clear()
+        for ask in asks[:2]:
+            with self.assertRaisesRegex(d.DraftRefused, "session is not open"):
+                ask()
+        self.assertEqual(self.till.seen, [])
+
     def test_what_is_refused(self):
         self.open()
         with self.assertRaisesRegex(d.DraftRefused, "already has your till's usual tax"):
@@ -2079,6 +2401,38 @@ class Counts(Lists):
             return reply
         self.engine = self.make(transport=transport)
 
+    def test_counts_in_one_message(self):
+        self.open()
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        self.till.items[self.ids["Old tea"]].update(name="Old tea no. 5", itemStock={"quantity": 1, "modifiedTime": 4_000_000_000_000})   # sold after the message
+        for text in ("Counts on the till: plum jam 7; Rye loaf: 11; Old tea no. 5 3; Figs 2; Fig bar",
+                     "count on the till:\nplum jam 7\n\nRye loaf = 11\nOld tea no. 5 3\nFigs 2\nFig bar\n", "counts on the till: Plum jam 7, RYE loaf 11, Old tea no. 5 3, Figs 2, Fig bar"):
+            with self.subTest(text=text):
+                intent = desk.first(text, "mike", "private")
+                self.assertEqual(intent[:2], ("till", "counts"))
+                said = voice.plain(desk.answer(intent, self.AT, sender="mike", chat="private"))
+                for line in ("Make 2 counts on the till?", "  1. Plum jam: count -3 -> 7", "  2. Rye loaf: count 12 -> 11", "I take these as counted when you sent your message.",
+                             "Not on the list. Old tea no. 5 was sold, or counted again, after that shelf count.", "Not on the list. Figs: I can't find an item with exactly that name",
+                             "Not on the list. Fig bar: I need a name and then one number."):
+                    self.assertIn(line, said)
+        code = next(c for c, r in self.rows().items() if r["status"] == "draft")
+        self.assertIn("Done and read back: 2.", self.said(code))
+        self.assertEqual([self.stock(n) for n in ("Plum jam", "Rye loaf")], [7, 11])
+
+    def test_counts_that_are_refused(self):
+        self.open()
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        for text, sent, why in (("Plum jam 7", None, "I can't tell when you sent those counts"), ("Plum jam 7; plum jam 8", self.AT, "on this list twice"),
+                                ("Fig bar 2,5", self.AT, "could not take any of those counts"), ("Plum jam 1,200", self.AT, "could not take any of those counts"),
+                                ("Plum jam -7", self.AT, "a name and then one number"), ("Plum jam 7.5", self.AT, "whole items")):
+            with self.subTest(text=text):
+                said = voice.plain(desk.answer(desk.first("counts on the till: " + text, "mike", "private"), sent, sender="mike", chat="private"))
+                self.assertIn(why, said)
+                self.assertNotIn("Reply yes", said)
+        self.assertIn("Only the owner", desk.answer(("till", "counts", "Plum jam 7", None), self.AT, sender="other", chat="private"))
+        self.assertIsNone(desk.first("how are the counts on the till?", "mike", "private"))
+        self.assertEqual(self.writes(), [])
+
     def test_a_count_from_the_saved_till_keeps_its_clock(self):
         kept = parse_items(batch.CachedTill(self.items()).list_items())[0]
         self.assertEqual([(i.stock, i.stock_modified) for i in kept], [(i.stock, i.stock_modified) for i in self.items()])
@@ -2146,6 +2500,36 @@ class Rehearsal(CliCase):
         source.write_text(json.dumps({"kind": "K", "rows": [{"name": "Jam and honey"}]}))
         code, got, _ = self.run_cli("batch", "rehearse", "--file", str(source), "--out", str(out))
         self.assertEqual((code, got["wouldSend"]), (0, 1), got)
+
+
+class Queue(CliCase):
+    """`batch queue`: what `next till change` offers. It reads no key and no till."""
+
+    def test_queue_replaces_what_was_there_and_is_not_in_the_backup(self):
+        self.token_file.unlink()
+        source = self.root / "lists.json"
+        hide, named = {"id": "BATCH00001", "name": "Plum jam", "hidden": True}, {"id": "BATCH00002", "name": "Rye loaf", "to": "Rye bread"}
+
+        def queue(doc):
+            source.write_text(doc if isinstance(doc, str) else json.dumps(doc))
+            source.chmod(0o600)
+            return self.run_cli("batch", "queue", "--file", str(source), "--out", str(self.root))[:2]
+        first = {"lists": [{"kind": "C", "rows": [hide]}, {"kind": "N", "rows": [named]}, {"kind": "K", "rows": [{"name": "Honey"}]},
+                           {"kind": "A", "rows": [{"id": "BATCH00001", "name": "Plum jam", "sku": True}]}]}
+        self.assertEqual(queue(first), (0, {"result": "queued", "rows": 4}))
+        kept = self.state / batch.PREPARED
+        self.assertEqual((json.loads(kept.read_text()), kept.stat().st_mode & 0o777), (first, 0o600))
+        for bad in ("{", {"lists": 1}, {"rows": []}, {"lists": [{"kind": "B", "rows": [{"name": "Fig jam", "price": "4"}]}]}, {"lists": [{"kind": "N", "rows": [{**named, "id": 7}]}]},
+                    {"lists": [{"kind": "A", "rows": [{"id": "BATCH00001", "name": "Plum jam", "code": "850019701012", "reads": ["850019701012"] * 2}]}]},
+                    {"lists": [{"kind": "A", "rows": [{"id": "BATCH00001", "name": "Plum jam", "sku": True, "code": "850019701012"}]}]},
+                    {"lists": [{"kind": "C", "rows": [named]}]}, {"lists": [{"kind": "C", "rows": ["Plum jam"]}]},
+                    {"lists": [{"kind": "A", "rows": [{"id": "BATCH00001", "name": "Plum jam", "code": "850019701012", "reads": ["850019701012"] * 2, "photo": "x.jpg"}]}]}):
+            with self.subTest(bad=bad):
+                self.assertEqual(queue(bad), (2, {"result": "refused", "problem": "file"}))
+        self.assertEqual(json.loads(kept.read_text()), first)
+        self.assertEqual(queue({"lists": [{"kind": "C", "rows": [hide]}]})[1]["rows"], 1)
+        self.assertEqual([p.name for p in kept.parent.iterdir()], ["prepared.json"])
+        self.assertEqual(statebackup._scan(self.state), ([], []))
 
 
 class TheSenderLooksAgain(CliCase):

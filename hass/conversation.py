@@ -269,6 +269,7 @@ class Outbox:
     emoji_ok = False  # the owner used an emoji first
     private_chat = None  # HASS-VOICE-1: G's own chat (set by Conversation); a reply there that cannot be sent never blocks the owner's
     job_dispatch: Callable | None = None  # NPP cards never go through the legacy text-first send path
+    console_state = None  # AGE-8149: the state folder (set by Conversation), for texts of the owners' console
     card_for: Callable | None = None  # P1C: row -> (png path, sha256) for an approval preview that must go as a tracked card
     card_required: Callable | None = None  # P1F: row -> None (not a live approval preview) or the PNG sha256 bound at preview ("" = unknown)
 
@@ -325,6 +326,8 @@ class Outbox:
                     try: adapter.send_card(row["id"], row["chat"], head + row["text"], *card)
                     except Exception:  # noqa: BLE001  P1F: never fall back to an ordinary picture send; it stays unconfirmed
                         self._refuse_card(adapter, row)
+                elif console_words.is_checked(self.db, row["id"]):  # AGE-8149: only to who is one of the console's people right now
+                    if not console_words.hand_over(self, adapter, row, head + words): continue
                 elif self.job_dispatch is None:
                     adapter.send(row["chat"], head + words, json.loads(row["attachments"]))
                 elif not self.job_dispatch(adapter, row, head + words):
@@ -639,6 +642,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                             (_iso(self._now()),))  # the clock is read only when such a draft exists
         self.outbox = Outbox(self.db, self._now)
         self.outbox.private_chat = self.settings.get("gChat")
+        self.outbox.console_state = self.sdir
         self.log = self.outbox.log = corrlog.CorrLog(self.sdir, self._now)  # HASS-VOICE-1: the correspondence log (state folder only)
         self.audit = audit_mod.AuditLog(self.sdir, self._now)  # AVB-10: one line per step of every action (ids only)
         self.memory = None  # H15 store on this same connection, opened by the first memory command

@@ -88,7 +88,8 @@ settings of `<state>/config.json`:
 - The block is read again for every request: `"on": false`, or a person taken out, works at once. The port needs a restart.
 - `python3 -B hass/console_server.py off --host host.json` switches it off, `out --name mike` takes one person out. Use these, not an editor: they change the settings while they are
   alone with the sign-in file, so no sign-in slips in between, and they end every session, link, code and remembered device of those concerned. That comes first; when one says "failed", do it again. Passwords and passkeys stay for later.
-- The server leaves each text as a small file in `<state>/console`. Hass collects them before he sends (`console_words.collect`): only for the people in the settings, at most 600 characters, and none once the console is off.
+- The server leaves each text as a small file in `<state>/console`. Hass collects them before he sends (`console_words.collect`), at most 600 characters each. Whether its reader is one of the console's
+  people is decided when a text is handed to the relay (`hand_over`), alone with the sign-in file: `off` and `out` wait for a text that is just going out, and when they are done none follows. What the relay has by then is on its way.
   They are not in the transcript. A crash in between can lose one, never repeat it: he asks again.
 - A text with a link or a code has an end (`console_text` in the conversation file). When it ran out before the worker could send it, he gets a sentence that says so instead. Once sent, the
   outbox keeps only that there was one. The nightly backup takes them out of its copy, and a restored state has the console off. A code whose text could not even be queued doesn't count.

@@ -8,6 +8,8 @@ when the console was switched off.
 import json
 import os
 import sqlite3
+import threading
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -192,7 +194,7 @@ class Words(ConversationTestCase):
         console_words.drop(self.repo.state, MCHAT, "Your password was changed.")
         self.assertEqual(self.replies(), ["Your code is 123456.", "Your password was changed."])
         self.assertEqual((self.replies(), self.left()), ([], []))
-        self.assertEqual([row["until"] for row in self.conv.db.execute("SELECT until FROM console_text")], [until.isoformat()])
+        self.assertEqual([row["until"] for row in self.conv.db.execute("SELECT until FROM console_text")], [until.isoformat(), None])
 
     def test_he_sends_nothing_a_broken_console_could_want(self):
         """To a stranger, too long, not a text at all, a way to another file: thrown away. The good one behind them goes on."""
@@ -217,6 +219,83 @@ class Words(ConversationTestCase):
         with mock.patch.object(console_server, "settings", side_effect=console_server.Off("off")), self.assertLogs("hass.console", "WARNING"):
             self.assertEqual(self.replies(), [])
         self.assertEqual((self.replies(), self.left()), ([], []))
+
+    def two(self):
+        """The console on, and a text for each of the two."""
+        self.turn(True)
+        self.store.new_link(OTHER, self.now)
+        console_words.drop(self.repo.state, MCHAT, "for Mike")
+        console_words.drop(self.repo.state, GCHAT, "for Graham")
+
+    def test_off_and_out_hold_wherever_a_text_is(self):
+        """Switched off, or Mike taken out, while Hass collects, and while the text waits in the outbox because sending didn't work."""
+        for name, rest in ((None, []), ("mike", ["for Graham"])):
+            with self.subTest("while he collects", name=name):
+                self.two()
+                done, real = [], console_words.put
+
+                def put(*args, **kw):
+                    done or done.append(console_server.shut(self.repo.state, name))   # noqa: B023
+                    return real(*args, **kw)   # noqa: B023
+                with mock.patch.object(console_words, "put", put):
+                    self.assertEqual((self.replies(), len(done)), (rest, 1))
+            with self.subTest("in the outbox", name=name):
+                self.two()
+                with mock.patch.object(self.out, "send", side_effect=OSError("canary")):
+                    self.assertRaises(OSError, self.replies)
+                self.assertEqual(self.left(), [])
+                console_server.shut(self.repo.state, name)
+                self.assertEqual((self.replies(), self.replies()), (rest, []))
+            self.assertNotIn("for Mike", [row["text"] for row in self.conv.db.execute("SELECT text FROM outbox")])
+
+    def test_the_next_text_has_nothing_of_the_one_that_was_deleted(self):
+        """It gets the same number. With what was noted for the old one it would run out, or be thrown away."""
+        self.say("console", sender=MIKE, chat=MCHAT)
+        [old] = [row["id"] for row in self.conv.db.execute("SELECT id FROM outbox")]
+        self.conv.db.execute("DELETE FROM outbox WHERE id=?", (old,))   # as Hass does with a reply that can't be sent
+        self.assertEqual(self.conv.outbox.add(MCHAT, "Hello."), old)
+        self.switch(False)
+        self.now += timedelta(hours=1)
+        [said] = self.replies()
+        self.assertTrue(said.endswith("Hello."), said)
+
+    def test_off_and_out_wait_for_a_text_that_is_just_going_out(self):
+        """Hass has seen that Mike may get it. Whoever switches him off now is done only when the text is gone, never before."""
+        for name in (None, "mike"):
+            with self.subTest(name=name):
+                self.turn(True)
+                self.store.new_link(OTHER, self.now)
+                console_words.drop(self.repo.state, MCHAT, "for Mike")
+                order, real, send, here = [], console_server.settings, self.out.send, threading.current_thread()
+
+                def off():
+                    console_server.shut(self.repo.state, name)   # noqa: B023
+                    order.append("off")   # noqa: B023
+                other = threading.Thread(target=off)
+
+                def settings(state):
+                    got = real(state)   # noqa: B023
+                    if threading.current_thread() is here and other.ident is None:   # noqa: B023
+                        other.start()   # noqa: B023
+                        other.join(1)   # noqa: B023 - time enough to finish, if anything lets it
+                    return got
+
+                def sends(*args):
+                    order.append("sent")   # noqa: B023
+                    return send(*args)   # noqa: B023
+                with mock.patch.object(console_server, "settings", settings), mock.patch.object(self.out, "send", sends):
+                    self.assertEqual(self.replies(), ["for Mike"])
+                    other.join()
+                self.assertEqual(order, ["sent", "off"])
+
+    def test_a_busy_sign_in_file_holds_up_only_its_own_texts(self):
+        self.two()
+        self.say("sign out everywhere", sender=MIKE, chat=MCHAT)
+        with closing(sqlite3.connect(console_store.path_for(self.repo.state), isolation_level=None)) as busy:
+            busy.execute("BEGIN EXCLUSIVE")
+            [other] = self.replies()
+            self.assertIn("You are signed out", other)
+        self.assertEqual((self.replies(), self.replies()), (["for Mike", "for Graham"], []))
 
     def test_a_text_is_never_repeated_and_never_stops_the_others(self):
         self.store.new_link(MIKE, self.now)

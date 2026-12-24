@@ -161,6 +161,22 @@ class Store:
             row = db.execute("SELECT who, until FROM sessions WHERE hash=? AND until>?", (_hash(secret), int(now.timestamp()))).fetchone()
         return (row[0], datetime.fromtimestamp(row[1], timezone.utc)) if row and self._may(row[0]) else None
 
+    @contextmanager
+    def unchanged(self):
+        """While this is open nothing in the file changes, so nobody is switched off or taken out either: shut() waits. Yields True;
+        False when there is no file yet; None when somebody is changing it right now: come back later."""
+        if not _safe(self._path):
+            yield False
+            return
+        with closing(sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=0, isolation_level=None)) as db:
+            try:
+                db.execute("BEGIN")
+                db.execute("SELECT count(*) FROM sqlite_master").fetchone()   # reading is what holds it, until it is closed
+                free = True
+            except sqlite3.OperationalError:
+                free = None
+            yield free
+
     def sign_out(self, who):
         """Every phone and every open link of this owner ends now, and no device of his is remembered: a passkey then needs a code again.
         Returns how many phones were signed in."""

@@ -6,6 +6,8 @@ changes are paused. `sign out everywhere` also works after the console was switc
 
 The link goes to the outbox like any reply but not to the transcript, and no model gets it: it is a key, for ten minutes and one use.
 """
+import re
+
 from hass import console_store
 from hass.voice import plain
 
@@ -15,8 +17,12 @@ BROKEN = "I couldn't do that for the console right now. Please try again in a fe
 
 
 def _his(conv, msg):
-    """This is his own address in his own one-to-one chat: an owner's, or Graham's (who need not be an owner of changes)."""
+    """This is his own address in his own one-to-one chat: an owner's, or Graham's (who need not be an owner of changes). The settings can allow several
+    senders in one chat, or a chat id that doesn't say whose it is. That is enough for a change, but not for a key to the console or its end."""
     from hass.conversation import sender_key   # lazy: it imports this module
+    direct = re.fullmatch(r"[^;]+;-;([^;]+)", msg.chat or "")
+    if not direct or sender_key(direct[1]) is None or sender_key(direct[1]) != sender_key(msg.sender):
+        return False
     return conv._is_owner(msg) or (msg.chat == conv.settings.get("gChat") and msg.chat not in conv._owner_chats and sender_key(msg.sender) in conv.settings.get("gKeys", ()))
 
 

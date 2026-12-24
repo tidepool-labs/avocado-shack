@@ -8,7 +8,7 @@ when the console was switched off.
 from datetime import timedelta
 from unittest import mock
 
-from hass import console_passkeys, console_store, conversation, transcript, voice
+from hass import console_passkeys, console_server, console_store, conversation, transcript, voice
 from hass.tests.test_conversation import ConversationTestCase, GROUP
 
 MIKE, GRAHAM, OTHER = "mike@shop.example", "graham@shop.example", "other@shop.example"
@@ -67,6 +67,36 @@ class Words(ConversationTestCase):
                     self.assertNotIn("console", got)
                     self.assertFalse(any(START in text or "signed out" in text for _, text in rows))
         self.assertFalse((self.repo.state / "console").exists())
+
+    def test_only_the_address_the_chat_is_with(self):
+        """The settings let several senders into one chat. The others can't get a link for its owner there, or sign him out."""
+        base = {"approvalTtlSeconds": 600, "ownerSenders": [MIKE, OTHER], "ownerChat": MCHAT}
+        graham = {**base, "gSenders": [GRAHAM, "second@shop.example"], "gChat": GCHAT}
+        for why, st, chat, his, others in (
+                ("one owner chat, two senders", base, MCHAT, MIKE, [OTHER]),
+                ("Graham's chat, two senders", graham, GCHAT, GRAHAM, ["second@shop.example", MIKE]),
+                ("the same, he is an owner too", {**graham, "gIsOwner": True}, GCHAT, GRAHAM, ["second@shop.example", MIKE]),
+                ("an id that does not say whose chat it is", {**base, "ownerChat": "chat-owner"}, "chat-owner", None, [MIKE, OTHER]),
+                ("the same for Graham", {**graham, "gChat": "chat-graham"}, "chat-graham", None, [GRAHAM, "second@shop.example"])):
+            with self.subTest(why):
+                self.set_settings({**st, "console": {"on": True, "site": SITE, "port": 8471, "people": {"person": chat}}})
+                self.conv = self.open()
+                self.now += timedelta(hours=2)
+                phone = self.store.redeem(self.store.new_link(chat, self.now), self.now)[0]
+                waiting = self.store.new_link(chat, self.now)
+                for who in others:
+                    for words in ("console", "sign out everywhere"):
+                        got, rows = self.text(words, who, chat)
+                        self.assertNotIn("console", got)
+                        self.assertFalse(any(START in text or "signed out" in text for _, text in rows))
+                self.assertIsNotNone(self.store.session(phone, self.now))   # still signed in
+                self.assertIsNotNone(self.store.redeem(waiting, self.now))   # and his link was not ended by another one
+                if his:
+                    self.assertEqual(self.text("console", his, chat)[0], "console-link")
+                    self.assertEqual(self.text("sign out everywhere", his, chat)[0], "console-signed-out")
+                    self.assertIsNone(self.store.session(phone, self.now))
+                else:   # and the console does not open for such a chat at all
+                    self.assertRaises(console_server.Off, console_server.settings, self.repo.state)
 
     def test_off_they_are_words_like_any_others(self):
         for on, people in ((False, None), (True, {"graham": GCHAT})):   # switched off; on, but not for Mike

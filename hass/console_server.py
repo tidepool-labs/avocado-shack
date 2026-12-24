@@ -83,7 +83,7 @@ def settings(state):
     if type(port) is not int or not 1024 <= port <= 65535:
         raise Off("port")
     chats = {known["ownerChat"], *known.get("ownerChats", ()), *((known["gChat"],) if "gChat" in known else ())}
-    if not isinstance(people, dict) or not people or not all(NAME.fullmatch(n) and isinstance(c, str) and c in chats for n, c in people.items()) \
+    if not isinstance(people, dict) or not people or not all(NAME.fullmatch(n) and isinstance(c, str) and c in chats and ";-;" in c for n, c in people.items()) \
             or len(set(people.values())) != len(people):
         raise Off("people")
     return site, port, people

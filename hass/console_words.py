@@ -96,14 +96,33 @@ def collect(conv):
 
 # a text with a link or a code in it, on its way
 
+# A number that is free again is given to the next text, which can be any reply of Hass's: whoever deletes a row, its marker goes with it.
+GONE = "CREATE TRIGGER IF NOT EXISTS console_text_gone AFTER DELETE ON outbox BEGIN DELETE FROM console_text WHERE outbox_id=OLD.id; END"
+
+
+def prepare(db):
+    """When Hass opens his file, before anything is written or sent. A table from before there was the trigger can have markers whose text is gone, and
+    their number may already belong to another reply. Only a text that has a link or a code in it keeps its marker."""
+    names = "SELECT count(*) FROM sqlite_master WHERE name IN ('console_text', 'console_text_gone')"
+    if db.execute(names).fetchone()[0] != 1:   # no table, or both
+        return
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if db.execute(names).fetchone()[0] == 1:
+            db.execute("DELETE FROM console_text WHERE outbox_id NOT IN (SELECT id FROM outbox WHERE instr(text, '/admin/link#') OR instr(text, 'Avocado Shack console is '))")
+            db.execute(GONE)
+        db.execute("COMMIT")
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+
+
 def put(db, chat, words, at, until=None, reply_to=None, checked=False):
     """A text into the outbox. `until`: when the link or code in it stops working; from then on it is not sent any more. With an end, or `checked`, it
     goes through hand_over. The caller has the transaction."""
     if until or checked:
         db.execute("CREATE TABLE IF NOT EXISTS console_text(outbox_id INTEGER PRIMARY KEY, until TEXT NOT NULL)")   # not there while the console was never used; '': no end
-        # a number that is free again is given to the next text, which can be any reply of Hass's: whoever deletes a row, this goes with it
-        db.execute("CREATE TRIGGER IF NOT EXISTS console_text_gone AFTER DELETE ON outbox BEGIN DELETE FROM console_text WHERE outbox_id=OLD.id; END")
-        db.execute("DELETE FROM console_text WHERE outbox_id NOT IN (SELECT id FROM outbox)")   # from before there was the trigger
+        db.execute(GONE)
     row = db.execute("INSERT INTO outbox(chat, text, attachments, created_at, reply_to) VALUES(?,?,'[]',?,?)", (chat, plain(words), at.isoformat(), reply_to)).lastrowid
     if until or checked:
         db.execute("INSERT INTO console_text(outbox_id, until) VALUES(?,?)", (row, until.isoformat() if until else ""))

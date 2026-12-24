@@ -640,6 +640,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         if self.db.execute("SELECT 1 FROM drafts WHERE proposed_at IS NULL AND state = 'proposed' LIMIT 1").fetchone():
             self.db.execute("UPDATE drafts SET proposed_at = ? WHERE proposed_at IS NULL AND state = 'proposed'",
                             (_iso(self._now()),))  # the clock is read only when such a draft exists
+        console_words.prepare(self.db)  # AGE-8149: before the first reply is written or sent
         self.outbox = Outbox(self.db, self._now)
         self.outbox.private_chat = self.settings.get("gChat")
         self.outbox.console_state = self.sdir

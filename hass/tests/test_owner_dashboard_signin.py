@@ -156,14 +156,20 @@ class WhoMayLook(Case):
                 with mock.patch.object(self, "till", Slow()):
                     self.assertIs(self.ask(cookie=cookie), signin.FIRST)
                 self.assertGreater(till.reads, reads)   # he was let in, and the page was made
-        cookie, new = self.phone(), self.store.new_passkey
+        new, passkey = self.store.new_passkey, cp._b64(b"no passkey")
+        for who, method, path, form in ((MIKE, "GET", "/account", ()), (GRAHAM, "POST", "/new-password", (("password", "tiny one"),)),
+                                        (GRAHAM, "POST", "/new-passkey", (("client", passkey), ("data", passkey)))):
+            with self.subTest(path):
+                cookie, made = self.phone(who), []
 
-        def late(*a):
-            got = new(*a)
-            self.store.sign_out(MIKE)
-            return got
-        with mock.patch.object(self.store, "new_passkey", late):
-            self.assertIs(self.ask(path="/account", cookie=cookie), signin.FIRST)
+                def late(*a):   # his page is made: what is on it is read by now
+                    made.append(new(*a))
+                    self.store.sign_out(who)   # noqa: B023
+                    return made[-1]
+                self.assertIn(b"How you sign in", self.ask(method, path, form=form, cookie=cookie).body)
+                with mock.patch.object(self.store, "new_passkey", late):
+                    self.assertIs(self.ask(method, path, form=form, cookie=cookie), signin.FIRST)
+                self.assertEqual(len(made), 1)
 
     def test_switched_off_the_sign_in_page_is_the_same_denial_and_uses_nothing(self):
         link = self.store.new_link(MIKE, NOW)

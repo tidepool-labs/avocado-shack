@@ -5,6 +5,7 @@ kind G, a category for an item that has none (`put X in Y on the till` is a list
 kind M, that move, for one item by text only: two rows, first into the new category, then out of the old one, so a stop in between leaves it in both;
 kind K, new empty categories for those lists; kind R, another name for one category, by text only;
 kind L, a label the till has on one item, or off it, by text only;
+kind T, the till's usual tax on one item, or no tax, by text only;
 kind D, shelf counts a person made, each with the moment he counted: an item sold since then is not written, it has to be counted again.
 
 A batch is ONE row in the write journal (`changes`, kind "batch") and one row per change in `batch_rows`, so every existing gate holds
@@ -34,21 +35,21 @@ from hass import voice
 from hass.clover import admission, drafts as d, sku as skumod
 from hass.clover.client import LABEL, PAGE_SIZE, UNLABEL, UNLINK, CloverNotFound, SessionEnded
 from hass.clover.mapper import (CATEGORIES, MAX_PRICE_CENTS, MapError, barcode, cents_from_text, clean_name, create_payload, format_money, format_quantity, norm_name,
-                                parse_categories, parse_item, parse_items, resolve_exact)
+                                parse_categories, parse_item, parse_items, resolve_exact, whole_list)
 
 KIND = "batch"
 MAX_ROWS = 25
 READ_AGAIN = (0, 1, 3)   # seconds before each try of a read-back: Clover's reads can lag a moment behind a write. Only reads are repeated.
 BY_WEIGHT = re.compile(r"(.+?)\s*(?:/|per|a)\s*(?:lb|pound)\.?", re.I)
 COUNTED = re.compile(r"(.+?)\s*[ :=]\s*(\d+(?:\.\d+)?)")   # the last number is the count: a name can have one too
-FIELDS = {"A": ("code", "sku"), "B": ("new",), "C": ("hidden",), "N": ("name",), "G": ("categories",), "M": ("categories",), "K": ("made",), "R": ("renamed",), "L": ("tags",), "D": ("stock",)}
-LABELS = {"A": "barcode or SKU change", "B": "new item", "C": "hide change", "N": "name change", "G": "category change", "M": "move step", "K": "new category", "R": "category name change", "L": "label change", "D": "count"}
+FIELDS = {"A": ("code", "sku"), "B": ("new",), "C": ("hidden",), "N": ("name",), "G": ("categories",), "M": ("categories",), "K": ("made",), "R": ("renamed",), "L": ("tags",), "T": ("taxed",), "D": ("stock",)}
+LABELS = {"A": "barcode or SKU change", "B": "new item", "C": "hide change", "N": "name change", "G": "category change", "M": "move step", "K": "new category", "R": "category name change", "L": "label change", "T": "tax change", "D": "count"}
 DOUBLES = ("new", "name", "sku", "code")   # what can end up on two items
 LINKED = {"categories": "category_ids", "tags": "tag_ids"}   # fields that are links between two ids
 GROUPS = ("made", "renamed")   # rows about a category itself, not an item: looked at and read back in the list of categories
 MAKES = ("new", "made")   # rows that add something: there is no id and no value before
 GIVEN = {"name": "to", "categories": "category", "stock": "count"}   # the word a row of the input uses, where it is not the field
-WORDS = {"code": "barcode", "sku": "SKU", "hidden": "at the register", "name": "name", "new": "new item", "categories": "category", "made": "new category", "renamed": "category name", "tags": "label", "stock": "count"}
+WORDS = {"code": "barcode", "sku": "SKU", "hidden": "at the register", "name": "name", "new": "new item", "categories": "category", "made": "new category", "renamed": "category name", "tags": "label", "taxed": "tax", "stock": "count"}
 ASKED = {"code": {"id", "name", "code", "reads", "photo"}, "sku": {"id", "name", "sku", "category"},
          "hidden": {"id", "name", "hidden"}, "name": {"id", "name", "to"}, "categories": {"id", "name", "category"}, "stock": {"id", "name", "count", "counted"}, "new": {"name", "price", "category", "code", "reads", "photo"}}
 SKIPPED = {"gone": "it is not on the till any more", "changed": "it changed on the till after this list was made",
@@ -68,7 +69,8 @@ RISK = {"A": "I could replace what you type without noticing", "C": "I would sto
         "K": "if you make the same category at the same moment, the till has it twice; I look for that for a few seconds, then stop and tell you which",
         "R": "I could replace a name you give this category at the same moment without noticing, and if you make one with the new name, the till has it twice; "
              "I look for that for a few seconds, then tell you",
-        "L": "if you change its labels at the same moment, yours stay too; I would stop and tell you"}   # in that one round trip
+        "L": "if you change its labels at the same moment, yours stay too; I would stop and tell you",
+        "T": "if you give it a tax rate of its own at the same moment, yours stays too; I would stop and tell you"}   # in that one round trip
 
 
 class Moved(SessionEnded):
@@ -95,14 +97,31 @@ def _on(item, field):
     return ", ".join(getattr(item, field)) if field in LINKED else getattr(item, field)
 
 
+def _taxed(raw):
+    """True: the till's usual tax and no other. False: no tax at all. None: a rate of its own, or the till did not say it in full: no proof of either."""
+    rates = whole_list(raw.get("taxRates"))
+    if type(raw.get("defaultTaxRates")) is not bool or rates is None:
+        return None
+    if raw["defaultTaxRates"]:
+        return True if all(isinstance(r, dict) and r.get("isDefault") is True for r in rates) else None   # the usual rate can be listed here as well
+    return None if rates else False
+
+
 def _ids(row, side):
     """The category ids of a row's `side`. A list stored before moves were built names only the one category it fills in."""
     return tuple(row["ids"][side]) if "ids" in row else (row["category"],) if row[side] else ()
 
 
+def _tax_of(client, item_id):
+    raw = client.get_tax(item_id)
+    return _taxed(raw) if raw.get("id") == item_id else None
+
+
 def _is(item, row, side):
     """The till shows the row's `side` ("before" or "after"). Categories and labels count by their ids as well: two can have one name, and links the
     till did not give in full (None) are never "no category"."""
+    if row["field"] == "taxed":
+        return True   # not in this answer: _spend reads it on its own (client.get_tax)
     if row["field"] in LINKED and getattr(item, LINKED[row["field"]]) != _ids(row, side):
         return False
     return _on(item, row["field"]) == row[side]
@@ -110,6 +129,8 @@ def _is(item, row, side):
 
 def shown(field, value):
     """A value as a person reads it."""
+    if field == "taxed":
+        return "your till's usual tax" if value else "no tax"
     if field == "made":
         return "empty, no items in it yet" if value else "not on the till"
     if field == "new":
@@ -144,6 +165,8 @@ def _call(row):
     """The one till call of a row. A category is a link between two ids; its undo takes away that one link and nothing else."""
     if row["field"] == "made":
         return "POST", "/categories", row["after"]
+    if row["field"] == "taxed":
+        return "POST", f"/items/{row['id']}", {"defaultTaxRates": row["after"]}
     if row["field"] == "tags":
         return "POST", LABEL if len(_ids(row, "after")) > len(_ids(row, "before")) else UNLABEL, {"elements": [{"tag": {"id": row["tag"]}, "item": {"id": row["id"]}}]}
     if row["field"] == "renamed":
@@ -275,7 +298,7 @@ def build(kind, asked, items, max_price_cents=MAX_PRICE_CENTS, categories=(), ma
     B: {"name", "price": "12.50" or "3.99 per lb" as a person typed it, "category"?, "code"?, "reads"?, "photo"?}; C: {"id", "name", "hidden": true};
     N: {"id", "name", "to"}; G: {"id", "name", "category": its name on the till}; K: {"name"}; D: {"id", "name", "count": 12, "counted": the moment, ISO with its zone}) and the till's items as just read, for G and K also its
     `categories` as (id, name). One row that is not certain refuses the whole list: it belongs on the choice page."""
-    if kind not in FIELDS or kind in ("M", "R", "L"):
+    if kind not in FIELDS or kind in ("M", "R", "L", "T"):
         raise d.DraftRefused("With a list I can only fill empty barcodes and SKUs, add hidden items, hide items, change names, fill in a category, make one, or set counts.")
     if not isinstance(asked, list) or not 1 <= len(asked) <= MAX_ROWS:
         raise d.DraftRefused(f"A list has 1 to {MAX_ROWS} rows.")
@@ -396,6 +419,9 @@ def _notes(batch):
         new = ["Only the counts on the till change, not the website. If one of these is sold before I get to it, I leave its count alone and name it."]
     if batch["batch"] == "L":
         new = ["A label can belong to a printer in Clover. Then its items print there, and only there."]
+    if batch["batch"] == "T":
+        new = ["This changes what customers pay at the register, from the next sale on. Which goods are taxed is a question for your bookkeeper; I don't check it.",
+               "The usual tax is the default rate in Clover."]
     return [*new, "Nothing else on the till changes. I check each one again before I send it, and read it back.",
             f"Please don't edit items in Clover until I answer: {RISK[batch['batch']]}."]
 
@@ -418,7 +444,7 @@ def render(batch, code):
 
 def _taken(row, listed):
     """Another till item has this row's new number or name."""
-    if row["field"] in ("hidden", "stock", "categories", "tags", "made") or not row["after"]:
+    if row["field"] in ("hidden", "stock", "taxed", "categories", "tags", "made") or not row["after"]:
         return False
     if row["field"] == "new":
         return _named(listed, row["id"], row["name"]) or _holds(listed, row["id"], row["after"]["sku"]) or _holds(listed, row["id"], row.get("code"))
@@ -573,6 +599,9 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 if row["field"] != "new":
                     seen = next((i for i in listed if i.id == row["id"]), None)
                     why = "twice" if twin else _moved(row, seen)
+            if row["field"] == "taxed" and not why:   # the newest read of the item: its name and its time count as well
+                raw = client.get_tax(row["id"])
+                why = _moved(row, parse_item(raw)) or (None if _taxed(raw) is row["before"] else "changed")
             why = why or ("twice" if twin else "taken" if _taken(row, listed) else "edited" if _edited(listed, known) else None)
             why = why or (None if _fits(client, row) else "renamed")   # after the whole till: a wrong target is worse than an edit of the item, which a link never overwrites
         except CloverNotFound:
@@ -630,7 +659,8 @@ def _spend(engine, db, code, entry, admitted, client, practice):
                 else:
                     raw = client.get_item(row["id"])
                     item = parse_item(raw)   # a missing `hidden` reads as showing there: that is no proof
-                    right = item.id == row["id"] and _shows(item, row) and (row["field"] != "hidden" or type(raw.get("hidden")) is bool)
+                    right = item.id == row["id"] and _shows(item, row) and (row["field"] != "hidden" or type(raw.get("hidden")) is bool) and (
+                        row["field"] != "taxed" or _tax_of(client, row["id"]) is row["after"])
                 if right:
                     break
             if row["field"] == "stock" and right:   # the undo needs it: a sale and a new count can end at our number again
@@ -642,7 +672,7 @@ def _spend(engine, db, code, entry, admitted, client, practice):
             else:
                 known.setdefault(row["id"], [None]).append(item)
                 ours += [row] if right else []
-                own = {} if row["field"] == "stock" else {row["field"]: None, **({LINKED[row["field"]]: None} if row["field"] in LINKED else {})}
+                own = {} if row["field"] in ("stock", "taxed") else {row["field"]: None, **({LINKED[row["field"]]: None} if row["field"] in LINKED else {})}
                 other = row["field"] != "new" and _plain(item, **own) != _plain(seen, **own)   # somebody saved this very item while our write was on its way
             stop = "pair" if twin else "wrong" if not right else "edited" if other else None   # a double once seen is named, whatever else went wrong
         except Exception:  # noqa: BLE001
@@ -804,6 +834,33 @@ def rename(engine, query, name, *, sender, chat):
     return offer(engine, build("N", [{"id": item.id, "name": item.name, "to": name}], items), sender=sender, chat=chat, preview_session=preview_session)
 
 
+def tax(engine, query, none, *, sender, chat):
+    """`charge tax on X on the till` or `charge no tax on X on the till`: (code, text) of a list of one, from the till as it is now."""
+    preview_session = _preview_start(engine, sender, chat)
+    client = engine._preview_client(preview_session)
+    return offer(engine, _tax(client, resolve_exact(query, parse_items(client.list_items())[0]), not none), sender=sender, chat=chat, preview_session=preview_session)
+
+
+def _tax(client, item, on, undo_of=None):
+    now = _tax_of(client, item.id)
+    if now is None:
+        raise d.DraftRefused(f"{voice.quote(item.name)} has a tax rate of its own, or the till did not say in full. Please change it in Clover.")
+    if now == on:
+        raise d.DraftRefused(f"{voice.quote(item.name)} already has {shown('taxed', on)}. Nothing to change.")
+    return _entry("T", [{"id": item.id, "name": item.name, "field": "taxed", "before": now, "after": on, "base": item.modified_time}], undo_of=undo_of)
+
+
+def _tax_back(made, client):
+    """The setting from before, for an item that still has the one we gave it."""
+    (row,), (o,) = made["rows"], made["outcome"] or [{"status": "waiting"}]
+    if made["undo_of"]:
+        raise d.DraftRefused("That was an undo. Say it again to do it again.")
+    item = next((i for i in parse_items(client.list_items())[0] if i.id == row["id"] and norm_name(i.name) == norm_name(row["name"])), None)
+    if o["status"] != "done" or item is None:
+        raise d.DraftRefused("That tax change did not happen, or the item was changed since. Nothing was changed.")
+    return _tax(client, item, row["before"], undo_of=made["change_id"])
+
+
 def label(engine, query, name, *, sender, chat, on=True):
     """`label X as Y on the till`: (code, text) of a list of one, from the till as it is now. Only a label the till has; `on=False` takes it off."""
     preview_session = _preview_start(engine, sender, chat)
@@ -891,6 +948,8 @@ def undo(engine, code, *, sender, chat):
         return None
     preview_session = _preview_start(engine, sender, chat, undo=code)
     client = engine._preview_client(preview_session, undo=code)
+    if made["batch"] == "T":
+        return offer(engine, _tax_back(made, client), sender=sender, chat=chat, preview_session=preview_session)
     back = _name_back(made, parse_categories(client.list_categories()), engine.config.category_map) if made["batch"] == "R" else build_undo(made, parse_items(client.list_items())[0])
     return offer(engine, back, sender=sender, chat=chat, preview_session=preview_session)
 

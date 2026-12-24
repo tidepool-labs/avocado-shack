@@ -566,7 +566,7 @@ class NextTillChange(Lists):
         for query in (
             "rename Plum jam to Damson jam on the till", "rename category Pantry to Bread on the till",
             "label Plum jam as Local on the till", "take the label Local off Plum jam on the till",
-            "put Plum jam in Pantry on the till", single, f"undo {applied}", f"undo {single_code}",
+            "put Plum jam in Pantry on the till", "charge no tax on Plum jam on the till", single, f"undo {applied}", f"undo {single_code}",
         ):
             with self.subTest(query=query):
                 self.till.seen.clear()
@@ -1971,6 +1971,180 @@ class ItemLabels(Lists):
         for path, body in (("/tag_items", {"elements": [{"item": item}]}), ("/tag_items", {"elements": [{"tag": tag}]}), ("/tag_items?delete=true", {"elements": [{"tag": tag}]}),
                            ("/tag_items", {"elements": []}), ("/tag_items", {"elements": [{"tag": tag, "item": item}] * 2}), ("/tag_items", {"elements": [{"tag": {**tag, "name": "x"}, "item": item}]}),
                            ("/tag_items?delete=true&x=1", {"elements": [{"tag": tag, "item": item}]}), ("/tags", {"name": "New"}), ("/tags/FAKETAG00001", {"name": "New"})):
+            with self.subTest(path=path, body=body), self.assertRaises(CloverRefused):
+                check_write("POST", path, body)
+
+
+class ItemTax(Lists):
+    """`charge tax on X on the till` and `charge no tax on X on the till`."""
+    USUAL, OWN = {"id": "FAKETAX00001", "name": "Sales tax", "isDefault": True}, {"id": "FAKETAX00002", "name": "Bag fee", "isDefault": False}
+
+    def setUp(self):
+        super().setUp()
+        self.jam = self.till.items[self.ids["Plum jam"]]
+        for item in self.till.items.values():
+            item.update(defaultTaxRates=True, taxRates={"elements": []})
+
+    def writes(self):
+        return [(r.url.split("FAKEMERCH0001", 1)[1], json.loads(r.body)) for r in self.till.seen if r.method != "GET"]
+
+    def at_tax_read(self, n, act):
+        """`act` runs right after the n-th read of the item's tax from now on."""
+        real, reads = self.till, []
+
+        def transport(req):
+            reply = real(req)
+            if "expand=taxRates" in req.url:
+                reads.append(1)
+                if len(reads) == n:
+                    act()
+            return reply
+        self.engine = self.make(transport=transport)
+
+    def test_rates_that_can_be_cut_off_prove_nothing(self):
+        usual = {"id": "FAKETAX00001", "name": "Sales tax", "isDefault": True}
+        for rates in ({"elements": [], "next": "?offset=1"}, {"elements": [usual], "count": 2}, {"elements": [usual] * 100}):
+            for on in (True, False):
+                with self.subTest(rates=len(rates["elements"]), on=on):
+                    self.assertIsNone(batch._taxed({"defaultTaxRates": on, "taxRates": rates}))
+        self.assertEqual([batch._taxed({"defaultTaxRates": on, "taxRates": {"elements": [], "href": "x"}}) for on in (True, False)], [True, False])
+
+    def test_off_and_on_by_text_and_back(self):
+        for listed in ([], [self.USUAL]):   # Clover may list the usual rate on the item, or not
+            for sentence, none, after in (("Charge no tax on plum jam on the till.", "no ", False), ("charge the usual tax on Plum jam on the till", None, True),
+                                          ("charge no sales tax on plum jam on the till", "no ", False)):
+                with self.subTest(sentence=sentence, listed=listed):
+                    self.setUp()
+                    self.open()
+                    self.jam.update(defaultTaxRates=not after, taxRates={"elements": [] if after else listed})
+                    if not after and listed:
+                        self.before_write(1, lambda: self.jam.update(taxRates={"elements": []}))   # the till drops it together with the setting
+                    desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+                    drafts = {c for c, r in self.rows().items() if r["status"] == "draft"}
+                    intent = desk.first(sentence, "mike", "private")
+                    self.assertEqual(intent, ("till", "tax", "plum jam", none))
+                    text = desk.answer(intent, None, sender="mike", chat="private")
+                    for said in ("Make 1 tax change on the till?", "This changes what customers pay at the register", "a question for your bookkeeper",
+                                 "if you give it a tax rate of its own at the same moment, yours stays too"):
+                        self.assertIn(said, text)
+                    self.assertEqual(self.writes(), [])
+                    code = next(c for c, r in self.rows().items() if r["status"] == "draft" and c not in drafts)
+                    self.assertIn(f"say undo {code}", self.said(code))
+                    self.assertEqual((self.jam["defaultTaxRates"], self.writes()), (after, [(f"/items/{self.jam['id']}", {"defaultTaxRates": after})]))
+                    back, asked = self.engine.undo(code, sender="mike", chat="private")
+                    self.assertIn("Undo 1 tax change on the till?", asked)
+                    self.said(back)
+                    self.assertEqual(self.jam["defaultTaxRates"], not after)
+        self.assertIsNone(desk.first("charge my phone on the till", "mike", "private"))
+
+    def test_only_a_full_answer_proves_a_tax(self):
+        """A rate of its own, a part of the answer or an odd value: no draft, nothing sent at either look, and no "done" at the read-back."""
+        gone = object()
+        for n, odd in enumerate(({"taxRates": {"elements": [self.OWN]}}, {"taxRates": gone}, {"taxRates": None}, {"taxRates": {}}, {"defaultTaxRates": gone}, {"defaultTaxRates": "true"},
+                    {"defaultTaxRates": None}, {"taxRates": {"elements": [{"id": "FAKETAX00001", "isDefault": "true"}]}}, {"defaultTaxRates": False, "taxRates": {"elements": [self.USUAL]}})):
+            def answer(raw):
+                return {k: v for k, v in {**raw, **odd}.items() if v is not gone}   # noqa: B023
+            with self.subTest(odd=str(odd)):
+                self.assertIsNone(batch._taxed(answer({"defaultTaxRates": True, "taxRates": {"elements": []}})))
+                for undo in (False, True) if n < 2 else (False,):   # an undo goes the same way
+                    for read in (0, 1, 2, 3):   # 0: when it is asked; the two looks; the read-back
+                        self.setUp()
+                        self.open()
+                        code = batch.tax(self.engine, "plum jam", "no ", sender="mike", chat="private")[0] if read or undo else None
+                        if undo:
+                            self.said(code)
+                            code = self.engine.undo(code, sender="mike", chat="private")[0] if read else code
+                        self.till.seen.clear()
+                        real, reads = self.till, []
+
+                        def transport(req):
+                            reply = real(req)   # noqa: B023
+                            if "expand=taxRates" not in req.url:
+                                return reply
+                            reads.append(1)   # noqa: B023
+                            return Response(200, {}, json.dumps(answer(json.loads(reply.body))).encode()) if len(reads) >= read else reply   # noqa: B023
+                        self.engine = self.make(transport=transport)
+                        if not read:
+                            with self.assertRaisesRegex(d.DraftRefused, "tax rate of its own, or the till did not say in full"):
+                                self.engine.undo(code, sender="mike", chat="private") if undo else batch.tax(self.engine, "plum jam", "no ", sender="mike", chat="private")
+                            self.assertEqual(self.writes(), [])
+                            continue
+                        self.said(code)
+                        self.assertEqual((len(self.writes()), self.outcome(code)[0]), (1, ["wrong"]) if read == 3 else (0, ["skipped"]))
+
+    def test_the_tax_read_shows_an_edit_of_the_item(self):
+        """Edited, renamed or answered with another item, seen only by the tax read of a look: nothing is sent. At the read-back another item is no proof."""
+        for change in ({"modifiedTime": 99, "price": 777}, {"name": "Damson jam"}, {"id": "BATCH00002"}):
+            for read in (1, 2, 3):
+                if read == 3 and "id" not in change:
+                    continue
+                with self.subTest(change=change, read=read):
+                    self.setUp()
+                    self.open()
+                    code = batch.tax(self.engine, "plum jam", "no ", sender="mike", chat="private")[0]
+                    self.till.seen.clear()
+                    real, reads = self.till, []
+
+                    def transport(req):
+                        reply = real(req)   # noqa: B023
+                        if "expand=taxRates" not in req.url:
+                            return reply
+                        reads.append(1)   # noqa: B023
+                        return Response(200, {}, json.dumps({**json.loads(reply.body), **change}).encode()) if len(reads) >= read else reply   # noqa: B023
+                    self.engine = self.make(transport=transport)
+                    self.said(code)
+                    self.assertEqual((len(self.writes()), self.outcome(code)[0]), (1, ["wrong"]) if read == 3 else (0, ["skipped"]))
+
+    def test_somebody_else_changes_it(self):
+        def own():
+            self.jam["taxRates"] = {"elements": [self.OWN]}
+
+        def flip():
+            self.jam["defaultTaxRates"] = False
+        for act in (own, flip):
+            for read, writes, outcome in ((1, 0, (["skipped"], None, "failed")), (2, 1, (["wrong"], "wrong", "failed") if act is own else (["done"], None, "applied"))):
+                with self.subTest(act=act.__name__, read=read):   # 2: after the last look, the accepted round trip
+                    self.setUp()
+                    self.open()
+                    code = batch.tax(self.engine, "plum jam", "no ", sender="mike", chat="private")[0]
+                    self.till.seen.clear()
+                    self.at_tax_read(read, act)
+                    self.said(code)
+                    self.assertEqual((self.outcome(code), len(self.writes())), (outcome, writes))
+
+    def test_the_preview_and_its_undo_only_read_and_only_in_the_window(self):
+        owner = {"sender": "mike", "chat": "private"}
+        self.open()
+        asks = [lambda: batch.tax(self.engine, "plum jam", "no ", **owner)]
+        for _ in range(2):   # the change, then its undo
+            with mock.patch("hass.clover.apply.load_write_token", side_effect=AssertionError("preview tried the write loader")):
+                code = asks[-1]()[0]
+            self.said(code)
+            asks.append(lambda code=code: self.engine.undo(code, **owner))
+        self.assertEqual(len(self.writes()), 2)
+        self.assertEqual(admission.close_session(self.engine.journal, self.clock)["result"], "ok")
+        self.till.seen.clear()
+        for ask in asks[:2]:
+            with self.assertRaisesRegex(d.DraftRefused, "session is not open"):
+                ask()
+        self.assertEqual(self.till.seen, [])
+
+    def test_what_is_refused(self):
+        self.open()
+        with self.assertRaisesRegex(d.DraftRefused, "already has your till's usual tax"):
+            batch.tax(self.engine, "plum jam", None, sender="mike", chat="private")
+        with self.assertRaisesRegex(d.DraftRefused, "Only the owner"):
+            batch.tax(self.engine, "plum jam", "no ", sender="other", chat="private")
+        with self.assertRaises(d.DraftRefused):
+            batch.build("T", [{"id": self.jam["id"], "name": "Plum jam", "taxed": False}], self.items())   # by text only
+        code = batch.tax(self.engine, "plum jam", "no ", sender="mike", chat="private")[0]
+        self.said(code)
+        self.jam["defaultTaxRates"] = True   # put back by hand
+        with self.assertRaisesRegex(d.DraftRefused, "Nothing to change"):
+            self.engine.undo(code, sender="mike", chat="private")
+        for path, body in (("/items/A1", {"defaultTaxRates": "false"}), ("/items/A1", {"defaultTaxRates": None}), ("/items/A1", {"defaultTaxRates": False, "price": 100}),
+                           ("/items", {"defaultTaxRates": False}), ("/items", {"name": "Jam", "price": 100, "defaultTaxRates": False}), ("/items/A1", {"isRevenue": False}),
+                           ("/items/A1", {"taxRates": []}), ("/tax_rate_items", {"elements": []}), ("/tax_rates", {"name": "x"})):
             with self.subTest(path=path, body=body), self.assertRaises(CloverRefused):
                 check_write("POST", path, body)
 

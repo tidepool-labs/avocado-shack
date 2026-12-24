@@ -31,6 +31,7 @@ What always waits for a person: every write to Clover.
 | K. New categories | an empty category, by name; never a second one with a name the till has | a person's list | none: Hass never deletes a category. An empty one changes no item, and a person can delete it in Clover |
 | R. Category name | another name for one category, by text only: `rename category X to Y on the till`. Its items stay in it: Clover links them by id. Never a name another category has. Any change of a category between the two looks stops it, its order or deleted mark too; which items are in it is not read, a rename can't change that | a person's words | the old name back, when it still has ours |
 | L. Label | one label (Clover's API: tag) on one item or off it, by text only: `label X as Y on the till`, `take the label Y off X on the till`. Only a label the till has; its other labels stay. Refused when the till does not say in full which it has | a person's words | the reverse, when its labels are still ours |
+| T. Tax | the till's usual tax on one item, or none, by text only: `charge tax on X on the till`, `charge no tax on X on the till`. Refused for an item with a tax rate of its own, or when the till does not say it in full. Which goods are taxed is the owner's decision; Hass suggests nothing | a person's words | the setting from before, when it is still ours |
 | D. Counts | the stock count, and nothing on the website | a person's shelf count with the moment he counted, never a guess from a photo. An item sold or counted after that moment is refused on the list, and skipped and named if it happens before its row is sent | the old count, unless the count changed since; none for an item the till did not count before |
 | E. Prices | `price` | **typed by a person**, never read from a photo or a website | the old price, unless it was changed since |
 
@@ -68,6 +69,7 @@ Order of introduction: A, then B, then C. E stays one change per yes until the f
    - B, new item: if somebody adds the same one in that moment, the till has two. The check after the write stops the list and names it; ours is still hidden, and Hass deletes nothing.
      Hass looks three times over about four seconds after every row with a new item, name, SKU or barcode, and again at every later row for all rows done. A double that
      Clover shows later than that is not found; the answer says so and asks the person to look.
+   - T, tax: nothing is lost. It is on or off, so somebody who changes it in that moment asked for the same. A tax rate of its own that somebody adds stays; the read-back stops and names the item.
    - L, label: nothing is lost. A label somebody changes in that moment stays changed, and the read-back stops and names the item.
    - R, category name: a name somebody gives the same category in that moment is replaced without notice, as with N. A category somebody makes with the new name is a double, as with K below.
    - K, new category: the same as a new item. The till then has two with one name, ours still empty; the check after the write stops the list and names it. A read can show ours

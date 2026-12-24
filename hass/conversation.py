@@ -337,8 +337,7 @@ class Outbox:
                 self.db.execute("DELETE FROM outbox WHERE id = ?", (row["id"],))
                 if self.log: self.log.record("error", "g-reply-not-sent")
                 continue
-            self.db.execute("UPDATE outbox SET sent_at = ? WHERE id = ?", (_iso(self._now()), row["id"]))
-            console_words.went(self.db, row["id"])
+            console_words.went(self.db, row["id"], _iso(self._now()))
             self._slow(row)
             sent += 1
         if card_error is not None:
@@ -754,6 +753,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         self._card_receipts = receipt_for if callable(receipt_for) and callable(getattr(adapter, "send_card", None)) else None
         self.outbox.card_for = self._listing_card
         self.outbox.card_required = self._card_required
+        console_words.collect(self)  # AGE-8149: texts the console's server left for us; nothing there while it is off
         sent = self.outbox.flush(adapter)
         if self.npp is not None:
             self.npp.refresh_receipts()

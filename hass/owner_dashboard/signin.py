@@ -9,7 +9,7 @@ imports no writer. `people` maps the name somebody types, in small letters, to a
   button sends it in the form, spends the link, signs the phone in and goes to his own page, to make a passkey or a password.
 - Later: Face ID or a fingerprint, or the name and password. On a device we don't remember, six digits by text as well.
 - A wrong name, a wrong password, a locked one: the visitor always gets the page that asks for the six digits, and there the same sentence.
-  `tell(who, words, minutes=None)`, where the minutes say how long the code in it works, must only put the text in a queue: a page that waits for a right password's text to go out would be slower, and say so.
+  `tell(who, words, until=None)`, where `until` is the moment the code in it stops working, must only put the text in a queue: a page that waits for a right password's text to go out would be slower, and say so.
 - The cookies are random secrets, not identities: `verify` asks the store whose session it is, on every request. They are for this one host
   (`__Host-`), only over https, not readable by scripts, and not sent along when another site posts here. A post must also say that it comes from our own
   address (Origin). A browser says so only when the page lets it, so pages with a form have the referrer policy `same-origin`.
@@ -147,7 +147,7 @@ def _signed_in(visit, got, where):
 def _ask_code(visit, got):
     """On to the page for the six digits, with a secret that fits the code that was texted, or one that fits nothing."""
     if got.pending and not visit.text(visit.store.whose(got.pending), f"Your code for the Avocado Shack console is {got.code}. It works for 5 minutes. If you are not signing in right now, "
-                                                                           "somebody else tried: don't give it to anyone.", minutes=CODE_SECONDS // 60):
+                                                                           "somebody else tried: don't give it to anyone.", until=visit.store.ends(visit.now, CODE_SECONDS)):
         visit.store.unsent(got.pending)
     return _go("code", _set(WAITING, got.pending or secrets.token_urlsafe(32), CODE_SECONDS))
 

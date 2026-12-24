@@ -68,7 +68,7 @@ class UnitTest(unittest.TestCase):
         cp = parse("hass-console.service")
         service = cp["Service"]
         self.assertTrue(service["ExecStart"].endswith("hass/console_server.py serve --host %h/.local/state/hass/host/host.json"))
-        self.assertEqual((service["Restart"], service["RestartPreventExitStatus"], cp["Unit"]["StartLimitBurst"]), ("on-failure", "2", "5"))
+        self.assertEqual((service["Restart"], service["RestartPreventExitStatus"], cp["Unit"]["StartLimitBurst"]), ("on-failure", "2", "20"))
         self.assertIn("not installed by default", cp["Unit"]["Description"])
 
     def test_clover_sync_is_a_read_only_hourly_oneshot(self):

@@ -129,15 +129,29 @@ class TheRealServer(fixture.Case):
                 for path in ("/admin/", "/admin/inventory", "/admin/sells", "/admin/account"):
                     self.assertEqual(ask("GET", path, cookies)[0], 200, path)
                 self.assertEqual(ask("POST", "/admin/new-password", cookies, password=fixture.PASSWORD)[0], 303)
-                deadline, texts = time.monotonic() + 20, []
-                while not texts and time.monotonic() < deadline:
-                    with closing(fixture.sqlite3.connect(self.state / "conversation.sqlite3")) as db:
-                        texts = db.execute("SELECT text FROM outbox").fetchall()
-                    time.sleep(0.05)
-                self.assertIn("just changed", texts[0][0])
+                [text] = (self.state / "console").glob("text-*.json")
+                self.assertIn("just changed", text.read_text())
+                self.assertIsNone(run.poll())
+                # The settings become a new file, as `out` and `off` make it. It can't read that one: it refuses, ends, and a new start reads it.
+                new = self.state / "config.new"
+                new.write_bytes((self.state / "config.json").read_bytes())
+                os.replace(new, self.state / "config.json")
+                out, errors = run.communicate(timeout=30)
+                self.assertEqual((run.returncode, json.loads(out)), (3, {"result": "replaced"}))
             finally:
-                run.terminate()
-                self.assertNotIn("Error", run.communicate(timeout=30)[1])
+                run.kill()
+        self.assertNotIn("Error", errors)
+
+    def test_what_it_may_touch(self):
+        """The settings and the till data to read, its own folder to write. Not the folder they are in, where the chats and the prepared changes are."""
+        with mock.patch.object(confine, "shut_in", side_effect=confine.Unconfined(0, "x")) as asked, mock.patch("builtins.print"), mock.patch.dict(os.environ):
+            console_server.main(["serve", "--host", self.host_json(free_port())])
+        (read, write, _), state = asked.call_args[0], self.state.resolve()
+        self.assertEqual([Path(p).resolve() for p in write], [state / "console"])
+        inside = {Path(p).resolve() for p in read if Path(p).resolve().is_relative_to(state)}
+        self.assertEqual(inside, {state / "config.json", state / "clover" / "cache.sqlite3"})
+        for path in read:
+            self.assertFalse(state.is_relative_to(Path(path).resolve()), path)
 
     def test_it_does_not_start_when_it_cannot_shut_itself_in(self):
         with mock.patch.object(confine, "shut_in", side_effect=confine.Unconfined(0, "x")), mock.patch.object(console_server, "Server") as server, mock.patch("builtins.print") as out:

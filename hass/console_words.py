@@ -6,11 +6,18 @@ changes are paused. `sign out everywhere` also works after the console was switc
 
 The secret of the link stands behind the #: a browser keeps that part to itself. The link goes to the outbox like any reply but not to the transcript, and no model gets it: it is a key, for ten minutes and one use.
 """
+import json
+import logging
+import os
 import re
+import secrets
 import sqlite3
+import stat
+import time
 from contextlib import closing
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime
+from pathlib import Path
 
 from hass import console_store
 from hass.voice import plain
@@ -23,14 +30,85 @@ PASTED = re.compile(r"(/admin/link#)[A-Za-z0-9_-]+")
 BROKEN = "I couldn't do that for the console right now. Please try again in a few minutes."
 
 
+LOG = logging.getLogger("hass.console")
+MOST, LONGEST = 100, 600   # texts that wait, characters in one
+
+
+# from the console's server to Hass: a file for each text, in the console's own folder. So that server never opens the file with everybody's chats.
+
+def drop(state, chat, words, until=None):
+    """The server's side. Raises when it can't be kept."""
+    folder = console_store.path_for(state).parent
+    if sum(1 for _ in folder.glob("text-*.json")) >= MOST:
+        raise OSError("full")
+    name = f"{time.time_ns():020d}-{secrets.token_hex(4)}"
+    fd = os.open(folder / f"new-{name}", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with open(fd, "w", encoding="utf-8") as fh:
+        json.dump({"chat": chat, "words": words, "until": until and until.isoformat()}, fh)
+    os.replace(folder / f"new-{name}", folder / f"text-{name}.json")   # Hass sees it whole or not at all
+
+
+def _dropped(path):
+    """What is in such a file, or None when it is not one of ours. The console could have been made to write anything there."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with open(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = fh.read(8 * LONGEST)
+    try:
+        got = json.loads(data.decode("utf-8"))
+        chat, words, until = got["chat"], got["words"], got["until"]
+        until = until and datetime.fromisoformat(until)
+        if isinstance(chat, str) and isinstance(words, str) and 0 < len(words) <= LONGEST and (until is None or until.tzinfo):
+            return chat, words, until
+    except (ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return None
+
+
+def collect(conv):
+    """Hass's side, before he sends: what waits there goes to the outbox, but only to the console's people, and nothing once it is off. Never raises:
+    his other texts go on. A file goes away before its text is kept for good, so a crash can lose one (its reader asks again) but never repeat it."""
+    try:
+        waiting = sorted(console_store.path_for(conv.sdir).parent.glob("text-*.json"))[:MOST]
+        if not waiting:
+            return
+        from hass import console_server   # lazy: it imports this module
+        try:
+            people = console_server.settings(conv.sdir)[2].values()
+        except console_server.Off:
+            people = ()
+    except Exception as exc:  # noqa: BLE001
+        return LOG.error("texts were not collected: %s", type(exc).__name__)
+    for path in waiting:
+        try:
+            try:
+                got = _dropped(path)
+            except OSError:   # a link, or not to be opened
+                got = None
+            conv.db.execute("BEGIN IMMEDIATE")
+            try:
+                if got and got[0] in people:
+                    put(conv.db, got[0], got[1], conv._now(), got[2])
+                else:
+                    LOG.warning("a text was thrown away")
+                os.unlink(path)
+                conv.db.execute("COMMIT")
+            except BaseException:
+                conv.db.execute("ROLLBACK")
+                raise
+        except Exception as exc:  # noqa: BLE001 - class name only
+            LOG.error("a text was not collected: %s", type(exc).__name__)
+
+
 # a text with a link or a code in it, on its way
 
-def put(db, chat, words, at, minutes=None, reply_to=None):
-    """A text into the outbox. `minutes`: how long the link or code in it works; later it is not sent any more. The caller has the transaction."""
+def put(db, chat, words, at, until=None, reply_to=None):
+    """A text into the outbox. `until`: when the link or code in it stops working; from then on it is not sent any more. The caller has the transaction."""
     row = db.execute("INSERT INTO outbox(chat, text, attachments, created_at, reply_to) VALUES(?,?,'[]',?,?)", (chat, plain(words), at.isoformat(), reply_to)).lastrowid
-    if minutes:
+    if until:
         db.execute("CREATE TABLE IF NOT EXISTS console_text(outbox_id INTEGER PRIMARY KEY, until TEXT NOT NULL)")   # not there while the console was never used
-        db.execute("INSERT INTO console_text(outbox_id, until) VALUES(?,?)", (row, (at + timedelta(minutes=minutes)).isoformat()))
+        db.execute("INSERT INTO console_text(outbox_id, until) VALUES(?,?)", (row, until.isoformat()))
 
 
 def _until(db, row_id):
@@ -45,11 +123,13 @@ def text_now(db, row, now):
     return LATE if until and until <= now else row["text"]
 
 
-def went(db, row_id):
-    """It is sent: the link or code in it is not kept."""
+def went(db, row_id, at):
+    """It is sent, at `at`. The link or code in it goes in the same write: one that is marked as sent is never looked at again."""
     if _until(db, row_id):
         db.execute("PRAGMA secure_delete=ON")   # overwritten in the file, not only given free
-        db.execute("UPDATE outbox SET text=? WHERE id=?", (SENT, row_id))
+        db.execute("UPDATE outbox SET sent_at=?, text=? WHERE id=?", (at, SENT, row_id))
+    else:
+        db.execute("UPDATE outbox SET sent_at=? WHERE id=?", (at, row_id))
 
 
 def clean_copy(path):
@@ -93,7 +173,7 @@ def take(conv, msg):
         on = msg.chat in people.values()
     except console_server.Off:
         on = False
-    minutes = None
+    now, until = conv._now(), None
     try:
         if word in OUT:
             if not on and not console_store._safe(console_store.path_for(conv.sdir)):
@@ -104,17 +184,17 @@ def take(conv, msg):
             return None
         else:
             def still():   # also looked at right before the link is kept: switched off or taken out while we waited for the file, there is none
-                now = console_server.settings(conv.sdir)
-                if now[0] != site or msg.chat not in now[2].values():
+                there = console_server.settings(conv.sdir)
+                if there[0] != site or msg.chat not in there[2].values():
                     raise console_server.Off("changed")
                 return 10
-            link = f"{site}{console_server.MOUNT}/link#{console_store.Store(conv.sdir, still).new_link(msg.chat, conv._now())}"
+            link = f"{site}{console_server.MOUNT}/link#{console_store.Store(conv.sdir, still).new_link(msg.chat, now)}"
             text, done = f"Here is your way into the console. It works once, for ten minutes. It is only for you, so please don't pass it on.\n{link}", "console-link"
-            minutes = console_store.LINK_MINUTES
+            until = store.ends(now, console_store.LINK_MINUTES * 60)
     except console_store.TooMany:
         text, done = OFTEN, "console-often"
     except Exception:  # noqa: BLE001 - the store can't be used; its words are not for the owner
         text, done = BROKEN, "console-failed"
-    put(conv.db, msg.chat, text, conv._now(), minutes, conv._answering)
+    put(conv.db, msg.chat, text, now, until, conv._answering)
     conv._record(msg, done, owner=conv._is_owner(msg))
     return done

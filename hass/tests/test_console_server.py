@@ -18,10 +18,11 @@ import unittest
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import urlencode
 
-from hass import console_credentials, console_passkeys, console_server as server, console_store, conversation, voice
+from hass import console_credentials, console_passkeys, console_server as server, console_store, console_words, conversation, voice
 from hass.owner_dashboard import views
 from hass.tests.owner_dashboard_fixtures import IDENTITY, NOW, every_status_rows, till_state
 
@@ -74,8 +75,7 @@ class OverTheSocket(Case):
         quick = mock.patch.object(server, "ANSWER", 0)   # no waiting in the tests that are not about it
         quick.start()
         self.addCleanup(quick.stop)
-        self.texts = server.Texts(self.state)
-        self.server = server.Server(0, server.Console(self.state, IDENTITY, self.texts.tell, lambda: NOW))
+        self.server = server.Server(0, server.Console(self.state, IDENTITY, self.tell, lambda: NOW))
         thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
         self.addCleanup(self.server.server_close)
@@ -107,8 +107,16 @@ class OverTheSocket(Case):
         self.assertEqual((got[0], got[1]["Location"]), (303, "account"))
         return self.cookies(got)
 
+    def tell(self, *text, **more):
+        console_words.drop(self.state, *text, **more)
+
+    def collect(self):
+        """As Hass does before he sends."""
+        with closing(sqlite3.connect(self.state / "conversation.sqlite3", isolation_level=None)) as db:
+            console_words.collect(SimpleNamespace(db=db, sdir=self.state, _now=lambda: NOW))
+
     def outbox(self):
-        self.texts.join()
+        self.collect()
         with closing(sqlite3.connect(self.state / "conversation.sqlite3")) as db:
             return db.execute("SELECT chat, text, attachments, sent_at FROM outbox ORDER BY id").fetchall()
 
@@ -408,7 +416,7 @@ class OverTheSocket(Case):
             return got
 
         def tell(*text, **more):
-            self.texts.tell(*text, **more)
+            self.tell(*text, **more)
             if len(calls) == 2:
                 told.set()
 
@@ -480,16 +488,22 @@ class OverTheSocket(Case):
 
     def test_no_page_waits_for_the_outbox(self):
         self.post("/admin/new-password", self.phone(), password=PASSWORD)
-        self.texts.join()
+        self.collect()
         with closing(sqlite3.connect(self.state / "conversation.sqlite3", isolation_level=None)) as busy:
             busy.execute("BEGIN IMMEDIATE")   # as the worker does
-            self.assertEqual(self.post("/admin/password", name="mike", password=PASSWORD)[0], 303)
-            self.assertEqual(self.texts._waiting.unfinished_tasks, 1)
+            got = self.post("/admin/password", name="mike", password=PASSWORD)
+            self.assertEqual(got[0], 303)
+            self.assertEqual(len(list((self.state / "console").glob("text-*.json"))), 1)
             busy.execute("COMMIT")
         self.assertIn("Your code", self.outbox()[-1][1])
         with closing(sqlite3.connect(self.state / "conversation.sqlite3")) as db:   # the code has its end, the text about the new password has none
-            [(at, until)] = db.execute("SELECT created_at, until FROM console_text JOIN outbox ON id=outbox_id").fetchall()
-        self.assertEqual(datetime.fromisoformat(until) - datetime.fromisoformat(at), timedelta(minutes=5))
+            [(until, text)] = db.execute("SELECT until, text FROM console_text JOIN outbox ON id=outbox_id").fetchall()
+        # from the moment the code was made, which is before the slow check, not from when the text was written
+        self.assertEqual(datetime.fromisoformat(until), NOW + timedelta(minutes=5))
+        pending = self.cookies(got)["Cookie"].partition("=")[2]
+        code = re.search(r"is ([0-9]{6})\.", text)[1]
+        self.assertIsNone(self.store.confirm(pending, code, datetime.fromisoformat(until))[0])
+        self.assertIsNotNone(self.store.confirm(pending, code, datetime.fromisoformat(until) - timedelta(seconds=1))[0])
 
     def test_the_log_has_no_secret(self):
         with self.assertLogs("hass.console", logging.INFO) as log:

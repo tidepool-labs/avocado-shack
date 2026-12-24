@@ -13,8 +13,9 @@ Editing the file by hand also counts from the next look on, but it ends nothing 
 It listens on 127.0.0.1 only. The website is plain files and can't check a sign-in, so one day the path /admin alone is passed on to here; that is
 Graham's own step. What a visitor sees is decided by hass/owner_dashboard/signin.py; this file carries requests to it and texts to the outbox.
 It can't write to the till: it opens the saved till data read only, and has no key. Before it listens, `serve` shuts itself in (hass/confine.py): it can
-read the system, this code and Hass's state folder, write only in that folder, listen on its one port and connect nowhere. So it could not read a key file
-if somebody made it try. Where the kernel can't do that, it doesn't start.
+read the system, this code, Hass's settings and the saved till data; write only in <state>/console; listen on its one port and connect nowhere. So it could
+not read a key file or anybody's chat if somebody made it try. Its texts are files in that folder; Hass collects and sends them (console_words.collect).
+Where the kernel can't do that, it doesn't start.
 
 `settings.console` in <state>/config.json: {"on": true, "site": "https://shop.example", "port": 8471, "people": {"mike": "<his chat>"}}. A person's
 chat must be one that Hass already knows as an owner's or as Graham's own. All but the port is read again for every request: switching off, or
@@ -23,14 +24,14 @@ taking a person out, works at once.
 - Only for the site's own host name, only under /admin. A form is read only for a page that takes one, up to MAX_FORM bytes.
 - At most VISITORS at a time; one more is hung up on. Each has SECONDS for everything: sending, waiting for his turn or for our files, the
   answer. After that nothing he asked for is done any more and his place is free (up to 5 seconds later when he waits for the saved till data, which is only read).
-- Posted forms are handled one after the other: a code is in the queue before the next one is made, so the last text he gets has the code that works.
+- Posted forms are handled one after the other: a code is on its way before the next one is made, so the last text he gets has the code that works.
 - Passwords, which anybody can try, have a line of their own: TRIES_AT_ONCE of the places at most, and TRIES in TRIES_IN seconds from everybody together.
   Who comes on top of that sees the page a wrong password gives, and nothing was looked at. So a crowd at the password can't stop a link, a passkey or a code.
 - The answer to a password comes at a full ANSWER second after its turn began. What we did in that time (no such name, a lock, wrong, right) can't be told from it.
 - The settings count again when it is his turn and right before anything is kept or texted: a form that waited while the console was switched off, or
   while its person was taken out, does nothing.
-- `tell` puts the text in a queue and returns; a thread of its own writes it to the outbox. The worker sends it. So no page takes longer because
-  a password was right. The text is not written to the transcript: the six digits in it are nothing for a chat history. They are worth nothing
+- `tell` leaves the text as a file for Hass and returns; he puts it in his outbox and sends it. So no page waits for his files, and the console never
+  opens the one with the chats. The text is not written to the transcript: the six digits in it are nothing for a chat history. They are worth nothing
   without the cookie of the browser that asked, and nothing at all after five minutes.
 - The log has the method, the page and what came of it. Never a name, a query, a form, a cookie, an address or an error's text.
 """
@@ -39,7 +40,7 @@ import collections
 import json
 import logging
 import math
-import queue
+import os
 import re
 import signal
 import socket
@@ -49,6 +50,7 @@ import threading
 import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
@@ -119,33 +121,16 @@ def shut(state, name=None):
     return console_store.Store(state).shut(change, chat)
 
 
-class Texts:
-    """`tell` for signin.front: (chat, words) into a queue; one thread puts them in Hass's outbox."""
-
-    def __init__(self, state):
-        self._path, self._waiting = Path(state) / "conversation.sqlite3", queue.Queue(maxsize=100)
-        threading.Thread(target=self._work, daemon=True).start()
-
-    def tell(self, chat, words, minutes=None):
-        """`minutes`: how long the code in it works; it is not sent later."""
-        self._waiting.put_nowait((chat, words, datetime.now(timezone.utc), minutes))
-
-    def _work(self):
-        while True:
-            row = self._waiting.get()
-            try:
-                self._store(*row)
-            except Exception as exc:  # noqa: BLE001 - class name only; the visitor's page says what to do when no text comes
-                LOG.error("a text was not stored: %s", type(exc).__name__)
-            finally:
-                self._waiting.task_done()
-
-    def _store(self, chat, words, at, minutes):
-        with closing(sqlite3.connect(f"{self._path.resolve().as_uri()}?mode=rw", uri=True, timeout=20)) as db, db:   # both rows or none
-            console_words.put(db, chat, words, at, minutes)
-
-    def join(self):
-        self._waiting.join()
+def _made(paths):
+    """{path: which file that is now, or None}. Looking is allowed from inside, also when reading isn't."""
+    found = {}
+    for path in paths:
+        try:
+            st = os.stat(path)
+            found[path] = st.st_dev, st.st_ino
+        except OSError:
+            found[path] = None
+    return found
 
 
 class Console:
@@ -315,9 +300,17 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads, request_queue_size = True, 16
 
-    def __init__(self, port, console):
+    def __init__(self, port, console, reads=None):
+        """`reads`: the files of Hass this process may read, as _made() saw them before. The right is for that very file: when another one took its place, the server ends
+        (`replaced`) and is started again. Until then it can't read the new one, so it refuses."""
         self.console, self._places = console, threading.BoundedSemaphore(VISITORS)
+        self._reads, self.replaced = reads or {}, False
         super().__init__(("127.0.0.1", port), Handler)
+
+    def service_actions(self):   # twice a second
+        if not self.replaced and _made(self._reads) != self._reads:
+            self.replaced = True
+            threading.Thread(target=self.shutdown).start()
 
     def process_request(self, request, client_address):
         if not self._places.acquire(blocking=False):
@@ -365,15 +358,22 @@ def main(argv=None):
         return 1
     if args.cmd == "serve":
         logging.basicConfig(level=logging.INFO, format="%(name)s %(message)s")
+        state = Path(cfg["state"])
+        own, reads = console_store.path_for(state).parent, _made((state / "config.json", cache.path_for(state)))
         try:
-            confine.shut_in([p for p in {*SYSTEM, sys.prefix, sys.base_prefix, *sys.path, str(ROOT)} if p and Path(p).exists()], [cfg["state"]], port)
+            own.mkdir(mode=0o700, exist_ok=True)
+            os.environ["SQLITE_TMPDIR"] = str(own)   # the only place it can write, for a big sort
+            confine.shut_in([p for p in {*SYSTEM, sys.prefix, sys.base_prefix, *sys.path, str(ROOT), *reads} if p and Path(p).exists()], [own], port)
         except OSError as exc:   # better no console than one that could read the till's keys
             print(json.dumps({"result": "unconfined", "why": type(exc).__name__}))
             return 2
-        server = Server(port, Console(cfg["state"], cache.identity_of(from_settings(cfg["clover"])), Texts(cfg["state"]).tell))
+        server = Server(port, Console(state, cache.identity_of(from_settings(cfg["clover"])), partial(console_words.drop, state)), reads)
         signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
         with server:
             server.serve_forever()
+        if server.replaced:
+            print(json.dumps({"result": "replaced"}))
+            return 3
     print(json.dumps({"result": "ok", "people": len(people)}))
     return 0
 

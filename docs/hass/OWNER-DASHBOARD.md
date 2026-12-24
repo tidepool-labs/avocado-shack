@@ -37,7 +37,7 @@ boundary test fails any PR that makes the storefront, the site generator, the pu
 - Every denial is the same fixed 403 whatever the reason, method or path. After the gate: GET and HEAD only (405),
   registered routes only (404), declared parameters only, each once and valid (400). No response echoes the request.
   A HEAD answer has GET's status and headers and never a body, denials and errors included.
-- Every response is `no-store, private`, `noindex`, `no-referrer`, framing refused, and a content policy that allows
+- Every response is `no-store, private`, `noindex`, `no-referrer` (the sign-in pages: `same-origin`, see below), framing refused, and a content policy that allows
   no third-party script, font, frame or form target. A failing read is shown as a fixed "not available" page.
 - View handlers are private and demand a `Grant`, which only the gate can make.
 
@@ -46,11 +46,16 @@ boundary test fails any PR that makes the storefront, the site generator, the pu
 `hass/owner_dashboard/signin.py` is the sign-in for the gate above, and `hass/console_store.py` keeps its links and sessions. Nothing
 mounts them, and no owner is enrolled. Turning it on, and making the console reachable, is Graham's decision.
 
-- The pages: `/sign-in` (the link's button; or Face ID, or a name and password), `/code` (the six digits), `/account` (his passkeys, a new password, sign out everywhere).
+- The pages: `/link` (what the link opens: one button), `/sign-in` (Face ID, or a name and password), `/code` (the six digits), `/account` (his passkeys, a new password, sign out everywhere).
   All links in them are relative, so the console can live under a path of the website; the server must send `/admin` on to `/admin/`.
 - A visitor who gives a wrong name or password gets the same pages as with a right one. The host hands over `tell`, which texts one owner and must only queue the text.
   An owner is texted his code, a lock, a new passkey and a new password.
-- One script, `static/passkey.js`, in the page and allowed by its hash. It fills in the form and talks to nobody. A form is taken only from our own page.
+- Two scripts, `static/link.js` and `static/passkey.js`, in the page and allowed by their hash. They fill in the form and talk to nobody.
+- A form is taken only when the browser says it comes from exactly the console's own address (`Origin`); one that says nothing, or `null`, is refused. Under `no-referrer` a browser
+  says `null` with our own forms too, so the pages with forms are `same-origin`. This does not stop a script on a page of the shop: that is the same address (Graham chose a subpage).
+- The secret of a link stands behind the `#`. A browser never sends that part, so it is in no log on the way. The page takes it out of the address bar and sends it only in the form.
+- When a page is ready, the store and the gate are asked once more. Somebody who signed out meanwhile doesn't get it. What is already on its way to him can't be called back.
+- The store makes sessions, codes and remembered devices only for the people of now. Somebody who was taken out keeps his passkey for later, but it does nothing.
 - An owner texts Hass `console` (`hass/console_words.py`) and gets a link in his own private chat. It works once, for 10 minutes, and ends every earlier
   link of his. At most 5 links an hour.
 - Opening the link only shows a button, because Messages opens links by itself to draw a preview. Pressing the button spends the link and

@@ -10,9 +10,11 @@ import base64
 import hashlib
 import os
 import re
+import sqlite3
 import stat
 import threading
 import unittest
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 from unittest import mock
@@ -39,8 +41,9 @@ class Case(unittest.TestCase):
         cheap.start()
         self.addCleanup(cheap.stop)
 
-    def ask(self, method="GET", path="/", query=(), form=(), cookie=None, now=NOW, config=ON, store=..., headers=(), tell=...):
-        headers = (*headers, *(() if cookie is None else (("cookie", cookie),)))
+    def ask(self, method="GET", path="/", query=(), form=(), cookie=None, now=NOW, config=ON, store=..., headers=(), tell=..., origin=SITE):
+        """`origin`: a browser says with every form where it comes from."""
+        headers = (*headers, *(() if cookie is None else (("cookie", cookie),)), *((("Origin", origin),) if method == "POST" and origin is not None else ()))
         return signin.front(views.Request(method, path, query, headers), form, now=now, config=config, store=self.store if store is ... else store,
                             sources={"till": self.till}, people={"mike": MIKE, "graham": GRAHAM}, tell=(lambda *text: self.texts.append(text)) if tell is ... else tell)
 
@@ -62,9 +65,10 @@ class FromTheLinkToThePage(Case):
     def test_a_link_signs_one_phone_in_and_the_page_opens(self):
         link = self.store.new_link(MIKE, NOW)
         for method in ("GET", "HEAD", "GET"):   # Messages draws its preview, then he taps it: opening uses nothing up
-            page = self.ask(method, "/sign-in", (("t", link),))
+            page = self.ask(method, "/link")
             self.assertEqual((page.status, page.outcome), (200, "shown"))
-        self.assertIn(b'<form class="filters" method="post" action="sign-in">', page.body)
+            self.assertEqual(self.ask(method, "/sign-in", (("t", link),)).status, 400)   # not in the part of an address that servers see
+        self.assertIn(b'method="post" action="sign-in" hidden><input type="hidden" name="t">', page.body)
         self.assertEqual(self.till.reads, 0)
         got = self.press(link, NOW + 9 * MINUTE)
         headers = dict(got.headers)
@@ -132,6 +136,39 @@ class WhoMayLook(Case):
         self.assertIs(self.ask(cookie=mike), signin.FIRST)
         self.assertIs(self.press(waiting), signin.SPENT)
         self.assertEqual(self.ask(cookie=graham).status, 200)
+
+    def test_signed_out_while_the_page_is_made(self):
+        """A page that began before the sign-out is not sent after it."""
+        other = self.phone().partition("=")[2]
+        for why, end in (("a new password on another phone", lambda: self.store.set_password(other, "plum jam on rye", NOW)), ("sign out everywhere", lambda: self.store.sign_out(MIKE))):
+            with self.subTest(why):
+                cookie, till = self.phone(), self.till
+
+                class Slow:
+                    def __getattr__(self, name):
+                        got = getattr(till, name)   # noqa: B023
+                        return got if not callable(got) else lambda *a, **kw: (got(*a, **kw), end())[0]   # noqa: B023
+
+                    def __call__(self, *a, **kw):
+                        return till(*a, **kw), end()   # noqa: B023
+                reads = till.reads
+                with mock.patch.object(self, "till", Slow()):
+                    self.assertIs(self.ask(cookie=cookie), signin.FIRST)
+                self.assertGreater(till.reads, reads)   # he was let in, and the page was made
+        new, passkey = self.store.new_passkey, cp._b64(b"no passkey")
+        for who, method, path, form in ((MIKE, "GET", "/account", ()), (GRAHAM, "POST", "/new-password", (("password", "tiny one"),)),
+                                        (GRAHAM, "POST", "/new-passkey", (("client", passkey), ("data", passkey)))):
+            with self.subTest(path):
+                cookie, made = self.phone(who), []
+
+                def late(*a):   # his page is made: what is on it is read by now
+                    made.append(new(*a))
+                    self.store.sign_out(who)   # noqa: B023
+                    return made[-1]
+                self.assertIn(b"How you sign in", self.ask(method, path, form=form, cookie=cookie).body)
+                with mock.patch.object(self.store, "new_passkey", late):
+                    self.assertIs(self.ask(method, path, form=form, cookie=cookie), signin.FIRST)
+                self.assertEqual(len(made), 1)
 
     def test_switched_off_the_sign_in_page_is_the_same_denial_and_uses_nothing(self):
         link = self.store.new_link(MIKE, NOW)
@@ -244,20 +281,53 @@ class Signing(Case):
                         self.assertIs(self.ask(method, path), signin.FIRST if (look if method == "GET" else post) else views.NOT_FOUND)
                 for site in ("cross-site", "same-site", "none", ""):
                     self.assertIs(self.post(path, cookies, headers=(("sec-fetch-site", site),), password="plum jam on rye"), views.BAD_REQUEST)
+                for origin in (None, "null", "", "https://evil.example", SITE + "/", SITE + ":443", SITE.replace("https", "http"), SITE.replace("//", "//www.")):   # also from a browser without sec-fetch-site
+                    for said in ((), (("Sec-Fetch-Site", "same-origin"),)):
+                        self.assertIs(self.ask("POST", path, form=(("password", "plum jam on rye"),), cookie=cookies, headers=said, origin=origin), views.BAD_REQUEST)
+                self.assertIs(self.ask("POST", path, form=(("password", "plum jam on rye"),), cookie=cookies, headers=(("origin", SITE),)), views.BAD_REQUEST)   # twice
                 if post:
                     for form in ({"odd": "x"}, {"t": "x" * 7000}, {"id": "é", "client": "x", "data": "x", "signature": "x"}):
                         self.assertIn(self.post(path, cookies, **form), (views.BAD_REQUEST, signin.UNKNOWN))
         self.assertEqual((self.ask(cookie=cookies).status, self.store.mine(cookies.partition("=")[2], NOW), self.texts), (200, [], []))
 
+    def test_somebody_taken_out_gets_nothing_new(self):
+        """He keeps his passkey, and an old link, code or phone may still be there. None of it makes anything that works once he is back."""
+        cookies, phone = self.enrolled()
+        device = next(c for c in cookies.split("; ") if c.startswith(signin.DEVICE))
+        begun = self.cookies(self.touch(phone))
+        code = re.search(r"is ([0-9]{6})\.", self.texts[-1][1])[1]
+        link = self.store.new_link(MIKE, NOW)
+        self.store.new_link(GRAHAM, NOW)
+        self.texts.clear()
+        all_of_us, self.store = self.store, cp.Passkeys(self.state, SITE, people=frozenset({GRAHAM}))
+
+        def kept():
+            with closing(sqlite3.connect(console_store.path_for(self.state))) as db:
+                return [db.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in ("sessions", "devices", "codes", "passkeys", "passwords", "links WHERE used=0")]
+        before = kept()
+        self.assertIs(self.touch(phone), signin.UNKNOWN)
+        self.assertIs(self.touch(phone, device), signin.UNKNOWN)
+        self.assertEqual(self.post("/code", begun, code=code).status, 403)
+        self.assertIs(self.press(link), signin.SPENT)
+        for path, form in (("/new-password", {"password": "plum jam on rye"}), ("/new-passkey", {"client": "x", "data": "x"}), ("/sign-out", {})):
+            self.assertIs(self.post(path, cookies, **form), signin.FIRST)
+        secret = cookies.split("; ")[0].partition("=")[2]
+        self.assertEqual((self.store.session(secret, NOW), self.store.remember(secret, NOW), self.store.set_password(secret, "plum jam on rye", NOW)), (None, None, False))
+        self.assertEqual((kept(), self.texts), (before, []))
+        self.assertEqual(self.press(self.store.new_link(GRAHAM, NOW)).status, 303)   # the other one is not disturbed
+        self.store = all_of_us   # he is back: his passkey works again
+        self.assertEqual(dict(self.touch(phone, device).headers)["Location"], "./")
+
     def test_every_page_carries_only_our_script_and_no_address(self):
         cookies, _ = self.enrolled()
-        pages = [self.ask(path="/sign-in"), self.ask(path="/account", cookie=cookies), self.ask(path="/code", cookie=f"{signin.WAITING}={'a' * 43}"), signin.SPENT, signin.UNKNOWN]
-        for page, script in zip(pages, (True, True, False, False, False)):
+        pages = [self.ask(path="/sign-in"), self.ask(path="/link"), self.ask(path="/account", cookie=cookies), self.ask(path="/code", cookie=f"{signin.WAITING}={'a' * 43}"), signin.SPENT, signin.UNKNOWN]
+        for page, script in zip(pages, (True, True, True, False, False, False)):
             policy, body = dict(page.headers)["Content-Security-Policy"], page.body.decode()
             found = re.findall(r"<script>(.*?)</script>", body, re.S)
             self.assertEqual((len(found), body.count("<script")), (script, script))
             self.assertEqual([f"script-src 'sha256-{base64.b64encode(hashlib.sha256(s.encode()).digest()).decode()}';" in policy for s in found], [True] * script)
             self.assertEqual("script-src" in policy, script)
+            self.assertEqual(dict(page.headers)["Referrer-Policy"], "same-origin")   # with no-referrer the browser would not say where our own form comes from
             self.assertIn("no-store", dict(page.headers)["Cache-Control"])
             for outside in ("http:", "https:", " style=", " onclick", 'action="/', 'href="/', MIKE, "unsafe"):
                 self.assertNotIn(outside, body + policy)
@@ -266,8 +336,8 @@ class Signing(Case):
 class Private(Case):
     def test_no_secret_or_name_in_a_page_and_no_secret_in_the_file(self):
         odd = '"><script>alert(1)</script>'
-        page = self.ask("GET", "/sign-in", (("t", odd),))
-        self.assertNotIn(b"<script>", page.body)
+        for path in ("/sign-in", "/link", "/code"):
+            self.assertIs(self.ask("GET", path, (("t", odd),)), views.BAD_REQUEST)
         link = self.store.new_link(MIKE, NOW)
         got = self.press(link)
         secret = self.cookies(got).split("; ")[0].partition("=")[2]

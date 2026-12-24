@@ -28,7 +28,7 @@ from hass.tests.owner_dashboard_fixtures import IDENTITY, NOW, every_status_rows
 MIKE, GRAHAM = "iMessage;-;mike@shop.example", "iMessage;-;graham@shop.example"
 HOST, PASSWORD = "shop.example", "plum jam on rye bread"
 BLOCK = {"on": True, "site": f"https://{HOST}", "port": 8471, "people": {"mike": MIKE, "graham": GRAHAM}}
-FORM = {"Content-Type": server.FORM}
+FORM = {"Content-Type": server.FORM, "Origin": BLOCK["site"]}
 
 
 class Case(unittest.TestCase):
@@ -150,6 +150,14 @@ class OverTheSocket(Case):
             status, headers, page = self.ask("GET", path, headers=graham)
             self.assertEqual((status, page, headers["Location"]), (403, views.DENIED.body, None))
 
+    def test_the_store_hears_who_is_allowed_now(self):
+        """Taken out by hand, so nothing of his was ended: his link makes no session for the day he is back."""
+        link = self.store.new_link(MIKE, NOW)
+        self.set({**BLOCK, "people": {"graham": GRAHAM}})
+        self.assertEqual(self.post("/admin/sign-in", t=link)[0], 403)
+        self.set(BLOCK)
+        self.assertEqual(self.post("/admin/sign-in", t=link)[0], 303)
+
     def test_only_the_sites_own_name_and_only_under_admin(self):
         phone = self.phone()
         for host in ("evil.example", "127.0.0.1", f"{HOST}.evil.example", f"{HOST}:8471", None):
@@ -166,9 +174,11 @@ class OverTheSocket(Case):
         link = self.store.new_link(MIKE, NOW)
         good = urlencode({"t": link}).encode()
         for why, body, headers in (("too long", b"t=" + b"x" * server.MAX_FORM, FORM), ("says it is long", b"", {**FORM, "Content-Length": "999999"}),
-                                   ("no length", None, FORM), ("odd length", good, {**FORM, "Content-Length": "+5"}), ("another type", good, {"Content-Type": "application/json"}),
+                                   ("no length", None, FORM), ("odd length", good, {**FORM, "Content-Length": "+5"}), ("another type", good, {**FORM, "Content-Type": "application/json"}), ("packed", good, {**FORM, "Content-Encoding": "gzip"}),
+                                   ("in no pieces", good, {**FORM, "Transfer-Encoding": "", "Content-Length": str(len(good))}), ("two types", good, {**FORM, "content-type": server.FORM}),
                                    ("in pieces", b"0\r\n\r\n", {**FORM, "Transfer-Encoding": "chunked"}), ("too many fields", b"&".join([good] * 20), FORM),
-                                   ("no text", b"t=%ff%fe", FORM), ("no ascii", b"t=\xff", FORM), ("from another page", good, {**FORM, "Sec-Fetch-Site": "cross-site"})):
+                                   ("no text", b"t=%ff%fe", FORM), ("no ascii", b"t=\xff", FORM), ("from another page", good, {**FORM, "Sec-Fetch-Site": "cross-site"}),
+                                   ("an old browser on another page", good, {**FORM, "Origin": "https://evil.example"}), ("from nowhere", good, {"Content-Type": server.FORM})):
             with self.subTest(why):
                 self.assertEqual(self.ask("POST", "/admin/sign-in", body, headers)[::2], (400, views.BAD_REQUEST.body))
         self.assertEqual(self.ask("GET", "/admin/sign-in?" + "&".join(["t=x"] * 20))[0], 400)
@@ -418,12 +428,13 @@ class OverTheSocket(Case):
         with self.assertLogs("hass.console", logging.INFO) as log:
             link = self.store.new_link(MIKE, NOW)
             self.ask("GET", f"/admin/sign-in?t={link}")
+            self.ask("GET", "/admin/link")
             phone = self.cookies(self.post("/admin/sign-in", t=link))
             self.ask("GET", "/admin/canary-path?canary=1", headers=phone)
             with mock.patch.object(server.Console, "answer", side_effect=RuntimeError("canary-error")):
                 self.assertEqual(self.ask("GET", "/admin/", headers=phone)[::2], (500, views.FAILED.body))
         self.assertEqual([line.split(":", 2)[2] for line in log.output],
-                         ["GET /sign-in 200 shown", "POST /sign-in 303 signed-in", "GET - 404 not-found", "request failed: RuntimeError", "GET / 500 error"])
+                         ["GET /sign-in 400 bad-request", "GET /link 200 shown", "POST /sign-in 303 signed-in", "GET - 404 not-found", "request failed: RuntimeError", "GET / 500 error"])
 
 
 class CommandLine(Case):

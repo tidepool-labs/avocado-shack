@@ -61,3 +61,5 @@ summary { min-height: 2.25rem; cursor: pointer; font-weight: 600; }
   .overview { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 0.75rem; }
   .overview .wide { grid-column: 1 / -1; }
 }
+/* a form that is laid out here is hidden all the same when the page says so */
+[hidden] { display: none !important; }

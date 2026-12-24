@@ -4,7 +4,7 @@ Without the `console` block of hass/console_server.py these are words like any o
 address in his own private chat, and only when that chat is one of the console's people. It reads and changes nothing in the shop, so it also works while
 changes are paused. `sign out everywhere` also works after the console was switched off, or for a person who was taken out: it only takes access away.
 
-The link goes to the outbox like any reply but not to the transcript, and no model gets it: it is a key, for ten minutes and one use.
+The secret of the link stands behind the #: a browser keeps that part to itself. The link goes to the outbox like any reply but not to the transcript, and no model gets it: it is a key, for ten minutes and one use.
 """
 import re
 
@@ -52,7 +52,7 @@ def take(conv, msg):
                 if now[0] != site or msg.chat not in now[2].values():
                     raise console_server.Off("changed")
                 return 10
-            link = f"{site}{console_server.MOUNT}/sign-in?t={console_store.Store(conv.sdir, still).new_link(msg.chat, conv._now())}"
+            link = f"{site}{console_server.MOUNT}/link#{console_store.Store(conv.sdir, still).new_link(msg.chat, conv._now())}"
             text, done = f"Here is your way into the console. It works once, for ten minutes. It is only for you, so please don't pass it on.\n{link}", "console-link"
     except console_store.TooMany:
         text, done = OFTEN, "console-often"

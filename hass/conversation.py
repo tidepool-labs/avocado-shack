@@ -20,7 +20,7 @@ from hass.ops import catalog, hikes, load_registry  # noqa: E402
 from hass.interpreter_prompt import DESIGN_UNSUPPORTED  # noqa: E402
 from hass.social_message import classify_social  # noqa: E402
 from hass import audit as audit_mod, corrlog, hike_chat, hike_lookup, live_policy, nl_prep, voice  # noqa: E402
-from hass import capabilities, photo_polish, stagelog, transcript  # noqa: E402
+from hass import capabilities, console_words, photo_polish, stagelog, transcript  # noqa: E402
 from hass.stagelog import short as _short  # noqa: E402
 from hass.skills import dispatch as dispatch_mod, intake_llm, intake_simple, item_intake, openreq  # noqa: E402
 from hass.simple import route as simple_route  # noqa: E402  AGE-2036: the simple, playbook-driven owner path
@@ -1573,6 +1573,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
     def _handle(self, msg, last_try=False):
         if self.db.execute("SELECT 1 FROM messages WHERE provider_id = ?", (msg.provider_id,)).fetchone():
             return "duplicate", None
+        if (done := console_words.take(self, msg)) is not None: return done, None  # AGE-8149: `console`, `sign out everywhere`; off without its settings
         if (g := self._for_g(msg)) is not None: return g, None
         owner = self._is_owner(msg)
         if owner and not msg.from_me and msg.kind in ("edited", "reaction"):  # AV1737-03: never read, never approves

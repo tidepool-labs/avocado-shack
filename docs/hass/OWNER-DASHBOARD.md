@@ -44,14 +44,14 @@ boundary test fails any PR that makes the storefront, the site generator, the pu
 ## Sign-in (AGE-8149, built, off)
 
 `hass/owner_dashboard/signin.py` is the sign-in for the gate above, and `hass/console_store.py` keeps its links and sessions. Nothing
-mounts them, nothing makes a link yet, and no owner is enrolled. Turning it on, and making the console reachable, is Graham's decision.
+mounts them, and no owner is enrolled. Turning it on, and making the console reachable, is Graham's decision.
 
 - The pages: `/sign-in` (the link's button; or Face ID, or a name and password), `/code` (the six digits), `/account` (his passkeys, a new password, sign out everywhere).
   All links in them are relative, so the console can live under a path of the website; the server must send `/admin` on to `/admin/`.
 - A visitor who gives a wrong name or password gets the same pages as with a right one. The host hands over `tell`, which texts one owner and must only queue the text.
   An owner is texted his code, a lock, a new passkey and a new password.
 - One script, `static/passkey.js`, in the page and allowed by its hash. It fills in the form and talks to nobody. A form is taken only from our own page.
-- An owner texts Hass `console` (to build) and gets a link in his own private chat. It works once, for 10 minutes, and ends every earlier
+- An owner texts Hass `console` (`hass/console_words.py`) and gets a link in his own private chat. It works once, for 10 minutes, and ends every earlier
   link of his. At most 5 links an hour.
 - Opening the link only shows a button, because Messages opens links by itself to draw a preview. Pressing the button spends the link and
   signs that phone in for 30 days, at most 5 phones per owner. The pages stay read only.
@@ -86,6 +86,8 @@ settings of `<state>/config.json`:
 - Texts wait in a queue in memory; a thread of its own writes them to the outbox and the worker sends them. A restart loses what waits there: he asks again. The outbox
   keeps the text with the six digits like any other; they are no use without the cookie of the browser that asked, or after five minutes. They are not in the transcript.
 - Forms up to 32 KB and one after the other, 8 visitors at a time, 20 seconds in all for each, waiting included; what is not kept by then never happens. A form that waited while the console was switched off does nothing. The log has the method, the page and the outcome.
+- In the chat: `console` gives a new link, `sign out everywhere` ends every session of the one who asks. Both only for a person of the block, from his own address in his own
+  private chat; without the block they are words like any others. Signing out also works after the console was switched off. The link is not in the transcript either.
 - `python3 -B hass/console_server.py check --host host.json` says whether it would start. Proof: `hass/tests/test_console_server.py`.
 
 ## Pages (T009)

@@ -1,4 +1,4 @@
-"""AGE-8149: one-time sign-in links and signed-in phones for the owners' private pages. Built, off: nothing makes a link yet.
+"""AGE-8149: one-time sign-in links and signed-in phones for the owners' private pages. Built, off: hass/console_words.py makes a link, once the console has settings.
 
 An owner asks Hass for the console in his own private chat; Hass answers with a link that works once, for LINK_MINUTES. Opening it and
 pressing the button signs that phone in for SESSION_DAYS. There is no password: it trusts the phone that already approves every change.

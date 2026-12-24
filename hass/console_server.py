@@ -7,6 +7,7 @@ settings every page is the same fixed refusal.
 
 `off` switches the console off, `out` takes one person out of it. Both change the settings while they are alone with the sign-in file, so no sign-in
 can be kept between the last look at the settings and the change, and both end every session, link, code and remembered device of those concerned.
+That comes first. "failed" means: they may be signed out, but the settings may be the old ones; do it again.
 Editing the file by hand also counts from the next look on, but it ends nothing and has no such lock: use the commands.
 
 It listens on 127.0.0.1 only. The website is plain files and can't check a sign-in, so one day the path /admin alone is passed on to here; that is
@@ -89,7 +90,7 @@ def settings(state):
 
 
 def shut(state, name=None):
-    """Off for everybody, or the person `name` taken out; everything of theirs ends in the same step. Returns how many phones were signed in, or Off."""
+    """Off for everybody, or the person `name` taken out, after everything of theirs has ended. Returns how many phones were signed in, or Off."""
     path = Path(state) / "config.json"
     chat = settings(state)[2].get(name) if name else None
     if name and chat is None:
@@ -105,7 +106,7 @@ def shut(state, name=None):
                 raise Off("people")
         except (conversation.ConfigError, AttributeError, KeyError, TypeError, ValueError):
             raise Off("settings") from None
-        editor._write_json(path, doc)
+        return lambda: editor._write_json(path, doc)
     return console_store.Store(state).shut(change, chat)
 
 
@@ -312,6 +313,9 @@ def main(argv=None):
     except Off as exc:
         print(json.dumps({"result": "off", "why": str(exc)}))
         return 2
+    except (OSError, sqlite3.Error) as exc:   # of `off` and `out`
+        print(json.dumps({"result": "failed", "why": type(exc).__name__}))
+        return 1
     if args.cmd == "serve":
         logging.basicConfig(level=logging.INFO, format="%(name)s %(message)s")
         server = Server(port, Console(cfg["state"], cache.identity_of(from_settings(cfg["clover"])), Texts(cfg["state"]).tell))

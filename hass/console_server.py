@@ -12,7 +12,9 @@ Editing the file by hand also counts from the next look on, but it ends nothing 
 
 It listens on 127.0.0.1 only. The website is plain files and can't check a sign-in, so one day the path /admin alone is passed on to here; that is
 Graham's own step. What a visitor sees is decided by hass/owner_dashboard/signin.py; this file carries requests to it and texts to the outbox.
-It can't write to the till: it opens the saved till data read only, and has no key.
+It can't write to the till: it opens the saved till data read only, and has no key. Before it listens, `serve` shuts itself in (hass/confine.py): it can
+read the system, this code and Hass's state folder, write only in that folder, listen on its one port and connect nowhere. So it could not read a key file
+if somebody made it try. Where the kernel can't do that, it doesn't start.
 
 `settings.console` in <state>/config.json: {"on": true, "site": "https://shop.example", "port": 8471, "people": {"mike": "<his chat>"}}. A person's
 chat must be one that Hass already knows as an owner's or as Graham's own. All but the port is read again for every request: switching off, or
@@ -53,13 +55,14 @@ from urllib.parse import parse_qsl, urlsplit
 
 if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hass import console_passkeys, console_store, console_words, conversation, editor, host  # noqa: E402
+from hass import confine, console_passkeys, console_store, console_words, conversation, editor, host  # noqa: E402
 from hass.clover import cache  # noqa: E402
 from hass.clover.config import from_settings  # noqa: E402
 from hass.owner_dashboard import DashboardConfig, signin, views  # noqa: E402
 
 LOG = logging.getLogger("hass.console")
 MOUNT = "/admin"
+ROOT, SYSTEM = Path(__file__).resolve().parents[1], ("/usr", "/lib", "/lib64", "/etc", "/dev/null", "/dev/urandom")
 MAX_FORM, MAX_FIELDS, VISITORS, SECONDS = 32 * 1024, 12, 8, 20
 TRIES_AT_ONCE, TRIES, TRIES_IN, ANSWER = 3, 30, 300, 1.0   # ANSWER: many times what a check takes (0.07 seconds)
 FORM = "application/x-www-form-urlencoded"
@@ -362,6 +365,11 @@ def main(argv=None):
         return 1
     if args.cmd == "serve":
         logging.basicConfig(level=logging.INFO, format="%(name)s %(message)s")
+        try:
+            confine.shut_in([p for p in {*SYSTEM, sys.prefix, sys.base_prefix, *sys.path, str(ROOT)} if p and Path(p).exists()], [cfg["state"]], port)
+        except OSError as exc:   # better no console than one that could read the till's keys
+            print(json.dumps({"result": "unconfined", "why": type(exc).__name__}))
+            return 2
         server = Server(port, Console(cfg["state"], cache.identity_of(from_settings(cfg["clover"])), Texts(cfg["state"]).tell))
         signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
         with server:

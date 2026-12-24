@@ -97,6 +97,9 @@ settings of `<state>/config.json`:
 - Forms up to 32 KB and one after the other, 8 visitors at a time, 20 seconds in all for each, waiting included; what is not kept by then never happens. A form that waited while the console was switched off does nothing. The log has the method, the page and the outcome.
 - In the chat: `console` gives a new link, `sign out everywhere` ends every session of the one who asks. Both only for a person of the block, from his own address in his own
   private chat; without the block they are words like any others. Signing out also works after the console was switched off. The link is not in the transcript either.
+- Before it listens, the server shuts itself in (`hass/confine.py`, the kernel's Landlock): it can read the system, its code and the state folder, write only in the state folder, listen on its one port, connect
+  nowhere by TCP and run no program. The till's key files are outside. If the kernel can't do that, it doesn't start. `deploy/hass/hass-console.service` is a template; nothing installs it. The usual lines
+  of a service file (`InaccessiblePaths=`, `ProtectHome=`, `IPAddressDeny=`) do nothing on this machine for a service of an ordinary user, and nobody says so.
 - `python3 -B hass/console_server.py check --host host.json` says whether it would start. Proof: `hass/tests/test_console_server.py`.
 
 ## Pages (T009)

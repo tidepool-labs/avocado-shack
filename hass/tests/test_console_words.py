@@ -12,9 +12,11 @@ import threading
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from hass import console_passkeys, console_server, console_store, console_words, conversation, transcript, voice
+from hass.owner_dashboard import signin
 from hass.tests.test_conversation import ConversationTestCase, GROUP
 
 MIKE, GRAHAM, OTHER = "mike@shop.example", "graham@shop.example", "other@shop.example"
@@ -259,30 +261,51 @@ class Words(ConversationTestCase):
         [said] = self.replies()
         self.assertTrue(said.endswith("Hello."), said)
 
-    def test_a_file_from_before(self):
-        """The table as #900 made it: without the trigger, with a link that waits and with a marker whose text is gone."""
-        until = (self.now + timedelta(minutes=10)).isoformat()
+    def before(self, *rows):
+        """The outbox and the table as #900 left them, without the trigger: (text or None when it was deleted, when its marker ends)."""
+        self.conv.db.execute("DROP TABLE IF EXISTS console_text")
+        self.conv.db.execute("DROP TRIGGER IF EXISTS console_text_gone")
+        self.conv.db.execute("DELETE FROM outbox WHERE id>0")
         self.conv.db.execute("CREATE TABLE console_text(outbox_id INTEGER PRIMARY KEY, until TEXT NOT NULL)")
-        link = f"the old link {START}secret"
-        self.conv.db.execute("INSERT INTO outbox(id, chat, text, attachments, created_at) VALUES(1,?,?,'[]',?)", (MCHAT, link, self.now.isoformat()))
-        self.conv.db.execute("INSERT INTO console_text VALUES(1,?),(2,?)", (until, until))
+        for number, (text, until) in enumerate(rows, 1):
+            if text is not None:
+                self.conv.db.execute("INSERT INTO outbox(id, chat, text, attachments, created_at) VALUES(?,?,?,'[]',?)", (number, MCHAT, text, self.now.isoformat()))
+            self.conv.db.execute("INSERT INTO console_text VALUES(?,?)", (number, until.isoformat()))
+
+    def real_ones(self):
+        """The two texts with a secret as Hass and the sign-in page write them, not copied here: when their words change, WHOLE has to know."""
+        self.say("console", sender=MIKE, chat=MCHAT)
+        [link] = [row["text"] for row in self.conv.db.execute("SELECT text FROM outbox")]
+        said = []
+        signin._send_code(SimpleNamespace(text=lambda who, words, until: said.append(words), store=self.store, now=self.now))(MCHAT, "012345")
+        return link, *said
+
+    def test_a_file_from_before(self):
+        """What waits and has a secret goes out and is wiped, or runs out; a marker whose text is gone does nothing."""
+        link, code = self.real_ones()
+        soon, over = self.now + timedelta(minutes=5), self.now
+        self.before((link, soon), (code, soon), (code, over), (None, soon))
         self.conv = self.open()   # the new version
-        self.store.new_link(MIKE, self.now)
         console_words.drop(self.repo.state, MCHAT, "Your password was changed.")
-        console_words.drop(self.repo.state, MCHAT, "Your code is 123456.", until=self.now + timedelta(minutes=5))
-        self.assertEqual(self.replies(), [link, "Your password was changed.", "Your code is 123456."])
+        self.assertEqual(self.replies(), [link, code, console_words.LATE, "Your password was changed."])
         self.assertEqual((self.replies(), self.left()), ([], []))
-        self.assertEqual([row["text"] for row in self.conv.db.execute("SELECT text FROM outbox ORDER BY id")], [console_words.SENT, "Your password was changed.", console_words.SENT])
+        self.assertEqual([row["text"] for row in self.conv.db.execute("SELECT text FROM outbox ORDER BY id")], 3 * [console_words.SENT] + ["Your password was changed."])
+
+    def test_an_old_link_does_not_go_out_once_it_is_off(self):
+        link, code = self.real_ones()
+        self.before((link, self.now + timedelta(minutes=5)), (code, self.now + timedelta(minutes=5)))
+        self.turn(False)   # opens it, as the new version
+        self.assertEqual(self.replies(), [])
 
     def test_an_ordinary_reply_gets_nothing_of_an_old_marker(self):
-        """The console off and the table from before. One reply already has the number of a deleted link when the new version starts, the next one gets another."""
+        """The console off. These took the numbers of deleted links before the new version started, also some that talk about the console. The last number is taken after it."""
+        link, code = self.real_ones()
+        ordinary = ["One.", "The help page says your Avocado Shack console is off.", "Open https://shop.example/admin/link# in your browser.", "Is this it? " + link, code + " Is that right?",
+                    link.rsplit("#", 1)[0] + "#...", code.replace("012345", "off")]
+        self.before(*((text, self.now) for text in ordinary), (None, self.now))
         self.turn(False)
-        self.conv.db.execute("CREATE TABLE console_text(outbox_id INTEGER PRIMARY KEY, until TEXT NOT NULL)")
-        self.conv.db.execute("INSERT INTO console_text VALUES(1,?),(2,?)", 2 * (self.now.isoformat(),))
-        self.assertEqual(self.conv.outbox.add(MCHAT, "One."), 1)
-        self.conv = self.open()   # the new version
-        self.assertEqual(self.conv.outbox.add(MCHAT, "Two."), 2)
-        self.assertEqual(self.replies(), ["One.", "Two."])
+        self.assertEqual(self.conv.outbox.add(MCHAT, "Two."), len(ordinary) + 1)
+        self.assertEqual(self.replies(), ordinary + ["Two."])
 
     def test_off_and_out_wait_for_a_text_that_is_just_going_out(self):
         """Hass has seen that Mike may get it. Whoever switches him off now is done only when the text is gone, never before."""

@@ -100,16 +100,23 @@ def collect(conv):
 GONE = "CREATE TRIGGER IF NOT EXISTS console_text_gone AFTER DELETE ON outbox BEGIN DELETE FROM console_text WHERE outbox_id=OLD.id; END"
 
 
+# The two texts with a secret, whole, as #900 wrote them. No other reply is one of these: a secret comes from nowhere else, and what somebody pastes loses it first.
+WHOLE = re.compile(r"Here is your way into the console\. It works once, for ten minutes\. It is only for you, so please don't pass it on\.\nhttps://[^\s/]+/admin/link#[A-Za-z0-9_-]{43}"
+                   r"|Your code for the Avocado Shack console is [0-9]{6}\. It works for 5 minutes\. If you are not signing in right now, somebody else tried: don't give it to anyone\.")
+
+
 def prepare(db):
     """When Hass opens his file, before anything is written or sent. A table from before there was the trigger can have markers whose text is gone, and
-    their number may already belong to another reply. Only a text that has a link or a code in it keeps its marker."""
+    their number may already belong to another reply. Only a text that is, from its first to its last letter, one of WHOLE keeps its marker."""
     names = "SELECT count(*) FROM sqlite_master WHERE name IN ('console_text', 'console_text_gone')"
     if db.execute(names).fetchone()[0] != 1:   # no table, or both
         return
     db.execute("BEGIN IMMEDIATE")
     try:
         if db.execute(names).fetchone()[0] == 1:
-            db.execute("DELETE FROM console_text WHERE outbox_id NOT IN (SELECT id FROM outbox WHERE instr(text, '/admin/link#') OR instr(text, 'Avocado Shack console is '))")
+            for number, text in db.execute("SELECT outbox_id, text FROM console_text LEFT JOIN outbox ON id=outbox_id").fetchall():
+                if not WHOLE.fullmatch(text or ""):
+                    db.execute("DELETE FROM console_text WHERE outbox_id=?", (number,))
             db.execute(GONE)
         db.execute("COMMIT")
     except BaseException:

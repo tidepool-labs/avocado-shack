@@ -93,7 +93,7 @@ test("when the console doesn't answer: once, a plain page, no reason", async () 
   assert.deepEqual([got.status, seen.length, got.headers.get("cache-control"), text.includes("canary")], [503, 1, "no-store", false]);
 });
 
-test("one clock for all of it: a slow form, a slow console, an answer that breaks off", async () => {
+test("one clock for all of it: counting, a slow form, a slow console, an answer that stops or breaks off", async () => {
   const quick = mock.method(AbortSignal, "timeout", () => { const c = new AbortController(); setTimeout(() => c.abort(), 30); return c.signal; });
   try {
     const drip = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(10)); } });   // begins and never ends
@@ -103,6 +103,15 @@ test("one clock for all of it: a slow form, a slow console, an answer that break
     const hangs = { fetch: (url, how) => { seen.push(url); return new Promise((_, no) => how.signal?.addEventListener("abort", () => no(new Error("late")))); } };   // without a clock: for ever
     const got = await worker.fetch(new Request(SITE + "/admin/"), { SITE, PAGES: free, FORMS: free, CONSOLE: hangs });
     assert.deepEqual([got.status, seen.length], [503, 1]);
+    const never = { limit: () => new Promise(() => {}) }, post = { method: "POST", body: "t=a", headers: FORM };
+    for (const [why, path, init, limits] of [["PAGES", "/admin/", {}, { PAGES: never }], ["PAGES", "/admin/sign-in", post, { PAGES: never }], ["FORMS", "/admin/sign-in", post, { FORMS: never }]]) {
+      const { got, seen } = await ask(path, init, undefined, limits);   // nobody counts and nobody says so
+      assert.deepEqual([got.status, seen.length], [503, 0], why + path);
+    }
+    const deaf = await ask("/admin/", {}, () => new Promise(() => {}));   // doesn't listen to the clock
+    assert.deepEqual([deaf.got.status, deaf.seen.length], [503, 1]);
+    const stops = await ask("/admin/", {}, () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("private half")); } })));
+    assert.deepEqual([stops.got.status, stops.text.includes("private")], [503, false]);
   } finally { quick.mock.restore(); }
   const half = () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("private half")); }, pull(c) { c.error(new Error("gone")); } }));
   const { got, text } = await ask("/admin/", {}, half);

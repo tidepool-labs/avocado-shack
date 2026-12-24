@@ -14,7 +14,7 @@ const PLAIN = { "content-type": "text/plain; charset=utf-8", "cache-control": "n
 
 const say = (status, words) => new Response(words + "\n", { status, headers: PLAIN });
 
-async function form(request, late) {
+async function form(request, soon) {
   // The form as bytes, or null when it is none of ours. Doubled headers arrive here as "a, b", so they are not equal to what is wanted.
   // Exactly this type and nothing behind it: that is what a browser sends for the forms on our pages.
   if ((request.headers.get("content-type") || "").toLowerCase() !== FORM || request.headers.has("content-encoding")) return null;
@@ -22,7 +22,7 @@ async function form(request, late) {
   let size = 0;
   const reader = request.body && request.body.getReader();
   while (reader) {   // counted, not believed: a length can be missing or wrong
-    const { done, value } = await Promise.race([reader.read(), late]);
+    const { done, value } = await soon(reader.read());
     if (done) break;
     size += value.byteLength;
     if (size > MOST) { reader.cancel().catch(() => {}); return null; }
@@ -41,29 +41,30 @@ export default {
     if (url.origin !== env.SITE || ![...LOOK, ...SEND].includes(page)) return say(404, "Not found.");
     if (!(sends ? SEND : ["GET", "HEAD"].includes(request.method) ? LOOK : []).includes(page)) return say(405, "Not allowed.");
     if (request.url.includes("?") && (sends || !NUMBERS.includes(page))) return say(400, "That didn't work.");
-    const clock = AbortSignal.timeout(SECONDS * 1000);   // for everything: his form coming in, the console, its answer
+    const clock = AbortSignal.timeout(SECONDS * 1000);   // for everything we wait for: the counting, his form coming in, the console, its answer
     const late = new Promise((_, no) => clock.addEventListener("abort", () => no(new Error("late")), { once: true }));
     late.catch(() => {});
-    // Each visitor for himself, by the address Cloudflare saw. It is used for this count only: not handed on, not kept.
-    // The counting is Cloudflare's and only about right; the console has a limit of its own. When it can't count, he may go on.
-    const who = request.headers.get("cf-connecting-ip") || "";
-    for (const limit of sends ? [env.PAGES, env.FORMS] : [env.PAGES]) {
-      const { success } = await limit.limit({ key: who }).catch(() => ({ success: true }));
-      if (!success) return say(429, "That was a lot at once. Please wait a minute.");
-    }
-    const headers = new Headers();
-    for (const name of HANDED_ON) if (request.headers.has(name)) headers.set(name, request.headers.get(name));
-    let body;
-    if (sends) {
-      body = await form(request, late).catch(() => null);
-      if (body === null) return say(400, "That didn't work.");
-      headers.set("content-type", FORM);
-    }
+    const soon = (wait) => Promise.race([wait, late]);   // also ends a wait that doesn't listen to the clock itself
     try {
+      // Each visitor for himself, by the address Cloudflare saw. It is used for this count only: not handed on, not kept.
+      // The counting is Cloudflare's and only about right; the console has a limit of its own. When it can't count, he may go on.
+      const who = request.headers.get("cf-connecting-ip") || "";
+      for (const limit of sends ? [env.PAGES, env.FORMS] : [env.PAGES]) {
+        const { success } = await soon(limit.limit({ key: who }).catch(() => ({ success: true })));
+        if (!success) return say(429, "That was a lot at once. Please wait a minute.");
+      }
+      const headers = new Headers();
+      for (const name of HANDED_ON) if (request.headers.has(name)) headers.set(name, request.headers.get(name));
+      let body;
+      if (sends) {
+        body = await form(request, soon).catch(() => null);
+        if (body === null) return say(400, "That didn't work.");
+        headers.set("content-type", FORM);
+      }
       // Once: a form must not arrive twice. http is only the last step, inside our own machine; the way there is the tunnel.
-      const got = await env.CONSOLE.fetch(env.SITE.replace("https:", "http:") + url.pathname + url.search,
-        { method: request.method, headers, body, redirect: "manual", cache: "no-store", signal: clock });
-      const whole = await got.arrayBuffer();   // first all of it: an answer that breaks off becomes the plain page below, not half a page
+      const got = await soon(env.CONSOLE.fetch(env.SITE.replace("https:", "http:") + url.pathname + url.search,
+        { method: request.method, headers, body, redirect: "manual", cache: "no-store", signal: clock }));
+      const whole = await soon(got.arrayBuffer());   // first all of it: an answer that breaks off becomes the plain page below, not half a page
       if (got.headers.has("location") && !GO.includes(got.headers.get("location"))) throw new Error("not one of ours");
       const back = new Headers(got.headers);   // each Set-Cookie stays a header of its own
       back.set("cache-control", "no-store, private, max-age=0");

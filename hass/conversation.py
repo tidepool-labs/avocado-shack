@@ -337,8 +337,7 @@ class Outbox:
                 self.db.execute("DELETE FROM outbox WHERE id = ?", (row["id"],))
                 if self.log: self.log.record("error", "g-reply-not-sent")
                 continue
-            self.db.execute("UPDATE outbox SET sent_at = ? WHERE id = ?", (_iso(self._now()), row["id"]))
-            console_words.went(self.db, row["id"])
+            console_words.went(self.db, row["id"], _iso(self._now()))
             self._slow(row)
             sent += 1
         if card_error is not None:

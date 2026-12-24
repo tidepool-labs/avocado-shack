@@ -117,9 +117,9 @@ class Texts:
         self._path, self._waiting = Path(state) / "conversation.sqlite3", queue.Queue(maxsize=100)
         threading.Thread(target=self._work, daemon=True).start()
 
-    def tell(self, chat, words, minutes=None):
-        """`minutes`: how long the code in it works; it is not sent later."""
-        self._waiting.put_nowait((chat, words, datetime.now(timezone.utc), minutes))
+    def tell(self, chat, words, until=None):
+        """`until`: when the code in it stops working; from then on it is not sent."""
+        self._waiting.put_nowait((chat, words, datetime.now(timezone.utc), until))
 
     def _work(self):
         while True:
@@ -131,9 +131,9 @@ class Texts:
             finally:
                 self._waiting.task_done()
 
-    def _store(self, chat, words, at, minutes):
+    def _store(self, chat, words, at, until):
         with closing(sqlite3.connect(f"{self._path.resolve().as_uri()}?mode=rw", uri=True, timeout=20)) as db, db:   # both rows or none
-            console_words.put(db, chat, words, at, minutes)
+            console_words.put(db, chat, words, at, until)
 
     def join(self):
         self._waiting.join()

@@ -16,11 +16,12 @@ import threading
 import time
 import unittest
 from contextlib import closing
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 from urllib.parse import urlencode
 
-from hass import console_credentials, console_passkeys, console_server as server, conversation, voice
+from hass import console_credentials, console_passkeys, console_server as server, console_store, conversation, voice
 from hass.owner_dashboard import views
 from hass.tests.owner_dashboard_fixtures import IDENTITY, NOW, every_status_rows, till_state
 
@@ -426,6 +427,54 @@ class OverTheSocket(Case):
 
 
 class CommandLine(Case):
+    def test_off_and_out_break_off(self):
+        """At every point where it can break, what it signed out stays signed out once the settings have changed, and doing it again works."""
+        write, real = server.editor._write_json, console_store.Store
+
+        def before(path, doc):   # signed out for good by now, and still nobody else can get at the file
+            with closing(sqlite3.connect(real(self.state)._path, isolation_level=None, timeout=0)) as other, self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                other.execute("SELECT count(*) FROM sessions").fetchone()
+            raise OSError("disk")
+
+        def after(path, doc):
+            write(path, doc)
+            raise OSError("killed")
+
+        def no_commit(state):
+            answers = iter([5, sqlite3.OperationalError("disk")])   # the wait for the file; right before COMMIT
+
+            def wait():
+                got = next(answers)
+                if isinstance(got, Exception):
+                    raise got
+                return got
+            return real(state, wait)
+        old = BLOCK["people"]
+        for name in (None, "mike"):
+            for why, patch, ended, changed in (("no commit", mock.patch.object(server.console_store, "Store", no_commit), False, False),
+                                               ("settings not written", mock.patch.object(server.editor, "_write_json", before), True, False),
+                                               ("killed after they were written", mock.patch.object(server.editor, "_write_json", after), True, True)):
+                with self.subTest(name=name, why=why):
+                    self.set(BLOCK)
+                    store = console_passkeys.Passkeys(self.state, BLOCK["site"], lambda: 10)
+                    self.now = getattr(self, "now", NOW) + timedelta(hours=2)
+                    phone = store.redeem(store.new_link(MIKE, self.now), self.now)[0]
+                    device, link = store.remember(phone, self.now), store.new_link(MIKE, self.now)
+                    args = ["off"] if name is None else ["out", "--name", name]
+                    with patch, mock.patch.object(server.host, "load_host", return_value={"state": str(self.state)}), mock.patch("builtins.print") as out:
+                        self.assertEqual((server.main([*args, "--host", "host.json"]), json.loads(out.call_args[0][0])["result"]), (1, "failed"))
+                    if changed:
+                        self.assertRaises(server.Off, server.settings, self.state) if name is None else self.assertNotIn(name, server.settings(self.state)[2])
+                    else:
+                        self.assertEqual(server.settings(self.state)[2], old)
+                        self.assertEqual(server.shut(self.state, name), 0 if ended else 1)   # again: now it works
+                    self.set(BLOCK)   # on again, he is back
+                    self.assertIsNone(store.session(phone, self.now))
+                    self.assertIsNone(store.redeem(link, self.now))
+                    with closing(sqlite3.connect(store._path)) as db:
+                        self.assertEqual(db.execute("SELECT count(*) FROM devices").fetchone()[0], 0)
+                    self.assertTrue(device)
+
     def test_off_and_out(self):
         store = console_passkeys.Passkeys(self.state, BLOCK["site"])
         phones = [store.redeem(store.new_link(who, NOW), NOW)[0] for who in (MIKE, GRAHAM)]

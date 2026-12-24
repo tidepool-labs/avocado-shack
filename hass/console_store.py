@@ -67,29 +67,39 @@ def _safe(path):
 
 
 class Store:
-    def __init__(self, state):
-        self._path = path_for(state)
+    def __init__(self, state, wait=None):
+        """`wait` (the small server gives it) says how many seconds this visitor has left, or raises when he may not go on. It is asked before every wait for
+        the file, and in a change once more right before it is kept: what it stops there never happened."""
+        self._path, self._wait = path_for(state), wait or (lambda: 10)
 
     def __repr__(self):
         return "Store()"
 
     @contextmanager
-    def _change(self):
-        """One transaction no other process can write into."""
+    def _change(self, after=None):
+        """One transaction, alone with the file. EXCLUSIVE: it waits here for whoever reads or writes, so COMMIT waits for nobody and the last look at
+        `wait` holds for what is kept. A transaction that only keeps other writers out would wait for readers in COMMIT, after that look.
+        `after` runs when the change is kept for good, still alone with the file."""
         if not _safe(self._path):
             self._path.parent.mkdir(mode=0o700, exist_ok=True)
             os.close(os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
             if not _safe(self._path):
                 raise StoreUnsafe("unsafe")
-        with closing(sqlite3.connect(self._path, isolation_level=None, timeout=10)) as db:
-            db.executescript(SCHEMA)
-            db.execute("BEGIN IMMEDIATE")
+        with closing(sqlite3.connect(self._path, isolation_level=None, timeout=min(10, self._wait()))) as db:
+            if after:
+                db.execute("PRAGMA locking_mode=EXCLUSIVE")   # COMMIT does not let go of the file then, only closing it does
+            db.execute("BEGIN EXCLUSIVE")
             try:
+                for line in SCHEMA.strip().splitlines():
+                    db.execute(line)
                 yield db
+                self._wait()
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
+            if after:
+                after()
 
     def new_link(self, who, now):
         """The secret of a new link for the owner `who`. It ends every earlier link of his."""
@@ -138,7 +148,7 @@ class Store:
         """(who, until) of a signed-in phone, else None. Reads only."""
         if not isinstance(secret, str) or not SECRET.fullmatch(secret) or not _safe(self._path):
             return None
-        with closing(sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=5)) as db:
+        with closing(sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=min(5, self._wait()))) as db:
             row = db.execute("SELECT who, until FROM sessions WHERE hash=? AND until>?", (_hash(secret), int(now.timestamp()))).fetchone()
         return row and (row[0], datetime.fromtimestamp(row[1], timezone.utc))
 
@@ -148,7 +158,22 @@ class Store:
         if not _safe(self._path):
             return 0
         with self._change() as db:
-            db.execute("UPDATE links SET used=1 WHERE who=?", (who,))
-            self._turn(db, who)
-            db.execute("DELETE FROM devices WHERE who=?", (who,))
-            return db.execute("DELETE FROM sessions WHERE who=?", (who,)).rowcount
+            return self._end(db, who)
+
+    def _end(self, db, who):
+        db.execute("UPDATE links SET used=1 WHERE who=?", (who,))
+        self._turn(db, who)
+        db.execute("DELETE FROM devices WHERE who=?", (who,))
+        return db.execute("DELETE FROM sessions WHERE who=?", (who,)).rowcount
+
+    def shut(self, new_settings, who=None):
+        """Signs `who` out as above, or everybody (None), and puts new settings in place. `new_settings()` checks them, or raises, and returns the call that
+        does it. Nobody can sign in meanwhile: what was kept before is ended here, and what comes after sees the new settings. In this order: signed out
+        for good, then the settings. So when it breaks off in between, they are signed out, the settings are the old ones, and it can be done again.
+        Returns how many phones were signed in."""
+        put = []
+        with self._change(lambda: put[0]()) as db:
+            put.append(new_settings())
+            everybody = db.execute("SELECT who FROM links UNION SELECT who FROM sessions UNION SELECT who FROM codes UNION SELECT who FROM devices UNION SELECT who FROM passwords").fetchall()
+            ended = sum(self._end(db, one) for one in ([who] if who else [row[0] for row in everybody]))
+            return ended

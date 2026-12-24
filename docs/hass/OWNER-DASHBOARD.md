@@ -71,6 +71,23 @@ public half. On a device we remember (5 per owner, a year) the passkey alone sig
 so the next sign-in asks for the digits again. The passkeys themselves stay until their owner removes them (10 per owner). A locked password does not lock them. A passkey works only for the
 website's own address, so moving the site to another address means new passkeys. Signatures are checked with the host's Ubuntu package `python3-cryptography`.
 
+Third part: `hass/console_server.py`, the one host of these pages. Built, off: no unit starts it, and it refuses every page without a `console` block in the
+settings of `<state>/config.json`:
+
+```text
+"console": {"on": true, "site": "https://shop.example", "port": 8471, "people": {"mike": "<his chat>", "graham": "<his chat>"}}
+```
+
+- It listens on 127.0.0.1 only and answers only for the site's own host name and only under `/admin`. Passing that path of the website on to it is Graham's own last step.
+- A person's chat must be one Hass already knows (`ownerChat`, `ownerChats`, `gChat`), so a code can't be texted anywhere else.
+- The block is read again for every request: `"on": false`, or a person taken out, works at once and needs no restart. The port needs one.
+- `python3 -B hass/console_server.py off --host host.json` switches it off, `out --name mike` takes one person out. Use these, not an editor: they change the settings while they are
+  alone with the sign-in file, so no sign-in slips in between, and they end every session, link, code and remembered device of those concerned. That comes first; when one says "failed", do it again. Passwords and passkeys stay for later.
+- Texts wait in a queue in memory; a thread of its own writes them to the outbox and the worker sends them. A restart loses what waits there: he asks again. The outbox
+  keeps the text with the six digits like any other; they are no use without the cookie of the browser that asked, or after five minutes. They are not in the transcript.
+- Forms up to 32 KB and one after the other, 8 visitors at a time, 20 seconds in all for each, waiting included; what is not kept by then never happens. A form that waited while the console was switched off does nothing. The log has the method, the page and the outcome.
+- `python3 -B hass/console_server.py check --host host.json` says whether it would start. Proof: `hass/tests/test_console_server.py`.
+
 ## Pages (T009)
 
 Two pages, both behind the gate and both read only. Proof: V02 page journey in

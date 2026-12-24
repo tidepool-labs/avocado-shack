@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""AGE-8149: the small server behind /admin, the owners' console. Built, off: no unit starts it, and without a `console` block in Hass's own
+settings every page is the same fixed refusal.
+
+    python3 -B hass/console_server.py serve --host host.json      python3 -B hass/console_server.py check --host host.json
+    python3 -B hass/console_server.py off --host host.json        python3 -B hass/console_server.py out --name mike --host host.json
+
+`off` switches the console off, `out` takes one person out of it. Both change the settings while they are alone with the sign-in file, so no sign-in
+can be kept between the last look at the settings and the change, and both end every session, link, code and remembered device of those concerned.
+That comes first. "failed" means: they may be signed out, but the settings may be the old ones; do it again.
+Editing the file by hand also counts from the next look on, but it ends nothing and has no such lock: use the commands.
+
+It listens on 127.0.0.1 only. The website is plain files and can't check a sign-in, so one day the path /admin alone is passed on to here; that is
+Graham's own step. What a visitor sees is decided by hass/owner_dashboard/signin.py; this file carries requests to it and texts to the outbox.
+It can't write to the till: it opens the saved till data read only, and has no key.
+
+`settings.console` in <state>/config.json: {"on": true, "site": "https://shop.example", "port": 8471, "people": {"mike": "<his chat>"}}. A person's
+chat must be one that Hass already knows as an owner's or as Graham's own. All but the port is read again for every request: switching off, or
+taking a person out, works at once.
+
+- Only for the site's own host name, only under /admin. A form is read only for a page that takes one, up to MAX_FORM bytes.
+- At most VISITORS at a time; one more is hung up on. Each has SECONDS for everything: sending, waiting for his turn or for our files, the
+  answer. After that nothing he asked for is done any more and his place is free (up to 5 seconds later when he waits for the saved till data, which is only read).
+- Posted forms are handled one after the other: a code is in the queue before the next one is made, so the last text he gets has the code that works.
+- The settings count again when it is his turn and right before anything is kept or texted: a form that waited while the console was switched off, or
+  while its person was taken out, does nothing.
+- `tell` puts the text in a queue and returns; a thread of its own writes it to the outbox. The worker sends it. So no page takes longer because
+  a password was right. The text is not written to the transcript: the six digits in it are nothing for a chat history. They are worth nothing
+  without the cookie of the browser that asked, and nothing at all after five minutes.
+- The log has the method, the page and what came of it. Never a name, a query, a form, a cookie, an address or an error's text.
+"""
+import argparse
+import json
+import logging
+import queue
+import re
+import signal
+import socket
+import sqlite3
+import sys
+import threading
+import time
+from contextlib import closing
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
+
+if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from hass import console_passkeys, console_store, conversation, editor, host, voice  # noqa: E402
+from hass.clover import cache  # noqa: E402
+from hass.clover.config import from_settings  # noqa: E402
+from hass.owner_dashboard import DashboardConfig, signin, views  # noqa: E402
+
+LOG = logging.getLogger("hass.console")
+MOUNT = "/admin"
+MAX_FORM, MAX_FIELDS, VISITORS, SECONDS = 32 * 1024, 12, 8, 20
+FORM = "application/x-www-form-urlencoded"
+NAME = re.compile(r"[a-z][a-z'-]{0,19}")
+
+
+class Off(Exception):
+    """The console is off, or its settings can't be used. The text is a field name, never a value."""
+
+
+def settings(state):
+    """(site, port, {name: chat}) from the settings as they are now, or Off."""
+    try:
+        known = conversation.load_settings(state)
+        block = json.loads(conversation._config_bytes(state).decode("utf-8"))["settings"].get("console")
+    except (conversation.ConfigError, OSError, ValueError, KeyError, AttributeError):
+        raise Off("settings") from None
+    if not isinstance(block, dict) or block.get("on") is not True:
+        raise Off("off")
+    site, port, people = block.get("site"), block.get("port"), block.get("people")
+    if set(block) != {"on", "site", "port", "people"}:
+        raise Off("console")
+    try:
+        console_passkeys.Passkeys(state, site)
+    except (ValueError, TypeError, AttributeError):
+        raise Off("site") from None
+    if type(port) is not int or not 1024 <= port <= 65535:
+        raise Off("port")
+    chats = {known["ownerChat"], *known.get("ownerChats", ()), *((known["gChat"],) if "gChat" in known else ())}
+    if not isinstance(people, dict) or not people or not all(NAME.fullmatch(n) and isinstance(c, str) and c in chats for n, c in people.items()) \
+            or len(set(people.values())) != len(people):
+        raise Off("people")
+    return site, port, people
+
+
+def shut(state, name=None):
+    """Off for everybody, or the person `name` taken out, after everything of theirs has ended. Returns how many phones were signed in, or Off."""
+    path = Path(state) / "config.json"
+    chat = settings(state)[2].get(name) if name else None
+    if name and chat is None:
+        raise Off("people")
+
+    def change():
+        try:
+            doc = json.loads(conversation._config_bytes(state).decode("utf-8"))
+            block = doc["settings"]["console"]
+            if name is None:
+                block["on"] = False
+            elif block["people"].pop(name) != chat or not block["people"]:   # the last one: that is `off`
+                raise Off("people")
+        except (conversation.ConfigError, AttributeError, KeyError, TypeError, ValueError):
+            raise Off("settings") from None
+        return lambda: editor._write_json(path, doc)
+    return console_store.Store(state).shut(change, chat)
+
+
+class Texts:
+    """`tell` for signin.front: (chat, words) into a queue; one thread puts them in Hass's outbox."""
+
+    def __init__(self, state):
+        self._path, self._waiting = Path(state) / "conversation.sqlite3", queue.Queue(maxsize=100)
+        threading.Thread(target=self._work, daemon=True).start()
+
+    def tell(self, chat, words):
+        self._waiting.put_nowait((chat, voice.plain(words), datetime.now(timezone.utc)))
+
+    def _work(self):
+        while True:
+            row = self._waiting.get()
+            try:
+                self._store(*row)
+            except Exception as exc:  # noqa: BLE001 - class name only; the visitor's page says what to do when no text comes
+                LOG.error("a text was not stored: %s", type(exc).__name__)
+            finally:
+                self._waiting.task_done()
+
+    def _store(self, chat, words, at):
+        with closing(sqlite3.connect(f"{self._path.resolve().as_uri()}?mode=rw", uri=True, isolation_level=None, timeout=20)) as db:
+            db.execute("INSERT INTO outbox(chat, text, attachments, created_at) VALUES(?,?,'[]',?)", (chat, words, conversation._iso(at)))
+
+    def join(self):
+        self._waiting.join()
+
+
+class Console:
+    """One request in, one views.Response out."""
+
+    def __init__(self, state, identity, tell, clock=lambda: datetime.now(timezone.utc)):
+        self.state, self.tell, self.clock = Path(state), tell, clock
+        self.sources, self._forms = {"till": views.TillSource(self.state, identity)}, threading.Lock()
+
+    def answer(self, method, target, headers, body, until):
+        """`body` reads the posted form (bytes), or raises ValueError; it is called only for a page that takes one. At `until` (time.monotonic) his
+        time is up: TimeoutError, and nothing is kept or texted after it."""
+        try:
+            site, _, people = asked = settings(self.state)
+        except Off:
+            return views.DENIED
+        if [v.casefold() for n, v in headers if n.lower() == "host"] != [urlsplit(site).netloc.casefold()]:
+            return views.DENIED
+        path, _, query = target.partition("?")
+        if path == MOUNT:   # its links are relative
+            return views.Response(308, b"", "shown", views.PRIVATE_HEADERS + (("Location", MOUNT + "/"),))
+        if not path.startswith(MOUNT + "/"):
+            return views.NOT_FOUND
+        path, form = path.removeprefix(MOUNT), ()
+        try:
+            query = _pairs(query)
+            if method == "POST" and signin.PAGES.get(path, (None, None))[1] is not None:
+                form = _pairs(body().decode("ascii"))
+        except ValueError:
+            return views.BAD_REQUEST
+        config = DashboardConfig(enabled=True, owners=frozenset(people.values()))
+
+        def left():
+            """The seconds he has left. Raises when there are none, or when the settings are not the ones he was let in with."""
+            seconds = until - time.monotonic()
+            if seconds <= 0:
+                raise TimeoutError
+            if settings(self.state) != asked:
+                raise Off("changed")
+            return seconds
+
+        def tell(*text):
+            left()
+            self.tell(*text)
+
+        forms = self._forms if method == "POST" else None
+        if forms and not forms.acquire(timeout=max(0, until - time.monotonic())):   # the form is read by now, so nobody waits for a slow visitor here
+            raise TimeoutError
+        try:
+            left()
+            got = signin.front(views.Request(method, path, query, headers), form, now=self.clock(), config=config,
+                               store=console_passkeys.Passkeys(self.state, site, left), sources=self.sources, people=people, tell=tell)
+            left()   # signin makes a page of every error, also of these two
+            return got
+        except Off:
+            return views.DENIED
+        finally:
+            if forms:
+                forms.release()
+
+
+def _pairs(text):
+    return tuple(parse_qsl(text, keep_blank_values=True, errors="strict", max_num_fields=MAX_FIELDS)) if text else ()
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 10   # for one read or write; SECONDS is for all of them
+    server_version, sys_version = "hass", ""
+
+    def setup(self):
+        super().setup()
+        self._until = time.monotonic() + SECONDS
+        self._deadline = threading.Timer(SECONDS, self._hang_up)
+        self._deadline.daemon = True
+        self._deadline.start()
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            self._deadline.cancel()
+
+    def _hang_up(self):
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)   # what reads or writes there ends now
+        except OSError:
+            pass   # he is gone already
+
+    def log_message(self, *args): pass
+
+    def send_error(self, code, message=None, explain=None):   # the usual page repeats what was asked
+        self._send(views.BAD_REQUEST)
+
+    def _send(self, got):
+        self.close_connection = True
+        self.send_response(got.status)
+        for pair in got.headers:
+            self.send_header(*pair)
+        if self.command == "HEAD":
+            return self.end_headers()
+        self.send_header("Content-Length", str(len(got.body)))
+        self.end_headers()
+        self.wfile.write(got.body)
+
+    def _form(self):
+        length = self.headers.get_all("Content-Length") or []
+        if self.headers.get("Transfer-Encoding") or len(length) != 1 or not re.fullmatch(r"[0-9]{1,6}", length[0]) or int(length[0]) > MAX_FORM \
+                or self.headers.get_content_type() != FORM:
+            raise ValueError("form")
+        form = self.rfile.read(int(length[0]))
+        if len(form) != int(length[0]):   # hung up half way
+            raise ValueError("form")
+        return form
+
+    def _answer(self):
+        try:
+            got = self.server.console.answer(self.command, self.path, tuple(self.headers.items()), self._form, self._until)
+        except TimeoutError:
+            raise   # http.server hangs up
+        except Exception as exc:  # noqa: BLE001 - class name only
+            LOG.error("request failed: %s", type(exc).__name__)
+            got = views.FAILED
+        page = self.path.partition("?")[0].removeprefix(MOUNT)
+        LOG.info("%s %s %s %s", self.command, page if page in signin.PAGES or page in views.ROUTES else "-", got.status, got.outcome)
+        self._send(got)
+
+    do_GET = do_HEAD = do_POST = _answer
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads, request_queue_size = True, 16
+
+    def __init__(self, port, console):
+        self.console, self._places = console, threading.BoundedSemaphore(VISITORS)
+        super().__init__(("127.0.0.1", port), Handler)
+
+    def process_request(self, request, client_address):
+        if not self._places.acquire(blocking=False):
+            return self.shutdown_request(request)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:   # no thread was started, so none gives the place back
+            self._places.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._places.release()
+
+    def handle_error(self, request, client_address):
+        LOG.warning("request failed: %s", sys.exc_info()[0].__name__)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="hass/console_server.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", choices=("serve", "check", "off", "out"))
+    ap.add_argument("--name")
+    ap.add_argument("--host", required=True)
+    args = ap.parse_args(argv)
+    try:
+        cfg = host.load_host(args.host)
+        if (args.cmd == "out") != bool(args.name):
+            raise Off("name")
+        if args.cmd in ("off", "out"):
+            print(json.dumps({"result": "ok", "signedOut": shut(cfg["state"], args.name)}))
+            return 0
+        if cfg.get("clover") is None:
+            raise Off("clover")
+        _, port, people = settings(cfg["state"])
+    except host.HostConfigError as exc:
+        print(json.dumps({"result": "config", "fields": exc.fields}))
+        return 2
+    except Off as exc:
+        print(json.dumps({"result": "off", "why": str(exc)}))
+        return 2
+    except (OSError, sqlite3.Error) as exc:   # of `off` and `out`
+        print(json.dumps({"result": "failed", "why": type(exc).__name__}))
+        return 1
+    if args.cmd == "serve":
+        logging.basicConfig(level=logging.INFO, format="%(name)s %(message)s")
+        server = Server(port, Console(cfg["state"], cache.identity_of(from_settings(cfg["clover"])), Texts(cfg["state"]).tell))
+        signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
+        with server:
+            server.serve_forever()
+    print(json.dumps({"result": "ok", "people": len(people)}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

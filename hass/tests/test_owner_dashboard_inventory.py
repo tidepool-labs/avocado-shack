@@ -25,7 +25,7 @@ from unittest import mock
 from urllib.parse import parse_qsl
 
 from hass.clover import cache
-from hass.owner_dashboard import DashboardConfig, inventory, periods, views
+from hass.owner_dashboard import DashboardConfig, inventory, periods, signin, views
 from hass.owner_dashboard.access import Session
 from hass.tests.owner_dashboard_fixtures import IDENTITY, NOW, OTHER_STORE, every_status_rows, item, till_state
 
@@ -367,6 +367,8 @@ class SellsAndItemPages(unittest.TestCase):
                 query = (("key", "FX-JAM"),) if path == "/item" else ()
                 for href in re.findall(r'href="([^"]*)"', get(state, path, query).body.decode()):
                     target, _, asked = unescape(href).partition("?")
+                    if signin.PAGES.get("/" + target, (None,))[0]:   # opened over the socket in test_console_server
+                        continue
                     with self.subTest(page=path, href=href):
                         self.assertEqual(get(state, {"": path, "./": "/"}.get(target, "/" + target), parse_qsl(asked)).status, 200)
 

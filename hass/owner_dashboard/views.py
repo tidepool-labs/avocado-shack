@@ -255,7 +255,7 @@ def _nav(path, key, now, keep=()):
     """{pages, periods}: the page links and the persistent period selector (`keep`: this page's other parameters,
     carried along when the period changes)."""
     pages = "".join(f'<li><a href="{_href(href, [("period", key)])}"{_PAGE_CURRENT if route == path else ""}>'
-                    f"{label}</a></li>" for route, label, href in _PAGES)
+                    f"{label}</a></li>" for route, label, href in _PAGES) + '<li><a href="account">How you sign in</a></li>'   # signin.py
     choices = "".join(f'<li><a href="{_href("", [("period", k)] + list(keep))}"{_PERIOD_CURRENT if k == key else ""}>'
                       f"{escape(_LABEL[k])}</a></li>" for k in periods.KEYS)
     return {"pages": f'<nav aria-label="Dashboard pages"><ul>{pages}</ul></nav>',

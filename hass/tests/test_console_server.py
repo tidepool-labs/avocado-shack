@@ -1,0 +1,229 @@
+"""AGE-8149: the console's own small server, over a real socket on 127.0.0.1, with a synthetic till, invented owners and a temporary folder. Nothing is sent.
+Run: python3 -B -m unittest hass.tests.test_console_server
+
+Believable bugs caught: a console that opens without its switch; a text to a chat Hass does not know; a switch or a removed person that only counts after
+a restart; another host name let in; a form read without a limit, or for a page that takes none; one slow visitor or a crowd that shuts the owners out;
+a page that waits for the text of a right password; a code in the transcript or a secret in the log.
+"""
+import http.client
+import json
+import logging
+import re
+import socket
+import sqlite3
+import threading
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest import mock
+from urllib.parse import urlencode
+
+from hass import console_credentials, console_passkeys, console_server as server, conversation, voice
+from hass.owner_dashboard import views
+from hass.tests.owner_dashboard_fixtures import IDENTITY, NOW, every_status_rows, till_state
+
+MIKE, GRAHAM = "iMessage;-;mike@shop.example", "iMessage;-;graham@shop.example"
+HOST, PASSWORD = "shop.example", "plum jam on rye bread"
+BLOCK = {"on": True, "site": f"https://{HOST}", "port": 8471, "people": {"mike": MIKE, "graham": GRAHAM}}
+FORM = {"Content-Type": server.FORM}
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        context = till_state((NOW, every_status_rows()))
+        self.state = Path(context.__enter__())
+        self.addCleanup(context.__exit__, None, None, None)
+        with closing(sqlite3.connect(self.state / "conversation.sqlite3")) as db:
+            db.executescript(conversation.SCHEMA)
+        self.set(BLOCK)
+
+    def set(self, block, **more):
+        settings = {"ownerSenders": ["mike@shop.example"], "ownerChats": [MIKE], "approvalTtlSeconds": 900,
+                    "gSenders": ["graham@shop.example"], "gChat": GRAHAM, **({} if block is None else {"console": block}), **more}
+        (self.state / "config.json").write_text(json.dumps({"settings": settings}))
+
+
+class Settings(Case):
+    def test_it_is_off_unless_everything_is_right(self):
+        self.assertEqual(server.settings(self.state), (BLOCK["site"], 8471, BLOCK["people"]))
+        for why, block in (("off", None), ("off", {**BLOCK, "on": "true"}), ("off", {**BLOCK, "on": 1}), ("off", [BLOCK]), ("console", {**BLOCK, "owners": []}),
+                           ("console", {k: v for k, v in BLOCK.items() if k != "people"}), ("site", {**BLOCK, "site": "http://shop.example"}), ("site", {**BLOCK, "site": 7}),
+                           ("port", {**BLOCK, "port": "8471"}), ("port", {**BLOCK, "port": True}), ("port", {**BLOCK, "port": 80}), ("people", {**BLOCK, "people": {}}),
+                           ("people", {**BLOCK, "people": {"mike": "iMessage;-;stranger@shop.example"}}), ("people", {**BLOCK, "people": {"Mike": MIKE}}),
+                           ("people", {**BLOCK, "people": {"mike": MIKE, "graham": MIKE}}), ("people", {**BLOCK, "people": {"mike": [MIKE]}})):
+            with self.subTest(why=why, block=block):
+                self.set(block)
+                with self.assertRaises(server.Off) as caught:
+                    server.settings(self.state)
+                self.assertEqual(str(caught.exception), why)
+        self.set(BLOCK, ownerChats=["not a chat"])
+        self.assertRaises(server.Off, server.settings, self.state)
+        (self.state / "config.json").unlink()
+        self.assertRaises(server.Off, server.settings, self.state)
+
+
+class OverTheSocket(Case):
+    def setUp(self):
+        super().setUp()
+        cheap = mock.patch.dict(console_credentials.COST, n=2)
+        cheap.start()
+        self.addCleanup(cheap.stop)
+        self.texts = server.Texts(self.state)
+        self.server = server.Server(0, server.Console(self.state, IDENTITY, self.texts.tell, lambda: NOW))
+        thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.shutdown)
+        self.store = console_passkeys.Passkeys(self.state, BLOCK["site"])
+
+    def ask(self, method, path, body=None, headers=(), host=HOST):
+        """(status, headers, body) of one request."""
+        with closing(http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=20)) as conn:
+            conn.putrequest(method, path, skip_host=True)
+            for name, value in ((("Host", host),) if host else ()) + tuple(dict(headers).items()):
+                conn.putheader(name, value)
+            if isinstance(body, bytes) and "Content-Length" not in dict(headers) and "Transfer-Encoding" not in dict(headers):
+                conn.putheader("Content-Length", str(len(body)))
+            conn.endheaders(body)
+            got = conn.getresponse()
+            return got.status, got.msg, got.read()
+
+    def post(self, path, headers=(), **form):
+        return self.ask("POST", path, urlencode(form).encode(), {**FORM, **dict(headers)})
+
+    @staticmethod
+    def cookies(got):
+        return {"Cookie": "; ".join(c.split(";")[0] for c in got[1].get_all("Set-Cookie") or [] if "Max-Age=0" not in c)}
+
+    def phone(self, who=MIKE):
+        got = self.post("/admin/sign-in", t=self.store.new_link(who, NOW))
+        self.assertEqual((got[0], got[1]["Location"]), (303, "account"))
+        return self.cookies(got)
+
+    def outbox(self):
+        self.texts.join()
+        with closing(sqlite3.connect(self.state / "conversation.sqlite3")) as db:
+            return db.execute("SELECT chat, text, attachments, sent_at FROM outbox ORDER BY id").fetchall()
+
+    def test_from_the_link_to_the_numbers_and_with_a_password_on_another_device(self):
+        phone = self.phone()
+        status, headers, page = self.ask("GET", "/admin/", headers=phone)
+        self.assertEqual((status, headers["Content-Length"]), (200, str(len(page))))
+        self.assertIn(b"Fixture Zero", page)
+        self.assertIn(b'<a href="account">', page)
+        self.assertIn(b"How you sign in, Mike", self.ask("GET", "/admin/account", headers=phone)[2])
+        self.assertIn("no-store", headers["Cache-Control"])
+        self.assertEqual(self.ask("GET", "/admin/inventory?q=Fixture+Six&period=today", headers=phone)[0], 200)
+        self.assertEqual(self.ask("HEAD", "/admin/", headers=phone)[::2], (200, b""))
+        self.assertEqual(self.post("/admin/new-password", phone, password=PASSWORD)[0], 303)
+        asked = self.post("/admin/password", name="Mike", password=PASSWORD)
+        self.assertEqual((asked[0], asked[1]["Location"]), (303, "code"))
+        (_, changed, _, _), (chat, words, attachments, sent) = self.outbox()
+        self.assertIn("password", changed)
+        self.assertEqual((chat, attachments, sent), (MIKE, "[]", None))
+        code = re.search(r"is ([0-9]{6})\.", words)[1]
+        inside = self.post("/admin/code", self.cookies(asked), code=code)
+        self.assertEqual((inside[0], inside[1]["Location"]), (303, "./"))
+        self.assertEqual(self.ask("GET", "/admin/", headers=self.cookies(inside))[0], 200)
+        for _, text, _, _ in self.outbox():
+            self.assertEqual((voice.check(text, ids_ok=True), voice.plain(text)), ([], text))   # it goes out as written
+        self.assertEqual([p.name for p in self.state.iterdir() if "transcript" in p.name], [])
+
+    def test_a_wrong_password_texts_nobody_and_looks_the_same(self):
+        self.post("/admin/new-password", self.phone(), password=PASSWORD)
+        before = len(self.outbox())
+        answers = [self.post("/admin/password", name=name, password=word) for name, word in (("mike", PASSWORD), ("mike", "wrong guess here"), ("nobody", PASSWORD))]
+        seen = {(a[0], a[1]["Location"], a[2], re.sub(r"=[^;]+", "=", a[1]["Set-Cookie"], count=1)) for a in answers}
+        self.assertEqual(len(seen), 1, seen)
+        self.assertEqual(len(self.outbox()), before + 1)
+
+    def test_switching_off_or_taking_a_person_out_works_at_once(self):
+        mike, graham = self.phone(), self.phone(GRAHAM)
+        self.set({**BLOCK, "people": {"graham": GRAHAM}})
+        self.assertEqual([self.ask("GET", "/admin/", headers=h)[0] for h in (mike, graham)], [303, 200])
+        self.set({**BLOCK, "on": False})
+        for path in ("/admin", "/admin/", "/admin/sign-in", "/"):
+            status, headers, page = self.ask("GET", path, headers=graham)
+            self.assertEqual((status, page, headers["Location"]), (403, views.DENIED.body, None))
+
+    def test_only_the_sites_own_name_and_only_under_admin(self):
+        phone = self.phone()
+        for host in ("evil.example", "127.0.0.1", f"{HOST}.evil.example", f"{HOST}:8471", None):
+            with self.subTest(host=host):
+                self.assertEqual(self.ask("GET", "/admin/", headers=phone, host=host)[::2], (403, views.DENIED.body))
+        self.assertEqual(self.ask("GET", "/admin/", headers=phone, host="Shop.Example")[0], 200)
+        for path, status, where in (("/admin", 308, "/admin/"), ("/admin?t=x", 308, "/admin/"), ("/", 404, None), ("/administrator", 404, None), ("/inventory", 404, None),
+                                    ("//evil.example/admin/", 404, None), ("/admin/../admin/", 404, None), ("/admin/sign%2Din", 404, None), (f"http://{HOST}/admin/", 404, None)):
+            with self.subTest(path=path):
+                got = self.ask("GET", path, headers=phone)
+                self.assertEqual((got[0], got[1]["Location"]), (status, where))
+
+    def test_what_is_no_form_of_ours(self):
+        link = self.store.new_link(MIKE, NOW)
+        good = urlencode({"t": link}).encode()
+        for why, body, headers in (("too long", b"t=" + b"x" * server.MAX_FORM, FORM), ("says it is long", b"", {**FORM, "Content-Length": "999999"}),
+                                   ("no length", None, FORM), ("odd length", good, {**FORM, "Content-Length": "+5"}), ("another type", good, {"Content-Type": "application/json"}),
+                                   ("in pieces", b"0\r\n\r\n", {**FORM, "Transfer-Encoding": "chunked"}), ("too many fields", b"&".join([good] * 20), FORM),
+                                   ("no text", b"t=%ff%fe", FORM), ("no ascii", b"t=\xff", FORM), ("from another page", good, {**FORM, "Sec-Fetch-Site": "cross-site"})):
+            with self.subTest(why):
+                self.assertEqual(self.ask("POST", "/admin/sign-in", body, headers)[::2], (400, views.BAD_REQUEST.body))
+        self.assertEqual(self.ask("GET", "/admin/sign-in?" + "&".join(["t=x"] * 20))[0], 400)
+        self.assertEqual(self.ask("BREW", "/admin/<b>canary")[::2], (400, views.BAD_REQUEST.body))
+        self.assertEqual(self.ask("POST", "/admin/account", None, {**FORM, "Content-Length": "30000"})[0], 404)   # answered, not waited for
+        self.assertEqual(self.post("/admin/sign-in", t=link)[0], 303)   # none of them used the link up
+
+    def test_a_crowd_is_hung_up_on_and_a_place_comes_back(self):
+        port = self.server.server_address[1]
+        idle = [socket.create_connection(("127.0.0.1", port), timeout=20) for _ in range(server.VISITORS)]
+        try:
+            deadline = time.monotonic() + 20
+            while self.server._places._value and time.monotonic() < deadline:
+                time.sleep(0.01)
+            with self.assertRaises((ConnectionError, http.client.HTTPException)):
+                self.ask("GET", "/admin/sign-in")
+        finally:
+            for one in idle:
+                one.close()
+        while self.server._places._value < server.VISITORS and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.ask("GET", "/admin/sign-in")[0], 200)
+        with mock.patch.object(server.Handler, "timeout", 0.05):   # a visitor who says nothing
+            with socket.create_connection(("127.0.0.1", port), timeout=20) as slow:
+                self.assertEqual(slow.recv(10), b"")
+
+    def test_no_page_waits_for_the_outbox(self):
+        self.post("/admin/new-password", self.phone(), password=PASSWORD)
+        self.texts.join()
+        with closing(sqlite3.connect(self.state / "conversation.sqlite3", isolation_level=None)) as busy:
+            busy.execute("BEGIN IMMEDIATE")   # as the worker does
+            self.assertEqual(self.post("/admin/password", name="mike", password=PASSWORD)[0], 303)
+            self.assertEqual(self.texts._waiting.unfinished_tasks, 1)
+            busy.execute("COMMIT")
+        self.assertIn("Your code", self.outbox()[-1][1])
+
+    def test_the_log_has_no_secret(self):
+        with self.assertLogs("hass.console", logging.INFO) as log:
+            link = self.store.new_link(MIKE, NOW)
+            self.ask("GET", f"/admin/sign-in?t={link}")
+            phone = self.cookies(self.post("/admin/sign-in", t=link))
+            self.ask("GET", "/admin/canary-path?canary=1", headers=phone)
+            with mock.patch.object(server.Console, "answer", side_effect=RuntimeError("canary-error")):
+                self.assertEqual(self.ask("GET", "/admin/", headers=phone)[::2], (500, views.FAILED.body))
+        self.assertEqual([line.split(":", 2)[2] for line in log.output],
+                         ["GET /sign-in 200 shown", "POST /sign-in 303 signed-in", "GET - 404 not-found", "request failed: RuntimeError", "GET / 500 error"])
+
+
+class CommandLine(Case):
+    def test_it_does_not_start_while_it_is_off(self):
+        self.set(None)
+        for cfg, said in (({"state": str(self.state)}, {"result": "off", "why": "clover"}), ({"state": str(self.state), "clover": {}}, {"result": "off", "why": "off"})):
+            with self.subTest(said=said), mock.patch.object(server.host, "load_host", return_value=cfg), mock.patch("builtins.print") as out, \
+                    mock.patch.object(server, "Server", side_effect=AssertionError("started")):
+                self.assertEqual(server.main(["serve", "--host", "host.json"]), 2)
+                self.assertEqual(json.loads(out.call_args[0][0]), said)
+
+
+if __name__ == "__main__":
+    unittest.main()

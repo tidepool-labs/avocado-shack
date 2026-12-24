@@ -83,7 +83,7 @@ settings of `<state>/config.json`:
 - The block is read again for every request: `"on": false`, or a person taken out, works at once and needs no restart. The port needs one.
 - Texts wait in a queue in memory; a thread of its own writes them to the outbox and the worker sends them. A restart loses what waits there: he asks again. The outbox
   keeps the text with the six digits like any other; they are no use without the cookie of the browser that asked, or after five minutes. They are not in the transcript.
-- Forms up to 32 KB and one after the other, 8 visitors at a time, 20 seconds in all for each. The log has the method, the page and the outcome.
+- Forms up to 32 KB and one after the other, 8 visitors at a time, 20 seconds in all for each, waiting included; what is not kept by then never happens. A form that waited while the console was switched off does nothing. The log has the method, the page and the outcome.
 - `python3 -B hass/console_server.py check --host host.json` says whether it would start. Proof: `hass/tests/test_console_server.py`.
 
 ## Pages (T009)

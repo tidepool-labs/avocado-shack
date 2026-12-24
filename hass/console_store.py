@@ -68,7 +68,7 @@ def _safe(path):
 
 class Store:
     def __init__(self, state, wait=None):
-        """`wait` (console_server.py) says how many seconds this visitor has left, or raises when he may not go on. It is asked before every wait for
+        """`wait` (the small server gives it) says how many seconds this visitor has left, or raises when he may not go on. It is asked before every wait for
         the file, and in a change once more right before it is kept: what it stops there never happened."""
         self._path, self._wait = path_for(state), wait or (lambda: 10)
 

@@ -16,7 +16,7 @@ import threading
 import time
 import unittest
 from contextlib import closing
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 from urllib.parse import urlencode
@@ -400,8 +400,8 @@ class OverTheSocket(Case):
                 told.wait(1)
             return got
 
-        def tell(*text):
-            self.texts.tell(*text)
+        def tell(*text, **more):
+            self.texts.tell(*text, **more)
             if len(calls) == 2:
                 told.set()
 
@@ -423,6 +423,9 @@ class OverTheSocket(Case):
             self.assertEqual(self.texts._waiting.unfinished_tasks, 1)
             busy.execute("COMMIT")
         self.assertIn("Your code", self.outbox()[-1][1])
+        with closing(sqlite3.connect(self.state / "conversation.sqlite3")) as db:   # the code has its end, the text about the new password has none
+            [(at, until)] = db.execute("SELECT created_at, until FROM console_text JOIN outbox ON id=outbox_id").fetchall()
+        self.assertEqual(datetime.fromisoformat(until) - datetime.fromisoformat(at), timedelta(minutes=5))
 
     def test_the_log_has_no_secret(self):
         with self.assertLogs("hass.console", logging.INFO) as log:

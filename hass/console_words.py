@@ -7,14 +7,62 @@ changes are paused. `sign out everywhere` also works after the console was switc
 The secret of the link stands behind the #: a browser keeps that part to itself. The link goes to the outbox like any reply but not to the transcript, and no model gets it: it is a key, for ten minutes and one use.
 """
 import re
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
+from datetime import datetime, timedelta
 
 from hass import console_store
 from hass.voice import plain
 
 LINK, OUT = ("console", "open console", "open the console"), ("sign out everywhere", "sign me out everywhere")
 OFTEN = "You asked for a lot of links in the last hour, so please wait a bit. The newest one still works for ten minutes after it came."
+LATE = "Your way into the console ran out before I could send it. Please ask for it again."
+SENT = "(a link or code for the console)"   # what stays in the outbox once it went, and in a backup
+PASTED = re.compile(r"(/admin/link#)[A-Za-z0-9_-]+")
 BROKEN = "I couldn't do that for the console right now. Please try again in a few minutes."
 
+
+# a text with a link or a code in it, on its way
+
+def put(db, chat, words, at, minutes=None, reply_to=None):
+    """A text into the outbox. `minutes`: how long the link or code in it works; later it is not sent any more. The caller has the transaction."""
+    row = db.execute("INSERT INTO outbox(chat, text, attachments, created_at, reply_to) VALUES(?,?,'[]',?,?)", (chat, plain(words), at.isoformat(), reply_to)).lastrowid
+    if minutes:
+        db.execute("INSERT INTO console_text(outbox_id, until) VALUES(?,?)", (row, (at + timedelta(minutes=minutes)).isoformat()))
+
+
+def text_now(db, row, now):
+    """The words of this outbox row as they may go out now."""
+    found = db.execute("SELECT until FROM console_text WHERE outbox_id=?", (row["id"],)).fetchone()
+    return LATE if found and datetime.fromisoformat(found[0]) <= now else row["text"]
+
+
+def went(db, row_id):
+    """It is sent: the link or code in it is not kept."""
+    if db.execute("SELECT 1 FROM console_text WHERE outbox_id=?", (row_id,)).fetchone():
+        db.execute("PRAGMA secure_delete=ON")   # overwritten in the file, not only given free
+        db.execute("UPDATE outbox SET text=? WHERE id=?", (SENT, row_id))
+
+
+def clean_copy(path):
+    """Takes every link and code out of a copy of the conversation file (hass/statebackup.py); whether that worked."""
+    try:
+        with closing(sqlite3.connect(path)) as db, db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='console_text'").fetchone():
+                db.execute("PRAGMA secure_delete=ON")
+                db.execute("UPDATE outbox SET text=? WHERE id IN (SELECT outbox_id FROM console_text)", (SENT,))
+        return True
+    except sqlite3.DatabaseError:
+        return False
+
+
+def without_link(msg):
+    """The message without the secret of a console link somebody pasted into it, before anything keeps it or a model sees it."""
+    return replace(msg, text=PASTED.sub(r"\1...", msg.text)) if msg.text and PASTED.search(msg.text) else msg
+
+
+# the words
 
 def _his(conv, msg):
     """This is his own address in his own one-to-one chat: an owner's, or Graham's (who need not be an owner of changes). The settings can allow several
@@ -31,13 +79,14 @@ def take(conv, msg):
     word = " ".join((msg.text or "").split()).rstrip(".!").casefold()
     if word not in LINK + OUT or msg.from_me or msg.kind != "new" or msg.attachments > 0 or not _his(conv, msg):
         return None
-    from hass import console_server, conversation   # lazy: both import this module
+    from hass import console_server   # lazy: it imports this module
     store = console_store.Store(conv.sdir)
     try:
         site, _, people = console_server.settings(conv.sdir)
         on = msg.chat in people.values()
     except console_server.Off:
         on = False
+    minutes = None
     try:
         if word in OUT:
             if not on and not console_store._safe(console_store.path_for(conv.sdir)):
@@ -54,11 +103,11 @@ def take(conv, msg):
                 return 10
             link = f"{site}{console_server.MOUNT}/link#{console_store.Store(conv.sdir, still).new_link(msg.chat, conv._now())}"
             text, done = f"Here is your way into the console. It works once, for ten minutes. It is only for you, so please don't pass it on.\n{link}", "console-link"
+            minutes = console_store.LINK_MINUTES
     except console_store.TooMany:
         text, done = OFTEN, "console-often"
     except Exception:  # noqa: BLE001 - the store can't be used; its words are not for the owner
         text, done = BROKEN, "console-failed"
-    conv.db.execute("INSERT INTO outbox(chat, text, attachments, created_at, reply_to) VALUES(?,?,'[]',?,?)",
-                    (msg.chat, plain(text), conversation._iso(conv._now()), conv._answering))
+    put(conv.db, msg.chat, text, conv._now(), minutes, conv._answering)
     conv._record(msg, done, owner=conv._is_owner(msg))
     return done

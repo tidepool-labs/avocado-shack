@@ -88,8 +88,10 @@ settings of `<state>/config.json`:
 - The block is read again for every request: `"on": false`, or a person taken out, works at once and needs no restart. The port needs one.
 - `python3 -B hass/console_server.py off --host host.json` switches it off, `out --name mike` takes one person out. Use these, not an editor: they change the settings while they are
   alone with the sign-in file, so no sign-in slips in between, and they end every session, link, code and remembered device of those concerned. That comes first; when one says "failed", do it again. Passwords and passkeys stay for later.
-- Texts wait in a queue in memory; a thread of its own writes them to the outbox and the worker sends them. A restart loses what waits there: he asks again. The outbox
-  keeps the text with the six digits like any other; they are no use without the cookie of the browser that asked, or after five minutes. They are not in the transcript.
+- Texts wait in a queue in memory; a thread of its own writes them to the outbox and the worker sends them. A restart loses what waits there: he asks again. They are not in the transcript.
+- A text with a link or a code has an end (`console_text` in the conversation file). When it ran out before the worker could send it, he gets a sentence that says so instead. Once sent, the
+  outbox keeps only that there was one. The nightly backup takes them out of its copy, and a restored state has the console off. A code whose text could not even be queued doesn't count.
+- A console link that somebody pastes into the chat loses its secret before the transcript or a model sees the message. The sealed inbox (`inbox.sqlite3`) still has it as it came; the link works once and for ten minutes.
 - Forms up to 32 KB and one after the other, 8 visitors at a time, 20 seconds in all for each, waiting included; what is not kept by then never happens. A form that waited while the console was switched off does nothing. The log has the method, the page and the outcome.
 - In the chat: `console` gives a new link, `sign out everywhere` ends every session of the one who asks. Both only for a person of the block, from his own address in his own
   private chat; without the block they are words like any others. Signing out also works after the console was switched off. The link is not in the transcript either.

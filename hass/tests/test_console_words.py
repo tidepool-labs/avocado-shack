@@ -8,7 +8,7 @@ when the console was switched off.
 from datetime import timedelta
 from unittest import mock
 
-from hass import console_passkeys, console_server, console_store, conversation, transcript, voice
+from hass import console_passkeys, console_server, console_store, console_words, conversation, transcript, voice
 from hass.tests.test_conversation import ConversationTestCase, GROUP
 
 MIKE, GRAHAM, OTHER = "mike@shop.example", "graham@shop.example", "other@shop.example"
@@ -154,6 +154,37 @@ class Words(ConversationTestCase):
         self.assertTrue(said and self.asked)
         self.assertNotIn(secret, repr(said))
         self.assertNotIn(secret, repr(self.asked))
+
+    def file(self):
+        """Everything the conversation file has on the disk."""
+        self.conv.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return b"".join(p.read_bytes() for p in self.repo.state.glob("conversation.sqlite3*"))
+
+    def test_a_link_that_ran_out_is_not_sent_and_a_sent_one_is_not_kept(self):
+        for minutes, goes in ((0, True), (9, True), (10, False), (600, False)):
+            with self.subTest(minutes=minutes):
+                self.now += timedelta(hours=2)
+                self.assertEqual(self.say("console", sender=MIKE, chat=MCHAT), "console-link")
+                secret = self.conv.db.execute("SELECT text FROM outbox ORDER BY id DESC LIMIT 1").fetchone()[0].rsplit(START, 1)[1]
+                self.assertIn(secret.encode(), self.file())
+                self.now += timedelta(minutes=minutes)
+                [said] = self.replies()
+                self.assertEqual((secret in said, console_words.LATE in said, self.replies()), (goes, not goes, []))
+                self.assertNotIn(secret.encode(), self.file())
+        self.assertEqual(voice.check(console_words.LATE), [])
+        self.say("sign out everywhere", sender=MIKE, chat=MCHAT)   # nothing in it to hide: it goes out whenever it can, and stays
+        self.now += timedelta(hours=5)
+        self.assertIn("You are signed out", self.replies()[0])
+        self.assertIn(b"You are signed out", self.file())
+
+    def test_a_pasted_link_loses_its_secret_first(self):
+        secret, said = self.link(), []
+        with mock.patch.object(transcript, "safe", side_effect=lambda state, **event: said.append(event)):
+            self.text(f"is this right? {START}{secret} thanks")
+        self.assertTrue(said and self.asked)
+        for kept in (repr(said), repr(self.asked)):
+            self.assertNotIn(secret, kept)
+            self.assertIn("/admin/link#... thanks", kept)
 
     def test_it_works_while_changes_are_paused_and_a_message_twice_is_one_link(self):
         self.text("stop changes")

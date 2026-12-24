@@ -333,6 +333,50 @@ class OverTheSocket(Case):
                     self.assertEqual(len(self.outbox()), texts)
         self.assertIsNotNone(self.store.redeem(link, NOW))
 
+    def test_switched_off_between_the_last_look_and_the_write(self):
+        """A form is stopped right after its last look at the settings, before it is kept. `off` and `out` wait for it, and then nothing of it is left."""
+        self.post("/admin/new-password", self.phone(), password=PASSWORD)
+        real = server.settings
+        for name in (None, "mike"):
+            for path in ("/admin/sign-in", "/admin/password"):
+                with self.subTest(name=name, path=path):
+                    self.set(BLOCK)
+                    form = {"t": self.store.new_link(MIKE, NOW)} if path == "/admin/sign-in" else {"name": "mike", "password": PASSWORD}
+                    looked, go, answers, ended = threading.Event(), threading.Event(), [], []
+
+                    def last_look(state):
+                        got = real(state)
+                        with closing(sqlite3.connect(self.store._path, isolation_level=None, timeout=0)) as probe:
+                            try:
+                                probe.execute("BEGIN IMMEDIATE")
+                                probe.execute("ROLLBACK")
+                            except sqlite3.OperationalError:   # the form is alone with the file, so this look is the one before COMMIT
+                                looked.set()   # noqa: B023
+                                go.wait(20)   # noqa: B023
+                        return got
+                    one = threading.Thread(target=lambda: answers.append(self.post(path, **form)))   # noqa: B023
+                    off = threading.Thread(target=lambda: ended.append(server.shut(self.state, name)))   # noqa: B023
+                    with mock.patch.object(server, "settings", last_look):
+                        one.start()
+                        self.assertTrue(looked.wait(20))
+                        with mock.patch.object(server, "settings", real):
+                            off.start()
+                            off.join(0.4)
+                            self.assertEqual((ended, real(self.state)[2]), ([], BLOCK["people"]))   # it waits: nothing is changed yet
+                        go.set()
+                        one.join()
+                    off.join()
+                    self.assertEqual(len(ended), 1)
+                    with closing(sqlite3.connect(self.store._path)) as db:
+                        left = [db.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in ("sessions", "devices", "links WHERE used=0", "codes WHERE used=0")]
+                    self.assertEqual(left, [0, 0, 0, 0])
+                    if name is None:
+                        self.assertRaises(server.Off, server.settings, self.state)
+                    else:
+                        self.assertEqual(server.settings(self.state)[2], {"graham": GRAHAM})
+                    self.set(BLOCK)   # on again: what the form got opens nothing
+                    self.assertEqual(self.ask("GET", "/admin/", headers=self.cookies(answers[0]))[0], 303)
+
     def test_two_sign_ins_at_once_the_last_text_has_the_code_that_works(self):
         self.post("/admin/new-password", self.phone(), password=PASSWORD)
         real, calls, told = console_passkeys.Passkeys.password, [], threading.Event()
@@ -382,6 +426,28 @@ class OverTheSocket(Case):
 
 
 class CommandLine(Case):
+    def test_off_and_out(self):
+        store = console_passkeys.Passkeys(self.state, BLOCK["site"])
+        phones = [store.redeem(store.new_link(who, NOW), NOW)[0] for who in (MIKE, GRAHAM)]
+
+        def run(*args):
+            with mock.patch.object(server.host, "load_host", return_value={"state": str(self.state)}), mock.patch("builtins.print") as out:
+                return server.main([*args, "--host", "host.json"]), json.loads(out.call_args[0][0])
+        for wrong in (("out",), ("out", "--name", "nobody"), ("off", "--name", "mike")):
+            self.assertEqual(run(*wrong)[1]["result"], "off")
+        self.assertEqual(server.settings(self.state)[2], BLOCK["people"])
+        before = json.loads((self.state / "config.json").read_text())["settings"]
+        self.assertEqual(run("out", "--name", "mike"), (0, {"result": "ok", "signedOut": 1}))
+        self.assertEqual([bool(store.session(p, NOW)) for p in phones], [False, True])   # only his
+        self.assertEqual(run("out", "--name", "graham")[1], {"result": "off", "why": "people"})   # the last one: that is `off`
+        self.assertIsNotNone(store.session(phones[1], NOW))
+        self.assertEqual(run("off"), (0, {"result": "ok", "signedOut": 1}))
+        self.assertIsNone(store.session(phones[1], NOW))
+        after = json.loads((self.state / "config.json").read_text())["settings"]
+        self.assertEqual(after, {**before, "console": {**BLOCK, "on": False, "people": {"graham": GRAHAM}}})   # nothing else in it moved
+        self.set({**BLOCK, "people": "broken"})   # settings that can't be used: off still works
+        self.assertEqual(run("off")[0], 0)
+
     def test_it_does_not_start_while_it_is_off(self):
         self.set(None)
         for cfg, said in (({"state": str(self.state)}, {"result": "off", "why": "clover"}), ({"state": str(self.state), "clover": {}}, {"result": "off", "why": "off"})):

@@ -340,7 +340,7 @@ class AllowListTests(CliCase):
     """The hard rule: only the merchant's basic record, items, item stocks, categories and item labels can ever be asked for."""
 
     def test_the_allow_list_is_exactly_the_five_read_families(self):
-        self.assertEqual(cl.READ_PATH_TEXT, ("", "/items", rf"/items/{cl.ID}", "/item_stocks", rf"/item_stocks/{cl.ID}", "/categories", "/tags"))
+        self.assertEqual(cl.READ_PATH_TEXT, ("", "/items", rf"/items/{cl.ID}", "/item_stocks", rf"/item_stocks/{cl.ID}", "/categories", "/tags", "/modifier_groups"))
         self.assertEqual(cl.READ_METHODS, frozenset({"GET"}))
         for pattern in cl.READ_PATH_TEXT:
             for word in FORBIDDEN:

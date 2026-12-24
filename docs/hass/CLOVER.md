@@ -210,7 +210,7 @@ the client's path allow-list), not by the token.
 
 | Need | Clover permission to tick | Endpoints (all under `/v3/merchants/{mId}`) |
 |---|---|---|
-| Read items, stock, categories | **Inventory: Read** only | `GET /items` (`expand=itemStock,categories,tags`, `limit` up to 1000, `offset`, `filter=modifiedTime>=ms`, `filter=sku=...`), `GET /items/{id}`, `GET /item_stocks` (paged), `GET /item_stocks/{id}`, `GET /categories`, `GET /tags` (item labels, only when a label change is asked for) |
+| Read items, stock, categories | **Inventory: Read** only | `GET /items` (`expand=itemStock,categories,tags`, `limit` up to 1000, `offset`, `filter=modifiedTime>=ms`, `filter=sku=...`), `GET /items/{id}`, `GET /item_stocks` (paged), `GET /item_stocks/{id}`, `GET /categories`, `GET /tags` (item labels, only when a label change is asked for), `GET /modifier_groups` (`expand=modifiers`) and one item with `expand=modifierGroups` (sets of choices, only when a change of them is asked for) |
 | The merchant's basic record (`check` only) | Merchant: Read (**not** ticked; see below) | `GET /v3/merchants/{mId}` (no expand). With an Inventory-only token Clover may answer 401/403: `check` then shows `"merchant": "4xx"` and still passes on the items read |
 | Create item | **Inventory: Write** | `POST /items` (required: `name`, `price` in cents), then `POST /category_items` to file it |
 | Set price | **Inventory: Write** | `POST /items/{id}` with `{"price": cents}` |
@@ -228,7 +228,9 @@ Clover answers **401 for both a bad token and a missing permission** (its 401 pa
 **What Hass writes to Clover.** `name`, `price` (cents), `priceType` (`FIXED`; `PER_UNIT` with `unitName: lb`; `VARIABLE` only to undo), `sku`, `hidden`, the item-category link, and the stock `quantity`. `code` (the barcode) in one
 case only: an empty barcode field, filled with a barcode read from the shop's own photo ([CLOVER-AUTO.md](CLOVER-AUTO.md), kind A; it travels alone, never with a
 price, and Hass never replaces one). `cost` alone in a call of its own, when the owner says
-what an item costs him. Never tax (the till's default applies and the draft says so), `available` or `autoManage` (Clover manages those; Hass leaves them).
+what an item costs him. `defaultTaxRates` alone in a call of its own, when the owner says
+that one item is taxed or not. The link between one item and a set of choices the till has (Clover: modifier group), one link a call; never a set itself, what is in it or its
+prices. Otherwise never tax (the till's default applies and the draft says so), `available` or `autoManage` (Clover manages those; Hass leaves them).
 
 **Rate limits** (Clover, "API usage and rate limits"): **16 requests per second and 5 concurrent per token** (50/s and 10 concurrent per app); a breach is HTTP 429 with an
 `X-RateLimit-...` header naming the limit, and a concurrency breach carries `Retry-After`. The client is synchronous (one request at a time), spaces requests at least 0.25 s
@@ -329,7 +331,7 @@ negative or over $1,000.00 is refused with a plain sentence), checks `pantry` is
 * **Take off, not delete (AGE-2237, `docs/hass/CLOVER-ITEM-SAFETY.md`).** Clover's DELETE is permanent and a re-created item gets a new id, so taking an item off the till is one call that sets only
   `hidden: true`, `available: false` and `autoManage: false` (whichever differ), with the values before journalled; its `undo` writes exactly those back. `hide X on the till` still sets only `hidden`.
   A real `DELETE /items/{id}` (one item, no body, never the bulk form) exists only for `delete X from the till permanently`, and only for an item a Hass create added hidden and no Hass change has shown
-  since; the full item is journalled first and the read-back must find no such item. Every write body is checked by `client.check_write`: only Hass's own fields, never tax, revenue or a server field, and a cost only by itself,
+  since; the full item is journalled first and the read-back must find no such item. Every write body is checked by `client.check_write`: only Hass's own fields, never revenue or a server field, a cost only by itself, the yes or no of the usual tax only by itself,
   and a category link call must name both the category and the item. A count record is never deleted.
 * **Journal and undo.** Before a call, the apply step writes an *intent* row (draft, before, after) to `<state>/clover/journal.sqlite3` (0600); after the call it reads the item back from Clover, compares, and settles
   the row `applied` or `failed`. A restart settles rows left `intent` by reading the item (the same idea as the editor's `recover`): it never applies twice. `undo` drafts the inverse (`build_undo`): old price,
@@ -394,8 +396,8 @@ unchanged. "Got more honey in" with a linked product asks "How many came in?" (a
   so treat it as old.` before the answer; over 24 hours old: no count is quoted at all ("I have not been able to read the till since Sun 2:30 pm, so I will not quote a count that old.").
 * **When Clover is unreachable** (network down, 5xx after retries, 429 after retries, 401 after the token is revoked or expired): reads answer from the cache with the label above; **writes are refused** ("I can't reach the till, so nothing
   was changed") and a 401 is reported as a health problem to the operator by reason word only (the token is never mentioned). The site and the rest of Hass are unaffected.
-* **Privacy:** only the read endpoints above are ever called (HASS-CLOVER-2: the allow-list is exactly the merchant's basic record, items, item stocks and
-  categories; `/tags` was dropped; a test pins it) (the client refuses `/orders`, `/payments`, `/customers`, `/employees`, `/refunds`, anything else, any other method, any other host). `hass/clover/sales.py` has a client of its own that can GET `/orders` and nothing else, with a key of its own (`salesTokenFile`, one that can't write). `cli.py sales sync` puts the sales events in `<state>/clover/sales/` (0700/0600, not in the nightly backup). There is no key yet, and no timer, chat or page uses it. Sales and customer data are not
+* **Privacy:** only the read endpoints above are ever called (HASS-CLOVER-2: the allow-list is exactly the merchant's basic record, items, item stocks,
+  categories, item labels (`/tags`) and sets of choices (`/modifier_groups`); a test pins it) (the client refuses `/orders`, `/payments`, `/customers`, `/employees`, `/refunds`, anything else, any other method, any other host). `hass/clover/sales.py` has a client of its own that can GET `/orders` and nothing else, with a key of its own (`salesTokenFile`, one that can't write). `cli.py sales sync` puts the sales events in `<state>/clover/sales/` (0700/0600, not in the nightly backup). There is no key yet, and no timer, chat or page uses it. Sales and customer data are not
   requested today ("Scope since 2026-12-22" says what may be added, one reviewed PR at a time); nothing leaves the box except the HTTPS requests to the Clover host, and no model is involved (section 4). Logs carry the path template and the status number only. `status` shows counts of items, never prices.
 
 ## 7. Rollout and who does what

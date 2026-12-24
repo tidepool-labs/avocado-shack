@@ -41,7 +41,12 @@ def take(conv, msg):
         elif not on:
             return None
         else:
-            link = f"{site}{console_server.MOUNT}/sign-in?t={store.new_link(msg.chat, conv._now())}"
+            def still():   # also looked at right before the link is kept: switched off or taken out while we waited for the file, there is none
+                now = console_server.settings(conv.sdir)
+                if now[0] != site or msg.chat not in now[2].values():
+                    raise console_server.Off("changed")
+                return 10
+            link = f"{site}{console_server.MOUNT}/sign-in?t={console_store.Store(conv.sdir, still).new_link(msg.chat, conv._now())}"
             text, done = f"Here is your way into the console. It works once, for ten minutes. It is only for you, so please don't pass it on.\n{link}", "console-link"
     except console_store.TooMany:
         text, done = OFTEN, "console-often"

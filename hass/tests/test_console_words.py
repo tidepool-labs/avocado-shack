@@ -8,7 +8,7 @@ when the console was switched off.
 from datetime import timedelta
 from unittest import mock
 
-from hass import console_passkeys, conversation, transcript, voice
+from hass import console_passkeys, console_store, conversation, transcript, voice
 from hass.tests.test_conversation import ConversationTestCase, GROUP
 
 MIKE, GRAHAM, OTHER = "mike@shop.example", "graham@shop.example", "other@shop.example"
@@ -26,9 +26,12 @@ class Words(ConversationTestCase):
         self.store = console_passkeys.Passkeys(self.repo.state, SITE)
 
     def turn(self, on, people=None):
+        self.switch(on, people)
+        self.conv = self.open()
+
+    def switch(self, on, people=None):
         block = {"on": on, "site": SITE, "port": 8471, "people": people or {"mike": MCHAT, "graham": GCHAT}}
         self.set_settings({"ownerSenders": [MIKE], "ownerChats": [MCHAT], "approvalTtlSeconds": 600, "gSenders": [GRAHAM], "gChat": GCHAT, "console": block})
-        self.conv = self.open()
 
     def text(self, words, who=MIKE, chat=None, **kw):
         got = self.say(words, sender=who, chat=chat or f"iMessage;-;{who}", **kw)
@@ -98,6 +101,20 @@ class Words(ConversationTestCase):
         for words in ("console", "sign out everywhere"):
             got, [(_, text)] = self.text(words)
             self.assertEqual((got, voice.check(text)), ("console-failed", []))
+
+    def test_switched_off_or_taken_out_while_it_waits_for_the_file(self):
+        waiting, real = self.link(), console_store._hash   # new_link makes its hash inside the transaction, so after the file was free
+        for on, people in ((False, None), (True, {"graham": GCHAT})):
+            with self.subTest(on=on):
+                self.turn(True)
+
+                def late(secret):
+                    self.switch(on, people)   # noqa: B023
+                    return real(secret)
+                with mock.patch.object(console_store, "_hash", late):
+                    got, [(_, text)] = self.text("console")
+                self.assertEqual((got, START in text, voice.check(text)), ("console-failed", False, []))
+        self.assertIsNotNone(self.store.redeem(waiting, self.now))   # the one before was not ended by it
 
     def test_no_transcript_and_no_model_gets_the_link(self):
         said = []

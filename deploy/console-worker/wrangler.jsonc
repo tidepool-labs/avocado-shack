@@ -1,0 +1,17 @@
+{
+  // The settings that go with worker.mjs. Graham deploys; the service id is his to put in, it is no secret.
+  "name": "avocado-console",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-22",
+  "workers_dev": false,
+  // Turning workers.dev off does not turn these off, and they are public.
+  "preview_urls": false,
+  // Two exact ones. "/admin*" would also take /administrator from the shop's pages.
+  "routes": [
+    { "pattern": "https://theavocadoman.com/admin", "zone_name": "theavocadoman.com" },
+    { "pattern": "https://theavocadoman.com/admin/*", "zone_name": "theavocadoman.com" }
+  ],
+  "vars": { "SITE": "https://theavocadoman.com" },
+  "vpc_services": [{ "binding": "CONSOLE", "service_id": "GRAHAM-PUTS-THE-ID-HERE" }],
+  "observability": { "enabled": false }
+}

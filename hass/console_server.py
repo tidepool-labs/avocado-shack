@@ -21,7 +21,7 @@ taking a person out, works at once.
 - Only for the site's own host name, only under /admin. A form is read only for a page that takes one, up to MAX_FORM bytes.
 - At most VISITORS at a time; one more is hung up on. Each has SECONDS for everything: sending, waiting for his turn or for our files, the
   answer. After that nothing he asked for is done any more and his place is free (up to 5 seconds later when he waits for the saved till data, which is only read).
-- Posted forms are handled one after the other: a code is in the queue before the next one is made, so the last text he gets has the code that works.
+- Posted forms are handled one after the other. The store makes a code and has it texted in one step, so the last text he gets has the code that works.
 - Passwords, which anybody can try, have a line of their own: TRIES_AT_ONCE of the places at most, and TRIES in TRIES_IN seconds from everybody together.
   Who comes on top of that sees the page a wrong password gives, and nothing was looked at. So a crowd at the password can't stop a link, a passkey or a code.
 - The answer to a password comes at a full ANSWER second after its turn began. What we did in that time (no such name, a lock, wrong, right) can't be told from it.

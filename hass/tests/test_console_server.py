@@ -24,6 +24,7 @@ from urllib.parse import urlencode
 from hass import console_credentials, console_passkeys, console_server as server, console_store, conversation, voice
 from hass.owner_dashboard import views
 from hass.tests.owner_dashboard_fixtures import IDENTITY, NOW, every_status_rows, till_state
+from hass.tests.test_console_passkeys import Phone
 
 MIKE, GRAHAM = "iMessage;-;mike@shop.example", "iMessage;-;graham@shop.example"
 HOST, PASSWORD = "shop.example", "plum jam on rye bread"
@@ -420,6 +421,41 @@ class OverTheSocket(Case):
         code = re.search(r"is ([0-9]{6})\.", self.outbox()[-1][1])[1]
         self.assertEqual(code, calls[1].code)
         self.assertEqual(self.post("/admin/code", self.cookies(answers[0]), code=code)[0], 303)
+
+    def test_the_last_text_has_the_code_that_works_whichever_way_it_was_asked_for(self):
+        """A password and a passkey on a new device at the same moment. They wait in different lines, so only the store can keep code and text together."""
+        phone, session = Phone(origin=BLOCK["site"]), self.store.redeem(self.store.new_link(MIKE, NOW), NOW)[0]
+        self.assertTrue(self.store.add(session, *phone.make(self.store.new_passkey(session, NOW)[0]), NOW))
+        self.store.set_password(session, PASSWORD, NOW)
+        passkey = {k: console_passkeys._b64(v) for k, v in zip(("id", "client", "data", "signature"), phone.answer(self.store.challenge(NOW)))}
+        ways = {"password": ("/admin/password", {"name": "mike", "password": PASSWORD}), "passkey": ("/admin/passkey", passkey)}
+        real = self.texts.tell
+        for first, second in (("password", "passkey"), ("passkey", "password")):
+            with self.subTest(first=first):
+                answers, overtaken, told = [], threading.Event(), []
+
+                def ask(way):
+                    path, form = ways[way]
+                    answers.append((way, self.post(path, **form)))   # noqa: B023
+                other = threading.Thread(target=ask, args=(second,))
+
+                def tell(*text, **more):
+                    told.append(text)   # noqa: B023
+                    if len(told) == 1:   # noqa: B023 - the first code is kept and its text not yet on its way: now the other one may overtake, if anything lets him
+                        other.start()   # noqa: B023
+                        overtaken.wait(1)   # noqa: B023
+                        real(*text, **more)
+                    else:
+                        real(*text, **more)
+                        overtaken.set()   # noqa: B023
+                with mock.patch.object(self.server.console, "tell", tell):
+                    ask(first)
+                    other.join()
+                code = re.search(r"is ([0-9]{6})\.", self.outbox()[-1][1])[1]
+                got = dict(answers)
+                self.assertEqual((len(told), got[first][0], got[second][0]), (2, 303, 303))
+                self.assertEqual(self.post("/admin/code", self.cookies(got[second]), code=code)[1]["Location"], "./")
+            passkey.update({k: console_passkeys._b64(v) for k, v in zip(("id", "client", "data", "signature"), phone.answer(self.store.challenge(NOW)))})   # each works once
 
     def test_the_time_of_an_answer_says_nothing(self):
         """No such name, a wrong password, a right one, a locked one: each answer comes at a full ANSWER after its turn began."""

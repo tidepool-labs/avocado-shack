@@ -14,7 +14,7 @@ import re
 import secrets
 import sqlite3
 import unicodedata
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from urllib.parse import quote
 
@@ -90,10 +90,10 @@ class Credentials(Store):
             db.execute("UPDATE links SET used=1 WHERE who=?", row)
         return True
 
-    def password(self, who, password, now):
+    def password(self, who, password, now, send=None):
         """The Try for a password somebody typed. The try is written down as wrong BEFORE the slow check and taken back when it was right,
         so many guesses at the same moment count like guesses one after the other. A sign-out, a new link or a new password while the slow
-        check runs is newer than this try: it then changes nothing any more."""
+        check runs is newer than this try: it then changes nothing any more. `send`: see _code_and_text."""
         given = password if isinstance(password, str) and len(password) <= LONGEST else ""
         at, row, mine, locked, turn = int(now.timestamp()), None, None, False, None
         if isinstance(who, str) and who and _safe(self._path):
@@ -105,14 +105,26 @@ class Credentials(Store):
         right = hmac.compare_digest(_slow(given, row[0] if row else b"nobody's salt..."), row[1] if row else bytes(32))
         if not right or mine is None:
             return Try(locked=locked)
-        with self._change() as db:
+        with self._code_and_text(send) as (db, made):
             if db.execute("SELECT n FROM turns WHERE who=?", (who,)).fetchone() != turn:
                 return Try(locked=locked)
             db.execute("DELETE FROM wrong WHERE id=?", (mine,))
             db.execute("DELETE FROM locks WHERE who=? AND by=?", (who, mine))   # right after all; a lock another try set since stays
-            return self._send_code(db, who, at)
+            return self._new_code(db, made, who, at)
 
-    def _send_code(self, db, who, at):
+    @contextmanager
+    def _code_and_text(self, send):
+        """A _change in which one new code may be made. `send(who, code)` then texts it and says whether that worked: after the code is kept, but still alone
+        with the file, so the next code of his, by whichever way, is made after this text is on its way. The last text he gets has the code that works.
+        A code whose text can't go out is not one of his CODES_AN_HOUR."""
+        made, sent = [], []
+        with self._change(lambda: sent.extend(send(who, code) for who, code, _ in made if send)) as db:
+            yield db, made
+        if False in sent:
+            with self._change() as db:
+                db.execute("DELETE FROM codes WHERE hash=?", (_hash(made[0][2]),))
+
+    def _new_code(self, db, made, who, at):
         """The Try with a new code for his phone; an empty one when it got CODES_AN_HOUR already."""
         pending, code = secrets.token_urlsafe(32), f"{secrets.randbelow(10**6):06d}"
         db.execute("DELETE FROM codes WHERE made<=?", (at - 3600,))
@@ -120,12 +132,8 @@ class Credentials(Store):
             return Try()
         db.execute("UPDATE codes SET used=1 WHERE who=?", (who,))   # only his newest code works
         db.execute("INSERT INTO codes(hash,who,code,made) VALUES(?,?,?,?)", (_hash(pending), who, self._code(pending, code), at))
+        made.append((who, code, pending))
         return Try(pending, code)
-
-    def unsent(self, pending):
-        """The text with this code can't go out: it is not one of his CODES_AN_HOUR."""
-        with self._change() as db:
-            db.execute("DELETE FROM codes WHERE hash=?", (_hash(pending),))
 
     def confirm(self, pending, code, now):
         """((session secret, seconds it lasts) or None, whether this try locked his password). Three tries a code; each wrong one also counts as a wrong password."""

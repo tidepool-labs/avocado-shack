@@ -65,6 +65,17 @@ class ListTill(NewItemTill):
             item["tags"] = {"elements": had if req.url.endswith("?delete=true") else [*had, next(t for t in self.tags if t["id"] == link["tag"]["id"])]}
             item["modifiedTime"] += 1
             return Response(200, {}, req.body)
+        if req.url.split("?", 1)[0].endswith("/modifier_groups"):
+            self.seen.append(req)
+            return Response(200, {}, json.dumps({"elements": self.sets}).encode())
+        if "/item_modifier_groups" in req.url:   # as category_items; an item shows the id and name of its sets
+            self.seen.append(req)
+            (link,) = json.loads(req.body)["elements"]
+            item, group = self.items[link["item"]["id"]], link["modifierGroup"]["id"]
+            had = [g for g in item["modifierGroups"]["elements"] if g["id"] != group]
+            item["modifierGroups"] = {"elements": had if req.url.endswith("?delete=true") else [*had, {"id": group, "name": next(g["name"] for g in self.sets if g["id"] == group)}]}
+            item["modifiedTime"] += 1
+            return Response(200, {}, req.body)
         if "/category_items" in req.url:   # Clover's rule: the link is between the two ids; delete=true takes that link away
             self.seen.append(req)
             (link,) = json.loads(req.body)["elements"]
@@ -566,7 +577,8 @@ class NextTillChange(Lists):
         for query in (
             "rename Plum jam to Damson jam on the till", "rename category Pantry to Bread on the till",
             "label Plum jam as Local on the till", "take the label Local off Plum jam on the till",
-            "put Plum jam in Pantry on the till", "charge no tax on Plum jam on the till", single, f"undo {applied}", f"undo {single_code}",
+            "put Plum jam in Pantry on the till", "charge no tax on Plum jam on the till",
+            "add the choices Slicing to Plum jam on the till", "take the choices Slicing off Plum jam on the till", single, f"undo {applied}", f"undo {single_code}",
         ):
             with self.subTest(query=query):
                 self.till.seen.clear()
@@ -2147,6 +2159,223 @@ class ItemTax(Lists):
                            ("/items/A1", {"taxRates": []}), ("/tax_rate_items", {"elements": []}), ("/tax_rates", {"name": "x"})):
             with self.subTest(path=path, body=body), self.assertRaises(CloverRefused):
                 check_write("POST", path, body)
+
+
+class ItemChoices(Lists):
+    """`add the choices Y to X on the till` and `take the choices Y off X on the till`."""
+    OWNER = {"sender": "mike", "chat": "private"}
+
+    def setUp(self):
+        super().setUp()
+        self.slicing = {"id": "FAKESET00001", "name": "Slicing", "minRequired": 1, "maxAllowed": 1, "modifiers": {"elements": [
+            {"id": "FAKEMOD00001", "name": "Whole", "price": 0}, {"id": "FAKEMOD00002", "name": "Sliced", "price": 50}]}}
+        self.wrap = {"id": "FAKESET00002", "name": "Gift wrap", "modifiers": {"elements": [{"id": "FAKEMOD00003", "name": "Paper", "price": 200}]}}
+        self.till.sets = [self.slicing, self.wrap]
+        for item in self.till.items.values():
+            item["modifierGroups"] = {"elements": []}
+        self.loaf = self.till.items[self.ids["Rye loaf"]]
+        self.put("FAKESET00002")
+
+    def put(self, *ids):
+        self.loaf["modifierGroups"] = {"elements": [{"id": i, "name": next(g["name"] for g in self.till.sets if g["id"] == i)} for i in ids]}
+
+    def on(self):
+        return sorted(g["name"] for g in self.loaf["modifierGroups"]["elements"])
+
+    def writes(self):
+        return [(r.url.split("FAKEMERCH0001", 1)[1], json.loads(r.body)) for r in self.till.seen if r.method != "GET"]
+
+    def waiting(self, way):
+        """The code of a waiting change: Slicing goes "on", or "off" again, or the undo of either."""
+        self.open()
+        if way.endswith("off"):
+            self.put("FAKESET00002", "FAKESET00001")
+        code = (batch.unchoices if way.endswith("off") else batch.choices)(self.engine, "rye loaf", "slicing", **self.OWNER)[0]
+        if way.startswith("undo"):
+            self.said(code)
+            code = self.engine.undo(code, **self.OWNER)[0]
+        self.till.seen.clear()
+        return code
+
+    def at_read(self, part, n, act):
+        """`act` runs right after the n-th read whose address has `part` in it."""
+        real, reads = self.till, []
+
+        def transport(req):
+            reply = real(req)
+            if req.method == "GET" and part in req.url:
+                reads.append(1)
+                if len(reads) == n:
+                    act()
+            return reply
+        self.engine = self.make(transport=transport)
+
+    def test_on_and_off_by_text_and_back(self):
+        self.open()
+        desk = chat.TillDesk(self.state, self.settings, engine=self.engine)
+        link = {"elements": [{"modifierGroup": {"id": "FAKESET00001"}, "item": {"id": self.loaf["id"]}}]}
+        for sentence, intent, after, path, says in (
+                ("Add the choices slicing to rye loaf on the till.", ("till", "choices", "rye loaf", "slicing"), ["Gift wrap", "Slicing"], "/item_modifier_groups",
+                 ("Slicing offers: Whole free, Sliced +$0.50. The cashier has to pick at least 1 and at most 1.", "A price in it is added to what the customer pays.",
+                  "choices Gift wrap -> Gift wrap, Slicing")),
+                ("take the choices Slicing off Rye loaf on the till", ("till", "unchoices", "rye loaf", "Slicing"), ["Gift wrap"], "/item_modifier_groups?delete=true",
+                 ("stops offering Slicing with this item. The set itself stays in Clover.",))):
+            with self.subTest(sentence=sentence):
+                self.till.seen.clear()
+                self.assertEqual(desk.first(sentence, "mike", "private"), intent)
+                before, drafts = self.on(), {c for c, r in self.rows().items() if r["status"] == "draft"}
+                text = desk.answer(intent, None, **self.OWNER)
+                for said in ("Make 1 change of choices on the till?", "I would stop and tell you", *says):
+                    self.assertIn(said, voice.plain(text))
+                self.assertEqual(self.writes(), [])
+                code = next(c for c, r in self.rows().items() if r["status"] == "draft" and c not in drafts)
+                self.assertIn(f"say undo {code}", self.said(code))
+                self.assertEqual((self.on(), self.writes()), (after, [(path, link)]))
+                self.said(self.engine.undo(code, **self.OWNER)[0])
+                self.assertEqual(self.on(), before)
+                self.put("FAKESET00002", "FAKESET00001")   # for the second sentence
+
+    def test_only_the_set_the_owner_saw_goes_on(self):
+        """Its name, a price, a new or missing choice, the rule for the cashier, or the whole set gone: seen up to the last read before the write."""
+        def renamed():
+            self.slicing["name"] = "Kitchen"
+
+        def dearer():
+            self.slicing["modifiers"]["elements"][1]["price"] = 5000
+
+        def one_more():
+            self.slicing["modifiers"]["elements"].append({"id": "FAKEMOD00009", "name": "Buttered", "price": 100})
+
+        def off():
+            self.slicing["modifiers"]["elements"][0]["available"] = False
+
+        def rule():
+            self.slicing["minRequired"] = 0
+
+        def asks():
+            self.slicing["showByDefault"] = False
+
+        def cut():
+            self.slicing["modifiers"]["next"] = "?offset=1"
+
+        def gone():
+            self.till.sets.remove(self.slicing)
+        for way in ("on", "undo off"):
+            for act in (renamed, dearer, one_more, off, rule, asks, cut, gone):
+                for n in (0, 1, "last"):   # before the yes; after the first look; after the item's own last read
+                    with self.subTest(way=way, act=act.__name__, n=n):
+                        self.setUp()
+                        code = self.waiting(way)
+                        self.at_read("/modifier_groups", 1, act) if n == 1 else self.at_read("expand=modifierGroups", 2, act) if n else act()
+                        text = self.said(code)
+                        self.assertEqual((self.writes(), self.outcome(code)[0], self.on()), ([], ["skipped"], ["Gift wrap"]))
+                        self.assertIn("has another name on the till now, or offers something else, or is gone: Rye loaf.", text)
+
+    def test_somebody_else_changes_the_item(self):
+        """Another set on it, seen at either look: nothing goes out. In the one round trip after them it stays, and the read-back stops."""
+        self.tea = {"id": "FAKESET00003", "name": "Tea", "modifiers": {"elements": [{"id": "FAKEMOD00004", "name": "Green", "price": 0}]}}
+        for way in ("on", "off", "undo on", "undo off"):
+            for read in (0, 1, 2):
+                with self.subTest(way=way, read=read):
+                    self.setUp()
+                    self.till.sets.append(self.tea)
+                    code = self.waiting(way)
+
+                    def add():   # Clover may not move the item's own time for a link
+                        self.loaf["modifierGroups"]["elements"].append({"id": "FAKESET00003", "name": "Tea"})
+                    self.at_read("expand=modifierGroups", read, add) if read else add()
+                    self.said(code)
+                    self.assertEqual((self.outcome(code), len(self.writes())), ((["wrong"], "wrong", "failed"), 1) if read == 2 else ((["skipped"], None, "failed"), 0))
+                    self.assertIn("Tea", self.on())
+
+    def test_only_a_full_answer_proves_the_choices(self):
+        gone = object()
+        for odd in (gone, None, {}, {"elements": None}, {"elements": [{"name": "Slicing"}]}, {"elements": [], "next": "?offset=1"}, {"elements": [{"id": f"FAKESET{n:05d}"} for n in range(100)]}):
+            for read in (0, 1, 2, 3):   # 0: when it is asked; the two looks; the read-back
+                with self.subTest(odd=str(odd)[:40], read=read):
+                    self.setUp()
+                    code = self.waiting("on") if read else self.open()
+                    real, reads = self.till, []
+
+                    def transport(req):
+                        reply = real(req)   # noqa: B023
+                        if "expand=modifierGroups" not in req.url:
+                            return reply
+                        reads.append(1)   # noqa: B023
+                        body = {**json.loads(reply.body), "modifierGroups": odd}   # noqa: B023
+                        if odd is gone:   # noqa: B023
+                            del body["modifierGroups"]
+                        return Response(200, {}, json.dumps(body).encode()) if len(reads) >= read else reply   # noqa: B023
+                    self.engine = self.make(transport=transport)
+                    if not read:
+                        with self.assertRaisesRegex(d.DraftRefused, "did not say in full which choices"):
+                            batch.choices(self.engine, "rye loaf", "Slicing", **self.OWNER)
+                        continue
+                    self.said(code)
+                    self.assertEqual((len(self.writes()), self.outcome(code)[0]), (1, ["wrong"]) if read == 3 else (0, ["skipped"]))
+
+    def test_the_read_of_the_choices_is_of_this_very_item(self):
+        for change in ({"id": "BATCH00001"}, {"name": "Seed loaf"}, {"modifiedTime": 99}):
+            for read in (1, 2, 3):
+                if read == 3 and "id" not in change:
+                    continue
+                with self.subTest(change=change, read=read):
+                    self.setUp()
+                    code, real, reads = self.waiting("on"), self.till, []
+
+                    def transport(req):
+                        reply = real(req)   # noqa: B023
+                        if "expand=modifierGroups" not in req.url:
+                            return reply
+                        reads.append(1)   # noqa: B023
+                        return Response(200, {}, json.dumps({**json.loads(reply.body), **change}).encode()) if len(reads) >= read else reply   # noqa: B023
+                    self.engine = self.make(transport=transport)
+                    self.said(code)
+                    self.assertEqual((len(self.writes()), self.outcome(code)[0]), (1, ["wrong"]) if read == 3 else (0, ["skipped"]))
+
+    def test_what_is_refused(self):
+        self.open()
+        for ask, name, why in ((batch.choices, "Gift wrap", "already has the choices"), (batch.unchoices, "Slicing", "does not have the choices"), (batch.choices, "Engraving", "no set of choices")):
+            with self.subTest(name=name), self.assertRaisesRegex(d.DraftRefused, why):
+                ask(self.engine, "rye loaf", name, **self.OWNER)
+        with self.assertRaisesRegex(d.DraftRefused, "Only the owner"):
+            batch.choices(self.engine, "rye loaf", "Slicing", sender="other", chat="private")
+        with self.assertRaises(d.DraftRefused):
+            batch.build("O", [{"id": self.loaf["id"], "name": "Rye loaf", "choices": "Slicing"}], self.items())   # by text only
+        for odd in ({"modifiers": {"elements": []}}, {"modifiers": None}, {"minRequired": "1"}, {"modifiers": {"elements": [{"name": "Sliced"}]}},
+                    {"modifiers": {"elements": [{"name": "Sliced", "price": -50}]}}, {"modifiers": {"elements": [{"name": " ", "price": 50}]}}):
+            with self.subTest(odd=odd), self.assertRaisesRegex(d.DraftRefused, "is empty, or the till did not say in full"):
+                self.till.sets = [{**self.slicing, **odd}, self.wrap]
+                batch.choices(self.engine, "rye loaf", "Slicing", **self.OWNER)
+        self.till.sets = [self.slicing, self.wrap, {**self.slicing, "id": "FAKESET00009"}]
+        with self.assertRaisesRegex(d.DraftRefused, "two sets"):
+            batch.choices(self.engine, "rye loaf", "Slicing", **self.OWNER)
+        self.till.sets = [self.slicing]   # the one it has is not in the till's list
+        with self.assertRaisesRegex(d.DraftRefused, "did not say in full"):
+            batch.choices(self.engine, "rye loaf", "Slicing", **self.OWNER)
+        self.assertEqual(self.writes(), [])
+        group, item = {"id": "FAKESET00001"}, {"id": self.loaf["id"]}
+        link = {"modifierGroup": group, "item": item}
+        for path, body in (("/item_modifier_groups", {"elements": [{"item": item}]}), ("/item_modifier_groups?delete=true", {"elements": [{"modifierGroup": group}]}),
+                           ("/item_modifier_groups", {"elements": []}), ("/item_modifier_groups", {"elements": [link] * 2}), ("/item_modifier_groups", {"elements": [{"tag": group, "item": item}]}),
+                           ("/tag_items", {"elements": [link]}), ("/item_modifier_groups?delete=true&x=1", {"elements": [link]}), ("/modifier_groups", {"name": "New"}),
+                           ("/modifier_groups/FAKESET00001", {"name": "New"}), ("/modifier_groups/FAKESET00001/modifiers", {"name": "New", "price": 1})):
+            with self.subTest(path=path, body=body), self.assertRaises(CloverRefused):
+                check_write("POST", path, body)
+
+    def test_an_undo_only_of_what_is_still_ours(self):
+        for act in (lambda: self.put("FAKESET00002"), lambda: self.put("FAKESET00001"), lambda: self.loaf.update(name="Seed loaf"), lambda: self.till.sets.remove(self.slicing)):
+            self.setUp()
+            code = self.waiting("on")
+            self.said(code)
+            act()
+            with self.assertRaisesRegex(d.DraftRefused, "were changed since"):
+                self.engine.undo(code, **self.OWNER)
+        self.setUp()
+        code = self.waiting("undo on")
+        self.said(code)
+        with self.assertRaisesRegex(d.DraftRefused, "That was an undo"):
+            self.engine.undo(code, **self.OWNER)
 
 
 class NewItems(Lists):

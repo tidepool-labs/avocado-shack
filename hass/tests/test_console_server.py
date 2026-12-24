@@ -193,6 +193,50 @@ class OverTheSocket(Case):
             with socket.create_connection(("127.0.0.1", port), timeout=20) as slow:
                 self.assertEqual(slow.recv(10), b"")
 
+    def test_a_visitor_who_only_trickles_is_hung_up_on(self):
+        link = self.store.new_link(MIKE, NOW)
+        form = urlencode({"t": link}).encode()
+        head = f"POST /admin/sign-in HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: {server.FORM}\r\nContent-Length: {len(form) + 5000}\r\n".encode()
+        for why, start in (("headers", head), ("form", head + b"\r\n" + form)):
+            with self.subTest(why), mock.patch.object(server, "SECONDS", 0.4), socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=20) as slow:
+                slow.sendall(start)
+                began = time.monotonic()
+                with self.assertRaises(OSError):
+                    while time.monotonic() - began < 15:   # always something new, long before a read runs out of time
+                        slow.sendall(b"x")
+                        time.sleep(0.02)
+        deadline = time.monotonic() + 20
+        while self.server._places._value < server.VISITORS and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.server._places._value, server.VISITORS)
+        self.assertEqual(self.post("/admin/sign-in", t=link)[0], 303)   # the half form did not use it up
+
+    def test_two_sign_ins_at_once_the_last_text_has_the_code_that_works(self):
+        self.post("/admin/new-password", self.phone(), password=PASSWORD)
+        real, calls, told = console_passkeys.Passkeys.password, [], threading.Event()
+
+        def password(store, *args):
+            got = real(store, *args)
+            calls.append(got)
+            if len(calls) == 1:   # the first code is made; now the second visitor may overtake, if anything lets him
+                second.start()
+                told.wait(1)
+            return got
+
+        def tell(*text):
+            self.texts.tell(*text)
+            if len(calls) == 2:
+                told.set()
+
+        answers = []
+        second = threading.Thread(target=lambda: answers.append(self.post("/admin/password", name="mike", password=PASSWORD)))
+        with mock.patch.object(console_passkeys.Passkeys, "password", password), mock.patch.object(self.server.console, "tell", tell):
+            self.post("/admin/password", name="mike", password=PASSWORD)
+            second.join()
+        code = re.search(r"is ([0-9]{6})\.", self.outbox()[-1][1])[1]
+        self.assertEqual(code, calls[1].code)
+        self.assertEqual(self.post("/admin/code", self.cookies(answers[0]), code=code)[0], 303)
+
     def test_no_page_waits_for_the_outbox(self):
         self.post("/admin/new-password", self.phone(), password=PASSWORD)
         self.texts.join()

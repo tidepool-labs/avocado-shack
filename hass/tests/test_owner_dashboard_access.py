@@ -233,8 +233,9 @@ class ReadOnlyImports(unittest.TestCase):
 
 class NoPublicRoute(unittest.TestCase):
     def test_no_tracked_code_or_deploy_unit_outside_the_package_names_the_dashboard(self):
-        # hass/console_server.py (AGE-8149) is the one host of the pages. Nothing starts it: whoever does has to change this test.
-        server = "hass/console_server.py"
+        # AGE-8149: console_server.py is the one host of the pages, and console_words.py reads its settings when an owner texts `console`.
+        # Nothing starts the server: whoever does has to change this test.
+        server = ("hass/console_server.py", "hass/console_words.py")
         tracked = subprocess.run(["git", "ls-files", "-z"], cwd=REPO_ROOT, capture_output=True, check=True).stdout
         offenders = []
         for rel in filter(None, tracked.decode("utf-8").split("\0")):
@@ -244,7 +245,7 @@ class NoPublicRoute(unittest.TestCase):
             if not path.is_file() or path.is_symlink() or path.stat().st_size > 2_000_000:
                 continue
             text = path.read_bytes().decode("utf-8", "replace")
-            if rel != server and any(mark in text for mark in (*MARKS, "console_server")):
+            if rel not in server and any(mark in text for mark in (*MARKS, "console_server")):
                 offenders.append(rel)
         self.assertEqual(offenders, [], "only the dashboard package, its tests and docs may name the dashboard")
 

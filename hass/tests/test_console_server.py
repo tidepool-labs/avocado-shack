@@ -299,6 +299,40 @@ class OverTheSocket(Case):
                         self.assertEqual(len(self.outbox()), texts)
         self.assertIsNotNone(self.store.redeem(link, NOW))   # none of them used it up
 
+    def test_somebody_reads_the_file_while_it_is_switched_off(self):
+        """A reader keeps the sign-in file, the form waits for him, the settings change, he lets go: nothing is kept."""
+        self.post("/admin/new-password", self.phone(), password=PASSWORD)
+        texts, link = len(self.outbox()), self.store.new_link(MIKE, NOW)
+        forms = (("/admin/sign-in", {"t": link}), ("/admin/password", {"name": "mike", "password": PASSWORD}))
+        for change in ({"on": False}, {"people": {"graham": GRAHAM}}):
+            for path, form in forms:
+                with self.subTest(change=change, path=path):
+                    self.set(BLOCK)
+                    answers = []
+                    one = threading.Thread(target=lambda: answers.append(self.post(path, **form)))   # noqa: B023
+                    with closing(sqlite3.connect(self.store._path, isolation_level=None)) as reader, closing(sqlite3.connect(self.store._path, isolation_level=None, timeout=0)) as probe:
+                        reader.execute("BEGIN")
+                        before = reader.execute("SELECT (SELECT count(*) FROM sessions), (SELECT count(*) FROM codes), (SELECT count(*) FROM links WHERE used=0)").fetchone()
+                        one.start()
+                        began = time.monotonic()
+                        while time.monotonic() - began < 10:   # until the form has its hand on the file
+                            try:
+                                probe.execute("BEGIN IMMEDIATE")
+                                probe.execute("ROLLBACK")
+                            except sqlite3.OperationalError:
+                                break
+                            time.sleep(0.01)
+                        else:
+                            self.fail("the form never came to the file")
+                        time.sleep(0.3)   # as far as it gets while somebody reads
+                        self.set({**BLOCK, **change})
+                        reader.execute("COMMIT")
+                        one.join()
+                        after = reader.execute("SELECT (SELECT count(*) FROM sessions), (SELECT count(*) FROM codes), (SELECT count(*) FROM links WHERE used=0)").fetchone()
+                    self.assertEqual((answers[0][0], answers[0][2], after), (server.views.DENIED.status, server.views.DENIED.body, before))
+                    self.assertEqual(len(self.outbox()), texts)
+        self.assertIsNotNone(self.store.redeem(link, NOW))
+
     def test_two_sign_ins_at_once_the_last_text_has_the_code_that_works(self):
         self.post("/admin/new-password", self.phone(), password=PASSWORD)
         real, calls, told = console_passkeys.Passkeys.password, [], threading.Event()

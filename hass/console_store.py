@@ -77,19 +77,20 @@ class Store:
 
     @contextmanager
     def _change(self):
-        """One transaction no other process can write into."""
+        """One transaction, alone with the file. EXCLUSIVE: it waits here for whoever reads or writes, so COMMIT waits for nobody and the last look at
+        `wait` holds for what is kept. A transaction that only keeps other writers out would wait for readers in COMMIT, after that look."""
         if not _safe(self._path):
             self._path.parent.mkdir(mode=0o700, exist_ok=True)
             os.close(os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
             if not _safe(self._path):
                 raise StoreUnsafe("unsafe")
         with closing(sqlite3.connect(self._path, isolation_level=None, timeout=min(10, self._wait()))) as db:
-            db.execute("BEGIN IMMEDIATE")
+            db.execute("BEGIN EXCLUSIVE")
             try:
                 for line in SCHEMA.strip().splitlines():
                     db.execute(line)
                 yield db
-                db.execute(f"PRAGMA busy_timeout={max(1, int(1000 * min(10, self._wait())))}")
+                self._wait()
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")

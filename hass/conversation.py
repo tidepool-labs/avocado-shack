@@ -310,6 +310,7 @@ class Outbox:
         card_error = None
         for row in self.unsent():
             head = self._late(row["reply_to"]) or self._delayed(row["created_at"])  # the longer wait is the one named
+            words = console_words.text_now(self.db, row, self._now())  # AGE-8149: a console link or code that ran out is not sent
             try:
                 tracked = callable(getattr(adapter, "send_card", None))
                 required, card = self._resolve_card(row, tracked)
@@ -325,8 +326,8 @@ class Outbox:
                     except Exception:  # noqa: BLE001  P1F: never fall back to an ordinary picture send; it stays unconfirmed
                         self._refuse_card(adapter, row)
                 elif self.job_dispatch is None:
-                    adapter.send(row["chat"], head + row["text"], json.loads(row["attachments"]))
-                elif not self.job_dispatch(adapter, row, head + row["text"]):
+                    adapter.send(row["chat"], head + words, json.loads(row["attachments"]))
+                elif not self.job_dispatch(adapter, row, head + words):
                     continue
             except listing_jobs.CardSendFailed as failure:
                 card_error = card_error or failure.__cause__
@@ -336,7 +337,7 @@ class Outbox:
                 self.db.execute("DELETE FROM outbox WHERE id = ?", (row["id"],))
                 if self.log: self.log.record("error", "g-reply-not-sent")
                 continue
-            self.db.execute("UPDATE outbox SET sent_at = ? WHERE id = ?", (_iso(self._now()), row["id"]))
+            console_words.went(self.db, row["id"], _iso(self._now()))
             self._slow(row)
             sent += 1
         if card_error is not None:
@@ -1383,6 +1384,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
 
     def handle(self, msg: Inbound, last_try=False, apply=True, forwarded_at=None) -> str:
         self._proof, msg = armed_reply(msg)  # R4: an attended-session reply's challenge is kept only as its hash, never logged
+        msg = console_words.without_link(msg)
         self._answering, self._forwarded = msg.received_at, forwarded_at
         self._to = msg.chat if self._is_owner(msg) else None
         self._asker = sender_key(msg.sender)

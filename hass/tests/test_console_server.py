@@ -16,7 +16,7 @@ import threading
 import time
 import unittest
 from contextlib import closing
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 from urllib.parse import urlencode
@@ -400,8 +400,8 @@ class OverTheSocket(Case):
                 told.wait(1)
             return got
 
-        def tell(*text):
-            self.texts.tell(*text)
+        def tell(*text, **more):
+            self.texts.tell(*text, **more)
             if len(calls) == 2:
                 told.set()
 
@@ -419,10 +419,19 @@ class OverTheSocket(Case):
         self.texts.join()
         with closing(sqlite3.connect(self.state / "conversation.sqlite3", isolation_level=None)) as busy:
             busy.execute("BEGIN IMMEDIATE")   # as the worker does
-            self.assertEqual(self.post("/admin/password", name="mike", password=PASSWORD)[0], 303)
+            got = self.post("/admin/password", name="mike", password=PASSWORD)
+            self.assertEqual(got[0], 303)
             self.assertEqual(self.texts._waiting.unfinished_tasks, 1)
             busy.execute("COMMIT")
         self.assertIn("Your code", self.outbox()[-1][1])
+        with closing(sqlite3.connect(self.state / "conversation.sqlite3")) as db:   # the code has its end, the text about the new password has none
+            [(until, text)] = db.execute("SELECT until, text FROM console_text JOIN outbox ON id=outbox_id").fetchall()
+        # from the moment the code was made, which is before the slow check, not from when the text was written
+        self.assertEqual(datetime.fromisoformat(until), NOW + timedelta(minutes=5))
+        pending = self.cookies(got)["Cookie"].partition("=")[2]
+        code = re.search(r"is ([0-9]{6})\.", text)[1]
+        self.assertIsNone(self.store.confirm(pending, code, datetime.fromisoformat(until))[0])
+        self.assertIsNotNone(self.store.confirm(pending, code, datetime.fromisoformat(until) - timedelta(seconds=1))[0])
 
     def test_the_log_has_no_secret(self):
         with self.assertLogs("hass.console", logging.INFO) as log:

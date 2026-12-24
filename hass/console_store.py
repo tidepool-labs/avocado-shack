@@ -73,6 +73,11 @@ class Store:
         `people`: only for these is anybody signed in, sent a code or remembered. Somebody who was taken out keeps his passkey for later, but can't use it."""
         self._path, self._wait, self._people = path_for(state), wait or (lambda: 10), people
 
+    @staticmethod
+    def ends(now, seconds):
+        """The moment from which a link or code that was made at `now` is refused: counted in whole seconds, as the file has them."""
+        return datetime.fromtimestamp(int(now.timestamp()) + seconds, timezone.utc)
+
     def _may(self, who):
         return self._people is None or who in self._people
 

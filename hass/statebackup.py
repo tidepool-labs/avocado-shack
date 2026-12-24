@@ -14,7 +14,7 @@ never writer.lock, a till lock file, a journal, a symlink or an unknown entry) i
 verify re-checks every hash and mode, refuses extra entries and symlinks and runs the sqlite integrity check on each
 store, and that config.json is an object naming the manifest's exact worktree; listed photo originals and sidecars must pair one-to-one
 and match media.originals. restore verifies first, then builds a NEW state dir bound
-to a separate drill worktree (only config.json `worktree` is rewritten). Isolation rule: nothing restores over an existing
+to a separate drill worktree (config.json `worktree` is rewritten, and the owners' console is switched off). Isolation rule: nothing restores over an existing
 dir or onto the recorded writer worktree (an attended operation); backups stay private (0700/0600) and outside the
 repository, the worktrees and the state dir. No network, no Git writes, no deletes of source data. One JSON line out;
 exit 0 ok, 1 any other result, 2 unsafe dir or usage. list (read-only): a line per hass-state-* entry, complete or not.
@@ -31,7 +31,7 @@ from pathlib import Path
 
 if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hass import corrlog, editor, media as photos  # noqa: E402
+from hass import console_words, corrlog, editor, media as photos  # noqa: E402
 from hass.conversation import CONTROL, _iso  # noqa: E402
 from hass.content_model import REPO_ROOT  # noqa: E402
 from hass.editor import UnsafeState  # noqa: E402
@@ -418,6 +418,8 @@ def create(state, out, now=None, media=None) -> dict:
                     if rel in LOCKS and os.path.lexists(sdir / (rel + JOURNAL_SUFFIX)):  # appeared after the scan, no writer holds the lock
                         return {"result": "refused", "problems": [f"unknown entry: {rel + JOURNAL_SUFFIX}"]}
                     (_snapshot if rel in STORES else _copy)(src, dest / rel)
+                    if rel == DB and not console_words.clean_copy(dest / rel):  # AGE-8149: no way into the console in a backup
+                        return {"result": "unsettled", "problems": [f"not cleaned: {rel}"]}
                     if rel == REHEARSAL and not _expire_rehearsal_copy(dest / rel):
                         return {'result': 'unsettled', 'problems': ['invalid rehearsal snapshot']}
                     if rel in (REHEARSAL, SITE) and not _settled(dest, rel):
@@ -662,6 +664,8 @@ def restore(backup, into, worktree, paused=False, now=None, media_into=None, con
                 npp_off = _open_job_problems(bdir / DB, mrels if mtarget else [])
                 keep = mtarget and not npp_off
                 cfg["settings"] = {**cfg["settings"], **({"mediaRoot": str(mtarget)} if keep else {"npp": False})}
+            if isinstance(cfg.get("settings"), dict) and isinstance(cfg["settings"].get("console"), dict):  # who is signed in was not saved
+                cfg["settings"] = {**cfg["settings"], "console": {**cfg["settings"]["console"], "on": False}}
             _write_new(tmp / CONFIG, json.dumps(cfg, indent=2, ensure_ascii=False, sort_keys=True).encode("utf-8"))
         if ctmp:
             ctmp.mkdir(mode=0o700)

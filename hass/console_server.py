@@ -48,7 +48,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hass import console_passkeys, console_store, conversation, editor, host, voice  # noqa: E402
+from hass import console_passkeys, console_store, console_words, conversation, editor, host  # noqa: E402
 from hass.clover import cache  # noqa: E402
 from hass.clover.config import from_settings  # noqa: E402
 from hass.owner_dashboard import DashboardConfig, signin, views  # noqa: E402
@@ -117,8 +117,9 @@ class Texts:
         self._path, self._waiting = Path(state) / "conversation.sqlite3", queue.Queue(maxsize=100)
         threading.Thread(target=self._work, daemon=True).start()
 
-    def tell(self, chat, words):
-        self._waiting.put_nowait((chat, voice.plain(words), datetime.now(timezone.utc)))
+    def tell(self, chat, words, until=None):
+        """`until`: when the code in it stops working; from then on it is not sent."""
+        self._waiting.put_nowait((chat, words, datetime.now(timezone.utc), until))
 
     def _work(self):
         while True:
@@ -130,9 +131,9 @@ class Texts:
             finally:
                 self._waiting.task_done()
 
-    def _store(self, chat, words, at):
-        with closing(sqlite3.connect(f"{self._path.resolve().as_uri()}?mode=rw", uri=True, isolation_level=None, timeout=20)) as db:
-            db.execute("INSERT INTO outbox(chat, text, attachments, created_at) VALUES(?,?,'[]',?)", (chat, words, conversation._iso(at)))
+    def _store(self, chat, words, at, until):
+        with closing(sqlite3.connect(f"{self._path.resolve().as_uri()}?mode=rw", uri=True, timeout=20)) as db, db:   # both rows or none
+            console_words.put(db, chat, words, at, until)
 
     def join(self):
         self._waiting.join()
@@ -177,9 +178,9 @@ class Console:
                 raise Off("changed")
             return seconds
 
-        def tell(*text):
+        def tell(*text, **more):
             left()
-            self.tell(*text)
+            self.tell(*text, **more)
 
         forms = self._forms if method == "POST" else None
         if forms and not forms.acquire(timeout=max(0, until - time.monotonic())):   # the form is read by now, so nobody waits for a slow visitor here

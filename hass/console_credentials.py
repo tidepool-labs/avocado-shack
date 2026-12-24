@@ -122,6 +122,11 @@ class Credentials(Store):
         db.execute("INSERT INTO codes(hash,who,code,made) VALUES(?,?,?,?)", (_hash(pending), who, self._code(pending, code), at))
         return Try(pending, code)
 
+    def unsent(self, pending):
+        """The text with this code can't go out: it is not one of his CODES_AN_HOUR."""
+        with self._change() as db:
+            db.execute("DELETE FROM codes WHERE hash=?", (_hash(pending),))
+
     def confirm(self, pending, code, now):
         """((session secret, seconds it lasts) or None, whether this try locked his password). Three tries a code; each wrong one also counts as a wrong password."""
         if not isinstance(pending, str) or not SECRET.fullmatch(pending) or not _safe(self._path):

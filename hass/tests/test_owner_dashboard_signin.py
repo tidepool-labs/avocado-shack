@@ -8,6 +8,7 @@ one owner that changes the other one's sign-in.
 """
 import base64
 import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -19,7 +20,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
-from hass import console_credentials as cc, console_passkeys as cp, console_store, statebackup
+from hass import console_credentials as cc, console_passkeys as cp, console_store, console_words, statebackup
 from hass.owner_dashboard import OFF, DashboardConfig, access, signin, views
 from hass.tests.owner_dashboard_fixtures import NOW, every_status_rows, till_state
 from hass.tests.test_console_passkeys import SITE, Phone
@@ -45,7 +46,7 @@ class Case(unittest.TestCase):
         """`origin`: a browser says with every form where it comes from."""
         headers = (*headers, *(() if cookie is None else (("cookie", cookie),)), *((("Origin", origin),) if method == "POST" and origin is not None else ()))
         return signin.front(views.Request(method, path, query, headers), form, now=now, config=config, store=self.store if store is ... else store,
-                            sources={"till": self.till}, people={"mike": MIKE, "graham": GRAHAM}, tell=(lambda *text: self.texts.append(text)) if tell is ... else tell)
+                            sources={"till": self.till}, people={"mike": MIKE, "graham": GRAHAM}, tell=(lambda *text, **more: self.texts.append(text)) if tell is ... else tell)
 
     def press(self, link, now=NOW, **kw):
         return self.ask("POST", "/sign-in", form=(("t", link),), now=now, **kw)
@@ -241,7 +242,14 @@ class Signing(Case):
         for shown in seen:
             self.assertNotIn(code, str(shown))
         self.texts.clear()
-        self.assertEqual(self.ask("POST", "/password", form=(("name", "mike"), ("password", "plum jam on rye")), tell=lambda *text: 1 / 0).status, 303)   # the text can't go out
+        self.assertEqual(self.ask("POST", "/password", form=(("name", "mike"), ("password", "plum jam on rye")), tell=lambda *text, **more: 1 / 0).status, 303)   # the text can't go out
+
+    def test_a_code_that_could_not_be_texted_does_not_count(self):
+        self.post("/new-password", self.phone(), password="plum jam on rye")
+        self.texts.clear()
+        form = (("name", "mike"), ("password", "plum jam on rye"))
+        answers = {self.ask("POST", "/password", form=form, tell=lambda *text, **more: 1 / 0).status for _ in range(cc.CODES_AN_HOUR + 1)}
+        self.assertEqual((answers, self.ask("POST", "/password", form=form).status, len(self.texts)), ({303}, 303, 1))
 
     def test_the_owner_hears_of_a_lock_and_nobody_else(self):
         self.post("/new-password", self.phone(), password="plum jam on rye")
@@ -374,6 +382,23 @@ class Backup(BackupTestCase):
         backup = self.backup()
         self.assertEqual(statebackup.verify(str(backup))["result"], "ok")
         self.assertFalse(any("console" in rel for rel in self.files(backup)))
+
+    def test_no_link_or_code_in_a_backup_and_the_console_off_after_a_restore(self):
+        block = {"on": True, "site": SITE, "port": 8471, "people": {"mike": "iMessage;-;mike@shop.example"}}
+        self.set_settings({**json.loads((self.repo.state / "config.json").read_text())["settings"], "console": block})
+        with self.conv.db:
+            console_words.put(self.conv.db, "chat", "Here it is: link-canary", self.now, self.now + 10 * MINUTE)
+            console_words.put(self.conv.db, "chat", "Your code is code-canary", self.now, self.now + 5 * MINUTE)
+            console_words.put(self.conv.db, "chat", "You are signed out, words-canary", self.now)
+        backup = self.backup()
+        copy = (backup / "conversation.sqlite3").read_bytes()
+        self.assertEqual([word in copy for word in (b"link-canary", b"code-canary", b"words-canary")], [False, False, True])
+        self.assertEqual(self.conv.db.execute("SELECT count(*) FROM outbox WHERE text LIKE '%canary'").fetchone()[0], 3)   # the real ones still go out
+        self.assertEqual(statebackup.verify(str(backup))["result"], "ok")
+        new = self.tmp / "restored"
+        self.assertEqual(statebackup.restore(str(backup), str(new), str(self.drill_wt))["result"], "ok")
+        self.assertEqual(json.loads((new / "config.json").read_text())["settings"]["console"], {**block, "on": False})
+        self.assertIs(json.loads((self.repo.state / "config.json").read_text())["settings"]["console"]["on"], True)
 
 
 class Boundary(unittest.TestCase):

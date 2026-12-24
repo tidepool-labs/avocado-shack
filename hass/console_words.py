@@ -29,18 +29,25 @@ def put(db, chat, words, at, minutes=None, reply_to=None):
     """A text into the outbox. `minutes`: how long the link or code in it works; later it is not sent any more. The caller has the transaction."""
     row = db.execute("INSERT INTO outbox(chat, text, attachments, created_at, reply_to) VALUES(?,?,'[]',?,?)", (chat, plain(words), at.isoformat(), reply_to)).lastrowid
     if minutes:
+        db.execute("CREATE TABLE IF NOT EXISTS console_text(outbox_id INTEGER PRIMARY KEY, until TEXT NOT NULL)")   # not there while the console was never used
         db.execute("INSERT INTO console_text(outbox_id, until) VALUES(?,?)", (row, (at + timedelta(minutes=minutes)).isoformat()))
+
+
+def _until(db, row_id):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='console_text'").fetchone():
+        found = db.execute("SELECT until FROM console_text WHERE outbox_id=?", (row_id,)).fetchone()
+        return found and datetime.fromisoformat(found[0])
 
 
 def text_now(db, row, now):
     """The words of this outbox row as they may go out now."""
-    found = db.execute("SELECT until FROM console_text WHERE outbox_id=?", (row["id"],)).fetchone()
-    return LATE if found and datetime.fromisoformat(found[0]) <= now else row["text"]
+    until = _until(db, row["id"])
+    return LATE if until and until <= now else row["text"]
 
 
 def went(db, row_id):
     """It is sent: the link or code in it is not kept."""
-    if db.execute("SELECT 1 FROM console_text WHERE outbox_id=?", (row_id,)).fetchone():
+    if _until(db, row_id):
         db.execute("PRAGMA secure_delete=ON")   # overwritten in the file, not only given free
         db.execute("UPDATE outbox SET text=? WHERE id=?", (SENT, row_id))
 

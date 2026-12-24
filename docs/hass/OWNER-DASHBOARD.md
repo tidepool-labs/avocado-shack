@@ -83,7 +83,7 @@ settings of `<state>/config.json`:
 - The block is read again for every request: `"on": false`, or a person taken out, works at once and needs no restart. The port needs one.
 - Texts wait in a queue in memory; a thread of its own writes them to the outbox and the worker sends them. A restart loses what waits there: he asks again. The outbox
   keeps the text with the six digits like any other; they are no use without the cookie of the browser that asked, or after five minutes. They are not in the transcript.
-- Forms up to 32 KB, 8 visitors at a time, 10 seconds for a slow one. The log has the method, the page and the outcome.
+- Forms up to 32 KB and one after the other, 8 visitors at a time, 20 seconds in all for each. The log has the method, the page and the outcome.
 - In the chat: `console` gives a new link, `sign out everywhere` ends every session of the one who asks. Both only for a person of the block, from his own address in his own
   private chat; without the block they are words like any others. Signing out also works after the console was switched off. The link is not in the transcript either.
 - `python3 -B hass/console_server.py check --host host.json` says whether it would start. Proof: `hass/tests/test_console_server.py`.

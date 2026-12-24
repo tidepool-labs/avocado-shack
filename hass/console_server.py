@@ -13,7 +13,8 @@ chat must be one that Hass already knows as an owner's or as Graham's own. All b
 taking a person out, works at once.
 
 - Only for the site's own host name, only under /admin. A form is read only for a page that takes one, up to MAX_FORM bytes.
-- At most VISITORS at a time; one more is hung up on. So a crowd can't use up the machine.
+- At most VISITORS at a time; one more is hung up on. Each has SECONDS for everything, however busy he keeps the line. So a crowd can't use up the machine.
+- Posted forms are handled one after the other: a code is in the queue before the next one is made, so the last text he gets has the code that works.
 - `tell` puts the text in a queue and returns; a thread of its own writes it to the outbox. The worker sends it. So no page takes longer because
   a password was right. The text is not written to the transcript: the six digits in it are nothing for a chat history. They are worth nothing
   without the cookie of the browser that asked, and nothing at all after five minutes.
@@ -25,10 +26,11 @@ import logging
 import queue
 import re
 import signal
+import socket
 import sqlite3
 import sys
 import threading
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -43,7 +45,7 @@ from hass.owner_dashboard import DashboardConfig, signin, views  # noqa: E402
 
 LOG = logging.getLogger("hass.console")
 MOUNT = "/admin"
-MAX_FORM, MAX_FIELDS, VISITORS = 32 * 1024, 12, 8
+MAX_FORM, MAX_FIELDS, VISITORS, SECONDS = 32 * 1024, 12, 8, 20
 FORM = "application/x-www-form-urlencoded"
 NAME = re.compile(r"[a-z][a-z'-]{0,19}")
 
@@ -110,7 +112,7 @@ class Console:
 
     def __init__(self, state, identity, tell, clock=lambda: datetime.now(timezone.utc)):
         self.state, self.tell, self.clock = Path(state), tell, clock
-        self.sources = {"till": views.TillSource(self.state, identity)}
+        self.sources, self._forms = {"till": views.TillSource(self.state, identity)}, threading.Lock()
 
     def answer(self, method, target, headers, body):
         """`body` reads the posted form (bytes), or raises ValueError; it is called only for a page that takes one."""
@@ -133,8 +135,9 @@ class Console:
         except ValueError:
             return views.BAD_REQUEST
         config = DashboardConfig(enabled=True, owners=frozenset(people.values()))
-        return signin.front(views.Request(method, path, query, headers), form, now=self.clock(), config=config,
-                            store=console_passkeys.Passkeys(self.state, site), sources=self.sources, people=people, tell=self.tell)
+        with self._forms if method == "POST" else nullcontext():   # the form is read by now, so nobody waits for a slow visitor here
+            return signin.front(views.Request(method, path, query, headers), form, now=self.clock(), config=config,
+                                store=console_passkeys.Passkeys(self.state, site), sources=self.sources, people=people, tell=self.tell)
 
 
 def _pairs(text):
@@ -142,8 +145,26 @@ def _pairs(text):
 
 
 class Handler(BaseHTTPRequestHandler):
-    timeout = 10   # for each read: a slow visitor gives his place back
+    timeout = 10   # for one read or write; SECONDS is for all of them
     server_version, sys_version = "hass", ""
+
+    def setup(self):
+        super().setup()
+        self._deadline = threading.Timer(SECONDS, self._hang_up)
+        self._deadline.daemon = True
+        self._deadline.start()
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            self._deadline.cancel()
+
+    def _hang_up(self):
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)   # what reads or writes there ends now
+        except OSError:
+            pass   # he is gone already
 
     def log_message(self, *args): pass
 
@@ -166,7 +187,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Transfer-Encoding") or len(length) != 1 or not re.fullmatch(r"[0-9]{1,6}", length[0]) or int(length[0]) > MAX_FORM \
                 or self.headers.get_content_type() != FORM:
             raise ValueError("form")
-        return self.rfile.read(int(length[0]))
+        form = self.rfile.read(int(length[0]))
+        if len(form) != int(length[0]):   # hung up half way
+            raise ValueError("form")
+        return form
 
     def _answer(self):
         try:

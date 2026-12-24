@@ -13,8 +13,11 @@ chat must be one that Hass already knows as an owner's or as Graham's own. All b
 taking a person out, works at once.
 
 - Only for the site's own host name, only under /admin. A form is read only for a page that takes one, up to MAX_FORM bytes.
-- At most VISITORS at a time; one more is hung up on. Each has SECONDS for everything, however busy he keeps the line. So a crowd can't use up the machine.
+- At most VISITORS at a time; one more is hung up on. Each has SECONDS for everything: sending, waiting for his turn or for our files, the
+  answer. After that nothing he asked for is done any more and his place is free (up to 5 seconds later when he waits for the saved till data, which is only read).
 - Posted forms are handled one after the other: a code is in the queue before the next one is made, so the last text he gets has the code that works.
+- The settings count again when it is his turn and right before anything is kept or texted: a form that waited while the console was switched off, or
+  while its person was taken out, does nothing.
 - `tell` puts the text in a queue and returns; a thread of its own writes it to the outbox. The worker sends it. So no page takes longer because
   a password was right. The text is not written to the transcript: the six digits in it are nothing for a chat history. They are worth nothing
   without the cookie of the browser that asked, and nothing at all after five minutes.
@@ -30,7 +33,8 @@ import socket
 import sqlite3
 import sys
 import threading
-from contextlib import closing, nullcontext
+import time
+from contextlib import closing
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -114,10 +118,11 @@ class Console:
         self.state, self.tell, self.clock = Path(state), tell, clock
         self.sources, self._forms = {"till": views.TillSource(self.state, identity)}, threading.Lock()
 
-    def answer(self, method, target, headers, body):
-        """`body` reads the posted form (bytes), or raises ValueError; it is called only for a page that takes one."""
+    def answer(self, method, target, headers, body, until):
+        """`body` reads the posted form (bytes), or raises ValueError; it is called only for a page that takes one. At `until` (time.monotonic) his
+        time is up: TimeoutError, and nothing is kept or texted after it."""
         try:
-            site, _, people = settings(self.state)
+            site, _, people = asked = settings(self.state)
         except Off:
             return views.DENIED
         if [v.casefold() for n, v in headers if n.lower() == "host"] != [urlsplit(site).netloc.casefold()]:
@@ -135,9 +140,34 @@ class Console:
         except ValueError:
             return views.BAD_REQUEST
         config = DashboardConfig(enabled=True, owners=frozenset(people.values()))
-        with self._forms if method == "POST" else nullcontext():   # the form is read by now, so nobody waits for a slow visitor here
-            return signin.front(views.Request(method, path, query, headers), form, now=self.clock(), config=config,
-                                store=console_passkeys.Passkeys(self.state, site), sources=self.sources, people=people, tell=self.tell)
+
+        def left():
+            """The seconds he has left. Raises when there are none, or when the settings are not the ones he was let in with."""
+            seconds = until - time.monotonic()
+            if seconds <= 0:
+                raise TimeoutError
+            if settings(self.state) != asked:
+                raise Off("changed")
+            return seconds
+
+        def tell(*text):
+            left()
+            self.tell(*text)
+
+        forms = self._forms if method == "POST" else None
+        if forms and not forms.acquire(timeout=max(0, until - time.monotonic())):   # the form is read by now, so nobody waits for a slow visitor here
+            raise TimeoutError
+        try:
+            left()
+            got = signin.front(views.Request(method, path, query, headers), form, now=self.clock(), config=config,
+                               store=console_passkeys.Passkeys(self.state, site, left), sources=self.sources, people=people, tell=tell)
+            left()   # signin makes a page of every error, also of these two
+            return got
+        except Off:
+            return views.DENIED
+        finally:
+            if forms:
+                forms.release()
 
 
 def _pairs(text):
@@ -150,6 +180,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def setup(self):
         super().setup()
+        self._until = time.monotonic() + SECONDS
         self._deadline = threading.Timer(SECONDS, self._hang_up)
         self._deadline.daemon = True
         self._deadline.start()
@@ -194,7 +225,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _answer(self):
         try:
-            got = self.server.console.answer(self.command, self.path, tuple(self.headers.items()), self._form)
+            got = self.server.console.answer(self.command, self.path, tuple(self.headers.items()), self._form, self._until)
         except TimeoutError:
             raise   # http.server hangs up
         except Exception as exc:  # noqa: BLE001 - class name only

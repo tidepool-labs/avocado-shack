@@ -67,8 +67,10 @@ def _safe(path):
 
 
 class Store:
-    def __init__(self, state):
-        self._path = path_for(state)
+    def __init__(self, state, wait=None):
+        """`wait` (the small server gives it) says how many seconds this visitor has left, or raises when he may not go on. It is asked before every wait for
+        the file, and in a change once more right before it is kept: what it stops there never happened."""
+        self._path, self._wait = path_for(state), wait or (lambda: 10)
 
     def __repr__(self):
         return "Store()"
@@ -81,11 +83,13 @@ class Store:
             os.close(os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
             if not _safe(self._path):
                 raise StoreUnsafe("unsafe")
-        with closing(sqlite3.connect(self._path, isolation_level=None, timeout=10)) as db:
-            db.executescript(SCHEMA)
+        with closing(sqlite3.connect(self._path, isolation_level=None, timeout=min(10, self._wait()))) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
+                for line in SCHEMA.strip().splitlines():
+                    db.execute(line)
                 yield db
+                db.execute(f"PRAGMA busy_timeout={max(1, int(1000 * min(10, self._wait())))}")
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
@@ -138,7 +142,7 @@ class Store:
         """(who, until) of a signed-in phone, else None. Reads only."""
         if not isinstance(secret, str) or not SECRET.fullmatch(secret) or not _safe(self._path):
             return None
-        with closing(sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=5)) as db:
+        with closing(sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=min(5, self._wait()))) as db:
             row = db.execute("SELECT who, until FROM sessions WHERE hash=? AND until>?", (_hash(secret), int(now.timestamp()))).fetchone()
         return row and (row[0], datetime.fromtimestamp(row[1], timezone.utc))
 

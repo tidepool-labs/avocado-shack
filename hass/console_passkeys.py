@@ -51,8 +51,8 @@ def _bytes(*values):
 class Passkeys(Credentials):
     """`origin` is the website's own address, like https://shop.example: a passkey made for it works nowhere else."""
 
-    def __init__(self, state, origin):
-        super().__init__(state)
+    def __init__(self, state, origin, wait=None):
+        super().__init__(state, wait)
         parts = urlsplit(origin)
         if parts.scheme != "https" or not parts.hostname or origin != f"https://{parts.netloc}" or parts.username is not None:
             raise ValueError("origin")
@@ -107,7 +107,7 @@ class Passkeys(Credentials):
         refused, at = (None, Try()), int(now.timestamp())
         if not _bytes(passkey, client, data, signature) or not _safe(self._path):
             return refused
-        with closing(sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=5)) as db:
+        with closing(sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=min(5, self._wait()))) as db:
             row = db.execute("SELECT key, who, (SELECT n FROM turns WHERE turns.who=passkeys.who) FROM passkeys WHERE id=?", (passkey,)).fetchone()
         count = self._checked(data)
         if row is None or count is None or len(data) > 37 and not data[32] & EXTRA:

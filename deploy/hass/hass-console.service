@@ -1,0 +1,21 @@
+[Unit]
+Description=Hass console: the owners' sign-in and number pages, on this machine only (AGE-8149; template, not installed by default)
+StartLimitIntervalSec=300
+StartLimitBurst=20
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/hass/runtime
+ExecStart=/usr/bin/python3 -B %h/.local/share/hass/runtime/hass/console_server.py serve --host %h/.local/state/hass/host/host.json
+Restart=on-failure
+RestartSec=2
+# 3: the settings or the till data are a new file; it needs a new start to read it. That is why it may start often.
+# 2: switched off in the settings, or they can't be used, or it can't shut itself in. That stays so until somebody changes something.
+RestartPreventExitStatus=2
+# What it may read and reach is decided in hass/confine.py. Lines like InaccessiblePaths= do nothing here for a service of an ordinary user.
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

@@ -85,10 +85,12 @@ settings of `<state>/config.json`:
 
 - It listens on 127.0.0.1 only and answers only for the site's own host name and only under `/admin`. Passing that path of the website on to it is Graham's own last step.
 - A person's chat must be one Hass already knows (`ownerChat`, `ownerChats`, `gChat`), so a code can't be texted anywhere else.
-- The block is read again for every request: `"on": false`, or a person taken out, works at once and needs no restart. The port needs one.
+- The block is read again for every request: `"on": false`, or a person taken out, works at once. The port needs a restart.
 - `python3 -B hass/console_server.py off --host host.json` switches it off, `out --name mike` takes one person out. Use these, not an editor: they change the settings while they are
   alone with the sign-in file, so no sign-in slips in between, and they end every session, link, code and remembered device of those concerned. That comes first; when one says "failed", do it again. Passwords and passkeys stay for later.
-- Texts wait in a queue in memory; a thread of its own writes them to the outbox and the worker sends them. A restart loses what waits there: he asks again. They are not in the transcript.
+- The server leaves each text as a small file in `<state>/console`. Hass collects them before he sends (`console_words.collect`), at most 600 characters each. Whether its reader is one of the console's
+  people is decided when a text is handed to the relay (`hand_over`), alone with the sign-in file: `off` and `out` wait for a text that is just going out, and when they are done none follows. What the relay has by then is on its way.
+  They are not in the transcript. A crash in between can lose one, never repeat it: he asks again.
 - A text with a link or a code has an end (`console_text` in the conversation file). When it ran out before the worker could send it, he gets a sentence that says so instead. Once sent, the
   outbox keeps only that there was one. The nightly backup takes them out of its copy, and a restored state has the console off. A code whose text could not even be queued doesn't count.
 - A console link that somebody pastes into the chat loses its secret before the transcript or a model sees the message. The sealed inbox (`inbox.sqlite3`) still has it as it came; the link works once and for ten minutes.
@@ -97,6 +99,10 @@ settings of `<state>/config.json`:
 - Forms up to 32 KB and one after the other, 8 visitors at a time, 20 seconds in all for each, waiting included; what is not kept by then never happens. A form that waited while the console was switched off does nothing. The log has the method, the page and the outcome.
 - In the chat: `console` gives a new link, `sign out everywhere` ends every session of the one who asks. Both only for a person of the block, from his own address in his own
   private chat; without the block they are words like any others. Signing out also works after the console was switched off. The link is not in the transcript either.
+- Before it listens, the server shuts itself in (`hass/confine.py`, the kernel's Landlock): it can read the system, its code, `config.json` and the saved till data, write only in `<state>/console`, listen on its one port, connect
+  nowhere by TCP and run no program. The till's key files, the chats and the prepared changes are outside. When `config.json` or the till data become a new file (`off` and `out` do that), it refuses, ends with 3 and
+  the service starts it again. After `off` it stays down: switching on again needs a start. If the kernel can't do that, it doesn't start. `deploy/hass/hass-console.service` is a template; nothing installs it. The usual lines
+  of a service file (`InaccessiblePaths=`, `ProtectHome=`, `IPAddressDeny=`) do nothing on this machine for a service of an ordinary user, and nobody says so.
 - `python3 -B hass/console_server.py check --host host.json` says whether it would start. Proof: `hass/tests/test_console_server.py`.
 
 ## Pages (T009)

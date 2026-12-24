@@ -5,11 +5,18 @@ Believable bugs caught: a link for somebody else, into a group, or for an edited
 Hass while it is off; a link in the transcript or in what the model gets; a link that signs the other owner in; a sign-out that stops working just
 when the console was switched off.
 """
+import json
+import os
 import sqlite3
+import threading
+from contextlib import closing
 from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from hass import console_passkeys, console_server, console_store, console_words, conversation, transcript, voice
+from hass.owner_dashboard import signin
 from hass.tests.test_conversation import ConversationTestCase, GROUP
 
 MIKE, GRAHAM, OTHER = "mike@shop.example", "graham@shop.example", "other@shop.example"
@@ -177,6 +184,182 @@ class Words(ConversationTestCase):
         self.now += timedelta(hours=5)
         self.assertIn("You are signed out", self.replies()[0])
         self.assertIn(b"You are signed out", self.file())
+
+    def left(self):
+        return sorted(p.name for p in (Path(self.repo.state) / "console").iterdir() if p.name != console_store.FILENAME)
+
+    def test_hass_collects_what_the_server_left(self):
+        """In order, with its end, and each one once."""
+        self.store.new_link(MIKE, self.now)   # makes the folder
+        until = self.now + timedelta(minutes=5)
+        console_words.drop(self.repo.state, MCHAT, "Your code is 123456.", until=until)
+        console_words.drop(self.repo.state, MCHAT, "Your password was changed.")
+        self.assertEqual(self.replies(), ["Your code is 123456.", "Your password was changed."])
+        self.assertEqual((self.replies(), self.left()), ([], []))
+        self.assertEqual([row["until"] for row in self.conv.db.execute("SELECT until FROM console_text")], [until.isoformat(), ""])
+
+    def test_he_sends_nothing_a_broken_console_could_want(self):
+        """To a stranger, too long, not a text at all, a way to another file: thrown away. The good one behind them goes on."""
+        self.store.new_link(MIKE, self.now)
+        folder, good = Path(self.repo.state) / "console", {"chat": MCHAT, "words": "hello", "until": None}
+        console_words.drop(self.repo.state, "iMessage;-;stranger@shop.example", "canary")
+        for n, bad in enumerate(({**good, "words": "x" * (console_words.LONGEST + 1)}, {**good, "words": ""}, {**good, "words": 7}, {**good, "chat": [MCHAT]}, {**good, "until": "soon"},
+                                 {**good, "until": "2026-12-23T10:00:00"}, {"chat": MCHAT}, [good], "canary", {**good, "words": "y" * 100_000})):
+            (folder / f"text-0{n}.json").write_text(json.dumps(bad))
+        (folder / "text-0x.json").write_bytes(b"\xff{")
+        (Path(self.repo.state) / "elsewhere").write_text(json.dumps({**good, "words": "canary"}))
+        (folder / "text-0y.json").symlink_to(Path(self.repo.state) / "elsewhere")
+        os.mkfifo(folder / "text-0z.json")
+        console_words.drop(self.repo.state, MCHAT, "the good one")
+        with self.assertLogs("hass.console", "WARNING") as log:
+            self.assertEqual(self.replies(), ["the good one"])
+        self.assertEqual((self.left(), len(log.output), "canary" in str(log.output)), ([], 14, False))
+
+    def test_switched_off_they_are_thrown_away(self):
+        self.store.new_link(MIKE, self.now)
+        console_words.drop(self.repo.state, MCHAT, "Your code is 123456.")
+        with mock.patch.object(console_server, "settings", side_effect=console_server.Off("off")), self.assertLogs("hass.console", "WARNING"):
+            self.assertEqual(self.replies(), [])
+        self.assertEqual((self.replies(), self.left()), ([], []))
+
+    def two(self):
+        """The console on, and a text for each of the two."""
+        self.turn(True)
+        self.store.new_link(OTHER, self.now)
+        console_words.drop(self.repo.state, MCHAT, "for Mike")
+        console_words.drop(self.repo.state, GCHAT, "for Graham")
+
+    def test_off_and_out_hold_wherever_a_text_is(self):
+        """Switched off, or Mike taken out, while Hass collects, and while the text waits in the outbox because sending didn't work."""
+        for name, rest in ((None, []), ("mike", ["for Graham"])):
+            with self.subTest("while he collects", name=name):
+                self.two()
+                done, real = [], console_words.put
+
+                def put(*args, **kw):
+                    done or done.append(console_server.shut(self.repo.state, name))   # noqa: B023
+                    return real(*args, **kw)   # noqa: B023
+                with mock.patch.object(console_words, "put", put):
+                    self.assertEqual((self.replies(), len(done)), (rest, 1))
+            with self.subTest("in the outbox", name=name):
+                self.two()
+                with mock.patch.object(self.out, "send", side_effect=OSError("canary")):
+                    self.assertRaises(OSError, self.replies)
+                self.assertEqual(self.left(), [])
+                console_server.shut(self.repo.state, name)
+                self.assertEqual((self.replies(), self.replies()), (rest, []))
+            self.assertNotIn("for Mike", [row["text"] for row in self.conv.db.execute("SELECT text FROM outbox")])
+
+    def test_the_next_text_has_nothing_of_the_one_that_was_deleted(self):
+        """It gets the same number. With what was noted for the old one it would run out, or be thrown away."""
+        self.say("console", sender=MIKE, chat=MCHAT)
+        [old] = [row["id"] for row in self.conv.db.execute("SELECT id FROM outbox")]
+        self.conv.db.execute("DELETE FROM outbox WHERE id=?", (old,))   # as Hass does with a reply that can't be sent
+        self.assertEqual(self.conv.outbox.add(MCHAT, "Hello."), old)
+        self.switch(False)
+        self.now += timedelta(hours=1)
+        [said] = self.replies()
+        self.assertTrue(said.endswith("Hello."), said)
+
+    def before(self, *rows):
+        """The outbox and the table as #900 left them, without the trigger: (text or None when it was deleted, when its marker ends)."""
+        self.conv.db.execute("DROP TABLE IF EXISTS console_text")
+        self.conv.db.execute("DROP TRIGGER IF EXISTS console_text_gone")
+        self.conv.db.execute("DELETE FROM outbox WHERE id>0")
+        self.conv.db.execute("CREATE TABLE console_text(outbox_id INTEGER PRIMARY KEY, until TEXT NOT NULL)")
+        for number, (text, until) in enumerate(rows, 1):
+            if text is not None:
+                self.conv.db.execute("INSERT INTO outbox(id, chat, text, attachments, created_at) VALUES(?,?,?,'[]',?)", (number, MCHAT, text, self.now.isoformat()))
+            self.conv.db.execute("INSERT INTO console_text VALUES(?,?)", (number, until.isoformat()))
+
+    def real_ones(self):
+        """The two texts with a secret as Hass and the sign-in page write them, not copied here: when their words change, WHOLE has to know."""
+        self.say("console", sender=MIKE, chat=MCHAT)
+        [link] = [row["text"] for row in self.conv.db.execute("SELECT text FROM outbox")]
+        said = []
+        signin._send_code(SimpleNamespace(text=lambda who, words, until: said.append(words), store=self.store, now=self.now))(MCHAT, "012345")
+        return link, *said
+
+    def test_a_file_from_before(self):
+        """What waits and has a secret goes out and is wiped, or runs out; a marker whose text is gone does nothing."""
+        link, code = self.real_ones()
+        soon, over = self.now + timedelta(minutes=5), self.now
+        self.before((link, soon), (code, soon), (code, over), (None, soon))
+        self.conv = self.open()   # the new version
+        console_words.drop(self.repo.state, MCHAT, "Your password was changed.")
+        self.assertEqual(self.replies(), [link, code, console_words.LATE, "Your password was changed."])
+        self.assertEqual((self.replies(), self.left()), ([], []))
+        self.assertEqual([row["text"] for row in self.conv.db.execute("SELECT text FROM outbox ORDER BY id")], 3 * [console_words.SENT] + ["Your password was changed."])
+
+    def test_an_old_link_does_not_go_out_once_it_is_off(self):
+        link, code = self.real_ones()
+        self.before((link, self.now + timedelta(minutes=5)), (code, self.now + timedelta(minutes=5)))
+        self.turn(False)   # opens it, as the new version
+        self.assertEqual(self.replies(), [])
+
+    def test_an_ordinary_reply_gets_nothing_of_an_old_marker(self):
+        """The console off. These took the numbers of deleted links before the new version started, also some that talk about the console. The last number is taken after it."""
+        link, code = self.real_ones()
+        ordinary = ["One.", "The help page says your Avocado Shack console is off.", "Open https://shop.example/admin/link# in your browser.", "Is this it? " + link, code + " Is that right?",
+                    link.rsplit("#", 1)[0] + "#...", code.replace("012345", "off")]
+        self.before(*((text, self.now) for text in ordinary), (None, self.now))
+        self.turn(False)
+        self.assertEqual(self.conv.outbox.add(MCHAT, "Two."), len(ordinary) + 1)
+        self.assertEqual(self.replies(), ordinary + ["Two."])
+
+    def test_off_and_out_wait_for_a_text_that_is_just_going_out(self):
+        """Hass has seen that Mike may get it. Whoever switches him off now is done only when the text is gone, never before."""
+        for name in (None, "mike"):
+            with self.subTest(name=name):
+                self.turn(True)
+                self.store.new_link(OTHER, self.now)
+                console_words.drop(self.repo.state, MCHAT, "for Mike")
+                order, real, send, here = [], console_server.settings, self.out.send, threading.current_thread()
+
+                def off():
+                    console_server.shut(self.repo.state, name)   # noqa: B023
+                    order.append("off")   # noqa: B023
+                other = threading.Thread(target=off)
+
+                def settings(state):
+                    got = real(state)   # noqa: B023
+                    if threading.current_thread() is here and other.ident is None:   # noqa: B023
+                        other.start()   # noqa: B023
+                        other.join(1)   # noqa: B023 - time enough to finish, if anything lets it
+                    return got
+
+                def sends(*args):
+                    order.append("sent")   # noqa: B023
+                    return send(*args)   # noqa: B023
+                with mock.patch.object(console_server, "settings", settings), mock.patch.object(self.out, "send", sends):
+                    self.assertEqual(self.replies(), ["for Mike"])
+                    other.join()
+                self.assertEqual(order, ["sent", "off"])
+
+    def test_a_busy_sign_in_file_holds_up_only_its_own_texts(self):
+        self.two()
+        self.say("sign out everywhere", sender=MIKE, chat=MCHAT)
+        with closing(sqlite3.connect(console_store.path_for(self.repo.state), isolation_level=None)) as busy:
+            busy.execute("BEGIN EXCLUSIVE")
+            [other] = self.replies()
+            self.assertIn("You are signed out", other)
+        self.assertEqual((self.replies(), self.replies()), (["for Mike", "for Graham"], []))
+
+    def test_a_text_is_never_repeated_and_never_stops_the_others(self):
+        self.store.new_link(MIKE, self.now)
+        console_words.drop(self.repo.state, MCHAT, "stuck")
+        self.say("console", sender=MIKE, chat=MCHAT)
+        with mock.patch.object(console_words.os, "unlink", side_effect=PermissionError), self.assertLogs("hass.console", "ERROR"):
+            first = self.replies()
+        self.assertEqual((len(first), "stuck" in first, len(self.left())), (1, False, 1))   # it can't be taken away, so it isn't sent
+        self.assertEqual((self.replies(), self.replies()), (["stuck"], []))
+
+    def test_no_more_than_a_hundred_wait(self):
+        self.store.new_link(MIKE, self.now)
+        with mock.patch.object(console_words, "MOST", 2):
+            console_words.drop(self.repo.state, MCHAT, "1")
+            console_words.drop(self.repo.state, MCHAT, "2")
+            self.assertRaises(OSError, console_words.drop, self.repo.state, MCHAT, "3")
 
     def test_the_text_ends_when_the_link_does(self):
         """Not a second later: also when making the link took a while, and between two whole seconds."""

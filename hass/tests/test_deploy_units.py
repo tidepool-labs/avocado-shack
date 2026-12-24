@@ -5,7 +5,7 @@ from pathlib import Path
 
 DIR = Path(__file__).resolve().parents[2] / "deploy" / "hass"
 RUNTIME = "%h/.local/share/hass/runtime/hass/"
-SERVICES = ("hass-receiver", "hass-worker", "hass-health", "hass-backup", "hass-clover-sync", "hass-clover-report")
+SERVICES = ("hass-receiver", "hass-worker", "hass-health", "hass-backup", "hass-clover-sync", "hass-clover-report", "hass-console")
 
 
 def parse(name):
@@ -63,6 +63,13 @@ class UnitTest(unittest.TestCase):
         self.assertEqual((backup["OnCalendar"], backup["Persistent"]), ("*-*-* 03:30 America/Los_Angeles", "true"))
         self.assertIn("statebackup.py create --state", parse("hass-backup.service")["Service"]["ExecStart"])
         for timer in ("hass-health", "hass-backup"): self.assertEqual(parse(f"{timer}.timer")["Install"]["WantedBy"], "timers.target")
+
+    def test_the_console_stays_down_when_it_is_switched_off(self):
+        cp = parse("hass-console.service")
+        service = cp["Service"]
+        self.assertTrue(service["ExecStart"].endswith("hass/console_server.py serve --host %h/.local/state/hass/host/host.json"))
+        self.assertEqual((service["Restart"], service["RestartPreventExitStatus"], cp["Unit"]["StartLimitBurst"]), ("on-failure", "2", "20"))
+        self.assertIn("not installed by default", cp["Unit"]["Description"])
 
     def test_clover_sync_is_a_read_only_hourly_oneshot(self):
         """HASS-CLOVER-2: a template only (the operator installs it after review); the token is never in the unit."""

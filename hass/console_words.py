@@ -6,11 +6,18 @@ changes are paused. `sign out everywhere` also works after the console was switc
 
 The secret of the link stands behind the #: a browser keeps that part to itself. The link goes to the outbox like any reply but not to the transcript, and no model gets it: it is a key, for ten minutes and one use.
 """
+import json
+import logging
+import os
 import re
+import secrets
 import sqlite3
+import stat
+import time
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 
 from hass import console_store
 from hass.voice import plain
@@ -23,20 +30,145 @@ PASTED = re.compile(r"(/admin/link#)[A-Za-z0-9_-]+")
 BROKEN = "I couldn't do that for the console right now. Please try again in a few minutes."
 
 
+LOG = logging.getLogger("hass.console")
+MOST, LONGEST = 100, 600   # texts that wait, characters in one
+
+
+# from the console's server to Hass: a file for each text, in the console's own folder. So that server never opens the file with everybody's chats.
+
+def drop(state, chat, words, until=None):
+    """The server's side. Raises when it can't be kept."""
+    folder = console_store.path_for(state).parent
+    if sum(1 for _ in folder.glob("text-*.json")) >= MOST:
+        raise OSError("full")
+    name = f"{time.time_ns():020d}-{secrets.token_hex(4)}"
+    fd = os.open(folder / f"new-{name}", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with open(fd, "w", encoding="utf-8") as fh:
+        json.dump({"chat": chat, "words": words, "until": until and until.isoformat()}, fh)
+    os.replace(folder / f"new-{name}", folder / f"text-{name}.json")   # Hass sees it whole or not at all
+
+
+def _dropped(path):
+    """What is in such a file, or None when it is not one of ours. The console could have been made to write anything there."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with open(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = fh.read(8 * LONGEST)
+    try:
+        got = json.loads(data.decode("utf-8"))
+        chat, words, until = got["chat"], got["words"], got["until"]
+        until = until and datetime.fromisoformat(until)
+        if isinstance(chat, str) and isinstance(words, str) and 0 < len(words) <= LONGEST and (until is None or until.tzinfo):
+            return chat, words, until
+    except (ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return None
+
+
+def collect(conv):
+    """Hass's side, before he sends: what waits there goes to the outbox. Whether it may go on from there is decided in hand_over. Never raises:
+    his other texts go on. A file goes away before its text is kept for good, so a crash can lose one (its reader asks again) but never repeat it."""
+    try:
+        waiting = sorted(console_store.path_for(conv.sdir).parent.glob("text-*.json"))[:MOST]
+    except Exception as exc:  # noqa: BLE001
+        return LOG.error("texts were not collected: %s", type(exc).__name__)
+    for path in waiting:
+        try:
+            try:
+                got = _dropped(path)
+            except OSError:   # a link, or not to be opened
+                got = None
+            conv.db.execute("BEGIN IMMEDIATE")
+            try:
+                if got:
+                    put(conv.db, got[0], got[1], conv._now(), got[2], checked=True)
+                else:
+                    LOG.warning("a text was thrown away")
+                os.unlink(path)
+                conv.db.execute("COMMIT")
+            except BaseException:
+                conv.db.execute("ROLLBACK")
+                raise
+        except Exception as exc:  # noqa: BLE001 - class name only
+            LOG.error("a text was not collected: %s", type(exc).__name__)
+
+
 # a text with a link or a code in it, on its way
 
-def put(db, chat, words, at, until=None, reply_to=None):
-    """A text into the outbox. `until`: when the link or code in it stops working; from then on it is not sent any more. The caller has the transaction."""
+# A number that is free again is given to the next text, which can be any reply of Hass's: whoever deletes a row, its marker goes with it.
+GONE = "CREATE TRIGGER IF NOT EXISTS console_text_gone AFTER DELETE ON outbox BEGIN DELETE FROM console_text WHERE outbox_id=OLD.id; END"
+
+
+# The two texts with a secret, whole, as #900 wrote them. No other reply is one of these: a secret comes from nowhere else, and what somebody pastes loses it first.
+WHOLE = re.compile(r"Here is your way into the console\. It works once, for ten minutes\. It is only for you, so please don't pass it on\.\nhttps://[^\s/]+/admin/link#[A-Za-z0-9_-]{43}"
+                   r"|Your code for the Avocado Shack console is [0-9]{6}\. It works for 5 minutes\. If you are not signing in right now, somebody else tried: don't give it to anyone\.")
+
+
+def prepare(db):
+    """When Hass opens his file, before anything is written or sent. A table from before there was the trigger can have markers whose text is gone, and
+    their number may already belong to another reply. Only a text that is, from its first to its last letter, one of WHOLE keeps its marker."""
+    names = "SELECT count(*) FROM sqlite_master WHERE name IN ('console_text', 'console_text_gone')"
+    if db.execute(names).fetchone()[0] != 1:   # no table, or both
+        return
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if db.execute(names).fetchone()[0] == 1:
+            for number, text in db.execute("SELECT outbox_id, text FROM console_text LEFT JOIN outbox ON id=outbox_id").fetchall():
+                if not WHOLE.fullmatch(text or ""):
+                    db.execute("DELETE FROM console_text WHERE outbox_id=?", (number,))
+            db.execute(GONE)
+        db.execute("COMMIT")
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+
+
+def put(db, chat, words, at, until=None, reply_to=None, checked=False):
+    """A text into the outbox. `until`: when the link or code in it stops working; from then on it is not sent any more. With an end, or `checked`, it
+    goes through hand_over. The caller has the transaction."""
+    if until or checked:
+        db.execute("CREATE TABLE IF NOT EXISTS console_text(outbox_id INTEGER PRIMARY KEY, until TEXT NOT NULL)")   # not there while the console was never used; '': no end
+        db.execute(GONE)
     row = db.execute("INSERT INTO outbox(chat, text, attachments, created_at, reply_to) VALUES(?,?,'[]',?,?)", (chat, plain(words), at.isoformat(), reply_to)).lastrowid
-    if until:
-        db.execute("CREATE TABLE IF NOT EXISTS console_text(outbox_id INTEGER PRIMARY KEY, until TEXT NOT NULL)")   # not there while the console was never used
-        db.execute("INSERT INTO console_text(outbox_id, until) VALUES(?,?)", (row, until.isoformat()))
+    if until or checked:
+        db.execute("INSERT INTO console_text(outbox_id, until) VALUES(?,?)", (row, until.isoformat() if until else ""))
+
+
+def _found(db, row_id):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='console_text'").fetchone():
+        return db.execute("SELECT until FROM console_text WHERE outbox_id=?", (row_id,)).fetchone()
 
 
 def _until(db, row_id):
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='console_text'").fetchone():
-        found = db.execute("SELECT until FROM console_text WHERE outbox_id=?", (row_id,)).fetchone()
-        return found and datetime.fromisoformat(found[0])
+    found = _found(db, row_id)
+    return datetime.fromisoformat(found[0]) if found and found[0] else None
+
+
+def is_checked(db, row_id):
+    """Whether this outbox row goes through hand_over."""
+    return _found(db, row_id) is not None
+
+
+def hand_over(box, adapter, row, words):
+    """Sends a text of the console's, if its reader is one of the console's people at this moment; whether it went. `off` and `out` change that only alone
+    with the sign-in file, and it is held here from the look at the settings until the text is handed over. So when they are done, no text goes out any more.
+    Nobody of the console's: the text is taken away. The file is in use right now: the text waits for the next time."""
+    from hass import console_server   # lazy: it imports this module
+    with console_store.Store(box.console_state).unchanged() as free:
+        if free is None:
+            return False
+        try:
+            people = console_server.settings(box.console_state)[2].values() if free else ()
+        except console_server.Off:
+            people = ()
+        if row["chat"] in people:
+            adapter.send(row["chat"], words, [])
+            return True
+    LOG.warning("a text was thrown away")
+    box.db.execute("PRAGMA secure_delete=ON")
+    box.db.execute("DELETE FROM outbox WHERE id=?", (row["id"],))
+    return False
 
 
 def text_now(db, row, now):
@@ -60,7 +192,7 @@ def clean_copy(path):
         with closing(sqlite3.connect(path)) as db, db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='console_text'").fetchone():
                 db.execute("PRAGMA secure_delete=ON")
-                db.execute("UPDATE outbox SET text=? WHERE id IN (SELECT outbox_id FROM console_text)", (SENT,))
+                db.execute("UPDATE outbox SET text=? WHERE id IN (SELECT outbox_id FROM console_text WHERE until<>'')", (SENT,))
         return True
     except sqlite3.DatabaseError:
         return False

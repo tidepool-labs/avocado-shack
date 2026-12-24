@@ -92,6 +92,8 @@ settings of `<state>/config.json`:
 - A text with a link or a code has an end (`console_text` in the conversation file). When it ran out before the worker could send it, he gets a sentence that says so instead. Once sent, the
   outbox keeps only that there was one. The nightly backup takes them out of its copy, and a restored state has the console off. A code whose text could not even be queued doesn't count.
 - A console link that somebody pastes into the chat loses its secret before the transcript or a model sees the message. The sealed inbox (`inbox.sqlite3`) still has it as it came; the link works once and for ten minutes.
+- Passwords have a line of their own: 3 at a time, 30 in 5 minutes from everybody together. More than that see the page a wrong one gives, and nothing is looked at. A stranger can use this up, or lock
+  a password with wrong tries; a link by text, a passkey, a code and the phones that are signed in go on. The answer comes at a full second whatever was found, so its time says nothing about a name or a lock.
 - Forms up to 32 KB and one after the other, 8 visitors at a time, 20 seconds in all for each, waiting included; what is not kept by then never happens. A form that waited while the console was switched off does nothing. The log has the method, the page and the outcome.
 - In the chat: `console` gives a new link, `sign out everywhere` ends every session of the one who asks. Both only for a person of the block, from his own address in his own
   private chat; without the block they are words like any others. Signing out also works after the console was switched off. The link is not in the transcript either.

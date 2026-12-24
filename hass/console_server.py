@@ -22,6 +22,9 @@ taking a person out, works at once.
 - At most VISITORS at a time; one more is hung up on. Each has SECONDS for everything: sending, waiting for his turn or for our files, the
   answer. After that nothing he asked for is done any more and his place is free (up to 5 seconds later when he waits for the saved till data, which is only read).
 - Posted forms are handled one after the other: a code is in the queue before the next one is made, so the last text he gets has the code that works.
+- Passwords, which anybody can try, have a line of their own: TRIES_AT_ONCE of the places at most, and TRIES in TRIES_IN seconds from everybody together.
+  Who comes on top of that sees the page a wrong password gives, and nothing was looked at. So a crowd at the password can't stop a link, a passkey or a code.
+- The answer to a password comes at a full ANSWER second after its turn began. What we did in that time (no such name, a lock, wrong, right) can't be told from it.
 - The settings count again when it is his turn and right before anything is kept or texted: a form that waited while the console was switched off, or
   while its person was taken out, does nothing.
 - `tell` puts the text in a queue and returns; a thread of its own writes it to the outbox. The worker sends it. So no page takes longer because
@@ -30,8 +33,10 @@ taking a person out, works at once.
 - The log has the method, the page and what came of it. Never a name, a query, a form, a cookie, an address or an error's text.
 """
 import argparse
+import collections
 import json
 import logging
+import math
 import queue
 import re
 import signal
@@ -40,7 +45,7 @@ import sqlite3
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -56,6 +61,7 @@ from hass.owner_dashboard import DashboardConfig, signin, views  # noqa: E402
 LOG = logging.getLogger("hass.console")
 MOUNT = "/admin"
 MAX_FORM, MAX_FIELDS, VISITORS, SECONDS = 32 * 1024, 12, 8, 20
+TRIES_AT_ONCE, TRIES, TRIES_IN, ANSWER = 3, 30, 300, 1.0   # ANSWER: many times what a check takes (0.07 seconds)
 FORM = "application/x-www-form-urlencoded"
 NAME = re.compile(r"[a-z][a-z'-]{0,19}")
 
@@ -144,7 +150,19 @@ class Console:
 
     def __init__(self, state, identity, tell, clock=lambda: datetime.now(timezone.utc)):
         self.state, self.tell, self.clock = Path(state), tell, clock
-        self.sources, self._forms = {"till": views.TillSource(self.state, identity)}, threading.Lock()
+        self.sources, self._forms, self._passwords = {"till": views.TillSource(self.state, identity)}, threading.Lock(), threading.Lock()
+        self._at_once, self._tries, self._counting = threading.BoundedSemaphore(TRIES_AT_ONCE), collections.deque(), threading.Lock()
+
+    def _may_try(self):
+        """Whether one more password is looked at. Counted for all visitors together: who somebody is, or which name he typed, plays no part."""
+        with self._counting:
+            now = time.monotonic()
+            while self._tries and self._tries[0] <= now - TRIES_IN:
+                self._tries.popleft()
+            if len(self._tries) >= TRIES:
+                return False
+            self._tries.append(now)
+            return True
 
     def answer(self, method, target, headers, body, until):
         """`body` reads the posted form (bytes), or raises ValueError; it is called only for a page that takes one. At `until` (time.monotonic) his
@@ -182,20 +200,45 @@ class Console:
             left()
             self.tell(*text, **more)
 
-        forms = self._forms if method == "POST" else None
-        if forms and not forms.acquire(timeout=max(0, until - time.monotonic())):   # the form is read by now, so nobody waits for a slow visitor here
-            raise TimeoutError
-        try:
+        def page():
             left()
             got = signin.front(views.Request(method, path, query, headers), form, now=self.clock(), config=config,
                                store=console_passkeys.Passkeys(self.state, site, left, config.owners), sources=self.sources, people=people, tell=tell)
             left()   # signin makes a page of every error, also of these two
             return got
+        try:
+            if method != "POST":
+                return page()
+            if path != "/password":
+                with _turn(self._forms, until):   # the form is read by now, so nobody waits for a slow visitor here
+                    return page()
+            if not self._at_once.acquire(blocking=False):
+                return signin.not_checked()
+            try:
+                if not self._may_try():
+                    return signin.not_checked()
+                with _turn(self._passwords, until):
+                    began = time.monotonic()
+                    got = page()
+                if ANSWER:   # not in his turn: the next one needn't wait for it
+                    took = time.monotonic() - began
+                    time.sleep(max(0, min(ANSWER * math.ceil(took / ANSWER) - took, until - time.monotonic())))
+                    left()
+                return got
+            finally:
+                self._at_once.release()
         except Off:
             return views.DENIED
-        finally:
-            if forms:
-                forms.release()
+
+
+@contextmanager
+def _turn(line, until):
+    if not line.acquire(timeout=max(0, until - time.monotonic())):
+        raise TimeoutError
+    try:
+        yield
+    finally:
+        line.release()
 
 
 def _pairs(text):

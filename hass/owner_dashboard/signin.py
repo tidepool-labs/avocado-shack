@@ -152,6 +152,11 @@ def _ask_code(visit, got):
     return _go("code", _set(WAITING, got.pending or secrets.token_urlsafe(32), CODE_SECONDS))
 
 
+def not_checked():
+    """What a wrong password gives, for a try that nobody looked at: too many at the moment (hass/console_server.py)."""
+    return _go("code", _set(WAITING, secrets.token_urlsafe(32), CODE_SECONDS))
+
+
 def _locked(visit, who):
     visit.text(who, "Somebody typed a wrong password or code for your Avocado Shack console too often, so your password is locked for a while. Face ID and the devices you are signed in on still work. "
                     "Was it you? Text me: console. You get a new link.")

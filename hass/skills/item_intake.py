@@ -154,7 +154,8 @@ _UNPARSED_PURCHASE = re.compile(
     r"^(?:(?:I|we)\s+)?(?:got|bought|purchased)\s+"
     r"(?:them|these|it|\d+(?:\s+[a-z]+){0,3})\s+(?:at|for))\s*:?\s*$", re.I,
 )
-_SELLING_WORD = re.compile(r"\b(?:sell(?:ing)?|(?:sale|asking|my|our)\s+price|retail)\b", re.I)
+_SELLING_WORD = re.compile(r"\b(?:sell(?:ing)?|(?:sale|asking|my|our|the)\s+price|retail)\b"
+                           r"|^(?:asking|charging)\b", re.I)
 _BASIS_WORDS = r"lbs?|pounds?|each|items?|baskets?"
 _BARE_BASIS_WORDS = "|".join(UNIT_WORDS) + r"|kilos?|kilograms?|liters?|litres?"
 _BASIS_TAIL_CUE = re.compile(
@@ -210,14 +211,14 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
     if not photo:
         caption = re.sub(r"(?<=\w)\s+(?:comma|period)\s+(?=" + _SELL + r"|they\b)", "; ", caption, flags=re.I)
     public, answers, conflicts = [], {}, set()
-    contextual_rate = labeled_sale = False
+    contextual_rate = False
     model = commerce_answers(extracted)
     for _, _, part in caption_spans(caption):
         text = re.sub(r"^(?:I['’]?ll\s+(?=sell\b)|(?:I\s+)?(?:will\s+)?(?:just\s+(?=bought\b))?)",
                       "", part.strip().rstrip(".!"), flags=re.I)
         got, price_basis = {}, ""
         purchase = re.fullmatch(r"(?:bought|got|purchased)\s+(\d+)(?:\s+of\s+(?:these|them))?\s+(?:at|for)\s+(.+)", text, re.I)
-        money = re.fullmatch(r"(" + _CAPTION_COST + r"|sell|selling|(?:sale\s+)?price|retail)"
+        money = re.fullmatch(r"(" + _CAPTION_COST + r"|sell|selling|(?:(?:sale|my|our|the|asking)\s+)?price(?:\s+is)?|retail)"
                              r"(?:\s+(?:it|them))?(?:\s+(?:for|at))?\s*:?\s+(.+)", text, re.I)
         retail = re.fullmatch(r"(\$.+?)\s+retail", text, re.I)
         qty = re.fullmatch(r"(?:(bought|got|have|stock|qty|quantity)\s*:?\s*)?(\d+(?:\.\d+)?)(?:\s+(of them|of these|each|[a-z]+))?", text, re.I)
@@ -270,13 +271,11 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
             value = _parse_money(priced)
             if value is not None:
                 got["cost" if cost else "price"] = value
-                if not cost:
-                    labeled_sale = True
         remaining = part.strip()
-        if not photo and not got and not (purchase or qty or money or retail):
+        if not got and not (purchase or qty or money or retail):
             # Retain the owner words before a finance tail, without accepting a
             # prefix of a malformed amount or guessing between two values.
-            if match := re.search(r"(?:^|\s+)(?:and\s+)?" + stock + r"$", text, re.I):
+            if not photo and (match := re.search(r"(?:^|\s+)(?:and\s+)?" + stock + r"$", text, re.I)):
                 count = int(match["count"])
                 if count <= 100000 and not re.search(uncertain, text[:match.start()], re.I):
                     got.update(qty=count, qty_unit=UNIT_WORDS[match["unit"].lower()])
@@ -288,7 +287,7 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
             elif "$" not in text:
                 aside = r"(?:they(?:['’]re|\s+are)\s+(?:like\s+)?)?"
                 match = re.search(rf"(?:^|\s+){aside}{cue}{spoken_cash}(?P<basis>{basis}+)$", text, re.I)
-            if match:
+            if match and (not photo or not match["cost"]):
                 units = set(re.findall(r"[a-z]+", match["basis"].lower())) - {"per", "a"}
                 units = {"basket" if u in ("basket", "baskets") else _parse_sold_by(u) for u in units}
                 amount = re.sub(r"(?<=\.[0-9])o$", "0", match["amount"], flags=re.I)
@@ -332,9 +331,12 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
             if key in answers and answers[key] != value: conflicts.add(key)
             answers[key] = value
 
-    if contextual_rate and not labeled_sale:
-        # Unresolved context alone cannot establish a sale, even with a reader amount.
-        conflicts.update(("price", "sold_by", "price_unit"))
+    if contextual_rate:
+        # A separate, accepted sale stands on its own. A reader's number may
+        # come from the unresolved rate, and cannot supply or override it.
+        model.pop("price", None)
+        if "price" not in answers:
+            conflicts.update(("price", "sold_by", "price_unit"))
     if require_consistent and conflicts:
         return caption, None
     out = {k: v for k, v in {**answers, **model}.items() if k not in conflicts}

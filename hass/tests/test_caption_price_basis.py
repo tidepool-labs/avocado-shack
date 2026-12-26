@@ -73,15 +73,35 @@ class CaptionPriceBasis(unittest.TestCase):
                                 ("they were $20 a case from the farm", "5"), ("quoted $20 a case", "5"),
                                 ("we paid about $20 a case", "5"), ("our cost is about $20 a case", "5"),
                                 ("our purchase price was $20 a case", "5")):
-            caption = f"Add pear syrup; {purchase}; sell ${price} each"
-            with self.subTest(purchase=purchase):
-                remainder, facts = intake.caption_answers(caption, require_consistent=True)
-                self.assertEqual(facts, {"price": f"{price}.00", "sold_by": "item"})
-                self.assertEqual(intake.without_unresolved_finance(remainder), "Add pear syrup")
-                listing = {"intake": {"price": f"{price}.00", "sold_by": "item"}}
-                expected = (route.PRICE_CHECK, True) if "about" in purchase else None
-                self.assertEqual(route.check_listing(listing, caption, latest=caption), expected)
-                self.assertEqual(route._typed_listing_numbers(caption.replace(" each", " per kg"), {}), {})
+            for sale in (f"sell ${price} each", f"${price} each"):
+                for clauses in ((purchase, sale), (sale, purchase)):
+                    caption = "; ".join(("Add pear syrup", *clauses))
+                    with self.subTest(clauses=clauses):
+                        remainder, facts = intake.caption_answers(caption, require_consistent=True)
+                        self.assertEqual(facts, {"price": f"{price}.00", "sold_by": "item"})
+                        self.assertEqual(intake.without_unresolved_finance(remainder), "Add pear syrup")
+                        listing = {"intake": {"price": f"{price}.00", "sold_by": "item"}}
+                        expected = (route.PRICE_CHECK, True) if "about" in purchase else None
+                        self.assertEqual(route.check_listing(listing, caption, latest=caption), expected)
+                        self.assertEqual(route._typed_listing_numbers(caption.replace(" each", " per kg"), {}), {})
+
+    def test_contextual_purchase_keeps_other_clear_sale_forms(self):
+        for sale, unit in (("five dollars each", "item"), ("$5 a pound", "pound"), ("$5", "item"),
+                           ("our price $5 each", "item"), ("the price is $5 each", "item"),
+                           ("pear syrup $5 each", "item")):
+            for clauses in (("we're paying $20 a case", sale), (sale, "my cost: $20 a case")):
+                caption = "; ".join(clauses)
+                with self.subTest(clauses=clauses):
+                    listing = {"intake": {"price": "5.00", "sold_by": unit}}
+                    self.assertIsNone(route.check_listing(listing, caption, latest=caption))
+                    # Even if the reader mistakes the private rate for the sale,
+                    # the amount in the separate, clear sale clause wins.
+                    numbers = {"price_cents": 2000, "cost_cents": None, "quantity": None}
+                    for extracted in (numbers, {"photo_fields": numbers}):
+                        remainder, facts = intake.caption_answers(caption, extracted)
+                        self.assertEqual(facts.get("price"), "5.00")
+                        self.assertEqual(facts.get("sold_by", "item"), unit)
+                        self.assertNotIn("$20", intake.without_unresolved_finance(remainder))
 
     def test_contextual_rate_cannot_supply_a_sale_price(self):
         caption = "Add pear syrup; they were $20 a case from the farm"
@@ -90,7 +110,8 @@ class CaptionPriceBasis(unittest.TestCase):
         self.assertEqual(intake.caption_answers(caption, require_consistent=True), (caption, None))
         self.assertEqual(route._typed_listing_numbers(caption, {}), {})
         for rate in ("$9 per crate retail", "sell $9 per kg", "$9 per dozen", "my price was $20 a case",
-                     "our asking price is $9 per dozen"):
+                     "our asking price is $9 per dozen", "the price is $9 per dozen",
+                     "asking $9 per dozen", "charging $9 a dozen"):
             for sales in ((rate, "sell $5 each"), ("sell $5 each", rate)):
                 with self.subTest(sales=sales):
                     mixed = "; ".join(("Add pear syrup", *sales))

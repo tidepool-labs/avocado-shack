@@ -52,7 +52,7 @@ def _publish(state, path):
 
 def refresh(state, *, wrote):
     """A new copy after the live cache was written (`wrote`), or none while the console is off. `off` doesn't wait for a sync that is under way, and two syncs can overlap:
-    so the settings count as they are under the lock, and once more after the new copy is there. Whoever comes last sees the switch and takes the copy away."""
+    so the settings count as they are under the lock, and once more at the end, also by a sync that didn't get the lock. Whoever comes last sees the switch and takes the copy away."""
     path = cache.console_path(state)
     if enabled(state):
         if not wrote:
@@ -64,11 +64,11 @@ def refresh(state, *, wrote):
     folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            if wrote and enabled(state):
-                _publish(state, path)
-        finally:
-            if not enabled(state):
-                path.unlink(missing_ok=True)
+        for left in path.parent.glob(".cache-*"):   # of a copy that broke off; nobody else is making one now
+            left.unlink(missing_ok=True)
+        if wrote and enabled(state):
+            _publish(state, path)
     finally:
         os.close(folder)
+        if not enabled(state):
+            path.unlink(missing_ok=True)

@@ -437,31 +437,48 @@ def retryable(got):
                 and (got.get("verdict") is False or got["code"] not in (*OWNER_CHECK, "bad-record", "ok")))
 
 
+def _next_slot(root, sha, *, new_item, replacement):
+    """The (attempt, prior decision) a request could claim now, or None. Reads only."""
+    folder = _folder(root, sha)
+    latest_attempt = latest(root, sha)
+    if latest_attempt >= MAX_RETRIES:
+        return None
+    got = decision(root, sha, attempt=latest_attempt)
+    if got is not None and not ((new_item and retryable(got)) or
+                                (replacement and retryable(got) and got["code"] in TRANSIENT
+                                 and got.get("verdict") is not True)):
+        return None
+    attempt = latest_attempt if got is None else latest_attempt + 1
+    # Skip gaps left by an interrupted attempt, even if it stopped before writing an image.
+    for n in range(attempt, MAX_RETRIES + 1):
+        stem = _stem(sha, n)
+        if any(os.path.lexists(folder / (stem + ext)) for ext in (".json", ".jpg", ".check.jpg")):
+            attempt = n + 1
+    if attempt > MAX_RETRIES or (attempt and not (new_item or replacement)):
+        return None
+    return attempt, got
+
+
 def _claim_attempt(root, sha, *, new_item, replacement):
     """Reserve one numbered slot before transport runs. Old decisions and crash leftovers consume their slots."""
     folder = _folder(root, sha)
     fd = media._lock_root(folder)
     try:
-        latest_attempt = latest(root, sha)
-        if latest_attempt >= MAX_RETRIES:
-            return None
-        got = decision(root, sha, attempt=latest_attempt)
-        if got is not None and not ((new_item and retryable(got)) or
-                                    (replacement and retryable(got) and got["code"] in TRANSIENT
-                                     and got.get("verdict") is not True)):
-            return None
-        attempt = latest_attempt if got is None else latest_attempt + 1
-        # Skip gaps left by an interrupted attempt, even if it stopped before writing an image.
-        for n in range(attempt, MAX_RETRIES + 1):
-            stem = _stem(sha, n)
-            if any(os.path.lexists(folder / (stem + ext)) for ext in (".json", ".jpg", ".check.jpg")):
-                attempt = n + 1
-        if attempt > MAX_RETRIES or (attempt and not (new_item or replacement)):
-            return None
-        media._write_new(folder / (_stem(sha, attempt) + ".json"), _CLAIM)
-        return attempt, got
+        reserved = _next_slot(root, sha, new_item=new_item, replacement=replacement)
+        if reserved is not None:
+            media._write_new(folder / (_stem(sha, reserved[0]) + ".json"), _CLAIM)
+        return reserved
     finally:
         os.close(fd)
+
+
+def can_retry(root, sha):
+    """Whether a new listing's photo has a cleanup call left. Claims nothing. An unreadable store reads as yes, so the
+    caller's daily cap never misses a call."""
+    try:
+        return _next_slot(root, sha, new_item=True, replacement=False) is not None
+    except (OSError, media.Refused):
+        return True
 
 
 def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, new_item=False, replacement=False, single=False):

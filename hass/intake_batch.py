@@ -475,12 +475,29 @@ def look_all(photos, reads, reader, categories, keep, tell, scanner=scan):
     return looks
 
 
-def photos_in(inbox):
-    """[(path, name)] in the order a person sees them (IMG_2 before IMG_10). Links and hidden files are left alone."""
+def photos_in(inbox, *, skipped=None):
+    """Natural photo order (IMG_2 before IMG_10). List other visible files separately, without opening them."""
     inbox = Path(inbox)
-    found = [p for p in inbox.rglob("*") if p.suffix.lower() in PICTURES and not p.is_symlink() and p.is_file()
-             and not any(part.startswith(".") for part in p.relative_to(inbox).parts)]
-    return [(p, str(p.relative_to(inbox))) for p in sorted(found, key=lambda p: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", str(p))])]
+    if inbox.is_symlink() or not inbox.is_dir():
+        raise SystemExit("the photo folder is missing or not a directory")
+
+    def fail(error):
+        raise error  # An unreadable folder is not a successful empty batch.
+
+    found = []
+    for folder, dirs, files in os.walk(inbox, onerror=fail):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(folder) / d).is_symlink()]
+        for name in files:
+            p = Path(folder) / name
+            if name.startswith(".") or p.is_symlink() or not p.is_file():
+                continue
+            if p.suffix.lower() in PICTURES:
+                found.append(p)
+            elif skipped is not None:
+                skipped.append({"photo": str(p.relative_to(inbox)), "why": "unsupported file type; export photos as JPEG, PNG, WebP or HEIC/HEIF"})
+    if skipped is not None:
+        skipped.sort(key=lambda row: row["photo"])
+    return [(p, str(p.relative_to(inbox))) for p in sorted(found, key=lambda p: [int(t) if t.isdecimal() else t.lower() for t in re.split(r"(\d+)", str(p))])]
 
 
 CSS = ("body{font:16px/1.45 system-ui;margin:1rem auto;max-width:60rem;padding:0 1rem;background:#f7f2e7;color:#222}article{background:#fff;border-radius:8px;"
@@ -550,30 +567,37 @@ def main(argv=None):
     for name in ("--host", "--inbox", "--work", "--page"):
         ap.add_argument(name, required=True)
     args = ap.parse_args(argv)
-    open_heic()
-    clover, state = cli._setup(args.host)
-    snapshot, _ = cache.read(state, cache.identity_of(clover))
-    if snapshot is None:
-        raise SystemExit("no till cache")
-    content, links = reports.read_inputs(state, editor._load(str(state))[2])
     work = Path(args.work)
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     with only_run(work, args.page):
+        photos, skipped = [], []
+
+        def tell(done, waiting, state="reading", **result):
+            write(work / "progress.json", json.dumps({"photos": len(photos), "done": done - waiting, "waiting": waiting, "state": state,
+                                                      "at": datetime.now(ZoneInfo("America/Los_Angeles")).isoformat(timespec="seconds"), **result}))
+        # The picture step also runs after errors. Withdraw the previous completion before any source can fail.
+        tell(0, 0)
+        write(args.page, '<!doctype html><meta charset="utf-8"><meta name="robots" content="noindex"><h1>Photo intake</h1>'
+              '<p>The current intake is incomplete. Wait for it to finish. If it stopped, check the photo folder and till snapshot before trying again.</p>')
+        photos = photos_in(args.inbox, skipped=skipped)
+        tell(0, 0)
+        open_heic()
+        clover, state = cli._setup(args.host)
+        snapshot, _ = cache.read(state, cache.identity_of(clover))
+        if snapshot is None:
+            raise SystemExit("no till cache")
+        content, links = reports.read_inputs(state, editor._load(str(state))[2])
         reads = kept_reads(work)
         reader = host.labels_of(host.load_host(args.host)["interpreter"], OneProductReader)
-        photos = photos_in(args.inbox)
-
-        def tell(done, waiting, state="reading"):
-            write(work / "progress.json", json.dumps({"photos": len(photos), "done": done - waiting, "waiting": waiting, "state": state,
-                                                      "at": datetime.now(ZoneInfo("America/Los_Angeles")).isoformat(timespec="seconds")}))
-        tell(0, 0)
         looks = look_all(photos, reads, reader, CATEGORIES, lambda sha: write(work / "reads" / f"{sha}.json", json.dumps(reads[sha])), tell)
         out = run(looks, snapshot.items, [p for p in content["products"] if p.get("status") == "active"], links,
                   [m["name"] for m in content.get("makers", {}).values() if isinstance(m, dict) and m.get("name")])
-        write(work / "report.json", json.dumps(out, indent=1, ensure_ascii=False))
+        out["unusable"].extend(skipped)
+        report = json.dumps(out, indent=1, ensure_ascii=False)
+        write(work / "report.json", report)
         write(args.page, page(out, looks, datetime.now(ZoneInfo("America/Los_Angeles"))))
         waiting = sum("waits" in x for x in looks)
-        tell(len(looks), waiting, "waiting" if waiting else "finished")
+        tell(len(looks), waiting, "waiting" if waiting else "finished", report_sha256=hashlib.sha256(report.encode()).hexdigest())
     print(json.dumps({"photos": len(looks), "waiting": waiting, "not used": len(out["unusable"]) - waiting, **{say: sum(r["verdict"] == say for r in out["products"]) for say, _ in TITLES}}))
     return 75 if waiting else 0
 

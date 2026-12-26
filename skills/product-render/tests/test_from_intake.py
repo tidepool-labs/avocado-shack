@@ -104,6 +104,33 @@ class FromIntake(unittest.TestCase):
         _, page, made = self.run_all()
         self.assertEqual((made, "0 drafts" in page), ([], True))
 
+    def test_report_after_interrupted_intake_is_not_a_current_draft(self):
+        self.photos(a="good a")
+        self.run_all(product("a.jpg", name="Marmalade"))
+        progress = self.dir / "progress.json"
+        report = self.dir / "report.json"
+        original = report.read_bytes()
+        written = {p.name: p.stat().st_mtime_ns for p in self.out.iterdir()}
+        complete = {"state": "finished", "report_sha256": render.sha(original)}
+        for bad in ('{', '[]', '{"state":"reading"}', '{"state":"finished"}',
+                    json.dumps({**complete, "state": "reading"}), json.dumps({**complete, "report_sha256": "different"})):
+            with self.subTest(progress=bad):
+                progress.write_text(bad)
+                code, page, _ = self.run_report()
+                self.assertEqual(code, 2)
+                self.assertNotIn("Marmalade", page)
+                self.assertIn("intake report", page)
+        for state in ("waiting", "finished"):
+            progress.write_text(json.dumps({**complete, "state": state}))
+            code, page, _ = self.run_report()
+            self.assertEqual(code, 0)
+            self.assertIn("Marmalade", page)
+        # A different, even valid, report is not covered by the earlier completion.
+        report.write_text('{"products":[]}')
+        self.assertEqual(self.run_report()[0], 2)
+        self.assertEqual({p.name: p.stat().st_mtime_ns for p in self.out.iterdir()}, written)
+        self.assertEqual(self.asked, ["good a"])
+
     def test_one_run_at_a_time_for_a_folder_and_for_a_page(self):
         self.photos(a="good a")
         self.run_all(product("a.jpg"))

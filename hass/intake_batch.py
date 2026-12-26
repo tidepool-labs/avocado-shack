@@ -224,6 +224,12 @@ def run(looks, till, site, links, makers=()):
         front = max(members, key=lambda n: (bool(seen[n]["label"].get("name")) + bool(seen[n]["label"].get("brand")), len(seen[n]["label"])))
         label = seen[front]["label"]
         got = set().union(*(seen[n]["codes"] for n in members))
+        sizes = {re.sub(r"(?<=\d) *(?=[a-z×])|(?<=[x×]) *(?=\d)", " ", norm_name(str(seen[n]["label"].get("size") or ""))) for n in members} - {""}
+        if len(sizes) > 1:
+            rows.append({"photos": members, "name": label.get("name"), "brand": label.get("brand"), "size": None, "barcode": sorted(got),
+                         "verdict": "ask", "why": "these photos show conflicting package sizes: " + " / ".join(sorted(sizes)) + "; check which size is correct",
+                         "till": [], "on_site": None, "maybe_on_site": [], "draft": None, "neighbours": []})
+            continue
         say, why, items = verdict(got, label, till, links)
         already = listed.get(items[0].id) if say == "linked" else None
         already = already or by_name.get((norm_name(label.get("brand") or ""), norm_name(label.get("name") or "")))

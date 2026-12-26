@@ -19,6 +19,7 @@ Rules, in this order:
   2. A barcode with a right check digit on exactly one till item may link, and only if the label says the same: the maker is in both, the rest
      of the name is the same words and numbers in the same order, and both give the same size. Everything else is a question: a word or number
      more on one side, no readable maker, a size missing or unclear, the same barcode twice on the till, or photos that name different products.
+     A separate pack count on any view must not conflict, and a multipack needs the same explicit count on the till, not just one unit's size.
   3. A name never links. It only lists till items to choose from.
   4. A shelf photo with several products is reported, never split and never joined to anything.
   5. A draft needs a readable maker, product, size and barcode, with no open question or possible website listing. Each view is
@@ -175,6 +176,12 @@ def group(seen):
 
 
 SIZE = re.compile(r"(\d+(?:\.\d+)?|\.\d+)\s*-?\s*(fl\.?\s*oz|fluid ounces?|oz|ounces?|lbs?|pounds?|kg|g|grams?|ml|l|lit(?:er|re)s?)\b")
+COUNT_WORDS = dict(zip("one two three four five six seven eight nine ten eleven twelve".split(), map(str, range(1, 13))))
+COUNT_NUMBER = rf"(?:[0-9]+|(?:{'|'.join(COUNT_WORDS)})\b)"
+COUNT_UNIT = r"(?:packs?|pk|ct|count|bars?|pieces?|units?|items?)"
+COUNT_PHRASE = rf"(?:packs?\s+of\s+({COUNT_NUMBER})(?![.,/][0-9])|({COUNT_NUMBER})[\s-]*{COUNT_UNIT})"
+PACK_COUNT = re.compile(rf"(?:{COUNT_PHRASE}|({COUNT_NUMBER}))\.?", re.I)
+NAMED_COUNT = re.compile(rf"(?<![\w.,/+-])(?:{COUNT_PHRASE}\b|({COUNT_NUMBER})\s*[x×]\s*(?={SIZE.pattern}))", re.I)
 UNITS = {"fl": ("fluid", False, 1), "ml": ("fluid", True, 1), "l": ("fluid", True, 1000), "li": ("fluid", True, 1000), "oz": ("oz", False, 1), "ou": ("oz", False, 1),
          "lb": ("dry", False, 16), "po": ("dry", False, 16), "kg": ("dry", True, 1000), "g": ("dry", True, 1), "gr": ("dry", True, 1)}
 PLAIN = frozenset("net wt weight vol volume contents e jar bottle bag box can".split())   # what may stand beside a size and leave it clear
@@ -224,6 +231,40 @@ def same_size(label, name):
         return None
     across = [same_amount(a, b) for a in mine for b in theirs]
     return None if None in across else all(across)
+
+
+def count_number(match):
+    """The one count captured by the matched form, or empty if it said zero."""
+    text = next(value for value in match.groups() if value is not None).lower()
+    return COUNT_WORDS.get(text, text.lstrip("0"))
+
+
+def named_counts(text):
+    """Count marks such as '6 pack' or '6 x 6 oz', never a bare number or a weight."""
+    return {count_number(m) for m in NAMED_COUNT.finditer(text or "")} - {""}
+
+
+def pack_question(labels, till_name):
+    """Check the reader's separate count against all views and an otherwise matching till name."""
+    counts = set()
+    for lab in labels:
+        raw = lab.get("count")
+        if raw is None or isinstance(raw, str) and not raw.strip():
+            continue
+        match = PACK_COUNT.fullmatch(raw.strip()) if isinstance(raw, str) else None
+        if not match or not (count := count_number(match)):
+            return "the pack count is not clear; check how many are sold together"
+        counts.add(count)
+    if not counts:
+        return None  # leave the existing inline-size checks alone when no separate count was read
+    for lab in labels:
+        counts.update(named_counts(lab.get("name")) | named_counts(lab.get("size")))
+    if len(counts) > 1:
+        return f"the label readings disagree on how many come in the package ({' / '.join(sorted(counts))}); check the pack count"
+    count, = counts
+    if count != "1" and named_counts(till_name) != counts:
+        return f"the label says {count} to a pack; check how many are sold together on the till"
+    return None
 
 
 def fits_better(label, hit, till):
@@ -348,7 +389,8 @@ def run(looks, till, site, links, makers=()):
         got = set().union(*(seen[n]["codes"] for n in members))
         sizes = {re.sub(r"(?<=\d) *(?=[a-z×])|(?<=[x×]) *(?=\d)", " ", norm_name(str(seen[n]["label"].get("size") or ""))) for n in members} - {""}
         apart = next(((a, b) for i, a in enumerate(members) for b in members[:i] if disagree(seen[a]["label"], seen[b]["label"])), None)
-        clash = len(sizes) > 1 or not one_size([seen[n]["label"] for n in members])
+        labels = [seen[n]["label"] for n in members]
+        clash = len(sizes) > 1 or not one_size(labels)
         if clash or apart:
             sizes |= {m.group() for n in members for m in SIZE.finditer(lower(seen[n]["label"].get("name")))}
             why = ("these photos show conflicting package sizes: " + " / ".join(sorted(sizes)) + "; check which size is correct" if clash else
@@ -358,13 +400,15 @@ def run(looks, till, site, links, makers=()):
                          "till": [], "on_site": None, "maybe_on_site": [], "draft": None, "neighbours": []})
             continue
         say, why, items = verdict(got, label, till, links)
-        already = listed.get(items[0].id) if say == "linked" else None
-        already = already or by_name.get((norm_name(label.get("brand") or ""), norm_name(label.get("name") or "")))
         others = named.get((same_words(label.get("brand")), same_words(label.get("name"))), {})
         own = others.get(members[0], set())
         twins = [first for first, sizes in others.items() if first != members[0] and ("" in sizes | own or sizes & own)]   # not joined, so not proven the same
         if twins and say != "linked":
             say, why = "ask", "another photo has the same words in another order, or a size is not readable: one product, or two?"
+        if pack_why := pack_question(labels, items[0].name if say == "linked" else None):
+            say, why = "ask", f"{why}; {pack_why}" if say == "ask" else pack_why
+        already = listed.get(items[0].id) if say == "linked" else None
+        already = already or by_name.get((norm_name(label.get("brand") or ""), norm_name(label.get("name") or "")))
         i, brand = order.index(members[0]), label.get("brand")
         maybe = [] if already else alike(label, site)
         draft = None

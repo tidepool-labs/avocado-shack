@@ -32,8 +32,8 @@ def source(projection, now):
             f'({state}). Money in US dollars.</p>')
 
 
-def summary(grant, sources, key, now):
-    projection = read(grant, sources, now)
+def summary(grant, projection, key, now):
+    access.require(grant)
     if projection is None:
         msg = "<p>Not available: no qualified sales source. The till snapshot records stock counts.</p>"
     else:

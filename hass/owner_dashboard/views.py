@@ -34,13 +34,13 @@ from hass.clover import cache
 from hass.clover.mapper import format_money, norm_name
 
 from . import OFF
-from . import access, display, inventory, movement, periods, sales_views
+from . import access, display, inventory, margin_views, movement, periods, sales_views
 
 _HERE = Path(__file__).resolve().parent
 BASE_CSS = (_HERE / "static" / "dashboard.css").read_text(encoding="utf-8")
 CSS = BASE_CSS + (_HERE / "static" / "pages.css").read_text(encoding="utf-8")
 _TEMPLATES = {name: Template((_HERE / "templates" / f"{name}.html").read_text(encoding="utf-8"))
-              for name in ("overview", "inventory", "sells", "item", "sales")}
+              for name in ("overview", "inventory", "sells", "item", "sales", "margin")}
 
 def _policy(css):
     style = b64encode(sha256(css.encode("utf-8")).digest()).decode("ascii")
@@ -183,12 +183,11 @@ _COUNT_GAP = {"no-count": "no count", "unreadable": "unreadable", "not-quoted": 
 _SHOWN = {"visible": "Shown", "hidden": "Hidden", "unavailable": "Unavailable"}
 _SORT = {"label": "Name", "count": "Count", "category": "Category"}
 _ORDER = {"asc": "Ascending", "desc": "Descending"}
-_PANELS = (("Margin", "Not available: it needs qualified sales and dated purchase costs."),
-           ("Website", "Not available yet."),
+_PANELS = (("Website", "Not available yet."),
            ("Hass activity", "Not available yet."))
 _ALERT_ROWS = 10           # per alert list on the overview; the inventory page lists every row
 _PAGES = (("/", "Overview", "./"), ("/inventory", "Inventory", "inventory"), ("/sells", "Stock decreases", "sells"))
-_REPORTS = {"sales": "Sales"}
+_REPORTS = {"sales": "Sales", "margin": "Cost and margin"}
 _BELOW_ZERO = ("A count below zero is not the shelf count: each sale takes one off, and the starting count was never typed in. "
                "\"Out\" says nothing about the shelf there.")
 _UNIVERSAL_NOTE = "Hidden and unavailable items never raise an alert; they stay in the full list."
@@ -308,7 +307,9 @@ def _overview(grant, params, sources, now):
     (never an empty number)."""
     access.require(grant)
     key = _period(params)
-    panels = sales_views.summary(grant, sources, key, now)
+    projection = sales_views.read(grant, sources, now)
+    panels = sales_views.summary(grant, projection, key, now)
+    panels += margin_views.summary(grant, sources, projection, key, now)
     panels += "\n".join(f'<section class="card"><h2>{escape(name)}</h2><p>{escape(why)}</p></section>'
                        for name, why in _PANELS)
     body = _TEMPLATES["overview"].substitute(_nav("/", key, now), inventory=_inventory_card(_snapshot(sources, now), key),
@@ -462,7 +463,8 @@ def _sells(grant, params, sources, now):
         if name not in _REPORTS:
             raise _BadParameter("unknown report")
         view = _snapshot(sources, now)
-        report = sales_views.render(grant, sources, view, key, now)
+        render = {"sales": sales_views.render, "margin": margin_views.render}[name]
+        report = render(grant, sources, view, key, now)
         return _page(_REPORTS[name], _TEMPLATES[name].substitute(
             _nav(name, key, now, [("view", name)]), report=report, status=escape(_status(view))))
     view = _snapshot(sources, now)

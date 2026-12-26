@@ -174,6 +174,7 @@ class RelayStore:
     """relay.sqlite3 in the host dir (0600): replies waiting for the Mac to pull and acknowledge them."""
     def __init__(self, host_dir):
         self.db = sqlite3.connect(memory.private_db(host_dir, "relay.sqlite3"), isolation_level=None, timeout=30)
+        self.db.execute("PRAGMA secure_delete = ON")  # a wiped text is overwritten in the file, not left in free space
         self.db.executescript(
             "CREATE TABLE IF NOT EXISTS relay(id INTEGER PRIMARY KEY, chat TEXT NOT NULL, text TEXT NOT NULL,"
             " pictures INTEGER NOT NULL, created_at INTEGER NOT NULL, handed_at INTEGER, acked_at INTEGER);"
@@ -293,7 +294,7 @@ class RelayStore:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             stamp = int(now.timestamp()) if receipt is not None else int(now)
-            sql = "UPDATE relay SET acked_at=? WHERE id=? AND acked_at IS NULL"
+            sql = "UPDATE relay SET acked_at=?, text='' WHERE id=? AND acked_at IS NULL"  # the Mac has it: a way into the console must not stay here
             if receipt is not None: sql += " AND handed_at IS NOT NULL AND id IN (SELECT relay_id FROM card_receipt)"
             changed = self.db.execute(sql, (stamp, rid)).rowcount
             if changed:

@@ -11,6 +11,9 @@ conversation.sqlite3, transcript.sqlite3 and the till's clover/cache.sqlite3, cl
 if present, the latter two while holding their own flock; plus Clover links, link drafts, receipts and reports. Till write state travels fenced, with fresh empty markers;
 never writer.lock, a till lock file, a journal, a symlink or an unknown entry) into a new private
 <out>/hass-state-<UTC stamp>/ (out: an existing 0700 user dir; built aside, renamed in) and writes MANIFEST.json last.
+Only a create triggered by hass-backup.timer expires older verified copies after verifying the new one and
+identifying 30 complete recovery points of this state directory (MANIFEST "source"). Missing timer metadata leaves
+all copies in place, and copies made before "source" was recorded are never expired.
 verify re-checks every hash and mode, refuses extra entries and symlinks and runs the sqlite integrity check on each
 store, and that config.json is an object naming the manifest's exact worktree; listed photo originals and sidecars must pair one-to-one
 and match media.originals. restore verifies first, then builds a NEW state dir bound
@@ -87,6 +90,8 @@ HEX_RE = re.compile(r"[0-9a-f]{64}")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 ATTENDED = "restoring onto the recorded writer worktree is an attended operation"
 MANIFEST_MAX, SMALL_MAX = 8 << 20, 64 << 10  # bytes: MANIFEST.json (~80 000 listed files); a media sidecar
+KEEP = 30
+STAMP = "hass-state-%Y%m%dT%H%M%SZ"
 
 def _read(path: Path) -> bytes:
     """Bytes of a regular file; a symlink is never followed."""
@@ -336,16 +341,46 @@ def _settled(root, rel):
         return False
 
 
-def create(state, out, now=None, media=None) -> dict:
+@contextlib.contextmanager
+def _directory(name, parent=None):
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try: yield fd
+    finally: os.close(fd)
+
+
+def _no_links(raw):
+    # Check in spelling order, before resolve() can hide a linked ancestor.
+    path = Path(raw).absolute()
+    for part in (*reversed(path.parents), path):
+        if not stat.S_ISDIR(part.lstat().st_mode):
+            raise UnsafeState("nightly backup paths must be real directories without symlinks")
+
+
+def create(state, out, now=None, media=None, *, nightly=False) -> dict:
+    if nightly:
+        _no_links(out)
+        _no_links(state)
     if not state or not Path(state).is_dir(): raise UnsafeState("state dir must already exist")  # open_state creates
     top = [p for p in _scan(editor.open_state(state))[1] if p.split(": ", 1)[1] in (CONFIG, LOCK)]
     if top: return {"result": "refused", "problems": top}  # before _load reads config / _writer_lock creates the lock
     sdir, cfg, wt = editor._load(state)
-    dest_root = _private_out(out, _roots(wt) + [sdir])
+    roots = _roots(wt) + [sdir]
+    dest_root = _private_out(out, roots)
+    if nightly and any(_inside(root, [dest_root]) for root in roots):
+        raise UnsafeState("backup dir must not contain the state or worktrees")
     settings = cfg.get("settings") or {}
     configured = settings.get("mediaRoot") if settings.get("npp") is True else None
     mroot = None if media is None else _media_root(media, _roots(wt) + [sdir, dest_root])
     nroot = _media_root(configured, _roots(wt) + [sdir, dest_root]) if configured and os.path.lexists(configured) else None
+    # Different sources can share an output. Serialize all creates there, including manual ones, until
+    # retention ends. Release the state and store locks before the potentially long historical checks.
+    with _directory(dest_root) as fd:
+        try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError: return {"result": "busy"}
+        return _create_locked(sdir, cfg, dest_root, mroot, nroot, now, fd if nightly else None)
+
+
+def _create_locked(sdir, cfg, dest_root, mroot, nroot, now, retention_fd):
     with editor._writer_lock(sdir) as held, contextlib.ExitStack() as guards, contextlib.ExitStack() as undo:
         if not held: return {"result": "busy"}
         if (journal := sdir / "journal").is_dir() and not journal.is_symlink() and any(journal.iterdir()):
@@ -386,7 +421,7 @@ def create(state, out, now=None, media=None) -> dict:
         if bad or mbad: return {"result": "refused", "problems": bad + mbad}
         if unsettled: return {"result": "unsettled", "problems": unsettled}  # a photo write may be in flight
         now = now or datetime.now(timezone.utc)
-        final = dest_root / f"hass-state-{now.strftime('%Y%m%dT%H%M%SZ')}"
+        final = dest_root / now.strftime(STAMP)
         if os.path.lexists(final): return {"result": "exists", "backup": str(final)}
         dest = dest_root / f".{final.name}.partial-{os.getpid()}"  # built aside (dot name), renamed to final last
         dest.mkdir(mode=0o700)
@@ -426,7 +461,9 @@ def create(state, out, now=None, media=None) -> dict:
                         return {'result': 'unsettled', 'problems': [f'not settled: {rel}']}
             except _StoreBusy: return {"result": "busy", "problems": [f"till store in use: {rel}"]}  # a write is in flight; retry
             hashes[rel] = hashlib.sha256(_read(dest / rel)).hexdigest()
-        doc = {"schemaVersion": 1, "createdAt": now.isoformat(), "worktree": cfg["worktree"], "files": hashes}
+        # Two states can share a worktree and an output, so retention needs the state itself: its path and inode.
+        doc = {"schemaVersion": 1, "createdAt": now.isoformat(), "worktree": cfg["worktree"], "files": hashes,
+               "source": {"state": str(sdir.resolve()), "inode": sdir.stat().st_ino}}
         if closed_gate or any(rel.startswith("clover/") and rel != CLOVER for rel in files):
             # Older readers only restore manifest files, not flags. Never copy source marker bytes.
             _private_dirs(dest / GATE_DIR)
@@ -439,8 +476,10 @@ def create(state, out, now=None, media=None) -> dict:
             doc["contentCommit"] = commit
             # pack.threads=1: multi-threaded delta search packs the same HEAD differently from run to run, so two backups
             # of one commit hashed differently and `diff` reported content.bundle as changed (main red, CI and local).
-            _git_ro(cfg["worktree"], "-c", "pack.threads=1", "bundle", "create", str(dest / BUNDLE), "HEAD")
-            if not _bundle_holds(dest / BUNDLE, commit):
+            # _git_ro returns stdout only. A failed pack can still leave a readable HEAD declaration.
+            packed = editor._git(cfg["worktree"], "--no-optional-locks", "-c", "pack.threads=1",
+                                 "bundle", "create", str(dest / BUNDLE), "HEAD")
+            if packed.returncode or not _bundle_holds(dest / BUNDLE, commit):
                 return {"result": "refused", "problems": ["content bundle does not hold contentCommit"]}
             os.chmod(dest / BUNDLE, 0o600)
             hashes[BUNDLE] = hashlib.sha256(_read(dest / BUNDLE)).hexdigest()
@@ -448,11 +487,17 @@ def create(state, out, now=None, media=None) -> dict:
         if mroot or mfiles: doc["media"] = {"originals": originals}
         _write_new(dest / (MANIFEST + ".tmp"), json.dumps(doc, indent=2, sort_keys=True).encode("utf-8"))
         os.replace(dest / (MANIFEST + ".tmp"), dest / MANIFEST)  # last: a backup without it is incomplete
+        published = dest.lstat() if retention_fd is not None else None
         _rename_noreplace(dest, final)  # a final dir that appeared meanwhile (even empty) is refused, never replaced
         undo.pop_all()  # renamed in: nothing left to clean up
-    extra = {"media": originals} if mroot or nroot else {}  # settled: one sidecar per original
-    return {"result": "ok", "backup": str(final), "files": len(hashes), "contentCommit": commit,
-            "contentBundle": BUNDLE in hashes, **extra}
+    result = {"result": "ok", "backup": str(final), "files": len(hashes), "contentCommit": commit,
+              "contentBundle": BUNDLE in hashes}
+    if mroot or nroot: result["media"] = originals
+    if retention_fd is not None:
+        if (cfg.get("settings") or {}).get("npp") and not nroot:
+            return {**result, "result": "unverified", "removed": 0, "problems": ["configured media unavailable"]}
+        result.update(_retain(retention_fd, final, published, doc, cfg))
+    return result
 
 def _git_ro(wt, *args) -> str:
     """git stdout, or "" if git is missing or its output is not UTF-8 (e.g. a crafted ref name); read-only callers only."""
@@ -724,6 +769,155 @@ def drill(backup, into, worktree, media_into=None, now=None, content_into=None) 
         **{k: out[k] for k in ("media", "mediaRestored", "contentRestored", "contentCheck", "nppOff") if k in out}}
 
 NAME_RE = re.compile(r"hass-state-[0-9]{8}T[0-9]{6}Z")  # create()'s folder name; the name is the UTC time
+
+
+def _identity(st):
+    return st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size
+
+
+def _private_dir(st, device):
+    return (st.st_dev == device and st.st_uid == os.getuid() and stat.S_ISDIR(st.st_mode)
+            and stat.S_IMODE(st.st_mode) == 0o700)
+
+
+def _inventory(parent, name, layout, device, sync=False):
+    """Fingerprint exactly the writer's layout. Never descend into extra directories or follow a link.
+    A leaf is a single private regular file. Sync the newly published tree bottom up before expiring anything."""
+    st = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if layout is None:
+        # Same file contract as writer locks: owned, regular, 0600, one link.
+        if st.st_dev != device or not _private_lock(st): return None
+        if name.endswith(".sqlite3") and not st.st_size: return None  # SQLite accepts zero bytes as a new database
+        if sync:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            try:
+                if _identity(os.fstat(fd)) != _identity(st): return None
+                os.fsync(fd)
+            finally: os.close(fd)
+        return _identity(st), None
+    if not _private_dir(st, device): return None
+    with _directory(name, parent) as fd:
+        if _identity(os.fstat(fd)) != _identity(st) or set(os.listdir(fd)) != layout.keys(): return None
+        children = {}
+        for key, sub in layout.items():
+            child = _inventory(fd, key, sub, device, sync)
+            if child is None: return None
+            children[key] = child
+        if sync: os.fsync(fd)
+        return _identity(st), children
+
+
+class _Changed(Exception):
+    """The directory, a verified keeper or an expiry candidate changed under the output lock."""
+
+
+def _check_inventory(parent, name, snapshot, *, expire=False):
+    """Recheck the entire plan before the first removal. At expiry unlink only those same, known leaves.
+    Even a new entry arriving during removal is spared (rmdir fails on a nonempty directory)."""
+    identity, children = snapshot
+    if _identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != identity: raise _Changed
+    if children is None:
+        if expire: os.unlink(name, dir_fd=parent)
+        return
+    with _directory(name, parent) as fd:
+        if _identity(os.fstat(fd)) != identity or set(os.listdir(fd)) != children.keys(): raise _Changed
+        for key, child in children.items():
+            _check_inventory(fd, key, child, expire=expire)
+        if expire:
+            if not os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=parent, follow_symlinks=False)): raise _Changed
+            os.rmdir(name, dir_fd=parent)
+
+
+def _standalone_bundle(path, commit):
+    # list-heads alone accepts a truncated pack or a bundle requiring an earlier commit. This writer
+    # produces exactly HEAD, no prerequisites. Check the Git pack trailer as well as verify's file hash.
+    data = _read(path)
+    head = f"{commit} HEAD\n\n".encode("ascii")
+    for version in (b"# v2 git bundle\n", b"# v3 git bundle\n@object-format=sha1\n"):
+        if data.startswith(version + head + b"PACK"):
+            pack = memoryview(data)[len(version) + len(head):-20]
+            return len(pack) >= 12 and hashlib.sha1(pack, usedforsecurity=False).digest() == data[-20:]
+    return False
+
+
+def _recovery_point(fd, path, cfg, source, expected=None):
+    """Only a complete, standalone copy of this state (source) can count toward 30 or be expired.
+    Keep verify/restore compatible with older formats that are insufficient evidence for deletion."""
+    device = os.fstat(fd).st_dev
+    if not _private_dir(path.lstat(), device): return None
+    try: manifest = (path / MANIFEST).lstat()
+    except FileNotFoundError: return None
+    if not _private_lock(manifest) or manifest.st_dev != device: return None
+    doc = _manifest(path)
+    if not doc or doc["worktree"] != cfg["worktree"] or type(doc["schemaVersion"]) is not int: return None
+    if expected is not None and doc != expected: return None
+    if doc.get("source") != source: return None  # another state, or a copy made before sources were recorded
+    if (doc.keys() - {"schemaVersion", "createdAt", "worktree", "source", "files", "contentCommit", "media"}
+            or "contentCommit" not in doc or BUNDLE not in doc["files"]
+            or "media" in doc and (not isinstance(doc["media"], dict) or doc["media"].keys() != {"originals"})):
+        return None
+    try: stamp = datetime.fromisoformat(doc.get("createdAt"))
+    except (TypeError, ValueError): return None
+    if stamp.tzinfo != timezone.utc or stamp.isoformat() != doc["createdAt"] or stamp.strftime(STAMP) != path.name:
+        return None
+    layout = {MANIFEST: None}
+    for rel in doc["files"]:
+        *parts, leaf = rel.split("/")
+        folder = layout
+        for part in parts: folder = folder.setdefault(part, {})
+        folder[leaf] = None
+    if "media" in layout: layout["media"].setdefault("originals", {})  # also created for NPP-only backups
+    snapshot = _inventory(fd, path.name, layout, device, sync=expected is not None)
+    if snapshot is None or verify(path) != {"result": "ok", "files": len(doc["files"])}: return None
+    if not _standalone_bundle(path / BUNDLE, doc["contentCommit"]): return None
+    copied = json.loads(_read_small(path / CONFIG, editor.MAX_CONFIG))
+    if expected is not None and copied != cfg: return None
+    settings = copied.get("settings") or {}
+    if not isinstance(settings, dict): return None
+    if settings.get("npp") and (DB not in doc["files"] or _open_job_problems(path / DB, doc["files"])): return None
+    return snapshot
+
+
+def _retain(fd, final, published, doc, cfg):
+    """Called only after a successful no-replace rename, still holding the output flock. No standalone purge."""
+    points, removed, protected = [], 0, 0
+    phase = "verification"
+    try:
+        root = os.fstat(fd)
+        if (not _private_dir(root, root.st_dev) or not os.path.samestat(root, final.parent.lstat())
+                or not os.path.samestat(published, final.lstat())): raise _Changed
+        current = _recovery_point(fd, final, cfg, doc["source"], doc)
+        if current is None:
+            return {"result": "unverified", "removed": 0, "problems": ["new recovery point not verified"]}
+        os.fsync(fd)
+        points.append((final.name, current))
+        for name in sorted(os.listdir(fd), reverse=True):
+            if name == final.name or not NAME_RE.fullmatch(name): continue
+            try: datetime.strptime(name, STAMP)
+            except ValueError: continue
+            point = _recovery_point(fd, final.parent / name, cfg, doc["source"])
+            if point is None:
+                protected += 1
+                continue
+            if name > final.name: raise _Changed  # clock rollback: this run did not produce the newest copy
+            points.append((name, point))
+        for name, snapshot in points: _check_inventory(fd, name, snapshot)
+        if _identity(root) != _identity(final.parent.lstat()): raise _Changed
+        if len(points) > KEEP:
+            phase = "expiry"
+            for name, snapshot in reversed(points[KEEP:]):
+                if not os.path.samestat(root, final.parent.lstat()) or _identity(final.lstat()) != current[0]:
+                    raise _Changed
+                _check_inventory(fd, name, snapshot, expire=True)
+                removed += 1
+            os.fsync(fd)
+    except (_Changed, OSError, ValueError, sqlite3.DatabaseError, RecursionError):
+        return {"result": "retention-failed", "step": phase, "removed": removed,
+                "problems": ["backup set changed or could not be checked" if phase == "verification"
+                             else "expiry interrupted; inspect older copies before retrying"]}
+    return {"retention": "verified", "kept": len(points) - removed, "removed": removed, "protected": protected}
+
+
 def _listed(entry):  # (manifest doc or None, problem or None); a symlink is never followed
     if entry.is_symlink(): return None, "symlink"
     if not entry.is_dir(follow_symlinks=False): return None, "not a folder"
@@ -789,7 +983,9 @@ def main(argv=None) -> int:
             rows = list_backups(args.out)
             for row in [rows] if isinstance(rows, dict) else rows: print(json.dumps(row, ensure_ascii=False))
             return 2 if isinstance(rows, dict) else 0  # refused: --out missing or a link
-        out = create(args.state, args.out, media=args.media) if args.cmd == "create" else verify(args.backup) \
+        # The installer also starts hass-backup.service. Only the timer's normal create can expire history.
+        nightly = args.cmd == "create" and args.media is None and os.environ.get("TRIGGER_UNIT") == "hass-backup.timer"
+        out = create(args.state, args.out, media=args.media, nightly=nightly) if args.cmd == "create" else verify(args.backup) \
             if args.cmd == "verify" else diff(args.old, args.new) if args.cmd == "diff" \
             else drill(args.backup, args.into, args.worktree, args.media_into, content_into=args.content_into) \
             if args.cmd == "drill" else restore(args.backup, args.into, args.worktree, paused=args.paused,

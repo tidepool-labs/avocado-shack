@@ -62,9 +62,10 @@ class AtomicCreateTests(BackupTestCase):
         hashes = {rel: hashlib.sha256((self.final / rel).read_bytes()).hexdigest() for rel in files}
         cfg = json.loads((self.repo.state / "config.json").read_text("utf-8"))
         doc = {"schemaVersion": 1, "createdAt": STAMP.isoformat(), "worktree": cfg["worktree"], "files": hashes,
-               "contentCommit": git(self.repo.wt, "rev-parse", "HEAD")}
+               "contentCommit": git(self.repo.wt, "rev-parse", "HEAD"),
+               "source": {"state": str(self.repo.state.resolve()), "inode": self.repo.state.stat().st_ino}}
         self.assertEqual((self.final / statebackup.MANIFEST).read_bytes(),
-                         json.dumps(doc, indent=2, sort_keys=True).encode("utf-8"))  # main's manifest bytes
+                         json.dumps(doc, indent=2, sort_keys=True).encode("utf-8"))  # the whole manifest, byte for byte
         self.assertEqual(os.stat(self.final).st_mode & 0o777, 0o700)
 
     def test_snapshot_failure_leaves_nothing(self):

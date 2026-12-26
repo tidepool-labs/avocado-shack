@@ -12,10 +12,12 @@ from pathlib import Path
 import re
 from secrets import token_hex
 import socket
+import ssl
 import stat
+import termios
 from threading import Lock
 from time import monotonic, sleep, time
-from urllib.parse import unquote_to_bytes
+from urllib.parse import unquote_to_bytes, urlsplit
 
 HEAD_LIMIT, FORM_LIMIT, VISITORS, SECONDS, WINDOW, BACK = 16 * 1024, 32 * 1024, 8, 3, 120, 4
 FORM = b"application/x-www-form-urlencoded"
@@ -389,6 +391,30 @@ def serve(port, minutes, log, manifest):
         sleep(min(BACK, minutes * 60))   # a door that died beside it couldn't come back until now
 
 
+def cut_off(url, mark):
+    """Sends 2 of a form's 30 bytes. `cut` only when the other end took them and gave not one byte back in 5 seconds."""
+    to = urlsplit(url)
+    head = (f"POST /admin/sign-in HTTP/1.1\r\nHost: {to.netloc}\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+            f"Cookie: probe={mark}\r\nContent-Length: 30\r\n\r\na=").encode()
+    try:
+        sock = socket.create_connection((to.hostname, to.port or {"https": 443, "http": 80}[to.scheme]), 10)
+        if to.scheme == "https":
+            tls = ssl.create_default_context()
+            tls.set_alpn_protocols(["http/1.1"])
+            sock = tls.wrap_socket(sock, server_hostname=to.hostname)
+        with sock:
+            sock.sendall(head)
+            sock.settimeout(5)
+            try:
+                sock.recv(1)   # a byte, or the other end hung up
+            except TimeoutError:
+                waiting = fcntl.ioctl(sock, termios.TIOCOUTQ, bytes(4))
+                return "cut" if waiting == bytes(4) else "000"   # nothing of ours is still on its way
+    except OSError:
+        pass
+    return "000"
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--port", type=int)
@@ -399,16 +425,19 @@ def main():
         modes.add_argument(flag)
     modes.add_argument("--sent", metavar="NUMBER")
     modes.add_argument("--got", nargs=2, metavar=("NUMBER", "STATUS"))
+    modes.add_argument("--cut", nargs=2, metavar=("URL", "MARK"))
     cli.add_argument("--again", nargs="+", metavar="NUMBER")
     args = cli.parse_args()
     if args.log is not None and (args.port is None or not 0 <= args.port <= 65535 or not 0 < (args.minutes or 0) <= 180):
         cli.error("need --port, --log and 0 < --minutes <= 180")
     if args.log is None and (args.port is not None or args.minutes is not None):
         cli.error("only serving uses --port and --minutes")
-    if (args.make is None) == (args.marks is None):
-        cli.error("use --make on its own, otherwise supply --marks")
+    if (args.make is None and args.cut is None) == (args.marks is None):
+        cli.error("use --make or --cut on its own, otherwise supply --marks")
     if args.again and not args.read:
         cli.error("--again needs --read LOG")
+    if args.cut:
+        return print(cut_off(*args.cut))
     try:
         if args.make is not None:
             with open_log(args.make, "w+") as file:

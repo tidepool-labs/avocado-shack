@@ -56,10 +56,18 @@ def write(path, data):
 
 
 @contextmanager
-def only_run(out, page):
-    """One run at a time for this folder and for this page, from reading the report to the last write: an older run never lands on a newer one."""
+def only_run(out, page, report=None):
+    """Keep a managed report stable until the last picture and page write. Standalone exports have no intake lock."""
     held = []
     try:
+        if report is not None and Path(report).name == "report.json":
+            try:
+                fd = os.open(Path(report).with_name("run.lock"), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except FileNotFoundError:
+                pass
+            else:
+                held.append(fd)
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         for path, how in ((out, os.O_RDONLY | os.O_DIRECTORY), (Path(page).with_name(f".{Path(page).name}.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW)):
             held.append(os.open(path, how | os.O_CLOEXEC, 0o600))
             fcntl.flock(held[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -171,7 +179,16 @@ def page_text(parts, status, st):
 
 def read_drafts(path):
     """Check the whole report before clear_old can withdraw any earlier output."""
-    report = json.loads(Path(path).read_text("utf-8"))
+    path = Path(path)
+    raw = path.read_bytes()
+    if path.name == "report.json":
+        progress = path.with_name("progress.json")
+        if progress.exists() or path.with_name("run.lock").exists():
+            latest = json.loads(progress.read_text("utf-8"))
+            if (not isinstance(latest, dict) or latest.get("state") not in ("waiting", "finished")
+                    or latest.get("report_sha256") != render.sha(raw)):
+                raise ValueError("the last photo intake did not finish this report")
+    report = json.loads(raw.decode("utf-8"))
     if not isinstance(report, dict) or not isinstance(report.get("products"), list):
         raise ValueError("missing product list")
     drafts = []
@@ -215,10 +232,10 @@ def main(argv=None):
     out = Path(args.out)
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        with only_run(out, args.page):
+        with only_run(out, args.page, args.report):
             return make(args, out)
     except BlockingIOError:
-        print(f"another run is using {out} or {args.page}; nothing was changed", file=sys.stderr)
+        print("another run is using the intake, picture folder or page; nothing was changed", file=sys.stderr)
         return 75
 
 

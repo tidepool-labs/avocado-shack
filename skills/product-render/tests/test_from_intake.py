@@ -1,6 +1,7 @@
 """Pictures for a photo drop: the first good photo of a product wins, a product without one is listed with the reason, nothing is made twice.
 
 No model file needed: the renderer is replaced. Needs the picture packages, like test_product_render.py."""
+import fcntl
 import io
 import json
 import sys
@@ -130,6 +131,20 @@ class FromIntake(unittest.TestCase):
         self.assertEqual(self.run_report()[0], 2)
         self.assertEqual({p.name: p.stat().st_mtime_ns for p in self.out.iterdir()}, written)
         self.assertEqual(self.asked, ["good a"])
+
+    def test_busy_intake_does_not_publish_or_withdraw_an_old_report(self):
+        self.photos(a="good a")
+        self.run_all(product("a.jpg", name="Marmalade"))
+        page = self.dir / "p.html"
+        before = page.stat().st_mtime_ns
+        with (self.dir / "run.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.run_report()[0], 75)
+            self.assertEqual(before, page.stat().st_mtime_ns)
+        # An intake work folder missing its progress is not a standalone export.
+        self.assertEqual(self.run_report()[0], 2)
+        self.assertNotIn("Marmalade", page.read_text())
+        self.assertEqual(len(list(self.out.glob("*.webp"))), 1)
 
     def test_one_run_at_a_time_for_a_folder_and_for_a_page(self):
         self.photos(a="good a")

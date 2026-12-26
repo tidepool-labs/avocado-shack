@@ -7,8 +7,8 @@ its metadata (place, phone) first; only that copy is scanned here and read by Ha
 host.json). Each reading is kept in ``reads/`` by picture, so a stopped run goes on where it was and a photo is never read twice.
 
 Made for hundreds of photos without anybody watching: ``progress.json`` in the work folder says how far it is; a file that is still being
-copied waits; after five failed readings in a row it stops asking. Exit 0: every photo was looked at. Exit 75: some still wait, run it
-again later (a service with a restart does that). The page is written both times.
+copied waits; after five failed readings in a row it stops asking. Exit 0: every photo was looked at. Exit 75: some still wait or a run
+is busy. Try later. A complete or partial report has a matching digest in progress.json. Other visible files are listed without being read.
 
 Rules, in this order:
   1. Photos belong together when they show the same barcode, or the same maker, name and size, all three read. Nothing else joins them: a
@@ -527,7 +527,7 @@ def page(out, looks, now):
     for say, title in TITLES:
         rows = [r for r in out["products"] if r["verdict"] == say]
         parts.append(f"<h2>{title}: {len(rows)}</h2>" + "".join(map(card, rows)))
-    parts.append(f"<h2>Photos not used: {len(out['unusable'])}</h2><ul>" + "".join(f"<li>{esc(u['photo'])}: {esc(u['why'])}</li>" for u in out["unusable"]) + "</ul>")
+    parts.append(f"<h2>Files not used: {len(out['unusable'])}</h2><ul>" + "".join(f"<li>{esc(u['photo'])}: {esc(u['why'])}</li>" for u in out["unusable"]) + "</ul>")
     return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">'
             f"<title>Avocado Shack photo intake</title><style>{CSS}</style><h1>Photo intake</h1><p>Made {now:%B %-d, %Y, %-I:%M %p}. Nothing here is on the website or the till.</p>"
             + "".join(parts) + "</html>\n")
@@ -543,7 +543,8 @@ def only_run(work, page):
             try:
                 fcntl.flock(held[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise SystemExit("another intake run is using this folder or page; wait for it") from None
+                print("another intake run is using this folder or page; wait for it", file=sys.stderr)
+                raise SystemExit(75) from None
         yield
     finally:
         for fd in held:
@@ -573,7 +574,7 @@ def main(argv=None):
         photos, skipped = [], []
 
         def tell(done, waiting, state="reading", **result):
-            write(work / "progress.json", json.dumps({"photos": len(photos), "done": done - waiting, "waiting": waiting, "state": state,
+            write(work / "progress.json", json.dumps({"photos": len(photos), "other_files": len(skipped), "done": done - waiting, "waiting": waiting, "state": state,
                                                       "at": datetime.now(ZoneInfo("America/Los_Angeles")).isoformat(timespec="seconds"), **result}))
         # The picture step also runs after errors. Withdraw the previous completion before any source can fail.
         tell(0, 0)
@@ -598,7 +599,8 @@ def main(argv=None):
         write(args.page, page(out, looks, datetime.now(ZoneInfo("America/Los_Angeles"))))
         waiting = sum("waits" in x for x in looks)
         tell(len(looks), waiting, "waiting" if waiting else "finished", report_sha256=hashlib.sha256(report.encode()).hexdigest())
-    print(json.dumps({"photos": len(looks), "waiting": waiting, "not used": len(out["unusable"]) - waiting, **{say: sum(r["verdict"] == say for r in out["products"]) for say, _ in TITLES}}))
+    print(json.dumps({"photos": len(looks), "other files": len(skipped), "waiting": waiting, "not used": len(out["unusable"]) - waiting - len(skipped),
+                      **{say: sum(r["verdict"] == say for r in out["products"]) for say, _ in TITLES}}))
     return 75 if waiting else 0
 
 

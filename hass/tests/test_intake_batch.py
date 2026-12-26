@@ -2,6 +2,7 @@
 Run: python3 -m unittest discover -s hass/tests -p 'test_intake_batch.py' -v
 """
 import hashlib
+import io
 import json
 import os
 import tempfile
@@ -517,8 +518,10 @@ class LookTests(unittest.TestCase):
             (self.dir / name).mkdir()
         with intake.only_run(self.dir / "a", page):
             for work, out in ((self.dir / "a", self.dir / "other.html"), (self.dir / "b", page)):
-                with self.assertRaisesRegex(SystemExit, "another intake run"), intake.only_run(work, out):
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as errors, self.assertRaises(SystemExit) as stopped, intake.only_run(work, out):
                     self.fail("a second run got in")
+                self.assertIn("another intake run", errors.getvalue())
+                self.assertEqual(stopped.exception.code, 75)
         with intake.only_run(self.dir / "a", page):   # free again
             pass
 

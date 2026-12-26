@@ -98,9 +98,9 @@ class PublishedSite(unittest.TestCase):
         template = (sitegen.TEMPLATE_DIR / sitegen.CATALOG_CARD).read_text(encoding="utf-8")
         product = dict(status="active", name='A <B> & "C" {{D}}', description="Tasty", category="pantry",
                        brand="Producer not identified", image="assets/products/photo-product-002.webp",
-                       sellingPrice="900.01", available="yes", available_on="2026-12-25", cost="899.99", stock=456)
+                       available="yes", available_on="2026-12-25", cost="899.99", stock=63427)
         holds = [dict(product, id=f"photo-product-{n:03}") for n in (8, 9, 10, 12, 30)]
-        content = replace(self.content, products=[dict(product, id="edited", supplier="Morro Bay"),
+        content = replace(self.content, products=[dict(product, id="edited", supplier="Morro Bay", sellingPrice="900.01 per lb"),
                           dict(product, id="no-origin"), dict(product, id="removed", status="hidden"),
                           dict(product, id="produce", category="fruit"),
                           dict(product, id="photo-product-018", category="vegetables"), *holds])
@@ -108,13 +108,16 @@ class PublishedSite(unittest.TestCase):
         self.assertEqual(re.findall(br'data-product-id="([^"]+)"', result), [b"photo-product-018", b"edited", b"no-origin"])
         records, _ = json.JSONDecoder().raw_decode(script.decode().removeprefix("const catalog="))
         self.assertEqual([row["id"] for row in records], ["edited", "no-origin", "photo-product-018"])
+        self.assertEqual(records[0]["sellingPrice"], "900.01 per lb")
+        self.assertTrue(all("sellingPrice" not in row for row in records[1:]))
+        self.assertEqual(result.count(b'<noscript><p class="product-meta product-price">$900.01 per lb</p></noscript>'), 1)
         self.assertIn(b'A &lt;B&gt; &amp; &quot;C&quot; &#123;&#123;D&#125;&#125;', result)
         self.assertIn(b'<p class="origin-label">From Morro Bay</p>', result)
         self.assertEqual(result.count(b'class="origin-label"'), 1)
         self.assertIn(b'id="gallery-empty" hidden', result)
         self.assertIn(b'itemprop="image"', result)
         self.assertNotIn(b'Enable JavaScript', result)
-        self.assertNotRegex(result + script, br'900\.01|899\.99|"(?:stock|cost|availabilityState|availabilityCheckedOn|offers)"')
+        self.assertNotRegex(result + script, br'899\.99|63427|"(?:stock|cost|availabilityState|availabilityCheckedOn|offers)"')
 
     def test_no_commerce_surface_in_any_published_file(self):
         # Positive control: the same patterns find the archived commerce page in the working folder.
@@ -125,6 +128,11 @@ class PublishedSite(unittest.TestCase):
                 continue  # stylesheet selectors are not a visitor surface; markup and copy are checked below
             if rel == "shop.js":  # HASS-SITE-PRICE-1: exempt only the approved read-only card fragment
                 text = text.replace('<p class="product-meta product-price">$${esc(p.sellingPrice)}</p>', '', 1)
+            if rel == "index.html":  # One matching fallback per approved product, never other commerce markup.
+                for p in self.content.active_products():
+                    if p.get("sellingPrice"):
+                        fragment = f'<noscript><p class="product-meta product-price">${p["sellingPrice"]}</p></noscript>'
+                        text = text.replace(fragment, '', 1)
             with self.subTest(rel=rel):
                 self.assertEqual(len(COMMERCE_MARKUP.findall(text)), 0, f"commerce markup in {rel}")
                 self.assertEqual(len(COMMERCE_WORDS.findall(text)), 0, f"commerce wording in {rel}")

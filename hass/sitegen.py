@@ -205,9 +205,7 @@ def _catalog_js(content: Content, *, public=False, products=None) -> bytes:
     records = []
     for p in content.active_products() if products is None else products:
         record = {k: v for k, v in p.items() if k in PRODUCT_PUBLIC_FIELDS + PRODUCT_OPTIONAL_PUBLIC}
-        if public:
-            record.pop("sellingPrice", None)
-        elif _known_word(p.get("available")) and iso_day(p.get("available_on")) is not None:
+        if not public and _known_word(p.get("available")) and iso_day(p.get("available_on")) is not None:
             record["availabilityState"], record["availabilityCheckedOn"] = p["available"], p["available_on"]
         records.append(record)
     day = checked_on(content.store)
@@ -597,6 +595,10 @@ def _public_catalog(page: bytes, card_template: str, content: Content) -> tuple[
                       f'<span itemprop="name">{escape(brand)}</span></p>'
                       if brand not in ("Producer not identified", "From the market") else ""),
             "origin": f'<p class="origin-label">{escape(origin)}</p>' if origin else "",
+            # The published compact JS renderer intentionally hides prices.
+            # Supply the approved price only in the scripts-off fallback.
+            "price": (f'<noscript><p class="product-meta product-price">${escape(p["sellingPrice"])}</p></noscript>'
+                      if p.get("sellingPrice") else ""),
         }))
     grid_body = ("\n" + "".join(cards)).encode("utf-8") if cards else b""
     page = _CATALOG_GRID.sub(lambda m: m[1] + grid_body + b"</div>", page, count=1)

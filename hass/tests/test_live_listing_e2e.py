@@ -14,7 +14,7 @@ Checked (answers the checker RETURN on #662 at bc9807ff, items 1-4, and MONDAY-P
   2. every message (card, Saved, Posted, undo) goes to the initiating chat only;
   3. the published tree differs from the baseline exactly in the new product's files, over the UNION of paths, every catalog
      record except the new id is byte-for-byte the baseline record; the new served card carries the approved name and
-     description but no price, and points at the new picture, whose served bytes are G's photo;
+     description and scripts-off price, and points at the new picture, whose served bytes are G's photo;
   4. stale served bytes withhold `Posted:`; matching bytes release it exactly once; an undo while the change is still being
      checked is answered "still being checked" and pushes nothing; a listing that never landed (STOP at the yes) has no undo
      at all ("There's nothing to undo.", no undo draft, no release record) - not the UNDO_NOT_LIVE refusal;
@@ -367,10 +367,10 @@ class FirstRealListing(la.LiveAddEndToEnd):
         records = catalog_records(after["catalog-products.js"])
         [pid] = records.keys() - base_catalog.keys()
         self.assertEqual({k: v for k, v in records.items() if k != pid}, base_catalog)
-        # The approval includes price privately; neither public representation carries it.
+        # Both public representations retain the approved selling price, not cost or stock.
         served = json.loads(records[pid])
-        self.assertEqual((served["name"], served["description"]), (product["name"], product["description"]))
-        self.assertNotIn("sellingPrice", served)
+        self.assertEqual((served["name"], served["description"], served["sellingPrice"]),
+                         (product["name"], product["description"], f"{PRICE} each"))
         self.assertEqual(served["name"], listing["name"])
         photo = f"assets/products/photo-{hashlib.sha256(PHOTO).hexdigest()[:16]}.jpg"
         self.assertEqual((served["image"], new_pictures), (photo, {photo}))
@@ -379,7 +379,7 @@ class FirstRealListing(la.LiveAddEndToEnd):
         card = rest.split("</article>", 1)[0]
         for value in (served["name"], served["description"], photo):
             self.assertIn(html.escape(value), card)
-        self.assertNotIn(PRICE, card)
+        self.assertIn(f'<noscript><p class="product-meta product-price">${PRICE} each</p></noscript>', card)
         self.assertEqual(after[photo], PHOTO)
         self.assert_private_stays_private([(rel, after[rel]) for rel in sorted(changed)])
         # (4b) stale served bytes: the change is not confirmed and no `Posted:` goes out

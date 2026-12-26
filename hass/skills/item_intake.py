@@ -154,7 +154,7 @@ _UNPARSED_PURCHASE = re.compile(
     r"^(?:(?:I|we)\s+)?(?:got|bought|purchased)\s+"
     r"(?:them|these|it|\d+(?:\s+[a-z]+){0,3})\s+(?:at|for))\s*:?\s*$", re.I,
 )
-_SELLING_WORD = re.compile(r"\b(?:sell(?:ing)?|sale\s+price|retail)\b", re.I)
+_SELLING_WORD = re.compile(r"\b(?:sell(?:ing)?|(?:sale|asking|my|our)\s+price|retail)\b", re.I)
 _BASIS_WORDS = r"lbs?|pounds?|each|items?|baskets?"
 _BARE_BASIS_WORDS = "|".join(UNIT_WORDS) + r"|kilos?|kilograms?|liters?|litres?"
 _BASIS_TAIL_CUE = re.compile(

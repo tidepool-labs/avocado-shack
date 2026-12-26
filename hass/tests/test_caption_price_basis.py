@@ -71,7 +71,8 @@ class CaptionPriceBasis(unittest.TestCase):
                                 ("got them for $12 a dozen", "2"), ("got them for $20 per pound", "5"),
                                 ("my cost: $20 a case", "5"), ("we're paying $20 a case", "5"),
                                 ("they were $20 a case from the farm", "5"), ("quoted $20 a case", "5"),
-                                ("we paid about $20 a case", "5"), ("our cost is about $20 a case", "5")):
+                                ("we paid about $20 a case", "5"), ("our cost is about $20 a case", "5"),
+                                ("our purchase price was $20 a case", "5")):
             caption = f"Add pear syrup; {purchase}; sell ${price} each"
             with self.subTest(purchase=purchase):
                 remainder, facts = intake.caption_answers(caption, require_consistent=True)
@@ -88,11 +89,14 @@ class CaptionPriceBasis(unittest.TestCase):
         self.assertNotIn("price", intake.caption_answers(caption, numbers)[1])
         self.assertEqual(intake.caption_answers(caption, require_consistent=True), (caption, None))
         self.assertEqual(route._typed_listing_numbers(caption, {}), {})
-        for rate in ("$9 per crate retail", "sell $9 per kg", "$9 per dozen"):
+        for rate in ("$9 per crate retail", "sell $9 per kg", "$9 per dozen", "my price was $20 a case",
+                     "our asking price is $9 per dozen"):
             for sales in ((rate, "sell $5 each"), ("sell $5 each", rate)):
                 with self.subTest(sales=sales):
                     mixed = "; ".join(("Add pear syrup", *sales))
                     self.assertEqual(intake.caption_answers(mixed, require_consistent=True), (mixed, None))
+                    listing = {"intake": {"price": "5.00", "sold_by": "item"}}
+                    self.assertEqual(route.check_listing(listing, mixed, latest=mixed), (route.CAPTION_CHECK, True))
 
     def test_supported_basis_can_precede_ordinary_words(self):
         for phrase in ("per pound please", "a pound today", "/lb this morning"):

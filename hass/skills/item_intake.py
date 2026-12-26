@@ -147,6 +147,15 @@ _CAPTION_BREAK = re.compile(
     r"(?<=\w)[.!]\s+(?=" + _SELL + r"|" + _PURCHASE + r")|"
     r"(?<=\d)\s+(?=sell(?:ing)?\b)|\s*/\s*(?=sell(?:ing)?\b)", re.I)
 _SLASH_COST = re.compile(r"\s*\$\d+(?:\.\d{1,2})?\s*")
+_CAPTION_COST = r"bought|purchased|paid|costs?|wholesale"
+_INLINE_COST = re.compile(r"\b(?:" + _CAPTION_COST + r")(?:\s+(?:at|for))?\s*$", re.I)
+_BASIS_WORDS = r"lbs?|pounds?|each|items?|baskets?"
+_SALE_BASIS = re.compile(
+    r"(?P<amount>\$\s*\d+(?:\.[\do]+)?|\b(?:dollars?|bucks?|cents?|usd)\b|\b\d+(?:\.\d+)?)"
+    r"(?P<basis>\s*(?:/|(?:per|a|an|for|by)\b|(?:per|a)(?=[a-z]+$)).*"
+    r"|\s+(?:" + _BASIS_WORDS + r"|apiece)\b.*"
+    r"|\s+(?:" + "|".join(UNIT_WORDS) + r"|kilos?|kilograms?|liters?|litres?))$", re.I,
+)
 
 
 def caption_spans(caption):
@@ -166,9 +175,9 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
     """Separate typed finance spans from public words. Never called on image output.
 
     Ambiguous clauses stay untouched for the existing refusal/question path, not guessed.
-    Repeated conflicting answers are not seeded. When a caller wants to advance a
-    draft without asking, require_consistent returns None for the answers on a
-    conflict, distinct from an empty dict when no typed amounts were recognized.
+    Repeated conflicting answers and unsupported sale bases are not seeded.
+    require_consistent returns None in those cases, distinct from an empty dict
+    when no typed amounts were recognized.
     """
     # _read_intake tags photo turns in the existing per-turn handoff. Their
     # caption must keep the original routing into the label/preview path.
@@ -177,7 +186,7 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
         extracted, photo = extracted["photo_fields"], True
     if not photo and re.match(r"\s*(?:(?:add|description)\s*:|say\s+it['’]s\b|(?:rename|change the name)\b)", caption, re.I):
         return caption, {}  # literal copy edits are not instructions to change the price
-    basis = r"(?:(?:\s*/\s*|\s+(?:(?:per|a)\s+)?)(?:lbs?|pounds?|each|items?|baskets?))"
+    basis = r"(?:(?:\s*/\s*|\s+(?:(?:per|a)\s+)?)(?:" + _BASIS_WORDS + r"))"
     cash = r"(?P<amount>\$\s*[0-9]{1,6}(?:\.(?:[0-9]{1,2}|[0-9]O))?)"
     stock = (r"(?P<count>\d+)\s+(?P<unit>lb|pounds?|items?|each)\s+in\s+stock" if photo else
              r"(?P<count>[0-9]{1,6})\s+(?P<unit>lbs?|pounds?|items?|each)\s+in\s+stock")
@@ -195,10 +204,26 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
                       "", part.strip().rstrip(".!"), flags=re.I)
         got, price_basis = {}, ""
         purchase = re.fullmatch(r"(?:bought|got|purchased)\s+(\d+)(?:\s+of\s+(?:these|them))?\s+(?:at|for)\s+(.+)", text, re.I)
-        money = re.fullmatch(r"(bought|purchased|paid|costs?|wholesale|sell|selling|(?:sale\s+)?price|retail)"
+        money = re.fullmatch(r"(" + _CAPTION_COST + r"|sell|selling|(?:sale\s+)?price|retail)"
                              r"(?:\s+(?:it|them))?(?:\s+(?:for|at))?\s*:?\s+(.+)", text, re.I)
         retail = re.fullmatch(r"(\$.+?)\s+retail", text, re.I)
         qty = re.fullmatch(r"(?:(bought|got|have|stock|qty|quantity)\s*:?\s*)?(\d+(?:\.\d+)?)(?:\s+(of them|of these|each|[a-z]+))?", text, re.I)
+        cost = money and re.fullmatch(_CAPTION_COST, money[1], re.I)
+        priced = money[2] if money else retail[1] if retail else text
+        explicit = _SALE_BASIS.search(priced)
+        if (explicit and not (purchase or cost or qty)
+                and (money or retail or not explicit["amount"][0].isdigit())
+                and not _INLINE_COST.search(priced[:explicit.start()])):
+            suffix = explicit["basis"]
+            units = {_parse_sold_by(unit) or "basket" for unit in re.findall(basis, suffix, re.I)}
+            if not ((re.fullmatch(basis + r"+", suffix, re.I) and len(units) == 1)
+                    or re.fullmatch(r"\s*(?:apiece|a\s+piece|per\s+(?:unit|piece))", suffix, re.I)):
+                # Force the existing refusal and don't let a numbers-only reader
+                # restore this amount. A complete sale-only clause isn't public copy.
+                conflicts.update(("price", "sold_by", "price_unit"))
+                if not ((money or retail) and _parse_money(priced) is not None):
+                    public.append(part.strip())
+                continue
         if purchase:
             count = _parse_count(purchase[1])
             cost = _parse_money(purchase[2])
@@ -214,13 +239,9 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
             if value is not None: got["price"] = value
         elif match := re.fullmatch(stock, text, re.I):
             got.update(qty=int(match["count"]), qty_unit=UNIT_WORDS[match["unit"].lower()])
-        elif money:
-            key = "cost" if money[1].lower() in {"bought", "purchased", "paid", "cost", "costs", "wholesale"} else "price"
-            value = _parse_money(money[2])
-            if value is not None: got[key] = value
-        elif retail:
-            value = _parse_money(retail[1])
-            if value is not None: got["price"] = value
+        elif money or retail:
+            value = _parse_money(priced)
+            if value is not None: got["cost" if cost else "price"] = value
         remaining = part.strip()
         if not photo and not got and not (purchase or qty or money or retail):
             # Retain the owner words before a finance tail, without accepting a
@@ -270,7 +291,6 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
         elif price_basis: got["sold_by"] = price_basis
         elif "price" in got:
             # Units in cost and quantity clauses do not set the sale basis.
-            priced = retail[1] if retail else text
             if unit := re.search(basis + r"$", priced, re.I):
                 parsed_unit = _parse_sold_by(unit[0])
                 if parsed_unit:

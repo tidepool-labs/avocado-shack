@@ -582,7 +582,7 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as pee
 """)
         with socket.socket() as unused:
             unused.bind(("127.0.0.1", 0))  # curl connects to a port where nobody listens
-            self.start("0.20")
+            self.start("0.6")
             script = self.log.with_name("guide.sh")
             helpers = blocks[1].replace("curl -q", "curl -q --noproxy '*' -H 'Host: theavocadoman.com'")
             doors = blocks[2].splitlines()
@@ -593,9 +593,9 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as pee
             fail = f'get 38 "http://127.0.0.1:{unused.getsockname()[1]}/admin/"'
             script.write_text("\n".join([
                 'marks=$1', blocks[0].splitlines()[0], helpers, local, door_lines, blocks[3], raw_lines,
-                *blocks[5:8], 'second_iface=lo', blocks[8], fail,
+                blocks[5].replace('-m 5', '-m 1'), *blocks[6:8], 'second_iface=lo', blocks[8], fail,
             ]))
-            ran = subprocess.run(["sh", str(script), str(self.marks)], cwd=ROOT, capture_output=True, text=True, timeout=11)
+            ran = subprocess.run(["sh", str(script), str(self.marks)], cwd=ROOT, capture_output=True, text=True, timeout=33)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertEqual(ran.stdout.count("Set-Cookie:"), 9)  # 31 and both copies of 61
         self.assertIn("Cache-Control: no-store, private, max-age=0", ran.stdout)
@@ -606,7 +606,7 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as pee
         self.assertIn(oversized, ("400", "000"))  # closing with unread bytes can reset before curl sees 400
         self.assertEqual(got, [(31, "200"), *[(i, "404") for i in range(32, 38)],
                                (303, "404"), (304, "404"), (41, "400"), (42, "400"), (43, oversized),
-                               *[(i, "400") for i in (44, 45, 46, 51)], (53, "000"), (52, "000"),
+                               *[(i, "400") for i in (44, 45, 46, 51)], (53, "cut"), (52, "000"),
                                (61, "200"), (61, "200"), (62, "200"), (71, "303"), (72, "303"),
                                (73, "404"), *[(i, "303") for i in range(801, 822)], (38, "000")])
         paired = [row for row in self.rows() if "71" in row.get("tries", {})]

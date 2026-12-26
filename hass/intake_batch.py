@@ -271,9 +271,13 @@ def run(looks, till, site, links, makers=()):
         label = seen[front]["label"]
         got = set().union(*(seen[n]["codes"] for n in members))
         sizes = {re.sub(r"(?<=\d) *(?=[a-z×])|(?<=[x×]) *(?=\d)", " ", norm_name(str(seen[n]["label"].get("size") or ""))) for n in members} - {""}
-        if len(sizes) > 1:
+        read = {n: words(seen[n]["label"]["brand"], seen[n]["label"]["name"]) for n in members if seen[n]["label"].get("brand") and seen[n]["label"].get("name")}
+        apart = next(((a, b) for a in read for b in read if read[a] and read[b] and not read[a] & read[b]), None)
+        if len(sizes) > 1 or apart:
+            why = ("these photos show conflicting package sizes: " + " / ".join(sorted(sizes)) + "; check which size is correct" if len(sizes) > 1 else
+                   "these photos show the same barcode on different products: " + " / ".join(f"{seen[n]['label']['brand']} {seen[n]['label']['name']}" for n in apart))
             rows.append({"photos": members, "name": label.get("name"), "brand": label.get("brand"), "size": None, "barcode": sorted(got),
-                         "verdict": "ask", "why": "these photos show conflicting package sizes: " + " / ".join(sorted(sizes)) + "; check which size is correct",
+                         "verdict": "ask", "why": why,
                          "till": [], "on_site": None, "maybe_on_site": [], "draft": None, "neighbours": []})
             continue
         say, why, items = verdict(got, label, till, links)

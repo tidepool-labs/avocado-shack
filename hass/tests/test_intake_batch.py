@@ -99,6 +99,17 @@ class IntakeTests(unittest.TestCase):
                     self.assertIn("10 oz", row["why"])
                     self.assertIn("5 oz", row["why"])
 
+    def test_one_barcode_on_two_different_products_is_a_question(self):
+        """Bug: the second product went into the first one's row and was linked with it."""
+        other = {"name": "Plum chutney", "brand": "Test Maker", "size": "10 oz"}
+        for photos in ({"1.jpg": ([JAM], FRONT), "2.jpg": ([JAM], other)}, {"1.jpg": ([JAM], other), "2.jpg": ([JAM], FRONT)}):
+            row, = self.run_(photos)["products"]
+            self.assertEqual((row["photos"], row["verdict"], row["till"], row["draft"]), (["1.jpg", "2.jpg"], "ask", [], None))
+            self.assertIn("same barcode on different products", row["why"])
+            self.assertIn("Plum chutney", row["why"])
+        for back in ({"name": "Ingredients", "brand": "Linn's"}, {"name": "Nutrition facts"}, {"brand": "Test Maker"}, {}):     # the back of the same jar
+            self.assertEqual(self.run_({"1.jpg": ([JAM], FRONT), "2.jpg": ([JAM], back)})["products"][0]["verdict"], "linked", back)
+
     def test_the_same_words_in_another_order_are_a_question(self):
         # Bugs: two photos of one pancake mix made two drafts (rehearsal); then sorted words joined different products (review of #860).
         mix = {"name": "Complete Pancake & Waffle Mix", "brand": "Pearl", "size": "32 oz"}

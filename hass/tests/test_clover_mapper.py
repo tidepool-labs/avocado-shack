@@ -176,6 +176,18 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual([(x.product_id, x.item_id, x.how) for x in got.pairs], [("z", "I1", "sku")])
         self.assertEqual((got.broken_links, got.ambiguous, got.site_only), ((), (), ("a",)))
 
+    def test_a_direct_id_beats_a_missing_links_sku_in_either_product_order(self):
+        # A vanished jam link could steal the confirmed honey item when jam sorted first.
+        till = [item(id="HONEY", name="Cedar Honey", sku="JAR42"), item(id="NEWJAM", name="Fir Fig Jam")]
+        for jam, honey in (("a", "z"), ("z", "a")):
+            saved = {jam: {"cloverId": "OLDJAM", "sku": "Jar42"}, honey: {"cloverId": "HONEY"}}
+            site = [product(jam, "Fir Fig Jam"), product(honey, "Cedar Honey")]
+            for order in (site, site[::-1]):
+                with self.subTest(jam=jam, first=order[0].id):
+                    got = m.match(order, till, saved)
+                    self.assertEqual(got.pairs, (m.Pair(honey, "HONEY", "link"),))
+                    self.assertEqual((got.broken_links, got.clover_only), ((jam,), ("NEWJAM",)))
+
     def test_a_link_to_a_vanished_item_with_no_sku_match_is_reported_not_guessed(self):
         got = m.match([product("p1", "Eggs")], [item(id="I2", name="Eggs")], {"p1": {"cloverId": "GONE", "sku": "NOPE"}})
         self.assertEqual((got.pairs, got.broken_links, got.clover_only), ((), ("p1",), ("I2",)))   # not paired by name behind the owner's back
@@ -192,10 +204,11 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual((got.pairs, got.site_only, got.clover_only), ((), ("p1",), ("I1", "I2")))
 
     def test_two_links_cannot_claim_one_item(self):
-        till = [item(id="I1", name="A")]
-        got = m.match([product("p1", "A"), product("p2", "B")], till, {"p1": {"cloverId": "I1"}, "p2": {"cloverId": "I1"}})
-        self.assertEqual([x.product_id for x in got.pairs], ["p1"])
-        self.assertEqual(got.broken_links, ("p2",))
+        till = [item(id="I1", name="A"), item(id="I2", name="B", sku="B2")]
+        saved = {"p2": {"cloverId": "I1", "sku": "B2"}, "p1": {"cloverId": "I1"}}
+        got = m.match([product("p2", "B"), product("p1", "A")], till, saved)
+        self.assertEqual(got.pairs, (m.Pair("p1", "I1", "link"),))
+        self.assertEqual((got.broken_links, got.clover_only), (("p2",), ("I2",)))
 
     def test_matching_is_deterministic(self):
         till = [item(id=f"I{n}", name=f"N{n}") for n in range(20)]

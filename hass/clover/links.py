@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from hass.clover import cache, reports
-from hass.clover.mapper import norm_name
+from hass.clover.mapper import norm_name, resolve_links
 
 DRAFT = "link-draft.json"
 RECEIPTS = "link-reviews.json"   # what each applied list changed, row by row: the undo and the crash recovery
@@ -39,23 +39,8 @@ def _labels(products, items):
 
 
 def holders(items, links):
-    """{product id: till item id} for every link that resolves to an item, resolved as mapper.match resolves them: products in id order,
-    the stored cloverId first, else the one till item with the link's SKU, and an item already held by an earlier link is never held
-    twice. A product whose link is missing from the result holds nothing (its item is gone, or another product's link got there first)."""
-    by_id, by_sku, held, out = {i.id for i in items}, {}, set(), {}
-    for i in items:
-        if i.sku:
-            by_sku.setdefault(i.sku.casefold(), []).append(i.id)
-    for pid in sorted(links):
-        v = links[pid]
-        if not isinstance(v, dict):
-            continue
-        same = by_sku.get(str(v.get("sku", "")).casefold(), [])
-        if v.get("cloverId") in by_id and v["cloverId"] not in held:
-            held.add(v["cloverId"]); out[pid] = v["cloverId"]
-        elif len(same) == 1 and same[0] not in held:
-            held.add(same[0]); out[pid] = same[0]
-    return out
+    """{product id: till item id} for stored links only, using the same ID-then-SKU priority as mapper.match."""
+    return {pid: pair.item_id for pid, pair in resolve_links(items, links).items()}
 
 
 def reserved(items, links):

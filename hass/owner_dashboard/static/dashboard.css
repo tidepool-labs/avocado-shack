@@ -44,15 +44,6 @@ thead th { background: var(--panel); }
 td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .pager { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0.75rem 0; }
 .sells { min-width: 0; }
-.report { min-width: 100%; font-variant-numeric: tabular-nums; }
-.report td, .report th { white-space: normal; overflow-wrap: anywhere; min-width: 6rem; }
-.report td:last-child { min-width: 10rem; }
-.report meter { display: block; width: 100%; accent-color: #23664b; }
-.report meter.neg { transform: scaleX(-1); }
-.report meter::-webkit-meter-optimum-value { background: #347957; }
-.report meter.neg::-webkit-meter-optimum-value { background: #a34325; }
-.report meter.neg::-moz-meter-bar { background: #a34325; }
-.card > .table-scroll { background: #fff; margin: 0.5rem 0 1rem; }
 .sells th[scope="row"], .items th[scope="row"] { overflow-wrap: anywhere; }
 .facts { display: grid; grid-template-columns: minmax(7rem, auto) 1fr; gap: 0; margin: 0 0 0.75rem; }
 .facts dt, .facts dd { margin: 0; padding: 0.45rem 0.5rem 0.45rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }

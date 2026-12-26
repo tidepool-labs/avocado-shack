@@ -153,6 +153,23 @@ class Entry(unittest.TestCase):
         self.assertEqual({call[0] for call in self.store.mock_calls}, {"session"})
         self.assertUnread()
 
+    def test_only_the_data_pages_include_the_extra_report_styles_and_each_policy_matches(self):
+        self.store.session.return_value = ("fixture-a", END)
+        self.store.mine.return_value = ()
+        self.store.new_passkey.return_value = (b"", b"", ())
+        account = front(self.store, {}, path="/account")
+        data = front(self.store, {})
+        for page in (data, account, signin.SPENT, front(self.store, {}, path="/sign-in")):
+            with self.subTest(outcome=page.outcome, form=page is not data):
+                self.assertEqual(page.status, 403 if page is signin.SPENT else 200)
+                styles = re.findall(b"<style>(.*?)</style>", page.body, re.S)
+                self.assertEqual(len(styles), 1)
+                self.assertEqual(b".report meter" in styles[0], page is data)
+                digest = base64.b64encode(hashlib.sha256(styles[0]).digest()).decode()
+                policy = dict(page.headers)["Content-Security-Policy"]
+                self.assertIn(f"style-src 'sha256-{digest}';", policy)
+                self.assertNotIn("unsafe-inline", policy)
+
     @unittest.skipUnless(os.environ.get("PLAYWRIGHT_MODULE"), "PLAYWRIGHT_MODULE is not set")
     def test_an_in_flight_page_delivered_after_sign_out_stays_hidden(self):
         def page(path, method="GET", **readers):

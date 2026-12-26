@@ -16,8 +16,8 @@ Every response, denials and errors included, is marked no-store and private, and
 Pages (T009): the overview (period selector, the inventory snapshot card with its alerts, and an honest "not available"
 for each panel whose source is not qualified) and the inventory list (search, filters, sort and stable paging). The
 period selector is carried from page to page; inventory is a current snapshot and never changes with it. Pages are the
-templates in templates/ filled with escaped text; the one stylesheet, static/dashboard.css, is inlined and allowed by
-its hash in the content policy, so a page needs nothing from anywhere else.
+templates in templates/ filled with escaped text. The shared styles and pages.css form one inline stylesheet,
+allowed by its exact hash in the content policy. The sign-in forms use only the shared styles.
 
 AGE-7674: "What sells" (movement.py: what left the till's own counts in the chosen period, never called a sale) and one page
 per item with everything the till says about it. On a phone the item list keeps name, count, status and price; the rest is there.
@@ -37,12 +37,17 @@ from . import OFF
 from . import access, display, inventory, movement, periods, sales_views
 
 _HERE = Path(__file__).resolve().parent
-CSS = (_HERE / "static" / "dashboard.css").read_text(encoding="utf-8")
-STYLE_HASH = "'sha256-" + b64encode(sha256(CSS.encode("utf-8")).digest()).decode("ascii") + "'"
+BASE_CSS = (_HERE / "static" / "dashboard.css").read_text(encoding="utf-8")
+CSS = BASE_CSS + (_HERE / "static" / "pages.css").read_text(encoding="utf-8")
 _TEMPLATES = {name: Template((_HERE / "templates" / f"{name}.html").read_text(encoding="utf-8"))
               for name in ("overview", "inventory", "sells", "item", "sales")}
 
-PRIVATE_HEADERS = (
+def _policy(css):
+    style = b64encode(sha256(css.encode("utf-8")).digest()).decode("ascii")
+    return f"default-src 'none'; style-src 'sha256-{style}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+
+
+_PRIVATE = (
     ("Cache-Control", "no-store, private, max-age=0"),
     ("Pragma", "no-cache"),
     ("Expires", "0"),
@@ -51,9 +56,9 @@ PRIVATE_HEADERS = (
     ("Referrer-Policy", "no-referrer"),
     ("X-Robots-Tag", "noindex, nofollow, noarchive"),
     ("X-Frame-Options", "DENY"),
-    ("Content-Security-Policy",
-     f"default-src 'none'; style-src {STYLE_HASH}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
 )
+PRIVATE_HEADERS = _PRIVATE + (("Content-Security-Policy", _policy(CSS)),)
+FORM_HEADERS = _PRIVATE + (("Content-Security-Policy", _policy(BASE_CSS)),)
 METHODS = ("GET", "HEAD")
 OUTCOMES = ("shown", "denied", "method", "not-found", "bad-request", "error", "signed-in")   # categorical; the only thing to log
 
@@ -76,10 +81,10 @@ class Response:
     headers: tuple = PRIVATE_HEADERS
 
 
-def _page(title, body_html):
+def _page(title, body_html, *, css=CSS):
     return (f'<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>{escape(title)}</title><style>{CSS}</style></head>\n'
+            f'<title>{escape(title)}</title><style>{css}</style></head>\n'
             f'<body><main>\n{body_html}\n</main></body></html>\n').encode("utf-8")
 
 

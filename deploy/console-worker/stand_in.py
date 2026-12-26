@@ -14,13 +14,13 @@ from secrets import token_hex
 import socket
 import stat
 from threading import Lock
-from time import monotonic, time
+from time import monotonic, sleep, time
 from urllib.parse import unquote_to_bytes
 
-HEAD_LIMIT, FORM_LIMIT, VISITORS, SECONDS, WINDOW = 16 * 1024, 32 * 1024, 8, 3, 120
+HEAD_LIMIT, FORM_LIMIT, VISITORS, SECONDS, WINDOW, BACK = 16 * 1024, 32 * 1024, 8, 3, 120, 4
 FORM = b"application/x-www-form-urlencoded"
-STATUS = re.compile(r"[1-5][0-9]{2}|000|closed")
-PAIR = {"71", "72"}
+STATUS = re.compile(r"[1-5][0-9]{2}|000")
+PAIR, BURST = {"71", "72"}, {str(n) for n in range(801, 822)}   # tries that only count together
 MARK = re.compile(rb"(?<![A-Za-z0-9])standin-[0-9a-f]{32}(?![A-Za-z0-9])")
 TOKEN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 STYLE = b"p { color: #234; }"
@@ -57,10 +57,10 @@ def make_marks():
     add(303, 0, "405", "/admin/", "PUT")
     add(304, {"404": 0, "200": 1}, "404 200", "/admin/")
     for n in range(41, 47):
-        status = "400" if n < 44 else "400 303" + (" closed" if n == 45 else "")
-        add(n, 0 if n < 44 else {"400": 0, "303": 1, "closed": 0}, status,
+        status = "400" if n < 44 else "400 303" + (" 408" if n == 45 else "")
+        add(n, 0 if n < 44 else {"400": 0, "303": 1, "408": 0}, status,
             "/admin/sign-in", "POST", b"a=" + b"0" * 33000 if n == 43 else b"a=b")
-    add(51, 0, "closed 400", "/admin/sign-in", "POST", b"a=")
+    add(51, 0, "400 408", "/admin/sign-in", "POST", b"a=")
     add(52, 1, "503", "/admin/code", "POST", None, False)
     add(62, 1, "200", "/admin/account", extra={"origin": "https://theavocadoman.com", "sec-fetch-site": "same-origin",
                                         "cookie": "".join(value.split(";", 1)[0] + "; " for _, value in COOKIES)})
@@ -256,6 +256,7 @@ def marks_file(file):
     for row in map(json.loads, file):
         if "again" in row and row["round"] == manifest["round"] + 1:
             manifest["round"] = row["round"]
+            manifest.setdefault("wrong", []).extend(row["wrong"].items())   # a failure isn't undone by a better round
             for n, want in row["again"].items():
                 manifest["tries"][n] = dict(want, round=row["round"])
                 sent.pop(n, None)
@@ -299,7 +300,7 @@ def table(data, manifest, sent, got):
         if isinstance(count, dict) and statuses and statuses[0] in want["status"]:
             allowed = [count[statuses[0]]]
         wrong = {fault for _, _, faults in visits for fault in faults}
-        if any(s == "000" or s not in want["status"] for s in statuses):
+        if any(s not in (*want["status"], "000") for s in statuses):
             wrong.add("status")
         if total > max(allowed):
             wrong.add("count")
@@ -311,7 +312,7 @@ def table(data, manifest, sent, got):
             result = "unclear"
         elif wrong:
             result = "wrong: " + ", ".join(sorted(wrong))
-        elif not quiet or any(at - WINDOW <= t <= last + WINDOW for t in strangers[r]):
+        elif "000" in statuses or not quiet or any(at - WINDOW <= t <= last + WINDOW for t in strangers[r]):
             result = "unclear"
         else:
             result = "right" if total in allowed else "wrong: count"
@@ -321,9 +322,18 @@ def table(data, manifest, sent, got):
     if "right" in pair and ("unclear" in pair or pair == {"right"} and seen[r, "71"] != seen[r, "72"]):
         for n in PAIR:
             results[n] = (*results[n][:2], "unclear" if "unclear" in pair else "wrong: separate arrivals")
+    burst = {results[n][2] for n in BURST}
+    if "right" in burst and ("unclear" in burst or burst == {"right"} and not any(got[n][0][0] == "429" for n in BURST)):
+        for n in BURST:   # a new round needs all of them again, within a minute
+            results[n] = (*results[n][:2], "wrong: no limit seen" if burst == {"right"} else "unclear" if results[n][2] == "right" else results[n][2])
     print("Try | Arrived | Expected | Result", *(f"{n} | {a} | {e} | {s}" for n, (a, e, s) in results.items()), sep="\n")
-    print(f"All right: {'yes' if all(row[2] == 'right' for row in results.values()) else 'no'}")
-    return {n for n, row in results.items() if row[2] == "unclear"}
+    before = manifest.get("wrong", [])
+    print(*(f"Before it was sent again: {n} | {what}" for n, what in before), sep="\n", end="\n" if before else "")
+    print(f"All right: {'yes' if not before and all(row[2] == 'right' for row in results.values()) else 'no'}")
+    unclear = {n for n, row in results.items() if row[2] == "unclear"}
+    for group in (PAIR, BURST):
+        unclear |= group if group & unclear else set()
+    return unclear, {n: row[2] for n, row in results.items() if row[2].startswith("wrong")}
 
 def alone(port):
     # The door binds but does not listen.
@@ -364,10 +374,12 @@ def serve(port, minutes, log, manifest):
                 jobs.remove(job)
                 job.result()
         stopped = time()
-        listener.close()
+        listener.shutdown(socket.SHUT_RDWR)   # listens no more, still has the port
         for job in jobs:
             job.result()
         record(log, dict(end=stopped))
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        sleep(min(BACK, minutes * 60))   # a door that died beside it couldn't come back until now
 
 
 def main():
@@ -425,15 +437,15 @@ def main():
             else:
                 with open_log(args.read) as log:
                     data = read_log(log, manifest)
-                unclear = table(data, manifest, sent, got)
+                unclear, wrong = table(data, manifest, sent, got)
                 if args.again:
                     windows, _, _ = data
                     names = set(args.again)
                     if (windows.get(r, (None, None))[1] is None or names - unclear
-                            or len(names) != len(args.again) or (names & PAIR and not PAIR <= names)):
-                        cli.error("repeat only unclear tries after the witness ends; 71 and 72 go together")
+                            or len(names) != len(args.again) or any(names & group and not group <= names for group in (PAIR, BURST))):
+                        cli.error("repeat only unclear tries after the witness ends; 71 and 72 go together, and so do 801 to 821")
                     fresh = make_marks()["tries"]
-                    record(file, dict(again={n: fresh[n] for n in args.again}, round=r + 1))
+                    record(file, dict(again={n: fresh[n] for n in args.again}, round=r + 1, wrong={n: wrong[n] for n in args.again if n in wrong}))
     except (OSError, ValueError, KeyError, TypeError):
         cli.exit(1, "stand-in: could not open files, listen or read the table\n")
 

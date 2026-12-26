@@ -1,6 +1,7 @@
 """Count what reached the actual socket and never keep the request itself."""
 from base64 import b64encode
-from contextlib import ExitStack, suppress
+from collections import defaultdict
+from contextlib import ExitStack, redirect_stdout, suppress
 import fcntl
 from hashlib import sha256
 from http.server import HTTPServer
@@ -128,7 +129,7 @@ class StandIn(unittest.TestCase):
     def rows(self):
         return [row for row in self.lines(self.log) if "when" in row]
 
-    def finish(self, timeout=3):
+    def finish(self, timeout=9):
         ended, err = self.child.communicate(timeout=timeout)
         self.assertEqual((self.child.returncode, err), (0, ""))
         return ended
@@ -375,10 +376,7 @@ class StandIn(unittest.TestCase):
         ours(port).listen()   # and right after it the console can start, though the witness hung up first
 
     def test_it_shares_the_port_with_the_door_and_with_nobody_else(self):
-        spec = spec_from_file_location("stand_in", SCRIPT)
-        assert spec is not None and spec.loader is not None
-        stand_in = module_from_spec(spec)
-        spec.loader.exec_module(stand_in)
+        stand_in = self.module()
         with socket.socket() as door:
             door.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
             door.bind(("127.0.0.1", 0))
@@ -450,7 +448,7 @@ class StandIn(unittest.TestCase):
         self.start("0.18")
         self.ask(request(b"/not-a-try"))   # outside the window in the simulated clock below
         outcomes = {33: "200", 34: "404", 35: "200", 36: "404", 38: "404", 39: "404", 301: "404", 302: "404",
-                    303: "405", 51: "closed", 52: "503", 62: "200", 71: "303", 72: "303", 73: "200"}
+                    303: "405", 51: "400", 52: "503", 62: "200", 71: "303", 72: "303", 73: "200"}
         for n in NUMBERS:
             mark = self.sent(n)
             status = outcomes.get(n, "400")
@@ -529,13 +527,13 @@ class StandIn(unittest.TestCase):
 
     def test_visitor_status_must_match_the_count_and_be_a_real_outcome(self):
         self.start("0.045")
-        for n, status in ((33, 200), (34, "000"), (35, 503), (44, 303), (45, "closed"), (51, "closed"), (73, 404)):
+        for n, status in ((33, 200), (34, "000"), (35, 503), (44, 303), (45, "408"), (51, "400"), (73, 404)):
             self.sent(n)
             self.got(n, status)
         self.finish()
         self.cover_window()
         table = self.cli("--read", self.log).stdout
-        for row in ("33 | 0 | 0 | right", "34 | 0 | 0 | wrong: status", "35 | 0 | 0 | wrong: status",
+        for row in ("33 | 0 | 0 | right", "34 | 0 | 0 | unclear", "35 | 0 | 0 | wrong: status",
                     "44 | 0 | 1 | wrong: count", "45 | 0 | 0 | right", "51 | 0 | 0 | right", "73 | 0 | 0 | right"):
             self.assertIn(row, table)
 
@@ -614,22 +612,110 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as pee
         paired = [row for row in self.rows() if "71" in row.get("tries", {})]
         self.assertEqual(set(paired[0]["tries"]), {"71", "72"})
 
-    def test_guide_raw_cutoff_needs_verified_tls_and_the_deliberate_timeout(self):
+    def test_guide_raw_status_needs_all_the_headers(self):
+        """An answer that breaks off, or none, was noted as if somebody had seen it."""
         blocks = re.findall(r"```sh\n(.*?)```", GUIDE.read_text(), re.S)
-        script = self.log.with_name("cutoff.sh")
-        # Stand in for the TLS client's stderr and exit code. No certificates or network here.
+        lines = blocks[4].splitlines()
+        self.assertIn("timeout 40", lines[0])   # longer than the Worker waits for a form
+        self.assertIn("SECONDS = 25", (ROOT / "deploy/console-worker/worker.mjs").read_text())
+        script = self.log.with_name("raw.sh")
+        # In the place of the TLS client. No network here.
         script.write_text("\n".join([
-            'marks=$1', blocks[0].splitlines()[0], blocks[1], *blocks[4].splitlines()[1:4],
-            'sent 45 && sent 51',
-            "raw() { printf 'Verification: OK\\n' >&2; return 124; }; rawgot 51 </dev/null",
+            'marks=$1', blocks[0].splitlines()[0], blocks[1], *lines[1:4], 'for n in 44 45 46 51; do sent $n; done',
+            "raw() { printf 'HTTP/1.1 400'; return 1; }; rawgot 44 </dev/null",
             "raw() { return 124; }; rawgot 45 </dev/null",
-            'marks=$1.other; stand --make "$marks" && sent 51',
-            "raw() { printf 'Verification: OK\\n' >&2; return 1; }; rawgot 51 </dev/null",
+            "raw() { printf 'HTTP/1.1 400 Bad Request\\r\\nServer: x\\r\\n'; }; rawgot 46 </dev/null",
+            "raw() { printf 'HTTP/1.1 400 Bad Request\\r\\nServer: x\\r\\n\\r\\nNo.'; return 1; }; rawgot 51 </dev/null",
         ]))
         subprocess.run(["sh", "-e", str(script), str(self.marks)], cwd=ROOT, capture_output=True, check=True, timeout=5)
         got = [(row["got"], row["status"]) for row in self.lines(self.marks) if "got" in row]
-        self.assertEqual(got, [("51", "closed"), ("45", "000")])
-        self.assertEqual(self.lines(self.marks.with_suffix(".jsonl.other"))[-1]["status"], "000")
+        self.assertEqual(got, [("44", "000"), ("45", "000"), ("46", "000"), ("51", "400")])
+
+    def test_the_limit_is_right_only_when_it_was_seen_and_is_tried_again_as_a_whole(self):
+        manifest = self.lines(self.marks)[0]
+        burst = [str(n) for n in range(801, 822)]
+
+        def table(statuses, strangers=()):
+            marks, arrivals = [manifest], []
+            for i, (n, status) in enumerate(zip(burst, statuses)):
+                at = 1000 + i if n != "821" else 2000
+                marks += [{"sent": n, "when": at}, {"got": n, "status": status, "request": 1, "when": at}]
+                if status == "303":
+                    arrivals.append({"when": at, "tries": {n: {"path": True}}, "framing": []})
+            self.write_rows(self.marks, marks)
+            self.write_rows(self.log, [{"run": manifest["run"], "round": 0, "start": 500}, *arrivals, *({"when": when, "visit": True} for when in strangers), {"end": 3000}])
+            self.log.chmod(0o600)
+            return [line.split(" | ")[-1] for line in self.cli("--read", self.log).stdout.splitlines() if line.startswith("8")]
+        self.assertEqual(table(["303"] * 21), ["wrong: no limit seen"] * 21)
+        seen = ["303"] * 15 + ["429"] * 5 + ["303"]
+        self.assertEqual(table(seen, [2100]), ["unclear"] * 21)   # near the last one only
+        for some in (["821"], burst[:-1]):
+            self.assertNotEqual(self.cli("--again", *some, "--read", self.log, check=False).returncode, 0)
+        before = self.marks.read_text()
+        self.cli("--again", *burst, "--read", self.log)
+        self.marks.write_text(before)
+        self.assertEqual(table(seen), ["right"] * 21)
+        self.assertEqual(table(["429", *seen[1:]])[0], "right")
+        # One without an answer: all again, and all can still be right. One that failed: all again too, but it is not forgotten.
+        for first, later in (("000", "yes"), ("500", "no")):
+            got = table([first, *seen[1:]], [2100])
+            self.assertEqual((got[0], set(got[1:])), ("unclear" if first == "000" else "wrong: status", {"unclear"}))
+            self.assertNotEqual(self.cli("--again", *burst[1:], "--read", self.log, check=False).returncode, 0)
+            self.cli("--again", *burst, "--read", self.log)
+            stand_in = self.module()
+            with self.marks.open("r+") as file:
+                manifest_now, sent, noted = stand_in.marks_file(file)
+            self.assertEqual((sent, dict(noted), manifest_now["round"]), ({}, {}, 1))
+            manifest_now["tries"] = {n: want for n, want in manifest_now["tries"].items() if n in burst}
+            manifest_now["tries"].update({n: dict(manifest["tries"][n], count=0, status=["200"]) for n in ("71", "72")})
+            arrivals = {(1, n): [(i, 9000, set())] for i, (n, status) in enumerate(zip(burst, seen)) if status == "303"}
+            data = {0: (0, 5000), 1: (6000, 12000)}, defaultdict(list, arrivals), defaultdict(list)
+            at = {**dict.fromkeys(burst, 9000), "71": 1000, "72": 1000}
+            noted = defaultdict(list, {n: [(status, at[n])] for n, status in zip(at, (*seen, "200", "200"))})
+            out = StringIO()
+            with redirect_stdout(out):
+                stand_in.table(data, manifest_now, at, noted)
+            self.assertIn(f"All right: {later}\n", out.getvalue())
+            self.assertEqual("Before it was sent again: 801 | wrong: status\n" in out.getvalue(), later == "no")
+        self.assertEqual(table([*seen[:-1], "429"])[-1], "wrong: status")
+
+    @staticmethod
+    def module():
+        spec = spec_from_file_location("stand_in", SCRIPT)
+        assert spec is not None and spec.loader is not None
+        stand_in = module_from_spec(spec)
+        spec.loader.exec_module(stand_in)
+        return stand_in
+
+    def test_a_door_that_died_comes_back_when_the_witness_ends(self):
+        """Until then the kernel keeps it out like everybody else. The port is never free in between, and nobody is answered any more."""
+        def door(port):
+            sock = self.enterContext(socket.socket())
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            sock.bind(("127.0.0.1", port))
+            return sock
+        first = door(0)
+        port = first.getsockname()[1]
+        run = subprocess.Popen([*CLI, "--port", str(port), "--minutes", "0.05", "--log", str(self.log), "--marks", str(self.marks)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(run.kill)
+        assert run.stdout is not None
+        self.assertIn("Listening", run.stdout.readline())
+        first.close()
+        self.assertRaises(OSError, door, port)
+        while "end" not in self.lines(self.log)[-1]:
+            with socket.socket() as other:   # somebody else: without the door's option
+                self.assertRaises(OSError, other.bind, ("127.0.0.1", port))
+            sleep(0.02)
+        sleep(0.1)
+        self.assertIsNone(run.poll())
+        self.assertRaises(ConnectionRefusedError, socket.create_connection, ("127.0.0.1", port), 3)
+        with socket.socket() as other:
+            self.assertRaises(OSError, other.bind, ("127.0.0.1", port))
+        door(port)
+        self.assertEqual(run.wait(timeout=10), 0)
+        run.stdout.close()
+        with socket.socket() as other:
+            self.assertRaises(OSError, other.bind, ("127.0.0.1", port))
 
     def test_refuses_existing_and_linked_logs(self):
         self.log.write_text("keep me", encoding="utf-8")

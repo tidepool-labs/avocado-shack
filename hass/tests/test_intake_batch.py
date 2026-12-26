@@ -45,7 +45,7 @@ class IntakeTests(unittest.TestCase):
         pia = till("Alle Pia Barolo Salami 4 Oz", "Alle Pia Calabrese Salami 4 Oz", "Alle Pia Coppa")
         for brand, name, size, items, say, shown in (
                 ("Alle Pia", "Barolo salami", "4 oz", pia, "linked", ["S0"]),
-                ("Alle Pia", "Barolo", "4 oz", pia, "linked", ["S0"]),
+                ("Alle Pia", "Barolo", "4 oz", pia, "ask", ["S0"]),
                 ("Alle Pia", "Calabrese salami", "4 oz", pia, "ask", ["S0", "S1"]),
                 ("Alle Pia", "Finocchiona", "4 oz", pia, "ask", ["S0"]),
                 (None, "Alle Pia Calabrese salami", "4 oz", pia, "ask", ["S0", "S1"]),          # the maker not read as one
@@ -55,11 +55,23 @@ class IntakeTests(unittest.TestCase):
                 ("Pinetree", "Chili salt", "12 oz", till("Pinetree Garlic Salt 12 oz"), "ask", ["S0"]),                     # another kind
                 ("Pinetree", "Milk chocolate", "12 oz", till("Pinetree Chocolate Milk 12 oz"), "ask", ["S0"]),              # another order
                 ("Cayucos", "Original hot sauce", "5 oz", till("Original Cayucos Hot Sauce 5oz"), "linked", ["S0"]),        # only the maker's place differs
+                ("Fir", "Hot tomato sauce", "12 oz", till("Fir Tomato Sauce 12 oz"), "ask", ["S0"]),                        # a word more on the label
+                ("Fir", "Tomato sauce", "12 oz", till("Fir Hot Tomato Sauce 12 oz"), "ask", ["S0"]),                        # or on the till
+                ("Fir", "Tomato sauce", "12 oz", till("Organic Fir Tomato Sauce 12 oz"), "ask", ["S0"]),
+                ("Fir", "Tomato sauce", "12 oz", till("Tomato Sauce 12 oz"), "ask", ["S0"]),                                # the maker is not on the till
+                (None, "Fir tomato sauce", "12 oz", till("Fir Tomato Sauce 12 oz"), "ask", ["S0"]),
+                ("Fir", "Tart salad", "12 oz", till("Fir 12 oz"), "ask", ["S0"]),
+                ("Fir", "Fir", "12 oz", till("Fir 12 oz"), "ask", ["S0"]),
+                ("Fir", "No 1 sauce", "12 oz", till("Fir No 2 Sauce 12 oz"), "ask", ["S0"]),
+                ("Fir", "No. 1 sauce", "12 oz", till("Fir No 1 Sauce 12 oz"), "linked", ["S0"]),
+                ("Fir", "Vitamin C drink", "12 oz", till("Fir Vitamin D Drink 12 oz"), "ask", ["S0"]),
+                ("Fir", "Fir Salt & Pepper Nuts", "12 oz", till("Fir Salt and Pepper Nut 12 oz"), "linked", ["S0"]),
                 ("Stepladder", "Chèvre", "4 oz", till("Stepladder Chevre 4 oz"), "linked", ["S0"]),
                 ("Alle Pia", "Barolo salami", "4 oz", till("Alle Pia Barolo Salami 4 oz", "Alle Pia Barolo Salami 4 oz"), "linked", ["S0"])):
             with self.subTest(name=name, till=items[0].name):
                 got, why, hits = intake.verdict({JAM}, {"brand": brand, "name": name, "size": size}, items, {})
                 self.assertEqual((got, [h.id for h in hits]), (say, shown), why)
+                self.assertEqual("maker is not readable" in why, brand is None)
         hidden = [T("S0", "Alle Pia Salami 4 oz", JAM), T("S1", "Alle Pia Calabrese Salami 4 oz", None, hidden=True)]
         got, _, hits = intake.verdict({JAM}, {"brand": "Alle Pia", "name": "Calabrese salami", "size": "4 oz"}, hidden, {})
         self.assertEqual((got, [h.id for h in hits]), ("ask", ["S0", "S1"]))      # the right item may be the hidden one
@@ -67,7 +79,11 @@ class IntakeTests(unittest.TestCase):
     def test_only_the_same_size_links(self):
         for size, name, say in (("10 oz", "Linns Boysenberry Preserves 18 Oz", "differ"), ("10 oz (284 g)", "Linns Boysenberry Preserves 10oz", "linked"),
                                 ("284 g", "Linns Boysenberry Preserves 10 Oz", "linked"), ("284 g", "Linns Boysenberry Preserves 18 Oz", "differ"),
-                                ("300 ml", "Linns Boysenberry Preserves 10oz", "linked"), ("1 lb", "Linns Boysenberry Preserves 16 Oz", "linked"),
+                                ("296 ml", "Linns Boysenberry Preserves 10oz", "linked"), ("300 ml", "Linns Boysenberry Preserves 10oz", "differ"),
+                                ("16 oz", "Linns Boysenberry Preserves 17 Oz", "differ"), ("454 g", "Linns Boysenberry Preserves 1 Lb", "linked"),
+                                ("450 g", "Linns Boysenberry Preserves 454 g", "differ"), ("Net wt. .5 oz", "Linns Boysenberry Preserves 5 oz", "differ"),
+                                ("10 oz (500 g)", "Linns Boysenberry Preserves 10 Oz", "compared"), ("2 lb 3 oz", "Linns Boysenberry Preserves 2 Lb", "compared"),
+                                ("1 1/2 oz", "Linns Boysenberry Preserves 2 Oz", "compared"), ("10 oz, twin pack", "Linns Boysenberry Preserves 10 Oz", "compared"), ("1 lb", "Linns Boysenberry Preserves 16 Oz", "linked"),
                                 ("1,000 g", "Linns Boysenberry Preserves 1 Kg", "linked"), ("10 oz", "Linns Boysenberry Preserves", "compared"),
                                 (None, "Linns Boysenberry Preserves 18 Oz", "compared"), ("large", "Linns Boysenberry Preserves 18 Oz", "compared"),
                                 ("4 x 10 oz", "Linns Boysenberry Preserves 10 Oz", "compared"), ("10 fl oz", "Linns Boysenberry Preserves 284 g", "compared")):
@@ -108,14 +124,16 @@ class IntakeTests(unittest.TestCase):
         for photos in ({"1.jpg": ([JAM], FRONT), "2.jpg": ([JAM], other)}, {"1.jpg": ([JAM], other), "2.jpg": ([JAM], FRONT)}):
             row, = self.run_(photos)["products"]
             self.assertEqual((row["photos"], row["verdict"], row["till"], row["draft"]), (["1.jpg", "2.jpg"], "ask", [], None))
-            self.assertIn("same barcode on different products", row["why"])
+            self.assertIn("different products", row["why"])
             self.assertIn("Plum chutney", row["why"])
         for one, two in (("Honey sauce", "Molasses sauce"), ("Milk chocolate", "Chocolate milk")):
             row, = self.run_({"1.jpg": ([JAM], {**FRONT, "name": one}), "2.jpg": ([JAM], {**FRONT, "name": two})})["products"]
-            self.assertIn("same barcode on different products", row["why"])
+            self.assertIn("different products", row["why"])
         row, = self.run_({"1.jpg": ([JAM], FRONT), "2.jpg": ([JAM], {**FRONT, "brand": "Birchtree"})})["products"]
-        self.assertIn("same barcode on different products", row["why"])
-        for back in ({"name": "Preserves", "brand": "Linn's"}, {"name": "Nutrition facts"}, {"brand": "Test Maker"}, {}):     # the back of the same jar
+        self.assertIn("different products", row["why"])
+        for other in ({"name": "Preserves", "brand": "Linn's"}, {"name": "Hot boysenberry preserves"}, {"brand": "Test Maker"}):
+            self.assertIn("different products", self.run_({"1.jpg": ([JAM], FRONT), "2.jpg": ([JAM], other)})["products"][0]["why"], other)
+        for back in ({"name": "Linn's Boysenberry Preserves"}, {"brand": "LINN’S"}, {}):     # the back of the same jar
             self.assertEqual(self.run_({"1.jpg": ([JAM], FRONT), "2.jpg": ([JAM], back)})["products"][0]["verdict"], "linked", back)
 
     def test_the_same_words_in_another_order_are_a_question(self):

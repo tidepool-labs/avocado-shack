@@ -78,27 +78,26 @@ def _has(c, table):
     return c.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
 
 
-def sites(c):
-    """The website changes that went with a till change: the till's undo puts both back."""
-    return {r[0] for r in c.db.execute("SELECT site FROM till_done WHERE site IS NOT NULL")} if _has(c, "till_done") else set()
-
-
 def standing(c, sender, chat):
-    """[(after, code, what, can it be put back?)] of this owner's till changes that were not put back, the newest first."""
-    engine, back, out = getattr(c.till, "engine", None), set(), []
+    """(this owner's till changes that were not put back, the newest first: [(after, code, what, can it be put back?, its website change)],
+    the website changes that a till undo covers: it can still put them back, or it did). Any other website change is undone by itself."""
+    engine, back, out, covered = getattr(c.till, "engine", None), {}, [], set()
     if engine is None or not _has(c, "till_done"):
-        return out
-    for row in c.db.execute("SELECT code, after FROM till_done WHERE identity=? AND sender=? AND chat=? ORDER BY n DESC", (engine.journal.identity, sender, chat)).fetchall():
+        return out, covered
+    for row in c.db.execute("SELECT code, after, site FROM till_done WHERE identity=? AND sender=? AND chat=? ORDER BY n DESC", (engine.journal.identity, sender, chat)).fetchall():
         if (got := c.till.saved(row["code"], sender, chat)) is None:
             continue
         change, undo_of, what, can = got
         if undo_of:
-            back.add(undo_of)
-        elif change in back:
-            back.discard(change)      # the same change made once more after its undo stands again
+            back[undo_of] = row["site"]
+        elif change in back:              # taken out: the same change made once more after its undo stands again
+            undone = back.pop(change)
+            if c.db.execute("SELECT 1 FROM drafts WHERE change_id=? AND state IN ('applied', 'verified')", (undone,)).fetchone():
+                covered |= {row["site"], undone}
         else:
-            out.append((row["after"], row["code"], what, can))
-    return out
+            out.append((row["after"], row["code"], what, can, row["site"]))
+            if can: covered.add(row["site"])
+    return out, covered
 
 
 def _interrupted(c):

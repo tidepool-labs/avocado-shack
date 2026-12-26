@@ -528,6 +528,9 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
         self.yes(code)                                                   # the till, and "no" on the website with the same yes
         self.assertEqual(self.site_word(pid), "no")
         self.assertEqual(self.bare(), self.last("Eggs, dozen", code))    # not the older website change, and one code for both
+        self.item("FAKEITEM00001")["itemStock"] = {"modifiedTime": 1}
+        self.yes(self.draft("set Sunshine olive oil to 7")[1])           # a first count can't be put back; the one before it still can, with its one code
+        self.assertTrue(self.bare()[1].endswith(f"The one before it that I can put back is Eggs, dozen on the till: say undo {code}."))
         self.web(pid, "yes")
         self.web(pid, "no")                                              # the same words as the till's own website part, asked for by itself later
         said, text = self.bare()
@@ -536,6 +539,46 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
         late = self.draft("change price of Hass avocado to 2.00")[1]     # the same day, and after it
         self.yes(late)
         self.assertEqual(self.bare(), self.last("Hass avocado", late))
+
+    def test_a_bare_undo_keeps_a_website_change_that_the_till_undo_does_not_cover(self):
+        pid = self.link_eggs()
+        self.web(pid, "limited")
+        self.item("FAKEITEM00003")["itemStock"] = {"modifiedTime": 1}    # never counted: the till part can't be put back
+        code = self.draft("Eggs, dozen is sold out")[1]
+        self.yes(code)
+        site = self.drafts()[-1]
+        self.assertEqual((site["state"], self.site_word(pid)), ("applied", "no"))
+        said, text = self.bare()
+        self.assertEqual(said, "undo-other")
+        self.assertIn("Your last change on the till was Eggs, dozen. I can't put that one back. The last change on the website was ", text)
+        self.assertTrue(text.endswith(f"To undo that one, say undo {site['code']}."), text)      # not the older one
+        self.conv.db.execute("UPDATE till_done SET sender='other'")      # another owner's till change hides nothing from this one
+        self.assertEqual(self.say("undo"), "proposed")
+        self.replies()
+        self.assertEqual(self.say("yes"), "approved")
+        self.assertEqual(self.site_word(pid), "limited")
+
+    def test_a_bare_undo_after_a_till_undo_whose_website_part_failed_or_went_well(self):
+        pid = self.link_eggs()
+        self.web(pid, "limited")
+        older = self.drafts()[-1]["change_id"]
+        for fails in (False, True):
+            with self.subTest(fails=fails):
+                code = self.draft("Eggs, dozen is sold out")[1]
+                self.yes(code)
+                site = self.drafts()[-1]
+                self.assertEqual(self.say(f"undo {code}"), "till-undo")
+                back = re.search(r"Reply yes ([0-9a-f]{8})", self.replies()[0])[1]
+                def prepare(ops, real=self.conv.editor.prepare, fails=fails):
+                    if fails and self.item("FAKEITEM00003")["itemStock"]["quantity"] == 2: raise OSError   # after the till part  # noqa: E701
+                    return real(ops)
+                with mock.patch.object(self.conv.editor, "prepare", prepare):
+                    self.assertEqual(chat.SITE_NOT_YET in self.yes(back), fails)
+                self.assertEqual((self.item("FAKEITEM00003")["itemStock"]["quantity"], self.site_word(pid)), (2, "no" if fails else "limited"))
+                asked = []
+                with mock.patch.object(self.conv.editor, "prepare", side_effect=lambda ops: asked.append(ops) or {"result": "refused", "reason": "test"}):
+                    self.assertEqual(self.bare()[0], "not-drafted")
+                self.assertEqual(asked[0][0]["args"]["changeId"], site["change_id"] if fails else older)   # the one that still shows
 
     def test_a_bare_undo_never_promises_what_cannot_be_put_back(self):
         price = self.draft("change price of Hass avocado to 2.00")[1]

@@ -3175,9 +3175,9 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         done = [r for r in self._drafts("change_id IS NOT NULL AND \"commit\" IS NOT NULL")  # AV0022-07: skip undos
                 if self._visible_undo(r) and (code is None and r["state"] in ("applied", "verified") and not _is_undo(r) or r["code"] == code)]
         if code is None and self.till is not None:
-            bound = till_approvals.sites(self)
-            done = [r for r in done if r["change_id"] not in bound]
-            if (text := self._till_undo(done[-1] if done else None, msg.chat)) is not None:
+            mine, covered = till_approvals.standing(self, self._asker, msg.chat)
+            done = [r for r in done if r["change_id"] not in covered]
+            if (text := self._till_undo(mine, done[-1] if done else None)) is not None:
                 self._reply(text, long_ok=True)
                 return "undo-other"
         # HASS-LIVE-PLAN-1: only the asking owner's own changes (by chat) can be taken back, with or without a code
@@ -3210,12 +3210,12 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                              (f"To undo {self._whose(target['chat'], False)}, I'd change it back:\n" if theirs else "To undo that, I'd change it back:\n"))
         return "proposed"
 
-    def _till_undo(self, site, chat):
-        """The answer to a bare `undo` when the newest change was on the till, or None. It only names what to say; ``site``: the last website change."""
-        mine = till_approvals.standing(self, self._asker, chat)
+    def _till_undo(self, mine, site):
+        """The answer to a bare `undo` when the newest change was on the till, or None. It only names what to say. ``mine``: his till changes that stand;
+        ``site``: the last website change that no till undo covers, perhaps the one that went with the last till change."""
         approved = self.db.execute("SELECT MAX(id) FROM approvals WHERE change_id = ?", (site["change_id"],)).fetchone()[0] or 0 if site else 0
-        if not mine or mine[0][0] < approved: return None
-        _, code, what, can = mine[0]
+        if not mine or mine[0][0] < approved and mine[0][4] != site["change_id"]: return None
+        _, code, what, can, _ = mine[0]
         if can: return voice.till(f"Your last change on the till was {what}. To put it back, say undo {code}.")
         text = f"Your last change on the till was {what}. I can't put that one back."
         older = next((m for m in mine[1:] if m[3]), None)

@@ -4,6 +4,7 @@ from base64 import b64encode
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import suppress
+import fcntl
 from hashlib import sha256
 import json
 import os
@@ -243,11 +244,15 @@ def open_log(path, mode="r"):
 
 
 def marks_file(file):
+    """What is in it. The file stays locked until it is closed or let go, so between a look and the line that follows from it nobody else adds one."""
+    fcntl.flock(file, fcntl.LOCK_EX)
     file.seek(0)
     manifest = json.loads(next(file, "null"))
     rows = list(map(json.loads, file))
     sent = {row["sent"]: row["when"] for row in rows if "sent" in row}
     rates = {row["rate"]: row["count"] for row in rows if "rate" in row}
+    if len(sent) + len(rates) != len(rows):   # two for one try, or something else: no table is made of that
+        raise ValueError("a try is there twice")
     return manifest, sent, rates
 
 
@@ -294,14 +299,22 @@ def alone(port):
     return sum(row[1].endswith(f":{port:04X}") and row[3] == "0A" for row in rows) == 1
 
 
+def shut_out(listener, second):
+    """From here on the kernel lets nobody else bind or listen on this port, not even another program of ours, also not one that was bound before.
+    `second`: a socket at another address that doesn't share the port. Without one the kernel goes by what it remembers and doesn't ask the listener."""
+    second.bind(("127.0.0.2", listener.getsockname()[1]))
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 0)
+
+
 def serve(port, minutes, log, manifest):
     lock, jobs = Lock(), set()
     marks = {want["mark"].encode(): (n, want) for n, want in manifest["tries"].items()}
-    with socket.socket() as listener, ThreadPoolExecutor(max_workers=VISITORS) as workers:
+    with socket.socket() as listener, socket.socket() as second, ThreadPoolExecutor(max_workers=VISITORS) as workers:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)   # shares the port with the door; for another user's program it is taken
         listener.bind(("127.0.0.1", port))
         listener.listen(VISITORS)
-        if not alone(listener.getsockname()[1]):   # the console itself, or another stand-in: the kernel would share the visitors out
+        shut_out(listener, second)
+        if not alone(listener.getsockname()[1]):   # the console itself, or another stand-in, was there before: the kernel would share the visitors out
             raise ValueError("another server is there")
         end = monotonic() + minutes * 60
         record(log, dict(run=manifest["run"], start=time()))
@@ -313,6 +326,7 @@ def serve(port, minutes, log, manifest):
                 listener.settimeout(min(left, 0.1))
                 with suppress(TimeoutError):
                     sock, _ = listener.accept()
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)   # else what is left of it keeps the console off the port for a minute
                     jobs.add(workers.submit(visit, sock, min(end, monotonic() + SECONDS), time(), marks, log, lock))
             for job in {job for job in jobs if job.done()}:
                 jobs.remove(job)
@@ -358,12 +372,13 @@ def main():
             elif args.rate:
                 n, status = args.rate
                 counts = manifest["tries"][n]["count"]
-                if n not in sent or not isinstance(counts, dict) or status not in counts:
-                    cli.error("--rate needs a sent try from 801 to 820 and status 303 or 429")
+                if n not in sent or n in rates or not isinstance(counts, dict) or status not in counts:
+                    cli.error("--rate needs a sent try from 801 to 820 and status 303 or 429, once")
                 record(file, dict(rate=n, count=counts[status]))
             else:
                 with open_log(args.log if args.log is not None else args.read, "w+" if args.log is not None else "r") as log:
                     if args.log is not None:
+                        fcntl.flock(file, fcntl.LOCK_UN)   # --sent needs it while this listens
                         serve(args.port, args.minutes, log, manifest)
                         log.seek(0)
                         manifest, sent, rates = marks_file(file)

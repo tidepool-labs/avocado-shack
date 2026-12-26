@@ -1,6 +1,7 @@
 """Count what reached the actual socket and never keep the request itself."""
 from base64 import b64encode
 from contextlib import ExitStack
+import fcntl
 from hashlib import sha256
 from http.server import HTTPServer
 from io import StringIO
@@ -16,7 +17,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 import unittest
 
@@ -310,6 +311,42 @@ class StandIn(unittest.TestCase):
         row, = self.rows()
         self.assertIn("headers too large", row["framing"])
 
+    def test_one_try_is_claimed_once_however_many_ask_at_the_same_moment(self):
+        for args in (("--sent", "801"), ("--rate", "801", "303")):
+            with self.marks.open("a") as held:   # nobody gets past the lock before all of them wait at it
+                fcntl.flock(held, fcntl.LOCK_EX)
+                asking = [subprocess.Popen([*CLI, *args, "--marks", str(self.marks)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) for _ in range(5)]
+                sleep(0.5)
+                self.assertEqual([one.poll() for one in asking], [None] * 5)
+            out = [one.communicate(timeout=10)[0] for one in asking]
+            self.assertEqual(sorted(one.returncode == 0 for one in asking), [False] * 4 + [True])
+            self.assertEqual(sum(b"standin-" in text for text in out), args[0] == "--sent")
+        self.assertEqual(len(self.lines(self.marks)), 3)
+
+    def test_nobody_can_listen_beside_it_for_as_long_as_it_does(self):
+        """Not only seen: refused by the kernel, so there is no moment in which a visitor could go elsewhere."""
+        def ours(port):
+            sock = self.enterContext(socket.socket())
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            sock.bind(("127.0.0.1", port))
+            return sock
+        door = ours(0)
+        port = door.getsockname()[1]
+        early = ours(port)   # the console, just before it listens
+        run = subprocess.Popen([*CLI, "--port", str(port), "--minutes", "0.05", "--log", str(self.log), "--marks", str(self.marks)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(run.kill)
+        assert run.stdout is not None
+        self.assertIn("Listening", run.stdout.readline())
+        self.assertRaises(OSError, early.listen)
+        self.assertRaises(OSError, ours, port)
+        early.close()
+        with socket.create_connection(("127.0.0.1", port), 3) as sock:
+            sock.sendall(request())
+            self.assertIn(b"200 OK", reply(sock))
+        self.assertEqual(run.wait(timeout=10), 0)
+        run.stdout.close()
+        ours(port).listen()   # and right after it the console can start, though the witness hung up first
+
     def test_it_shares_the_port_with_the_door_and_with_nobody_else(self):
         spec = spec_from_file_location("stand_in", SCRIPT)
         assert spec is not None and spec.loader is not None
@@ -410,8 +447,15 @@ class StandIn(unittest.TestCase):
         self.assertIn("801 | 1 | 1 | right", table)
         self.assertIn("820 | 0 | 0 | right", table)
         self.assertTrue(table.endswith("All right: yes\n"))
-        self.cli("--rate", 820, 303)
+        self.assertNotEqual(self.cli("--rate", 820, 303, check=False).returncode, 0)   # another answer for the same try: it stays as it was
+        self.assertEqual(self.cli("--read", self.log).stdout, table)
+        rows = self.lines(self.marks)
+        for more in (dict(rate="820", count=1), dict(rate="820", count=0), next(row for row in rows if "sent" in row)):
+            self.marks.write_text("".join(json.dumps(row) + "\n" for row in [*rows, more]))
+            self.assertNotEqual(self.cli("--read", self.log, check=False).returncode, 0, more)   # twice: no table at all
+        self.marks.write_text("".join(json.dumps(dict(row, count=1) if row.get("rate") == "820" else row) + "\n" for row in rows))
         self.assertIn("820 | 0 | 1 | wrong: count", self.cli("--read", self.log).stdout)
+        self.marks.write_text("".join(json.dumps(row) + "\n" for row in rows))
         other = self.log.with_name("other")
         self.cli("--make", other, marks=False)
         self.assertNotEqual(self.cli("--read", self.log, "--marks", other, marks=False, check=False).returncode, 0)

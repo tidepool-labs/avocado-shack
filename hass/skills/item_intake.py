@@ -149,13 +149,23 @@ _CAPTION_BREAK = re.compile(
 _SLASH_COST = re.compile(r"\s*\$\d+(?:\.\d{1,2})?\s*")
 _CAPTION_COST = r"bought|purchased|paid|costs?|wholesale"
 _INLINE_COST = re.compile(r"\b(?:" + _CAPTION_COST + r")(?:\s+(?:at|for))?\s*$", re.I)
+_UNPARSED_PURCHASE = re.compile(
+    r"(?:\bcosts?\s+(?:me|us|is|was)|\b(?:I|we)\s+pay|"
+    r"^(?:(?:I|we)\s+)?(?:got|bought|purchased)\s+"
+    r"(?:them|these|it|\d+(?:\s+[a-z]+){0,3})\s+(?:at|for))\s*:?\s*$", re.I,
+)
 _BASIS_WORDS = r"lbs?|pounds?|each|items?|baskets?"
+_BARE_BASIS_WORDS = "|".join(UNIT_WORDS) + r"|kilos?|kilograms?|liters?|litres?"
+_BASIS_TAIL_CUE = re.compile(
+    r"\b(?:and|or|either|instead\s+of|not|per|for|by|plus|another|apiece|"
+    + _BASIS_WORDS + "|" + _BARE_BASIS_WORDS + r")\b", re.I,
+)
 _SALE_BASIS = re.compile(
     r"(?P<amount>\$\s*\d+(?:\.[\do]+)?|\b(?:dollars?|bucks?|cents?|usd)\b|\b\d+(?:\.\d+)?)"
     r"(?P<basis>\s*(?:/|(?:per|a|an|for|by)\b|(?:per|a)(?=[a-z]+$)).*"
     r"|\s+(?:" + _BASIS_WORDS + r"|apiece)\b\s+(?:(?:or|and)\s+)?"
     r"(?=(?:per|a|an|" + _BASIS_WORDS + r"|apiece)\b|/).*"
-    r"|\s+(?:" + "|".join(UNIT_WORDS) + r"|kilos?|kilograms?|liters?|litres?))$", re.I,
+    r"|\s+(?:" + _BARE_BASIS_WORDS + r"))$", re.I,
 )
 
 
@@ -215,17 +225,26 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
         if (explicit and not (purchase or cost or qty)
                 and (money or retail or not explicit["amount"][0].isdigit())
                 and not _INLINE_COST.search(priced[:explicit.start()])):
-            # A correction like "per lb instead" doesn't introduce another basis.
-            suffix = re.sub(r"\s+instead$", "", explicit["basis"], flags=re.I)
-            units = {_parse_sold_by(unit) or "basket" for unit in re.findall(basis, suffix, re.I)}
-            if not ((re.fullmatch(basis + r"+", suffix, re.I) and len(units) == 1)
-                    or re.fullmatch(r"\s*(?:apiece|a\s+piece|per\s+(?:unit|piece))", suffix, re.I)):
+            if (not (money or retail) and _UNPARSED_PURCHASE.search(priced[:explicit.start()])
+                    and not re.search(r"\b(?:sell|selling|price|retail)\b", priced[explicit.start():], re.I)):
+                public.append(part.strip())  # keep the unresolved cost for the existing privacy screen
+                continue
+            suffix = explicit["basis"]
+            stated = re.match(basis + r"+\b|\s+(?:apiece|a\s+piece|per\s+(?:unit|piece))\b", suffix, re.I)
+            tail = suffix[stated.end():] if stated else suffix
+            units = {_parse_sold_by(unit) or "basket" for unit in re.findall(basis, stated[0], re.I)} if stated else set()
+            # Ordinary words don't change a named unit; another unit, connector,
+            # amount or finance cue must not be trimmed into an apparent answer.
+            if (not stated or len(units) > 1 or not re.fullmatch(r"(?:\s+[a-z]+)*", tail, re.I)
+                    or _BASIS_TAIL_CUE.search(tail) or unresolved_finance(tail)):
                 # Force the existing refusal and don't let a numbers-only reader
                 # restore this amount. A complete sale-only clause isn't public copy.
                 conflicts.update(("price", "sold_by", "price_unit"))
                 if not ((money or retail) and _parse_money(priced) is not None):
                     public.append(part.strip())
                 continue
+            if tail and (money or retail):
+                priced = priced[:explicit.start("basis") + stated.end()]
         if purchase:
             count = _parse_count(purchase[1])
             cost = _parse_money(purchase[2])

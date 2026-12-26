@@ -279,6 +279,31 @@ class ProductRender(unittest.TestCase):
     def test_plain_paper_is_recognised(self):
         self.assertEqual(run(photo())[1]["background"], "plain")
 
+    def test_recovered_rim_without_enough_paper_holds_only_that_photo(self):
+        # The first outline misses the pink rim. Real recovery leaves too little paper for a second fit.
+        first = np.zeros((1000, 1000), np.float32)
+        first[110:890, 110:890] = 1
+        im = Image.new("RGB", (1000, 1000), (236, 232, 226))
+        draw = ImageDraw.Draw(im)
+        draw.rectangle((110, 110, 889, 889), fill=(184, 45, 35))
+        draw.text((340, 450), "CEDAR 12 oz", fill=(255, 245, 225), font_size=46)
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            im.save(d / "plain.png")
+            draw.rectangle((35, 35, 964, 964), outline=(245, 135, 235), width=12)
+            im.save(d / "rim.png")
+            (d / "model").touch()
+            out = d / "out"
+            with mock.patch.object(matte, "outline", return_value=first), mock.patch.object(matte, "model_sha", return_value="0"):
+                self.assertEqual(render.main(["--out", str(out), "--model", str(d / "model"), "--cache", "",
+                                              str(d / "rim.png"), str(d / "plain.png")]), 1)
+            held = json.loads((out / "rim.json").read_text())
+            self.assertEqual(held["result"], "held")
+            self.assertIn("not enough paper", held["fails"][0])
+            self.assertFalse((out / "rim.webp").exists())
+            self.assertEqual(json.loads((out / "plain.json").read_text())["result"], "pass")
+            self.assertGreater((out / "plain.webp").stat().st_size, 0)
+
     def test_a_held_photo_leaves_no_picture(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)

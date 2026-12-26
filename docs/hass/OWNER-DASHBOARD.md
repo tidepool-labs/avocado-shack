@@ -90,7 +90,7 @@ settings of `<state>/config.json`:
   alone with the sign-in file, so no sign-in slips in between, and they end every session, link, code and remembered device of those concerned. That comes first; when one says "failed", do it again; when it goes on, something holds the file: stop the server first.
   With a healthy file, passwords and passkeys stay for later; a damaged file or one with a changed schema is set aside (`console-damaged-…`, in no backup), and everybody starts over.
   After a suspected break-in, use `off --fresh`: it switches off first, sets aside the whole console folder with its passwords, passkeys and waiting texts without opening the sign-in file, then looks whether anything still listens on its port or has a visitor there.
-  If it reports `port` and the server is still running, stop it yourself (`systemctl --user stop hass-console`) and run `off --fresh` again.
+  If it reports `port` and the server is still running, stop it yourself (`systemctl --user stop hass-console`) and run `off --fresh` again. Leave the door running: it holds the port but doesn't listen, so `off --fresh` doesn't count it.
 - The server leaves each text as a small file in `<state>/console`. Before he sends, Hass looks at up to 100 entries and queues texts only for the console's people (`console_words.collect`). He takes only the four texts the console has (`signin.py`), word for word, a code only
   with six digits and an end within five minutes, and at most 20 an hour for one person, counted when they are handed over to be sent; anything else is thrown away. (While the Mac is away, what was handed over waits for it.) A text that can't be handed over waits and does not block ordinary replies. Hass checks the reader again
   when the text is handed to the relay (`hand_over`), alone with the sign-in file: ordinary `off` and `out` wait for a text that is just going out, and when they are done none follows. What the relay has by then is on its way.
@@ -105,11 +105,13 @@ settings of `<state>/config.json`:
   private chat; without the block they are words like any others. Signing out also works after the console was switched off. The link is not in the transcript either.
 - Before it listens, the server shuts itself in (`hass/confine.py`, the kernel's Landlock and seccomp): the kernel lets through only a short list of calls (`confine.CALLS`) and nothing it inherited stays open but its log and its port. It can read the parts of Python it uses, the `hass` folder, `config.json` and the saved till data, write only in `<state>/console` and answer on the
   one port it opened before. It can open no socket of any kind, so it also can't ask this user's service manager to start something, and run no program. It needs `python3 -I` and an x86_64 machine. The till's key files, the chats and the prepared changes are outside. When `config.json` or the till data become a new file (`off` and `out` do that), it refuses, ends with 3 and
-  the service starts it again. After `off` it stays down: switching on again needs a start. If the kernel can't do that, it doesn't start. `deploy/hass/hass-console.service` is a template; nothing installs it. The usual lines
-  of a service file (`InaccessiblePaths=`, `ProtectHome=`, `IPAddressDeny=`) do nothing on this machine for a service of an ordinary user, and nobody says so.
+  the service starts it again. After `off` it stays down: switching on again needs a start. If the kernel can't do that, it doesn't start. `deploy/hass/hass-console.service` and `hass-console-door.service` are templates; nothing installs them.
+  The console start waits for the door to hold the port, and checks that the kernel sees another bound socket there owned by this user. If the port or the door is missing it says `door` and doesn't start. The door stays when the console stops or is switched off; with only the door there, connections are refused at once. On a port change the door restarts for the new port.
+  Start the door before sending visitors here through the tunnel, and leave it on while they can come here.
+  The usual lines of a service file (`InaccessiblePaths=`, `ProtectHome=`, `IPAddressDeny=`) do nothing on this machine for a service of an ordinary user, and nobody says so.
   After closing inherited files and before shutting itself in, the server opens `/proc/self/net/tcp` read only, then checks each connection against that open file before reading from the visitor.
   It hangs up without an answer unless the client's socket belongs to the server's own user, so the tunnel must run as that same user.
-- `python3 -B hass/console_server.py check --host host.json` says whether it would start. Proof: `hass/tests/test_console_server.py`.
+- `python3 -B hass/console_server.py check --host host.json` checks the settings, not whether the door is running. Proof: `hass/tests/test_console_server.py`.
 
 ## Pages (T009)
 

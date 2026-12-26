@@ -6,7 +6,9 @@ a restart; another host name let in; a form read without a limit, or for a page 
 a form that waited and still counts after its time, or after the console was switched off;
 a page that waits for the text of a right password; a code in the transcript or a secret in the log; a changed schema that keeps a session alive;
 an emergency switch-off that waits for the console or says it is gone while the port is still taken; a connection from another user that gets a visitor's place.
+A door that listens, gives up the port when the server stops, or is counted by off --fresh; a server that mistakes its own bind for a holder.
 """
+import errno
 import http.client
 import json
 import logging
@@ -14,6 +16,7 @@ import os
 import re
 import socket
 import sqlite3
+import struct
 import threading
 import time
 import unittest
@@ -25,7 +28,7 @@ from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import urlencode
 
-from hass import console_credentials, console_passkeys, console_server as server, console_store, console_words, conversation, voice
+from hass import console_credentials, console_passkeys, console_server as server, console_store, console_words, conversation, editor, voice
 from hass.owner_dashboard import views
 from hass.tests.owner_dashboard_fixtures import IDENTITY, NOW, every_status_rows, till_state
 from hass.tests.test_console_passkeys import Phone
@@ -91,7 +94,7 @@ class PeerTable(unittest.TestCase):
         self.assertFalse(server._own_peer(StringIO(good), peer, local, 1234))
 
     def test_closing_the_server_closes_its_table(self):
-        with server.Server(0, None) as one:
+        with server._bound(0) as door, server.Server(door.getsockname()[1], None) as one:
             fd = one._peer_table
             assert fd is not None
             os.fstat(fd)
@@ -109,7 +112,8 @@ class OverTheSocket(Case):
         quick = mock.patch.object(server, "ANSWER", 0)   # no waiting in the tests that are not about it
         quick.start()
         self.addCleanup(quick.stop)
-        self.server = server.Server(0, server.Console(self.state, IDENTITY, self.tell, lambda: NOW))
+        door = self.enterContext(server._bound(0))
+        self.server = server.Server(door.getsockname()[1], server.Console(self.state, IDENTITY, self.tell, lambda: NOW))
         thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
         self.addCleanup(self.server.server_close)
@@ -627,6 +631,54 @@ class CommandLine(Case):
     def run_cli(self, *args):
         with mock.patch.object(server.host, "load_host", return_value={"state": str(self.state)}), mock.patch("builtins.print") as out:
             return server.main([*args, "--host", "host.json"]), json.loads(out.call_args[0][0])
+
+    def test_a_different_uid_is_not_a_holder(self):
+        with server._bound(0) as door, server._bound(door.getsockname()[1]) as trying:
+            self.assertEqual(server._at_the_port(trying), (True, False))
+            with mock.patch.object(server.os, "geteuid", return_value=os.geteuid() + 1):
+                self.assertEqual(server._at_the_port(trying), (False, False))
+
+    def test_a_server_does_not_count_its_own_bound_socket(self):
+        with self.assertRaisesRegex(server.Door, "holder missing"), server.Server(0, None):
+            self.fail("no holder")
+
+    def test_only_kernel_diagnostics_can_vouch_for_a_holder(self):
+        with server._bound(0) as trying, mock.patch.object(server.socket, "socket") as socket_type:
+            port = trying.getsockname()[1]
+            inode = os.fstat(trying.fileno()).st_ino & 0xffffffff
+            msg = struct.pack("=BBBB", socket.AF_INET, 7, 0, 0) + struct.pack("!HH", port, 0) + socket.inet_aton("127.0.0.1") + bytes(52)
+            row = struct.pack("=IHHII", 88, 20, 2, 1, 0) + msg + struct.pack("=II", os.geteuid(), 1 if inode != 1 else 2)
+            done = struct.pack("=IHHIII", 20, 3, 2, 1, 0, 0)
+            recv = socket_type.return_value.__enter__.return_value.recvfrom
+            recv.side_effect = [(row, (0, 0)), (done, (0, 0))]
+            self.assertEqual(server._at_the_port(trying), (True, False))
+            recv.side_effect = [(row, (42, 0)), (done, (0, 0))]
+            with self.assertRaisesRegex(server.Door, "check holder"):
+                server._at_the_port(trying)
+
+    def test_a_running_console_leaves_hass_his_own_lock(self):
+        with server._bound(0) as door, server.Server(door.getsockname()[1], None), editor._writer_lock(self.state, create=False) as got:
+            self.assertTrue(got)   # a draft, an answer to a yes and the backup all need it
+
+    def test_holder_refuses_visitors_but_keeps_the_port_through_a_server_stop_and_fresh_off(self):
+        with server._bound(0) as door:
+            addr = door.getsockname()
+            self.set({**BLOCK, "port": addr[1]})
+
+            def still_held():
+                for ip, reuse in ((addr[0], False), (addr[0], True), ("0.0.0.0", False), ("0.0.0.0", True)):
+                    with self.subTest(ip=ip, reuse=reuse), socket.socket() as other:
+                        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, reuse)
+                        with self.assertRaises(OSError) as busy:
+                            other.bind((ip, addr[1]))
+                        self.assertEqual(busy.exception.errno, errno.EADDRINUSE)
+                with self.assertRaises(ConnectionRefusedError), socket.create_connection(addr, timeout=1):
+                    self.fail("the holder listens")
+            still_held()
+            with server.Server(addr[1], None), socket.create_connection(addr, timeout=1):
+                self.assertEqual(self.run_cli("off", "--fresh")[1], {"result": "failed", "why": "port"})
+            still_held()
+            self.assertEqual(self.run_cli("off", "--fresh"), (0, {"result": "ok"}))
 
     def test_off_and_out_break_off(self):
         """At every point where it can break, what it signed out stays signed out once the settings have changed, and doing it again works."""

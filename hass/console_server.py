@@ -3,6 +3,7 @@
 settings every page is the same fixed refusal.
 
     python3 -B -I hass/console_server.py serve --host host.json      python3 -B hass/console_server.py check --host host.json
+    python3 -B -I hass/console_server.py hold --host host.json
     python3 -B hass/console_server.py off --host host.json        python3 -B hass/console_server.py out --name mike --host host.json
 
 `off` switches the console off, `out` takes one person out of it. Both change the settings while they are alone with the sign-in file, so no sign-in
@@ -12,7 +13,7 @@ sign-in file: stop the server, then do it again. A sign-in file that is damaged 
 Use `off --fresh` after a suspected break-in: it switches off first, sets the whole console folder aside without opening it, then checks the port.
 Editing the file by hand also counts from the next look on, but it ends nothing and has no such lock: use the commands.
 
-It listens on 127.0.0.1 only. The website is plain files and can't check a sign-in, so one day the path /admin alone is passed on to here; that is
+It listens on 127.0.0.1 only. `hold` keeps the port when the server is down, without listening. The website is plain files and can't check a sign-in, so one day the path /admin alone is passed on to here; that is
 Graham's own step. What a visitor sees is decided by hass/owner_dashboard/signin.py; this file carries requests to it and texts to the outbox.
 It can't write to the till: it opens the saved till data read only, and has no key. Before it listens, `serve` shuts itself in (hass/confine.py): it can
 read the system, this code, Hass's settings and the saved till data; write only in <state>/console; answer on its one port, open no other connection of any
@@ -39,6 +40,7 @@ taking a person out, works at once.
 """
 import argparse
 import collections
+import errno
 import json
 import logging
 import math
@@ -47,11 +49,12 @@ import re
 import signal
 import socket
 import sqlite3
+import struct
 import sys
 import sysconfig
 import threading
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -80,10 +83,98 @@ TCP_TABLE = "/proc/self/net/tcp"
 TCP_HEAD = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode".split()
 TCP_ROW = re.compile(r" *[0-9]+: +([0-9A-F]{8}:[0-9A-F]{4}) +([0-9A-F]{8}:[0-9A-F]{4}) +[0-9A-F]{2} +[0-9A-F]{8}:[0-9A-F]{8}"
                      r" +[0-9A-F]{2}:[0-9A-F]{8} +[0-9A-F]{8} +([0-9]+) +[0-9]+ +([0-9]+)(?: +[ -~]*)?\n")
+LOOPBACK = "127.0.0.1"
+NETLINK_SOCK_DIAG, SOCK_DIAG_BY_FAMILY, TCP_BOUND_INACTIVE, TCP_CLOSE, TCP_LISTEN = 4, 20, 13, 7, 10
+NL_HEADER = struct.Struct("=IHHII")
+NL_REQUEST, NL_DUMP, NL_DUMP_INTR, NL_DONE = 1, 0x300, 0x10, 3
 
 
 class Off(Exception):
     """The console is off, or its settings can't be used. The text is a field name, never a value."""
+
+
+class Door(OSError):
+    """The port cannot be shared with its holder, or a server already has it."""
+
+
+def _port(port):
+    if type(port) is not int or not 1024 <= port <= 65535:
+        raise Off("port")
+    return port
+
+
+def _hold_port(state):
+    try:
+        data = conversation._config_bytes(state)
+        return _port(json.loads(data)["settings"]["console"]["port"] if data is not None else None)
+    except (conversation.ConfigError, OSError, ValueError, KeyError, TypeError, RecursionError):
+        raise Off("port") from None
+
+
+def _bound(port):
+    door = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        door.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        door.bind((LOOPBACK, port))
+    except OSError:
+        door.close()
+        raise
+    return door
+
+
+def _hold(state, port):
+    try:
+        door = _bound(port)
+    except OSError as exc:
+        raise Door("port taken" if exc.errno == errno.EADDRINUSE else "bind failed") from None
+    with door:
+        confine.close_extra(door.fileno())
+        address = os.environ.get("NOTIFY_SOCKET", "")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) if address else nullcontext() as notice:
+            if notice is not None:
+                notice.connect("\0" + address[1:] if address.startswith("@") else address)
+            confine.shut_in([state], [])   # edits can replace the settings file; the holder never writes here
+            if notice is not None:
+                notice.sendall(b"READY=1")
+        while True:
+            time.sleep(0.5)
+            try:
+                if _hold_port(state) != port:
+                    return 3
+            except Off:   # no new port yet; keep the one we have
+                pass
+
+
+def _at_the_port(sock):
+    """(whether a holder of ours is there, whether another server listens there), beside `sock`. The kernel is asked for the sockets bound to this port;
+    the uid and inode are his, not a file or a message from a local user. No lock file for the second: Hass's editor and his backup lock the state folder itself."""
+    port = sock.getsockname()[1]
+    uid, own_inode = os.geteuid(), os.fstat(sock.fileno()).st_ino & 0xffffffff
+    ends = struct.pack("!HH", port, 0) + socket.inet_aton(LOOPBACK) + bytes(28)
+    # inet_diag_req_v2: family, protocol, extensions, pad, states, and the socket id (ends, interface, any cookie).
+    query = struct.pack("=BBBBI", socket.AF_INET, socket.IPPROTO_TCP, 0, 0, 1 << TCP_BOUND_INACTIVE | 1 << TCP_LISTEN) + ends + bytes(4) + b"\xff" * 8
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG) as diag:
+        diag.settimeout(2)
+        diag.sendto(NL_HEADER.pack(NL_HEADER.size + len(query), SOCK_DIAG_BY_FAMILY, NL_REQUEST | NL_DUMP, 1, 0) + query, (0, 0))
+        holder = server = False
+        while True:
+            data, source = diag.recvfrom(65536)
+            if source != (0, 0):
+                raise Door("can't check holder")
+            while len(data) >= NL_HEADER.size:
+                size, kind, flags, sequence, _ = NL_HEADER.unpack_from(data)
+                if not NL_HEADER.size <= size <= len(data) or flags & NL_DUMP_INTR or sequence != 1:
+                    raise Door("can't check holder")
+                msg, data = data[NL_HEADER.size:size], data[(size + 3) & ~3:]
+                if kind == NL_DONE and not data and msg == bytes(4):
+                    return holder, server
+                if kind != SOCK_DIAG_BY_FAMILY or len(msg) < 72:
+                    raise Door("can't check holder")
+                owner, inode = struct.unpack_from("=II", msg, 64)   # inet_diag_msg ends with uid and inode, before any attributes
+                if msg[0] == socket.AF_INET and msg[4:40] == ends and owner == uid and inode not in (0, own_inode):
+                    holder, server = holder or msg[1] == TCP_CLOSE, server or msg[1] == TCP_LISTEN
+            if data:
+                raise Door("can't check holder")
 
 
 def settings(state):
@@ -102,8 +193,7 @@ def settings(state):
         console_passkeys.Passkeys(state, site)
     except (ValueError, TypeError, AttributeError):
         raise Off("site") from None
-    if type(port) is not int or not 1024 <= port <= 65535:
-        raise Off("port")
+    _port(port)
     chats = {known["ownerChat"], *known.get("ownerChats", ()), *((known["gChat"],) if "gChat" in known else ())}
     if not isinstance(people, dict) or not people or not all(NAME.fullmatch(n) and isinstance(c, str) and c in chats and ";-;" in c for n, c in people.items()) \
             or len(set(people.values())) != len(people):
@@ -374,7 +464,7 @@ def _own_peer(table, peer, local, uid):
 
 
 class Server(ThreadingHTTPServer):
-    daemon_threads, request_queue_size = True, 16
+    daemon_threads, request_queue_size, allow_reuse_port = True, 16, True
 
     def __init__(self, port, console, reads=None, *, defer_peer_table=False):
         """`reads`: the files of Hass this process may read, as _made() saw them before. The right is for that very file: when another one took its place, the server ends
@@ -382,13 +472,27 @@ class Server(ThreadingHTTPServer):
         self.console, self._places = console, threading.BoundedSemaphore(VISITORS)
         self._reads, self.replaced = reads or {}, False
         self._peer_table, self._uid, self._peer_warning = None, os.geteuid(), -float("inf")
-        super().__init__(("127.0.0.1", port), Handler)
-        if not defer_peer_table:
-            try:
-                self.open_peer_table()
-            except OSError:
-                self.server_close()
+        super().__init__((LOOPBACK, port), Handler, bind_and_activate=False)
+        try:
+            self.server_bind()
+            self.server_activate()   # listen first, then look: of two that start at once, at least one sees the other
+            holder, server = _at_the_port(self.socket)
+            if server:
+                raise Door("server already running")
+            if not holder:
+                raise Door("holder missing")
+        except OSError as exc:
+            self.server_close()
+            if isinstance(exc, Door):
                 raise
+            why = "port taken" if exc.errno == errno.EADDRINUSE else "cannot start"
+            raise Door(why) from None
+        try:
+            if not defer_peer_table:
+                self.open_peer_table()
+        except OSError:
+            self.server_close()
+            raise
 
     def open_peer_table(self):
         self._peer_table = os.open(TCP_TABLE, os.O_RDONLY | os.O_CLOEXEC)
@@ -466,7 +570,7 @@ def _runtime_reads():
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="hass/console_server.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("serve", "check", "off", "out"))
+    ap.add_argument("cmd", choices=("serve", "hold", "check", "off", "out"))
     ap.add_argument("--name")
     ap.add_argument("--host", required=True)
     ap.add_argument("--fresh", action="store_true")
@@ -474,6 +578,17 @@ def main(argv=None):
     if args.fresh and args.cmd != "off":
         ap.error("--fresh is only for off")
     try:
+        if args.cmd == "hold":
+            if args.name:
+                raise Off("name")
+            state = host._private_json(args.host).get("state")
+            if not isinstance(state, str) or not state or "\0" in state:
+                raise host.HostConfigError(["state"])
+            if not sys.flags.isolated:
+                raise confine.Unconfined(0, "not isolated")
+            result = _hold(Path(state), _hold_port(state))
+            print(json.dumps({"result": "replaced"}))
+            return result
         cfg = host.load_host(args.host)
         if (args.cmd == "out") != bool(args.name):
             raise Off("name")
@@ -496,7 +611,13 @@ def main(argv=None):
     except Off as exc:
         print(json.dumps({"result": "off", "why": str(exc)}))
         return 2
-    except (OSError, sqlite3.Error) as exc:   # of `off` and `out`
+    except Door as exc:
+        print(json.dumps({"result": "door", "why": str(exc)}))
+        return 1
+    except confine.Unconfined as exc:
+        print(json.dumps({"result": "unconfined", "why": type(exc).__name__}))
+        return 2
+    except (OSError, sqlite3.Error) as exc:
         print(json.dumps({"result": "failed", "why": type(exc).__name__}))
         return 1
     if args.cmd == "serve":
@@ -504,10 +625,17 @@ def main(argv=None):
         state = Path(cfg["state"])
         own, reads = console_store.path_for(state).parent, _made((state / "config.json", cache.path_for(state)))
         console = Console(state, cache.identity_of(from_settings(cfg["clover"])), partial(console_words.drop, state))
-        server = Server(port, console, reads, defer_peer_table=True)   # opens its port; nobody is answered before serve_forever
         try:
             if not sys.flags.isolated:   # python3 -I: else a file in this user's own folders could be taken for one of Python's
                 raise confine.Unconfined(0, "not isolated")
+            server = Server(port, console, reads, defer_peer_table=True)   # nobody is answered before serve_forever
+        except Door as exc:
+            print(json.dumps({"result": "door", "why": str(exc)}))
+            return 1
+        except OSError as exc:
+            print(json.dumps({"result": "unconfined", "why": type(exc).__name__}))
+            return 2
+        try:
             own.mkdir(mode=0o700, exist_ok=True)
             os.environ["SQLITE_TMPDIR"] = str(own)
             # SQLite can remember the starter's temp directory from its first open. Set its own choice before any visitor threads.

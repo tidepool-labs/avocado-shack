@@ -159,13 +159,13 @@ def _budget():
     return photo_polish.TIMEOUT_S + photo_polish.GATE_S + 5
 
 
-def _polish_start(conv, shas, *, new_item=False, single=False):
+def _polish_start(conv, shas, *, new_item=False, replacement=False, single=False):
     """Start the house-style picture (photo_polish) for each photo that has none settled yet; never waits, never raises."""
     if not photo_polish.enabled(conv.settings):
         return
     for sha in shas:
         worker = photo_polish.start(conv.settings["mediaRoot"], sha, log=conv.log, transport=conv.polish_transport,
-                                    new_item=new_item, single=single)
+                                    new_item=new_item, replacement=replacement, single=single)
         if worker is not None:
             _POLISH[sha] = (worker, time.monotonic() + _budget())
 
@@ -176,23 +176,24 @@ def _polish_wait(conv, ops, *, single=False):
     A photo stored before the switch was on (a change-photo card for an older photo) is started here."""
     if not photo_polish.enabled(conv.settings):
         return
-    shas = {op["args"]["photo"]: op.get("op") == "product.add" for op in ops
+    shas = {op["args"]["photo"]: op.get("op") for op in ops
             if isinstance(op.get("args"), dict) and isinstance(op["args"].get("photo"), str)}
-    for sha, new_item in shas.items():
+    for sha, op in shas.items():
+        new_item, replacement = op == "product.add", op == "product.set_photo"
         # An answer to the price question may arrive while the first edit
         # is still in flight. Give this turn its retry if that edit failed.
-        if new_item and sha in _POLISH:
+        if (new_item or replacement) and sha in _POLISH:
             prior, until = _POLISH.pop(sha)
             prior.join(max(0.0, until - time.monotonic()))
             if prior.is_alive():
                 _POLISH[sha] = (prior, until)
                 continue
-        _polish_start(conv, [sha], new_item=new_item, single=single)
+        _polish_start(conv, [sha], new_item=new_item, replacement=replacement, single=single)
     for sha in shas:
         worker, deadline = _POLISH.pop(sha, (None, time.monotonic() + _budget()))
         if worker is not None:
             worker.join(max(0.0, deadline - time.monotonic()))
-            if shas[sha] and not worker.is_alive():
+            if shas[sha] == "product.add" and not worker.is_alive():
                 _retry_colour(conv, sha, deadline)
         while sha in photo_polish._running and time.monotonic() < deadline:  # started by another path of this process
             time.sleep(0.25)

@@ -27,6 +27,7 @@ WRONG, WITHIN, LOCK = 5, 900, 900       # so many wrong tries in WITHIN seconds 
 WRONG_A_DAY, DAY = 10, 86_400           # and so many in a day until he gets a new invite
 FOR_GOOD = 2**62
 COST = {"n": 2**15, "r": 8, "p": 1, "maxmem": 2**26, "dklen": 32}   # about 32 MB and a tenth of a second for each guess
+PASSKEY_CODE = "passkey."   # part of the stored lookup hash; old, unmarked codes are only taken with passwords on
 COMMON = {"password", "passwort", "qwertyuiop", "qwertyuiopasdf", "iloveyou", "letmeinplease", "welcome", "administrator", "changeme", "avocado",
           "avocadoshack", "theavocadoshack", "sunshine", "abcdefghijkl", "abcdefghijklmnop"}
 
@@ -124,9 +125,11 @@ class Credentials(Store):
             with self._change() as db:
                 db.execute("DELETE FROM codes WHERE hash=?", (_hash(made[0][2]),))
 
-    def _new_code(self, db, made, who, at):
+    def _new_code(self, db, made, who, at, *, passkey=False):
         """The Try with a new code for his phone; an empty one when it got CODES_AN_HOUR already."""
         pending, code = secrets.token_urlsafe(32), f"{secrets.randbelow(10**6):06d}"
+        if passkey:
+            pending = PASSKEY_CODE + pending
         db.execute("DELETE FROM codes WHERE made<=?", (at - 3600,))
         if db.execute("SELECT count(*) FROM codes WHERE who=?", (who,)).fetchone()[0] >= CODES_AN_HOUR:
             return Try()
@@ -135,9 +138,10 @@ class Credentials(Store):
         made.append((who, code, pending))
         return Try(pending, code)
 
-    def confirm(self, pending, code, now):
-        """((session secret, seconds it lasts) or None, whether this try locked his password). Three tries a code; each wrong one also counts as a wrong password."""
-        if not isinstance(pending, str) or not SECRET.fullmatch(pending) or not _safe(self._path):
+    def confirm(self, pending, code, now, *, passwords=True):
+        """((session secret, seconds it lasts) or None, whether this try locked his password). Three tries a code; with passwords on, a wrong code counts there too."""
+        if not isinstance(pending, str) or not (passwords or pending.startswith(PASSKEY_CODE)) \
+                or not SECRET.fullmatch(pending.removeprefix(PASSKEY_CODE)) or not _safe(self._path):
             return None, False
         at = int(now.timestamp())
         with self._change() as db:
@@ -147,13 +151,13 @@ class Credentials(Store):
                 return None, False
             if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code) or not hmac.compare_digest(row[1], self._code(pending, code)):
                 db.execute("UPDATE codes SET tries=tries+1 WHERE hash=?", (_hash(pending),))
-                return None, self._wrong(db, row[0], at)[1]
+                return None, passwords and self._wrong(db, row[0], at)[1]
             db.execute("UPDATE codes SET used=1 WHERE hash=?", (_hash(pending),))
             return self._sign_in(db, row[0], at), False
 
     def whose(self, pending):
         """The owner a code was made for: whom to text. Never something to tell the visitor. Reads only."""
-        if not isinstance(pending, str) or not SECRET.fullmatch(pending) or not _safe(self._path):
+        if not isinstance(pending, str) or not SECRET.fullmatch(pending.removeprefix(PASSKEY_CODE)) or not _safe(self._path):
             return None
         with closing(sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=min(5, self._wait()))) as db:
             row = db.execute("SELECT who FROM codes WHERE hash=?", (_hash(pending),)).fetchone()

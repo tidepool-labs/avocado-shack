@@ -5,14 +5,18 @@ from pathlib import Path
 
 DIR = Path(__file__).resolve().parents[2] / "deploy" / "hass"
 RUNTIME = "%h/.local/share/hass/runtime/hass/"
-SERVICES = ("hass-receiver", "hass-worker", "hass-health", "hass-backup", "hass-clover-sync", "hass-clover-report", "hass-console", "hass-console-door")
+SERVICES = ("hass-receiver", "hass-worker", "hass-health", "hass-backup", "hass-clover-sync", "hass-clover-report", "hass-console", "hass-console-door@")
 
 
 def parse(name):
     cp = configparser.ConfigParser(interpolation=None, strict=True)
     cp.optionxform = str
-    cp.read_string((DIR / name).read_text("utf-8"))
+    cp.read_string("\n".join(line for line in (DIR / name).read_text("utf-8").splitlines() if not line.startswith("ExecStartPre=")))
     return cp
+
+
+def pre_start(name):
+    return [line.partition("=")[2] for line in (DIR / name).read_text("utf-8").splitlines() if line.startswith("ExecStartPre=")]
 
 
 class UnitTest(unittest.TestCase):
@@ -71,19 +75,29 @@ class UnitTest(unittest.TestCase):
         self.assertEqual((service["Restart"], service["RestartPreventExitStatus"], cp["Unit"]["StartLimitBurst"]), ("on-failure", "2", "20"))
         self.assertIn("not installed by default", cp["Unit"]["Description"])
 
-    def test_the_door_is_ready_first_and_does_not_stop_with_the_console(self):
-        """Believable bugs caught: starting before the port is held, and taking the door down on a console stop."""
+    def test_both_doors_are_ready_first_and_do_not_stop_with_the_console(self):
+        """Believable bugs caught: starting with only one door, and taking a door down on a console stop."""
         console = parse("hass-console.service")["Unit"]
-        door = parse("hass-console-door.service")
-        self.assertEqual((console["Requires"], console["After"]), ("hass-console-door.service",) * 2)
+        door = parse("hass-console-door@.service")
+        doors = ["hass-console-door@a.service", "hass-console-door@b.service"]
+        self.assertEqual((console["Wants"].split(), console["After"].split()), (doors, doors))
+        self.assertEqual(pre_start("hass-console.service"), ["/usr/bin/systemctl --user --quiet is-active " + name for name in doors])
         self.assertNotIn("Install", door)
-        for key in ("PartOf", "BindsTo", "Requires", "PropagatesStopTo", "StopPropagatedFrom"):
+        for key in ("PartOf", "BindsTo", "Requires", "Wants", "After", "Before", "PropagatesStopTo", "StopPropagatedFrom"):
             self.assertNotIn(key, door["Unit"])
-        self.assertNotIn("PropagatesStopTo", console)
+        for key in ("Requires", "Requisite", "BindsTo", "PartOf", "PropagatesStopTo"):
+            self.assertNotIn(key, console)
         self.assertFalse(door["Unit"].getboolean("StopWhenUnneeded", False))
         service = door["Service"]
-        self.assertEqual((service["Type"], service["NotifyAccess"], service["Restart"], service["RestartPreventExitStatus"]), ("notify", "main", "on-failure", "2"))
+        self.assertEqual((service["Type"], service["NotifyAccess"]), ("notify", "main"))
         self.assertEqual(service["ExecStart"], "/usr/bin/python3 -B -I %h/.local/share/hass/runtime/hass/console_server.py hold --host %h/.local/state/hass/host/host.json")
+
+    def test_each_door_keeps_trying_even_if_it_exits_cleanly_or_the_port_stays_taken(self):
+        door = parse("hass-console-door@.service")
+        service = door["Service"]
+        self.assertEqual((service["Restart"], service["RestartSec"], door["Unit"]["StartLimitIntervalSec"]), ("always", "1", "0"))
+        self.assertNotIn("StartLimitIntervalSec", service)
+        self.assertNotIn("RestartPreventExitStatus", service)
 
     def test_the_console_has_the_probed_limits(self):
         """Believable bug caught: the service still runs, but a limit on what it can use has disappeared."""

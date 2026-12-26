@@ -39,14 +39,28 @@ class IntakeTests(unittest.TestCase):
             self.assertEqual((row["verdict"], row["till"][0]["id"]), ("linked", "T1"))
 
     def test_front_and_back_of_one_product_make_one_row(self):
-        out = self.run_({"1.jpg": ([], FRONT), "2.jpg": ([JAM], FRONT), "3.jpg": ([JAM], {}), "4.jpg": ([], {"name": "Lemons"})})
-        self.assertEqual([r["photos"] for r in out["products"]], [["1.jpg", "2.jpg", "3.jpg"], ["4.jpg"]])
+        out = self.run_({"1.jpg": ([], FRONT), "2.jpg": ([JAM], FRONT), "3.jpg": ([JAM], {}), "4.jpg": ([], {"name": "Lemons"}),
+                         "5.jpg": (["0" + JAM], {**FRONT, "size": " 10OZ "})})
+        self.assertEqual([r["photos"] for r in out["products"]], [["1.jpg", "2.jpg", "3.jpg", "5.jpg"], ["4.jpg"]])
         self.assertEqual(out["products"][0]["verdict"], "linked")
 
     def test_a_lone_barcode_photo_is_never_joined_to_its_neighbour(self):
         out = self.run_({"1.jpg": ([], FRONT), "2.jpg": ([JAM], {})})
         self.assertEqual([r["verdict"] for r in out["products"]], ["ask", "ask"])
         self.assertEqual(out["products"][1]["neighbours"], ["1.jpg"])
+
+    def test_shared_barcode_with_conflicting_sizes_needs_review(self):
+        shots = [("front.jpg", ([JAM], FRONT)), ("back.jpg", ([JAM], {**FRONT, "size": "5 oz"}))]
+        site = [{"id": "p-4", "name": FRONT["name"], "brand": FRONT["brand"]}]
+        for ordered in (shots, shots[::-1]):
+            for context in ({}, {"site": site}, {"links": {"p-9": {"cloverId": "T1"}}}):
+                photos = dict(ordered)
+                with self.subTest(order=list(photos), context=context):
+                    row, = self.run_(photos, **context)["products"]
+                    self.assertEqual(row["photos"], list(photos))
+                    self.assertEqual((row["verdict"], row["size"], row["till"], row["on_site"], row["draft"]), ("ask", None, [], None, None))
+                    self.assertIn("10 oz", row["why"])
+                    self.assertIn("5 oz", row["why"])
 
     def test_the_same_words_in_another_order_are_a_question(self):
         # Bugs: two photos of one pancake mix made two drafts (rehearsal); then sorted words joined different products (review of #860).

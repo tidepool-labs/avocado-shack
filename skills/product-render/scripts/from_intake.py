@@ -69,11 +69,20 @@ def only_run(out, page):
             os.close(fd)
 
 
+def read_note(path):
+    """A damaged note is neither a reusable pass nor proof we own an unrelated file."""
+    try:
+        note = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return note if isinstance(note, dict) else {}
+
+
 def clear_old(out, names):
     """Take out the pictures of an earlier report. Only pairs this script wrote (their note says which photo and rules); the note goes first,
     because the release reads the notes."""
     for note_at in out.glob("*.json"):
-        if note_at.stem not in names and {"photo", "rules", "picture_sha256"} <= set(json.loads(note_at.read_text("utf-8"))):
+        if note_at.stem not in names and {"photo", "rules", "picture_sha256"} <= read_note(note_at).keys():
             note_at.unlink()
             note_at.with_suffix(".webp").unlink(missing_ok=True)
 
@@ -90,19 +99,32 @@ def picture(product, inbox, out, st, model, cache):
     name, tried = name_of(product), {}
     first = product["draft"]["photo"]
     for photo in [first, *(p for p in product["photos"] if p != first)]:
-        path = (Path(inbox) / photo).resolve()
-        if not path.is_relative_to(Path(inbox).resolve()) or not path.is_file():
+        try:
+            path = (Path(inbox) / photo).resolve()
+            if not path.is_relative_to(Path(inbox).resolve()) or not path.is_file():
+                tried[photo] = "the photo is not there any more"
+                continue
+            data = path.read_bytes()
+        except (OSError, RuntimeError):
             tried[photo] = "the photo is not there any more"
             continue
-        data = path.read_bytes()
+        hashes = product["draft"].get("photo_sha256")
+        if not isinstance(hashes, dict) or hashes.get(photo) != render.sha(data):
+            tried[photo] = "the photo changed or was never checked; read the photos again"
+            continue
         note_at, webp_at = out / f"{name}.json", out / f"{name}.webp"
         if note_at.exists() and webp_at.exists():
-            old = json.loads(note_at.read_text("utf-8"))
-            if old.get("photo_sha256") == render.sha(data) and old.get("rules") == st["rules"] and old.get("picture_sha256") == render.sha(webp_at.read_bytes()):
+            old = read_note(note_at)
+            try:
+                matches = old.get("picture_sha256") == render.sha(webp_at.read_bytes())
+            except OSError:
+                matches = False
+            if (matches and old.get("result") == "pass" and old.get("fails") == [] and old.get("photo") == photo
+                    and old.get("photo_sha256") == hashes[photo] and old.get("rules") == st["rules"]):
                 return {"name": name, "photo": photo, "tried": tried, "busy": old.get("background") == "busy"}
         try:
             webp, note = render.render(data, st, model, cache)
-        except (render.Held, OSError) as e:
+        except (render.Held, OSError, ValueError, Image.DecompressionBombError) as e:
             tried[photo] = str(e)
             continue
         if note["fails"]:
@@ -174,7 +196,8 @@ def main(argv=None):
 def make(args, out):
     st = render.load_style(args.style)
     st["rules"] = rules(args.style)
-    drafts = [p for p in json.loads(Path(args.report).read_text("utf-8"))["products"] if p.get("draft")]
+    drafts = [p for p in json.loads(Path(args.report).read_text("utf-8"))["products"]
+              if p.get("draft") and p.get("verdict") in ("linked", "not on the till")]
     clear_old(out, {name_of(p) for p in drafts})
     done = []
     for product in drafts:

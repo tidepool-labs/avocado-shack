@@ -84,6 +84,17 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual([r["photos"] for r in out["products"]], [["1.jpg", "2.jpg", "3.jpg", "5.jpg"], ["4.jpg"]])
         self.assertEqual(out["products"][0]["verdict"], "linked")
 
+    def test_only_a_complete_unambiguous_product_can_send_verified_views_to_the_renderer(self):
+        for codes, label in (([TEA], FRONT), ([], FRONT), ([JAM, UNKNOWN], FRONT), ([UNKNOWN], {"name": "Guava"})):
+            with self.subTest(codes=codes):
+                row = self.one(codes, label)
+                self.assertIsNone(row["draft"])
+                self.assertTrue(row["why"])
+        views = {"front.jpg": ([], FRONT), "rear.jpg": ([JAM], FRONT)}
+        row, = self.run_(views)["products"]
+        self.assertEqual(row["draft"]["photo_sha256"], {n: n for n in views})
+        self.assertIsNotNone(self.one([UNKNOWN], {"name": "Guava", "brand": "Acme", "size": "8 oz"})["draft"])
+
     def test_a_lone_barcode_photo_is_never_joined_to_its_neighbour(self):
         out = self.run_({"1.jpg": ([], FRONT), "2.jpg": ([JAM], {})})
         self.assertEqual([r["verdict"] for r in out["products"]], ["ask", "ask"])
@@ -146,6 +157,7 @@ class IntakeTests(unittest.TestCase):
             self.assertEqual(out[0]["neighbours"], ["2.jpg"])
         out = self.run_({"1.jpg": ([JAM], bare), "2.jpg": ([UNKNOWN], bare)})["products"]                      # two barcodes: never lent to each other
         self.assertEqual([(r["verdict"], r["barcode"], bool(r["draft"])) for r in out], [("ask", [JAM.lstrip("0")], False), ("ask", [UNKNOWN], False)])
+        self.assertIn("size", out[0]["why"])
 
     def test_questions_instead_of_guesses(self):
         for codes, label, why in [([TEA], {"name": "Green tea", "brand": "X"}, "more than one item"),
@@ -362,6 +374,61 @@ class LookTests(unittest.TestCase):
         bad.write_bytes(b"x")
         out = intake.run([self.look(bad, {}, Reader({}))], TILL, [], {})
         self.assertIn("JPEG", out["unusable"][0]["why"])
+
+    def test_one_disappearing_photo_or_broken_saved_reading_does_not_lose_the_rest(self):
+        bad, good = self.photo("bad.jpg"), self.photo("good.jpg")
+        Image.new("RGB", (60, 40), "green").save(good)
+        kept = self.dir / "reads"
+        kept.mkdir()
+        saved = kept / (intake.hashlib.sha256(bad.read_bytes()).hexdigest() + ".json")
+        saved.write_text('{"partial":')
+        photos = [(p, p.name) for p in (bad, self.dir / "gone.jpg", good)]
+        reader = Reader(FRONT)
+        reads = intake.kept_reads(self.dir)
+        looks = intake.look_all(photos, reads, reader, (), lambda _: None, lambda *_: None, scanner=lambda im: [JAM])
+        self.assertIn("saved reading", looks[0]["why"])
+        self.assertIn("file", looks[1]["why"])
+        self.assertEqual(looks[2]["sha"], intake.hashlib.sha256(good.read_bytes()).hexdigest())
+        self.assertEqual(len(reader.seen), 1)
+        self.assertEqual(saved.read_text(), '{"partial":')
+
+    def test_malformed_saved_claims_never_abort_the_private_page(self):
+        a, b = self.photo("a.jpg"), self.photo("b.jpg")
+        Image.new("RGB", (60, 40), "blue").save(b)
+        reader = Reader(FRONT)
+        for claims in ([None], "one", {"one": True}):
+            with self.subTest(claims=claims):
+                reads = {intake.hashlib.sha256(a.read_bytes()).hexdigest(): {"codes": [JAM], "label": {**FRONT, "printed_claims": claims}}}
+                looks = [self.look(p, reads, reader) for p in (a, b)]
+                report = intake.run(looks, TILL, [], {})
+                page = intake.page(report, looks, datetime.now())
+                self.assertIn("saved reading", page)
+                self.assertEqual([p["photos"] for p in report["products"]], [["b.jpg"]])
+                self.assertTrue(report["products"][0]["draft"])
+        self.assertEqual(len(reader.seen), 3)
+
+    def test_bad_legacy_store_preserves_per_photo_reads_and_holds_unknowns_without_reasking(self):
+        known, other = self.photo("known.jpg"), self.photo("other.jpg")
+        Image.new("RGB", (60, 40), "blue").save(other)
+        key = intake.hashlib.sha256(known.read_bytes()).hexdigest()
+        (self.dir / "reads").mkdir()
+        saved = self.dir / "reads" / f"{key}.json"
+        record = json.dumps({"codes": [JAM], "label": FRONT})
+        saved.write_text(record)
+        reader = Reader(FRONT)
+        legacy = self.dir / "reads.json"
+        for damaged in ('{"unfinished":', '[]'):
+            with self.subTest(damaged=damaged):
+                legacy.write_text(damaged)
+                reads = intake.kept_reads(self.dir)
+                self.assertIn("earlier", self.look(other, reads, reader)["why"])
+                self.assertEqual(self.look(known, reads, reader)["label"], FRONT)
+                self.assertEqual(legacy.read_text(), damaged)
+                self.assertEqual(saved.read_text(), record)
+                self.assertEqual(reader.seen, [])
+        legacy.write_text("{}")
+        self.assertEqual(self.look(other, intake.kept_reads(self.dir), reader)["label"], FRONT)
+        self.assertEqual(len(reader.seen), 1)
 
     def test_one_run_at_a_time_for_a_work_folder_and_for_a_page(self):
         page = self.dir / "intake.html"

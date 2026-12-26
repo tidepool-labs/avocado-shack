@@ -50,9 +50,26 @@ def _publish(state, path):
             temp.unlink(missing_ok=True)
 
 
+def _alone(state, path, wrote):
+    """What is done with the lock on the folder: only syncs use it. The state writer, the backup and the console never take it."""
+    folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for left in path.parent.glob(".cache-*"):   # of a copy that broke off; nobody else is making one now
+            left.unlink(missing_ok=True)
+        try:
+            if wrote and enabled(state):
+                _publish(state, path)
+        finally:
+            if not enabled(state):
+                path.unlink(missing_ok=True)
+    finally:
+        os.close(folder)
+
+
 def refresh(state, *, wrote):
     """A new copy after the live cache was written (`wrote`), or none while the console is off. `off` doesn't wait for a sync that is under way, and two syncs can overlap:
-    so the settings count as they are under the lock, and once more at the end, also by a sync that didn't get the lock. Whoever comes last sees the switch and takes the copy away."""
+    so everything is decided under the lock, and whoever let it go, or didn't get it, looks once more. When somebody else has it by then, that one looks after him."""
     path = cache.console_path(state)
     if enabled(state):
         if not wrote:
@@ -60,15 +77,11 @@ def refresh(state, *, wrote):
         prepare(state)
     elif not cache._private_dir(path.parent, create=False):
         return
-    # Only syncs use this lock. The state writer, the backup and the console never take it.
-    folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for left in path.parent.glob(".cache-*"):   # of a copy that broke off; nobody else is making one now
-            left.unlink(missing_ok=True)
-        if wrote and enabled(state):
-            _publish(state, path)
+        _alone(state, path, wrote)
     finally:
-        os.close(folder)
-        if not enabled(state):
-            path.unlink(missing_ok=True)
+        while not enabled(state) and path.exists():
+            try:
+                _alone(state, path, False)
+            except BlockingIOError:
+                break

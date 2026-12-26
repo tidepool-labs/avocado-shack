@@ -252,6 +252,33 @@ class SyncTests(CliCase):
         self.assertEqual((code, out.get("copy"), second), (0, None, ["failed"]))
         self.assertEqual(list(path.parent.iterdir()), [])
 
+    def test_a_sync_that_saw_off_never_takes_a_newer_copy_away(self):
+        """The console is off and an old copy is there. At each look of the first sync at the switch somebody switches on, right after it, and a second sync runs from start to end."""
+        path, real, at = cache.console_path(self.state), console_copy.enabled, 0
+        looks = at + 1
+        while at < looks:
+            self.set_console({"on": True})
+            self.run_cli("sync", transport=ReplayTransport(good()))
+            self.set_console({"on": False})
+            seen, second = [], []
+
+            def look(state):
+                on = real(state)
+                if not second:
+                    seen.append(on)
+                    if len(seen) == at + 1:
+                        second.append(None)
+                        self.set_console({"on": True})
+                        second[0] = self.run_cli("sync", transport=ReplayTransport(good()))[1].get("copy")
+                return on
+            with self.subTest(at=at), mock.patch.object(console_copy, "enabled", side_effect=look):
+                self.run_cli("sync", transport=ReplayTransport(good()))
+                if second:   # it got the lock and its copy is there, or it said that it didn't
+                    self.assertEqual((second[0], path.exists()) in ((None, True), ("failed", True), ("failed", False)), True, second)
+                    looks = at + 2
+            at += 1
+        self.assertGreater(at, 3)
+
     def test_console_reads_meta_items_and_history_in_one_transaction(self):
         self.set_console({"on": True})
         self.run_cli("sync", transport=ReplayTransport(good()))

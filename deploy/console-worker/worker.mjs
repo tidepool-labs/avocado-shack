@@ -21,13 +21,20 @@ async function form(request, soon) {
   const parts = [];
   let size = 0;
   const reader = request.body && request.body.getReader();
-  while (reader) {   // counted, not believed: a length can be missing or wrong
-    const { done, value } = await soon(reader.read());
-    if (done) break;
-    size += value.byteLength;
-    if (size > MOST) { reader.cancel().catch(() => {}); return null; }
-    parts.push(value);
+  let all = !reader;
+  try {
+    while (!all) {   // counted, not believed: a length can be missing or wrong
+      const { done, value } = await soon(reader.read());
+      if (done) { all = true; break; }
+      size += value.byteLength;
+      if (size > MOST) return null;
+      parts.push(value);
+    }
+  } finally {
+    if (!all) reader.cancel().catch(() => {});   // too long, or his time is up: nobody goes on taking it in
   }
+  const told = request.headers.get("content-length");   // what of the original framing can still be seen here
+  if (told !== null && told !== String(size)) return null;
   const whole = new Uint8Array(size);
   let at = 0;
   for (const part of parts) { whole.set(part, at); at += part.byteLength; }
@@ -41,7 +48,9 @@ export default {
     if (url.origin !== env.SITE || ![...LOOK, ...SEND].includes(page)) return say(404, "Not found.");
     if (!(sends ? SEND : ["GET", "HEAD"].includes(request.method) ? LOOK : []).includes(page)) return say(405, "Not allowed.");
     if (request.url.includes("?") && (sends || !NUMBERS.includes(page))) return say(400, "That didn't work.");
-    const clock = AbortSignal.timeout(SECONDS * 1000);   // for everything we wait for: the counting, his form coming in, the console, its answer
+    // For everything we wait for: the counting, his form coming in, the console, its answer. It ends our waiting, no more: a form that is
+    // already on its way to the console can still be done there after he was told that it can't be reached.
+    const clock = AbortSignal.timeout(SECONDS * 1000);
     const late = new Promise((_, no) => clock.addEventListener("abort", () => no(new Error("late")), { once: true }));
     late.catch(() => {});
     const soon = (wait) => Promise.race([wait, late]);   // also ends a wait that doesn't listen to the clock itself
@@ -65,7 +74,8 @@ export default {
       const got = await soon(env.CONSOLE.fetch(env.SITE.replace("https:", "http:") + url.pathname + url.search,
         { method: request.method, headers, body, redirect: "manual", cache: "no-store", signal: clock }));
       const whole = await soon(got.arrayBuffer());   // first all of it: an answer that breaks off becomes the plain page below, not half a page
-      if (got.headers.has("location") && !GO.includes(got.headers.get("location"))) throw new Error("not one of ours");
+      const where = got.headers.get("location");   // also by where it leads from here: from /admin, without the slash, "./" is the shop's front page
+      if (where !== null && !(GO.includes(where) && new URL(where, url).pathname.startsWith("/admin/"))) throw new Error("not one of ours");
       const back = new Headers(got.headers);   // each Set-Cookie stays a header of its own
       back.set("cache-control", "no-store, private, max-age=0");
       return new Response(request.method === "HEAD" ? null : whole, { status: got.status, headers: back });

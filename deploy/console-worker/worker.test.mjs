@@ -53,12 +53,19 @@ test("what is no form of ours stops here", async () => {
   for (const [why, init] of Object.entries({
     "another type": { body: "{}", headers: { "content-type": "application/json" } }, "no type": { body: new Uint8Array(3) }, "two types": { body: "t=a", headers: twice },
     packed: { body: "t=a", headers: { ...FORM, "content-encoding": "gzip" } }, "too long": { body: "x".repeat(32 * 1024 + 1), headers: FORM },
-    "too long, in pieces that say nothing": { body: pieces(33), headers: FORM } })) {
+    "too long, in pieces that say nothing": { body: pieces(33), headers: FORM },
+    "more than it says": { body: pieces(1), headers: { ...FORM, "content-length": "10" } }, "less than it says": { body: pieces(1), headers: { ...FORM, "content-length": "2048" } },
+    "two lengths": { body: pieces(1), headers: { ...FORM, "content-length": "1024, 1024" } }, "a length in another way": { body: pieces(1), headers: { ...FORM, "content-length": "+1024" } } })) {
     const { got, seen } = await ask("/admin/sign-in", { method: "POST", ...init });
     assert.deepEqual([got.status, seen.length], [400, 0], why);
   }
   assert.equal((await ask("/admin/sign-in", { method: "POST", body: pieces(32), headers: FORM })).seen[0].body.byteLength, 32 * 1024);
   assert.equal((await ask("/admin/sign-out", { method: "POST", headers: FORM })).seen[0].body.byteLength, 0);
+  assert.equal((await ask("/admin/sign-out", { method: "POST", headers: { ...FORM, "content-length": "0" } })).seen.length, 1);
+  assert.equal((await ask("/admin/sign-in", { method: "POST", body: pieces(1), headers: { ...FORM, "content-length": "1024" } })).seen.length, 1);
+  let ended = false;
+  const endless = new ReadableStream({ pull(c) { c.enqueue(new Uint8Array(1024)); }, cancel() { ended = true; } });
+  assert.deepEqual([(await ask("/admin/sign-in", { method: "POST", body: endless, headers: FORM })).got.status, ended], [400, true]);
 });
 
 test("each visitor has a limit, forms a smaller one, and nothing else is slowed", async () => {
@@ -96,9 +103,10 @@ test("when the console doesn't answer: once, a plain page, no reason", async () 
 test("one clock for all of it: counting, a slow form, a slow console, an answer that stops or breaks off", async () => {
   const quick = mock.method(AbortSignal, "timeout", () => { const c = new AbortController(); setTimeout(() => c.abort(), 30); return c.signal; });
   try {
-    const drip = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(10)); } });   // begins and never ends
+    let ended = false;
+    const drip = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(10)); }, cancel() { ended = true; } });   // begins and never ends
     const slow = await ask("/admin/sign-in", { method: "POST", body: drip, headers: FORM });
-    assert.deepEqual([slow.got.status, slow.seen.length], [400, 0]);
+    assert.deepEqual([slow.got.status, slow.seen.length, ended], [400, 0, true]);
     const seen = [], free = { limit: async () => ({ success: true }) };
     const hangs = { fetch: (url, how) => { seen.push(url); return new Promise((_, no) => how.signal?.addEventListener("abort", () => no(new Error("late")))); } };   // without a clock: for ever
     const got = await worker.fetch(new Request(SITE + "/admin/"), { SITE, PAGES: free, FORMS: free, CONSOLE: hangs });
@@ -125,6 +133,9 @@ test("a visitor is sent on only to the console's own pages", async () => {
     const { got } = await to(where);
     assert.deepEqual([got.status, got.headers.get("location")], [503, null], where);
   }
+  const bare = (location) => ask("/admin", {}, () => new Response(null, { status: 308, headers: { location } }));   // there the short ones lead out of the console
+  assert.equal((await bare("/admin/")).got.headers.get("location"), "/admin/");
+  for (const where of ["./", "account", "code", "sign-in"]) assert.equal((await bare(where)).got.status, 503, where);
 });
 
 test("the settings shut the other doors, and nothing is logged", () => {

@@ -359,6 +359,27 @@ class GroundingTests(unittest.TestCase):
     def draft(self, message=HONEY, **kw):
         return newitem.draft(message, PHOTO, content=CONTENT, spec=SPEC, renderer=FAKE, **kw)
 
+    def test_size_reader_keeps_the_complete_typed_measurement(self):
+        for size in ("1/2 lb", "1 1/2 lb", "3 / 4 oz", "1½ LB", "1⁄4 kg", "1.5 lb", "8oz", "12 oz"):
+            with self.subTest(size=size):
+                message = f"Pear Jam $9 {size} jar"
+                self.assertEqual(newitem.extract_facts(message, CONTENT)["size"], size)
+                kept, dropped = newitem.ground({"size": size.lower()}, message, CONTENT)
+                self.assertEqual((kept["size"], dropped), (size, []))
+
+    def test_size_reader_rejects_fragments_and_does_not_salvage_malformed_fractions(self):
+        for typed, fragment in (("12 oz", "2 oz"), ("11.5 kg", "1.5 kg"), ("1/2 lb", "2 lb"),
+                                ("1 1/2 lb", "1/2 lb"), ("1½ lb", "½ lb")):
+            with self.subTest(typed=typed, fragment=fragment):
+                kept, dropped = newitem.ground({"size": fragment}, f"Pear Jam {typed}", CONTENT)
+                self.assertEqual((kept["size"], dropped), (None, ["size"]))
+        for typed in ("1/0 lb", "1 / / 2 lb", "/ 2 lb", "1/2/3 lb", "1 / 2.5 lb", "1 /-2 lb", "-½ lb"):
+            with self.subTest(typed=typed):
+                message = f"Pear Jam {typed}"
+                self.assertIsNone(newitem.extract_facts(message, CONTENT)["size"])
+                kept, dropped = newitem.ground({"size": typed}, message, CONTENT)
+                self.assertEqual((kept["size"], dropped), (None, ["size"]))
+
     def test_a_writer_cannot_add_an_ingredient_or_a_history(self):
         for text in ("Honey blended with cinnamon and vanilla. Spoon a little onto buttered toast.",
                      "Honey from a century-old family business. Spoon a little onto buttered toast.",

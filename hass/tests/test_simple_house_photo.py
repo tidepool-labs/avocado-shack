@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from hass import photo_polish
+from hass import media, photo_polish
 from hass.ops import photos
 from hass.simple import route
 from hass.tests import test_item_add_dispatch as base
@@ -381,6 +381,50 @@ class HousePhoto(unittest.TestCase):
         self.assertEqual(chat.commits(), 1)
         self.assertEqual(self.picture(chat, self.product(chat, "Whole milk")), seen["a"])
 
+    def test_resending_the_same_listing_during_outages_has_two_retries(self):
+        chat, brain = self.chat(MILK, settings={**ON, "photoOwnerCheck": True})
+        edit = chat.conv.polish_transport = NoSignIn()
+        self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")
+        before = self.card(chat)
+        for calls in (2, 3, 3):
+            self.assertEqual(self.say(chat, "show me the preview")[0], "proposed")
+            self.assertEqual(edit.calls, calls)
+            self.assertEqual(self.card(chat), before)
+        self.assertEqual(len(brain.calls), 1)
+
+    def test_replacement_from_an_outage_uses_only_the_ordinary_edit(self):
+        chat, brain = self.chat(MILK, settings=ON)
+        self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")
+        self.assertEqual(self.say(chat, "yes " + self.card(chat)["code"])[0], "approved")
+        product = self.product(chat, "Whole milk")
+        root = chat.conv.settings["mediaRoot"]
+        original = media.store_original(root, (base.REPO_ROOT / base.BAG).read_bytes(),
+                                        received_at=chat.now.isoformat(), source="fixture")
+        sha = original["sha256"]
+        outage = NoSignIn()
+        first = photo_polish.start(root, sha, transport=outage)
+        self.assertIsNotNone(first)
+        first.join(5)
+        self.assertFalse(first.is_alive())
+        self.assertEqual(outage.calls, 1)
+
+        edit = chat.conv.polish_transport = SlowEdit(0)
+        for method in ("listing_edit", "retry_edit", "colour_edit"):
+            setattr(edit, method, mock.Mock(return_value={"ok": False, "code": "auth"}))
+        brain.raws.append(act(playbook="change_photo", product=product["id"], photo=1, image_alt="Milk carton portrait"))
+        result, said = self.say(chat, "replace the milk photo", base.BAG)
+        self.assertEqual((result, edit.calls), ("proposed", 1), said)
+        for method in ("listing_edit", "retry_edit", "colour_edit"):
+            getattr(edit, method).assert_not_called()
+        self.assertEqual(photo_polish.decision(root, sha, attempt=0)["code"], "auth")
+        self.assertEqual(photo_polish.decision(root, sha, attempt=1)["code"], "ok")
+        card = self.card(chat)
+        draft = chat.conv.editor.show(card["change_id"])["draft"]
+        self.assertEqual(draft["photo_attempts"], {sha: 1})
+        self.assertEqual(self.say(chat, "yes " + card["code"])[0], "approved")
+        self.assertEqual(self.picture(chat, self.product(chat, "Whole milk")), self.styled)
+        self.assertEqual(edit.calls, 1)
+
     def test_change_photo_of_a_raw_live_photo_publishes_the_styled_picture_under_its_own_name(self):
         chat, _ = self.chat(MILK)  # the 12-09 milk: published as it came, before the switch was on
         self.say(chat, TWO, base.JAR)
@@ -612,7 +656,7 @@ class RetakeKeepsTheItem(unittest.TestCase):
         timer.join()
         self.assertEqual((result, retry.calls), ("proposed", 1), said)
 
-    def test_preview_retries_outlast_the_model_history_without_losing_the_price(self):
+    def test_preview_requests_outlast_the_model_history_without_losing_the_price(self):
         chat, brain = self.chat(self.PRICED)
         self.assertEqual(self.say(chat, self.ANSWER, JAR_PANEL)[0], "question")
         for _ in range(route.MAX_TURNS):
@@ -620,7 +664,7 @@ class RetakeKeepsTheItem(unittest.TestCase):
             self.assertEqual(disposition, "question")
             self.assertIn("Price: $2.00", answer)
             self.assertNotIn("another front photo", answer)
-        self.assertEqual((len(brain.calls), self.edit.calls), (1, route.MAX_TURNS + 1))
+        self.assertEqual((len(brain.calls), self.edit.calls), (1, 3))  # later requests keep the price without retrying
         self.assertFalse(chat.drafts())
 
     def test_a_bare_no_with_a_waiting_card_still_cancels_that_card(self):

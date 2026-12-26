@@ -19,7 +19,8 @@ late answer is dropped (``polish-late``). Storage, all private, outside the repo
   <mediaRoot>/polish/<sha[:2]>/<sha>.json   {"use": "polished" | "house", "code", "model", "seconds", "jpeg_sha256"}
   <mediaRoot>/polish/<sha[:2]>/<sha>.jpg    the picture to publish, only for "polished"
 Retries append <sha>.try-N.json and their own .jpg or .check.jpg. Earlier records, including legacy drafts' attempt
-zero, stay readable. Only the new-item path requests a retry. Rendering, approving and verifying never start one.
+zero, stay readable. A durable claim occupies each slot until it settles. Only the simple add and replacement paths
+request retries. Rendering, approving and verifying never start one.
 The original photo stays where media.py keeps it; only the settled JPEG is ever copied into the site.
 
 The fidelity gate (``gate``) needs no model: the edited product, cut from its clean background, must be found again in
@@ -31,6 +32,7 @@ Thresholds were calibrated on real gpt-image-2 edits and deliberate bad outputs 
 from __future__ import annotations
 
 import difflib
+import fcntl
 import hashlib
 import io
 import json
@@ -55,6 +57,9 @@ OWNER_CHECK = ("text", "ocr", "look")  # AGE-2408: gate codes where only the lab
 # AGE-7666 "look": every check passed, but the cut-out came from a busy place, where only a person can see that no part is missing
 OWNER_CHECK_SETTING = "photoOwnerCheck"  # settings key; JSON true (with photo_polish) lets the owner check such a picture
 FOLDER = "polish"
+MAX_RETRIES = 2
+TRANSIENT = {"auth", "api", "timeout", "no-hermes", "transport", "hermes"}
+_CLAIM = b'{"use":"pending"}\n'  # reserved attempt, not a decision a draft can pin
 MAX_OUTPUT_BYTES = 25 * 1024 * 1024  # the plugin's own input cap; a bigger answer is refused unread
 SIDE = (512, 4096)  # the edited picture's smallest and largest side in px
 SQUARE = 0.9  # shorter side / longer side at least this: the cards are square
@@ -347,18 +352,21 @@ def _stem(sha, attempt):
 
 
 def latest(root, sha):
-    """Last completed attempt. The JSON is always linked last, after its own image."""
+    """Last completed attempt. A decision is published after its own image; a claim is not a decision."""
     _stem(sha, 0)
     folder = _folder(root, sha)
-    return max((int(m[1]) for name in os.listdir(folder)
-                if (m := re.fullmatch(rf"{sha}\.try-([1-9][0-9]*)\.json", name))), default=0)
+    for attempt in sorted((int(m[1]) for name in os.listdir(folder)
+                           if (m := re.fullmatch(rf"{sha}\.try-([1-9][0-9]*)\.json", name))), reverse=True):
+        if media._existing(folder / f"{_stem(sha, attempt)}.json") not in (None, _CLAIM):
+            return attempt
+    return 0
 
 
 def decision(root, sha, *, attempt=None):
     """Read one immutable decision, defaulting to the latest for a new request."""
     stem = _stem(sha, latest(root, sha) if attempt is None else attempt)
     raw = media._existing(_folder(root, sha) / f"{stem}.json")
-    if raw is None:
+    if raw is None or raw == _CLAIM:
         return None
     try:
         got = json.loads(raw, object_pairs_hook=_decision_members) if len(raw) <= media.SIDECAR_MAX else None
@@ -367,7 +375,8 @@ def decision(root, sha, *, attempt=None):
     return got if isinstance(got, dict) and got.get("use") in ("polished", "house") else {"use": "house", "code": "bad-record"}
 
 
-def _settle(root, sha, use, code, *, jpeg=None, seconds=None, attempt=0, check=None, verdict=False, made_by=MODEL) -> bool:
+def _settle(root, sha, use, code, *, jpeg=None, seconds=None, attempt=0, check=None, verdict=False, made_by=MODEL,
+            replace_claim=False) -> bool:
     """Link one answer under the store's writer lock. A late answer never replaces earlier bytes."""
     stem = _stem(sha, attempt)
     folder = _folder(root, sha)
@@ -378,13 +387,28 @@ def _settle(root, sha, use, code, *, jpeg=None, seconds=None, attempt=0, check=N
     fd = media._lock_root(folder)
     try:
         path = folder / f"{stem}.json"
-        if media._existing(path) is not None:
+        old = media._existing(path)
+        if old is not None and not (replace_claim and old == _CLAIM):
             return False
         if jpeg is not None:
             media._write_new(folder / f"{stem}.jpg", jpeg)
         if check is not None:
             media._write_new(folder / f"{stem}.check.jpg", check)
-        media._write_new(path, json.dumps(record, sort_keys=True).encode("utf-8") + b"\n")
+        data = json.dumps(record, sort_keys=True).encode("utf-8") + b"\n"
+        if old is None:
+            media._write_new(path, data)
+        else:  # Only replace a claim, under the same lock used to create it; no settled record is mutable.
+            tmp_fd, tmp = tempfile.mkstemp(dir=folder, prefix=".tmp-")
+            try:
+                with os.fdopen(tmp_fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, path)
+                os.fsync(fd)
+            finally:
+                if os.path.lexists(tmp):
+                    os.unlink(tmp)
     finally:
         os.close(fd)
     return True
@@ -396,7 +420,7 @@ def polished(root, sha, *, attempt=None):
     attempt = latest(root, sha) if attempt is None else attempt
     got = decision(root, sha, attempt=attempt)
     if got is None and attempt == 0:
-        _settle(root, sha, "house", "late" if sha in _running else "not-run")
+        _settle(root, sha, "house", "late" if sha in _running else "not-run", replace_claim=True)
         got = decision(root, sha, attempt=0)
     if got and got.get("use") == "polished":
         jpeg = media._existing(_folder(root, sha) / f"{_stem(sha, attempt)}.jpg")
@@ -413,21 +437,60 @@ def retryable(got):
                 and (got.get("verdict") is False or got["code"] not in (*OWNER_CHECK, "bad-record", "ok")))
 
 
-def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, new_item=False, single=False):
+def _claim_attempt(root, sha, *, new_item, replacement):
+    """Reserve one numbered slot before transport runs. Old decisions and crash leftovers consume their slots."""
+    folder = _folder(root, sha)
+    fd = media._lock_root(folder)
+    try:
+        latest_attempt = latest(root, sha)
+        if latest_attempt >= MAX_RETRIES:
+            return None
+        got = decision(root, sha, attempt=latest_attempt)
+        if got is not None and not ((new_item and retryable(got)) or
+                                    (replacement and retryable(got) and got["code"] in TRANSIENT
+                                     and got.get("verdict") is not True)):
+            return None
+        attempt = latest_attempt if got is None else latest_attempt + 1
+        # Skip gaps left by an interrupted attempt, even if it stopped before writing an image.
+        for n in range(attempt, MAX_RETRIES + 1):
+            stem = _stem(sha, n)
+            if any(os.path.lexists(folder / (stem + ext)) for ext in (".json", ".jpg", ".check.jpg")):
+                attempt = n + 1
+        if attempt > MAX_RETRIES or (attempt and not (new_item or replacement)):
+            return None
+        media._write_new(folder / (_stem(sha, attempt) + ".json"), _CLAIM)
+        return attempt, got
+    finally:
+        os.close(fd)
+
+
+def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, new_item=False, replacement=False, single=False):
     """Polish one stored photo in a daemon thread; the thread, or None when it is settled or running already.
-    Only a simple new-item listing uses the selected-front edit and may retry an unusable result.
+    Only a simple new-item listing uses selected-front or targeted edits. A replacement can retry a service outage.
     Never raises and never waits."""
     claimed = False
+    web_fd = None
     try:
         if not isinstance(sha, str) or not media.SHA_RE.fullmatch(sha):
             return None
-        attempt = latest(root, sha)
-        got = decision(root, sha, attempt=attempt)
-        method = "retry_edit" if single else "listing_edit" if new_item else None
-        if got is not None:
-            if not new_item or not retryable(got):
+        with _lock:
+            if sha in _running:
                 return None
-            attempt += 1
+            _running.add(sha)
+            claimed = True
+        # The sanitized copy is already made before the worker begins. Lock its inode (not the whole
+        # store) until the worker finishes, so a second process cannot consume a slot for a running edit.
+        web = media.web_copy(root, sha)
+        web_fd = os.open(web["path"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        if not stat.S_ISREG(os.fstat(web_fd).st_mode):
+            return None
+        fcntl.flock(web_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        reserved = _claim_attempt(root, sha, new_item=new_item, replacement=replacement)
+        if reserved is None:
+            return None
+        attempt, got = reserved
+        method = ("retry_edit" if single else "listing_edit") if new_item else None
+        if new_item and got is not None:
             # Alternate a rejected edit with a targeted cutout. An outage
             # tells us nothing about the picture. Keep the ordinary prompt.
             if got.get("verdict") is True and attempt % 2:
@@ -438,30 +501,24 @@ def start(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, new_item=Fa
         if method:
             editor = transport or HermesTransport()
             transport = getattr(editor, method, editor)
-        # A crash between linking the image and linking its record can
-        # leave an incomplete attempt. Never overwrite or adopt its bytes.
-        folder = _folder(root, sha)
-        while any(os.path.lexists(folder / (_stem(sha, attempt) + suffix)) for suffix in (".jpg", ".check.jpg")):
-            attempt += 1
-        media.web_copy(root, sha)  # made here, in the caller's thread: install never races the worker writing it
-        with _lock:
-            if sha in _running:
-                return None
-            _running.add(sha)
-            claimed = True
         worker = threading.Thread(target=run, args=(root, sha), kwargs={"log": log, "transport": transport,
-                                                                       "timeout": timeout, "attempt": attempt},
+                                                                       "timeout": timeout, "attempt": attempt,
+                                                                       "_web_fd": web_fd},
                                   daemon=True, name=f"polish-{sha[:8]}")
         worker.start()
+        claimed, web_fd = False, None  # worker owns both claims now
         return worker
     except Exception:  # noqa: BLE001 - a store problem means no polish, never a failed reply
+        return None
+    finally:
+        if web_fd is not None:
+            os.close(web_fd)
         if claimed:
             with _lock:
                 _running.discard(sha)
-        return None
 
 
-def run(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, attempt=0) -> str:
+def run(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, attempt=0, _web_fd=None) -> str:
     """The whole step for one photo, in the caller's thread; returns the code settled (or "late")."""
     began = time.monotonic()
     with _lock:
@@ -471,13 +528,15 @@ def run(root, sha, *, log=None, transport=None, timeout=TIMEOUT_S, attempt=0) ->
         code, jpeg, check, verdict = _attempt(root, sha, transport, timeout)
         if not _settle(root, sha, "polished" if jpeg else "house", code, jpeg=jpeg,
                        seconds=round(time.monotonic() - began, 1), attempt=attempt, check=check, verdict=verdict,
-                       made_by=vars(type(transport)).get("made_by", MODEL)):
+                       made_by=vars(type(transport)).get("made_by", MODEL), replace_claim=_web_fd is not None):
             code = "late"
     except Exception:  # noqa: BLE001 - never crash the worker; install falls back on its own
         code = "error"
     finally:
         with _lock:
             _running.discard(sha)
+        if _web_fd is not None:
+            os.close(_web_fd)
     if code != "ok" and log is not None:
         log.record("error", f"polish-{code}", seconds=round(time.monotonic() - began, 1))
     return code

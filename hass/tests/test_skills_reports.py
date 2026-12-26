@@ -673,6 +673,14 @@ class SiteDispatch(ShelfCase):
         self.interp.mapping[text]=base.skill_reply("answer.site",**slots)
         return self.say(text),self.replies()
 
+    def test_stock_guard_uses_product_after_the_count_not_the_model_subject(self):
+        status, [reply] = self.ask_site("How many do we have of the eggs?",
+                                        {"kind": "product", "subject": "honey"})
+        self.assertEqual(status, "backlog")
+        self.assertTrue(reply.startswith(NO_COUNTS + "eggs: limited"), reply)
+        self.baseline["tables"]["backlog"] = 1
+        self.untouched()
+
     def test_model_answer_slot_ignored_real_dispatch_and_all_case_rows(self):
         rows=load_rows(SITE_CASES)
         self.assertGreaterEqual(len(rows),12)

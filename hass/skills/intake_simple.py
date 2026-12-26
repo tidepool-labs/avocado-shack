@@ -23,12 +23,14 @@ QUESTION = re.compile(r"(?:what|when|where|who|why|how)\b|"
 # "no $3", "ok make it $4"). The amount is read by item_intake._parse_money only; an unsure amount ("4 or 5 bucks") never
 # matches, so it is asked, not guessed. Cost words (paid, bought, cost) are not here: those stay private finance.
 _LEAD_IN = r"(?:(?:ok(?:ay)?|actually|wait|no|so|oh|hmm|sorry)\b[,.!]?\s*)*"
-_PRICE_VERB = (r"(?:(?:make|change|set)\s+(?:it|that|them|the\s+price)(?:\s+to)?|(?:the\s+)?(?:selling\s+)?price(?:\s+is|\s+to|\s*:)?"
-               r"|sell(?:\s+(?:it|them|these|those))?(?:\s+for)?|it['’]?s|now)")
+_PRICE_VERB = (r"(?:(?:make|change|set)\s+(?:it|that|them|the\s+price)(?:\s+to)?"
+               r"|(?:the\s+)?(?:selling\s+)?price(?:\s+is(?:\s+(?P<price_now>now)\b)?|\s+to|\s*:)?"
+               r"|sell(?:\s+(?:it|them|these|those))?(?:\s+for)?|(?P<its>it['’]?s)|now)")
 _AMOUNT = (r"(?P<amount>\$\s*\d{1,6}(?:\.\d{1,2})?(?:\s*(?:dollars?|bucks?))?|\d{1,6}(?:\.\d{1,2})?\s*(?:dollars?|bucks?)"
            r"|[a-z]+(?:[- ][a-z]+)?\s+(?:dollars?|bucks?)(?:\s+(?:and\s+)?[a-z]+(?:[- ][a-z]+)?\s+cents?)?)")
 PRICE_EDIT = re.compile(rf"{_LEAD_IN}(?:{_PRICE_VERB}\s*)?{_AMOUNT}"
-                        r"(?:\s*(?P<unit>each|apiece|(?:a|per)\s+(?:lb|pound)|/\s*lb|/\s*each))?[.!]*", re.I)
+                        r"(?:\s*(?P<unit>each|apiece|(?:a|per)\s+(?:lb|pound)|/\s*lb|/\s*each))?"
+                        r"(?(its)(?:\s+(?P<is_now>now))?)[.!]*", re.I)
 # What dispatch.intake_text leaves of such an edit after it has already put the amount into the private slots.
 _ALONE = r"(?:ok(?:ay)?|actually|wait|no|so)\b"
 PRICE_LEFTOVER = re.compile(rf"(?:{_LEAD_IN}{_PRICE_VERB}|{_ALONE}(?:[,.!]?\s*{_ALONE})*)[,.!]*", re.I)

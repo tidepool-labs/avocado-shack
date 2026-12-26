@@ -40,6 +40,9 @@ CLASSES = {  # faults the files show by themselves
     "till-gone": "Linked, but the till item is gone", "till-hidden": "Linked, but hidden on the till",
     "no-reason": "Not linked, and nobody said why", "barcode-twice": "The till has this barcode on two items",
     "link-conflict": "Multiple active listings claim the same till item",
+    "link-incomplete": "Review the incomplete direct till link",
+    "share-incomplete": "Choose a till item for the incomplete shared link",
+    "absence-expired": "Review the saved absence: a matching name is now on the till",
 }
 
 
@@ -147,13 +150,18 @@ def _barcode_key(code):
     return valid if valid.strip("0") else code  # all-zero codes are not usable barcodes
 
 
+def _target(record):
+    cid = record.get("cloverId") if isinstance(record, dict) else None
+    return cid if isinstance(cid, str) and cid and cid == cid.strip() else None
+
+
 def rows(content, links, notes, till, live, photo, known, same):
     """One row per active product: (id, name, [(state, words)] per stage, [fault classes])."""
     codes = Counter(_barcode_key(i.code) for i in till.values() if i.code)
     active = sorted((p for p in content["products"] if p.get("status") == "active"), key=lambda p: p["id"])
-    active_ids = {p["id"] for p in active}
-    claims = Counter(link["cloverId"] for pid, link in links.items() if pid in active_ids and isinstance(link, dict)
-                     and isinstance(link.get("cloverId"), str) and link["cloverId"])
+    direct = {p["id"]: _target(links[p["id"]]) for p in active if p["id"] in links}
+    claims = Counter(cid for cid in direct.values() if cid is not None)
+    till_names = {mapper.norm_name(i.name) for i in till.values()}
     out = []
     for p in active:
         pid, faults, stage = p["id"], list(known.get(p["id"], [])), []
@@ -162,16 +170,36 @@ def rows(content, links, notes, till, live, photo, known, same):
         if look is None:
             faults.append("photo-missing")
         stage.append((BAD, "needs a fix") if known.get(pid) else (OK, "listed"))
-        link, note = links.get(pid), notes.get(pid) or {}
-        cid = link.get("cloverId") if isinstance(link, dict) else note.get("cloverId") if note.get("why") == "shared" else None
-        if isinstance(link, dict) and isinstance(cid, str) and claims[cid] > 1:
+        note = notes.get(pid)
+        why = note.get("why") if isinstance(note, dict) else None
+        shared = pid not in direct and why == "shared"
+        cid = _target(note) if shared else direct.get(pid)
+        item = till.get(cid) if cid is not None else None
+        absent = False
+        if pid in direct and cid is None:
+            stage.append((BAD, "check direct link"))
+            faults.append("link-incomplete")
+        elif pid in direct and claims[cid] > 1:
             stage.append((BAD, "ownership unresolved"))
             if "link-conflict" not in faults:
                 faults.append("link-conflict")
-        elif link:
+        elif pid in direct:
             stage.append((OK, "linked"))
-        elif note.get("why") in reports.WHY:
-            stage.append((WAIT if note["why"] == "ask" else OK, reports.WHY[note["why"]]))
+        elif shared:
+            if cid is None:
+                stage.append((BAD, "check shared link"))
+                faults.append("share-incomplete")
+            elif item is None or item.hidden:
+                stage.append((BAD, "review shared till item"))  # the Till stage shows why
+            else:
+                stage.append((OK, reports.WHY["shared"]))
+        elif why == "not-on-till":
+            absent = mapper.norm_name(p["name"]) not in till_names
+            stage.append((OK, reports.WHY["not-on-till"]) if absent else (BAD, "review saved absence"))
+            if not absent:
+                faults.append("absence-expired")
+        elif why == "ask":
+            stage.append((WAIT, reports.WHY["ask"]))
         else:
             stage.append((WAIT, "not linked yet"))
             faults.append("no-reason")
@@ -184,9 +212,8 @@ def rows(content, links, notes, till, live, photo, known, same):
             faults.append("live-old")
         else:
             stage.append((OK, "on the website"))
-        item = till.get(cid)
         if cid is None:
-            stage.append((WAIT, "not on the till" if note.get("why") == "not-on-till" else "unknown until linked"))
+            stage.append((WAIT, "not on the till" if absent else "unknown until linked"))
         elif item is None:
             stage.append((BAD, "till item is gone"))
             faults.append("till-gone")

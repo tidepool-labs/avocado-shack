@@ -1,6 +1,6 @@
 """Offline acceptance of the synthetic NPP rehearsal, including fault receipts."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from functools import partial
 import importlib.util
 import io
@@ -163,6 +163,53 @@ class InstallRehearsalTests(unittest.TestCase):
 
             with self.subTest(fault=fault), patch.object(Path, "replace", corrupt):
                 self.assert_failed("readback", reason)
+
+    def test_rollback_refuses_drift_after_readback(self):
+        real_exit = TemporaryDirectory.__exit__
+        for fault in ("same-size edit", "missing file", "changed mode"):
+            expected = []
+            observed = []
+
+            def inject(receipt):
+                print(receipt)
+                if receipt != "PASS readback":
+                    return
+                (root,) = self.temp_root.iterdir()
+                config = root / "config.json"
+                candidate = config.read_bytes()
+                if fault == "same-size edit":
+                    drifted = candidate.replace(b"synthetic-marker", b"synthetic-change")
+                    self.assertNotEqual(drifted, candidate)
+                    self.assertEqual(len(drifted), len(candidate))
+                    config.write_bytes(drifted)
+                    expected.append((drifted, 0o600))
+                elif fault == "missing file":
+                    config.unlink()
+                    expected.append(None)
+                else:
+                    config.chmod(0o644)
+                    expected.append((candidate, 0o644))
+
+            def before_cleanup(temp, *exc):
+                config = Path(temp.name) / "config.json"
+                try:
+                    observed.append(
+                        (config.read_bytes(), stat.S_IMODE(config.stat().st_mode)) if config.exists() else None
+                    )
+                finally:
+                    real_exit(temp, *exc)
+
+            with (
+                self.subTest(fault=fault),
+                chdir(self.root),
+                patch.object(REHEARSAL, "print", inject, create=True),
+                patch.object(TemporaryDirectory, "__exit__", before_cleanup),
+                patch.object(REHEARSAL, "write_private", wraps=REHEARSAL.write_private) as write,
+            ):
+                self.assert_failed("rollback", "config drifted; restore refused")
+                self.assertEqual(len(expected), 1)
+                self.assertEqual(observed, expected)
+                self.assertEqual([call.args[0].name for call in write.call_args_list], ["config.json", ".switch.tmp"])
 
     def test_rollback_requires_byte_equality_and_private_mode(self):
         # A whitespace-only change is semantically equal but not an exact restore.

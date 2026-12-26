@@ -51,6 +51,7 @@ SHELF_SAME = "This does not change what the shelf says."
 
 # a number with a unit of goods: "40 jars", "2 dozen", "12 lbs", "x40". A date ("the 14th") or a wait ("in 2 weeks") is not one.
 UNITS = ("jars?|bottles?|boxes|box|bags?|cartons?|dozens?|cases?|crates?|units?|pieces?|pcs|packs?|packets?|loaves|loaf|cans?|tubs?|"
+         "pouch(?:es)?|tins?|bundles?|bars?|jugs?|sacks?|"
          "trays?|pints?|quarts?|gallons?|liters?|litres?|lbs?|pounds?|oz|ounces?|kgs?|kilos?|kilograms?|grams?|g|gals?|ml|items?|bunch(?:es)?")
 # a spelled-out run ("forty", "twenty-one", "one hundred and five", "two", "dozen") right before a unit of goods; a bare number word is not a count
 SPOKEN = "|".join(sorted({*WORD_NUMBERS, "seventy", "eighty", "ninety", "hundred", "thousand"}, key=len, reverse=True))

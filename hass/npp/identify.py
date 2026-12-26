@@ -56,8 +56,11 @@ def _normalize(raw, schema):
     result["item"] = clean("name", raw["item"], title=True)
     result["brand_on_label"] = clean("brand", raw["brand_on_label"])
     size = label_reader.detail_text(raw["size_text"], 30)
-    result["size_text"] = size if size and re.fullmatch(
-        r"[0-9]+(?:[.,][0-9]+| [0-9]+/[0-9]+|/[0-9]+)?\s*(?:fl\.?\s*oz|oz|lbs?|g|kg|mg|ml|l)\.?", size, re.I) else None
+    amount = re.fullmatch(r"([0-9]+)(?:[.,]([0-9]+)|(?: ([0-9]+))?/([0-9]+))?"
+                          r"\s*(?:fl\.?\s*oz|oz|lbs?|g|kg|mg|ml|l)\.?", size or "", re.I)
+    # The quantity excludes the denominator: a zero fractional part is fine with a positive whole part.
+    result["size_text"] = size if (amount and any(int(part) for part in amount.groups()[:3] if part)
+                                   and (amount[4] is None or int(amount[4]) > 0)) else None
     claims = []
     for field in ("item", "brand_on_label", "label_words", "visible_claims"):
         values = raw[field] if isinstance(raw[field], list) else [raw[field]]

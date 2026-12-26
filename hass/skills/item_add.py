@@ -274,7 +274,7 @@ def _price_size(*texts) -> tuple:
         for m in newitem.PRICE_RE.finditer(text or ""):
             if m.group(0) not in price:
                 price.append(m.group(0))
-        for m in newitem.SIZE_RE.finditer(text or ""):
+        for m in newitem.size_matches(text or ""):
             if m.group(0) not in size:
                 size.append(m.group(0))
     return price, size
@@ -283,8 +283,9 @@ def _price_size(*texts) -> tuple:
 def clean_name(raw) -> str:
     """The product name as the site wants it: his words with any price or size taken out. '' when nothing is left."""
     name = _clean(raw)
+    for size in reversed(list(newitem.size_matches(name))):
+        name = name[:size.start()] + " " + name[size.end():]
     name = newitem.PRICE_RE.sub(" ", name)
-    name = newitem.SIZE_RE.sub(" ", name)
     return _clean(name).strip(" ,-")
 
 

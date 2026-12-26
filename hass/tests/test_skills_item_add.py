@@ -196,12 +196,21 @@ class Plan(unittest.TestCase):
         self.assertNotIn(ia.STORE_LINE, done.say)
 
     def test_price_and_size_are_left_off_never_written(self):
-        done = ia.describe_add({**FULL, "name": "Cal Poly honey 8oz", "maker": "Cal Poly", "image_alt": None},
-                               ctx("Cal Poly honey 8oz jar $9 just got in"))
-        add = next(op for op in done.ops if op["op"] == "product.add")["args"]
-        self.assertEqual(add["name"], "Cal Poly honey")
-        self.assertFalse(any("$" in str(v) or "8oz" in str(v) for v in add.values()))
-        self.assertEqual(done.left_off, ("the price ($9) and the size (8oz), because the website shows no prices or sizes",))
+        for size in ("8oz", "1/2 lb", "1 1/2 lb", "1½ lb", "1.5 lb", "12 oz"):
+            with self.subTest(size=size):
+                raw_name = f"Cal Poly $9 {size} honey"
+                done = ia.describe_add({**FULL, "name": raw_name, "maker": "Cal Poly", "image_alt": None},
+                                       ctx(f"{raw_name} jar just got in"))
+                add = next(op for op in done.ops if op["op"] == "product.add")["args"]
+                self.assertEqual(add["name"], "Cal Poly honey")
+                self.assertFalse(any("$" in str(v) or size in str(v) for v in add.values()))
+                self.assertEqual(done.left_off, (f"the price ($9) and the size ({size}), because the website shows no prices or sizes",))
+
+    def test_malformed_fraction_or_other_number_still_needs_a_name(self):
+        for name in ("Pear Jam 1/0 lb", "Pear Jam 1 / / 2 lb", "Pear Jam 12", "Pear Jam 2 $9 1/2 lb"):
+            with self.subTest(name=name):
+                self.assertIn("The name can't have numbers or sizes", refusal({**FULL, "name": name}, name).reply)
+        self.assertEqual(ia.clean_name("Half and Half"), "Half and Half")
 
     def test_unknown_maker_has_no_maker_record(self):
         done = ia.describe_add({**FULL, "maker": "dont know"}, ctx("new jam, dont know who makes it"))

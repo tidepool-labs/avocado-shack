@@ -407,6 +407,30 @@ class InventoryPages(unittest.TestCase):
     the period selector changing the snapshot; expired counts still shown on the card or the list; a search echoed
     unescaped; another till's rows rendered; a malformed page or filter value served instead of refused."""
 
+    def test_only_fixed_prices_look_fixed_in_the_list_and_item_details(self):
+        """A missing unit or leftover cents on a variable-price row must not imply a price per item."""
+        cases = [
+            ("FIXED", 0, "", "$0.00"),
+            ("FIXED", None, "", "not set"),
+            ("PER_UNIT", 890, "lb", "$8.90 / lb"),
+            ("PER_UNIT", 890, "", "$8.90 / unknown unit"),
+            ("PER_UNIT", 890, "  ", "$8.90 / unknown unit"),
+            ("PER_UNIT", 890, "\u200b", "$8.90 / unknown unit"),
+            ("PER_UNIT", 890, "<bag>", "$8.90 / <bag>"),
+            ("VARIABLE", None, "", "variable"),
+            ("VARIABLE", 390, "", "variable"),
+            ("", 390, "", "price type unknown"),
+        ]
+        rows = [item(f"FX-{i}", f"Price {i}", price_type=kind, price_cents=cents, unit_name=unit)
+                for i, (kind, cents, unit, _) in enumerate(cases)]
+        with till_state((NOW, rows)) as state:
+            prices = dict(listed(get(state, "/inventory").body))
+            for i, (_, _, _, expected) in enumerate(cases):
+                with self.subTest(row=i):
+                    page = get(state, "/item", (("key", f"FX-{i}"),)).body.decode()
+                    facts = dict(re.findall(r"<dt>(.*?)</dt><dd>(.*?)</dd>", page))
+                    self.assertEqual((prices[f"Price {i}"][-1], text(facts["Price"])), (expected, expected))
+
     def test_every_item_once_across_the_pages_in_any_order_or_filter(self):
         extra = [item(f"FX-P{i:03d}", f"Fixture Page {i:03d}", str(i % 9)) for i in range(127)]
         with till_state((NOW, every_status_rows() + extra)) as state:

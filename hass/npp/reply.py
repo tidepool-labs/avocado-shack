@@ -99,7 +99,10 @@ class Stages:
             return True
         if state not in EDIT_STATES:
             return False
-        return bool(self.grammar.match(words) or intake_simple.PRICE_EDIT.fullmatch(words)
+        price = intake_simple.PRICE_EDIT.fullmatch(words)
+        if price and (price["price_now"] or price["is_now"]):
+            return state in ("card_out", "editing")  # These remarks refer to a price already shown.
+        return bool(self.grammar.match(words) or price
                     or self.grammar.supplier(words) or re.match(r"(?:please\s+)?(?:change|make|use|put|call|say|set|swap)\b",
                                                                 words, re.I))
 

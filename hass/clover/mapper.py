@@ -5,8 +5,8 @@ whitelist (`parse_item`): fields not named here (cost, tax rates, modifiers, emp
 
 Money is integer cents everywhere; a float never touches a price. Stock is a Decimal (Clover stock may be fractional for weighed items).
 
-Matching (design question 2): a stored link first, then the SKU recorded in the link, then the exact name (letter case, spacing and
-curly apostrophes ignored; nothing else), and only when exactly one item answers on both sides. Writes never use anything looser;
+Matching (design question 2): all stored item IDs first, then the SKU recorded in a link whose ID is missing, then the exact name
+(letter case, spacing and curly apostrophes ignored; nothing else) for unlinked products. Writes never use anything looser;
 `suggest` is the looser read-only helper behind "Did you mean ...?".
 """
 import re
@@ -266,44 +266,56 @@ class Pair:
 class Matches:
     pairs: tuple
     ambiguous: tuple      # (product_id, (item_id, ...)) several till items share the exact name
-    broken_links: tuple   # product ids whose stored link points at an item that no longer exists
+    broken_links: tuple   # product ids whose stored link cannot claim an item
     site_only: tuple      # product ids with no till item
     clover_only: tuple    # item ids with no site product
 
 
+def resolve_links(items, links):
+    """Resolve stored links to {product id: Pair}. Reserve all extant IDs before trying any missing ID by its sole casefolded SKU.
+    Within each pass product ID order breaks ties. A duplicate claim on an extant ID cannot fall back to SKU."""
+    ids, by_sku = set(), {}
+    for i in items:
+        ids.add(i.id)
+        if i.sku:
+            by_sku.setdefault(i.sku.casefold(), []).append(i.id)
+    ordered = sorted(links)
+    found, held, missing = {}, set(), []
+    for pid in ordered:
+        link = links[pid]
+        if not isinstance(link, dict):
+            continue
+        cid = link.get("cloverId")
+        if cid is None or cid not in ids:
+            missing.append(pid)
+        elif cid not in held:
+            found[pid] = Pair(pid, cid, "link")
+            held.add(cid)
+    for pid in missing:
+        same = by_sku.get(str(links[pid].get("sku", "")).casefold(), [])
+        if len(same) == 1 and same[0] not in held:
+            found[pid] = Pair(pid, same[0], "sku")
+            held.add(same[0])
+    return {pid: found[pid] for pid in ordered if pid in found}
+
+
 def match(products, items, links=None):
     """Pair site products with till items. `links` is the private table {product_id: {"cloverId": id, "sku": sku}}.
-    Order: every stored link and its SKU first (all products), then exact name. A name pairs only when one product and one item hold it."""
+    Resolve stored links before exact names. A name pairs only when one product and one unclaimed item hold it."""
     links = links or {}
-    by_id, by_sku = {i.id: i for i in items}, {}
-    for i in items:
-        if i.sku:
-            by_sku.setdefault(i.sku.casefold(), []).append(i)
     names = {}
     for i in items:
         names.setdefault(norm_name(i.name), []).append(i)
     product_names = {}
     for p in products:
         product_names.setdefault(norm_name(p.name), []).append(p)
-    pairs, ambiguous, broken, claimed = [], [], [], set()
     ordered = sorted(products, key=lambda x: x.id)
-    # Pass 1: every stored link (then its SKU) is resolved before any name is looked at, so a name match can never take an item
-    # that another product's explicit link points at, whatever the product ids sort like.
-    for p in ordered:
-        link = links.get(p.id) or {}
-        if not link:
-            continue
-        if link.get("cloverId") in by_id and link["cloverId"] not in claimed:
-            pairs.append(Pair(p.id, link["cloverId"], "link"))
-            claimed.add(link["cloverId"])
-            continue
-        same = by_sku.get(str(link.get("sku", "")).casefold(), [])
-        if len(same) == 1 and same[0].id not in claimed:
-            pairs.append(Pair(p.id, same[0].id, "sku"))
-            claimed.add(same[0].id)
-            continue
-        broken.append(p.id)
-    # Pass 2: exact names, only for products with no stored link, among the items no link claimed.
+    # Every stored link is resolved, as links.holders does: a product not given here still holds its item.
+    resolved = resolve_links(items, links)
+    pairs, ambiguous = [resolved[p.id] for p in ordered if p.id in resolved], []
+    broken = [p.id for p in ordered if links.get(p.id) and p.id not in resolved]
+    claimed = {pair.item_id for pair in resolved.values()}
+    # Exact names only for products with no stored link, among the items no link claimed.
     for p in ordered:
         if links.get(p.id):
             continue

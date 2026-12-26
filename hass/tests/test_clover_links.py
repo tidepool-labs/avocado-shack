@@ -5,11 +5,12 @@ Run: python3 -m unittest discover -s hass/tests -p 'test_clover_links.py' -v
 import json
 import stat
 import types
+import unittest
 from datetime import timedelta
 from unittest import mock
 
 from hass import conversation, editor, stock_site
-from hass.clover import cache, chat, cli, links, reports
+from hass.clover import cache, chat, cli, links, mapper, reports
 from hass.clover.config import from_settings
 from hass.tests import test_stock_site as ss
 from hass.tests.test_clover_chat import BLOCK, seed, strict
@@ -238,6 +239,59 @@ class LinkTests(Fixture, CliCase):
     def test_help_lists_the_link_and_stock_words(self):
         for word in ("link all <code>", "unlink Sunshine olive oil", "stock yes <code>", "stock no <code>"):
             self.assertIn(word, chat.HELP)
+
+
+class LinkPriorityTests(unittest.TestCase):
+    def test_a_later_confirmed_id_stays_reserved_and_passes_unchanged_review(self):
+        till = [mapper.parse_item({"id": "HONEY", "name": "Cedar Honey", "sku": "JAR42"})]
+        snapshot = types.SimpleNamespace(items=till)
+        for jam, honey in (("a", "z"), ("z", "a")):
+            saved = {jam: {"cloverId": "OLDJAM", "sku": "Jar42"}, honey: {"cloverId": "HONEY", "sku": "JAR42"}}
+            content = {"products": [P(honey, "Cedar Honey"), P(jam, "Fir Fig Jam")]}
+            doc = {"pairs": [{"site": honey, "siteName": "Cedar Honey", "till": "HONEY", "tillName": "Cedar Honey"}], "unlinked": []}
+            with self.subTest(jam=jam):
+                matched = mapper.match([mapper.parse_site_product(p) for p in content["products"]], till, saved)
+                held = links.holders(till, saved)
+                self.assertEqual(held, {honey: "HONEY"})
+                self.assertEqual(held, {p.product_id: p.item_id for p in matched.pairs})
+                self.assertEqual(links.reserved(till, saved), {"HONEY"})
+                self.assertEqual(links.reviewed(doc, snapshot, content, saved), ({honey: saved[honey]}, {}))
+
+    def test_an_absent_products_stored_id_stays_reserved(self):
+        # match once dropped links of products it was not given, so a missing link took their item by SKU or name.
+        till = [mapper.parse_item({"id": "HONEY", "name": "Fir Fig Jam", "sku": "JAR42"})]
+        content = {"products": [P("a", "Fir Fig Jam")]}
+        site = [mapper.parse_site_product(p) for p in content["products"]]
+        saved = {"a": {"cloverId": "GONE", "sku": "JAR42"}, "z": {"cloverId": "HONEY"}}
+        matched = mapper.match(site, till, saved)
+        self.assertEqual((matched.pairs, matched.broken_links, matched.clover_only), ((), ("a",), ()))
+        self.assertEqual(links.holders(till, saved), {"z": "HONEY"})
+        self.assertEqual(links.reserved(till, saved), {"HONEY"})
+        doc = {"pairs": [{"site": "a", "siteName": "Fir Fig Jam", "till": "HONEY", "tillName": "Fir Fig Jam"}], "unlinked": []}
+        with self.assertRaisesRegex(ValueError, "till item held twice"):
+            links.reviewed(doc, types.SimpleNamespace(items=till), content, saved)
+
+        # An unlinked product cannot take the absent owner's item by exact name either.
+        matched = mapper.match(site, till, {"z": saved["z"]})
+        self.assertEqual((matched.pairs, matched.site_only, matched.clover_only), ((), ("a",), ()))
+
+    def test_only_an_unambiguous_sku_can_replace_a_missing_id(self):
+        till = [mapper.parse_item({"id": "NEWJAM", "name": "Fir Fig Jam", "sku": "JAR42"})]
+        site = [mapper.parse_site_product(P("z", "Fir Fig Jam")), mapper.parse_site_product(P("a", "Cedar Honey"))]
+        saved = {"z": {"cloverId": "OLDJAM", "sku": "Jar42"}}
+        matched = mapper.match(site, till, saved)
+        self.assertEqual(matched.pairs, (mapper.Pair("z", "NEWJAM", "sku"),))
+        self.assertEqual(links.holders(till, saved), {"z": "NEWJAM"})
+        self.assertEqual(links.reserved(till, saved), {"NEWJAM"})
+
+        # Claiming one of two SKU twins by its ID does not make the other unambiguous.
+        till.append(mapper.parse_item({"id": "HONEY", "name": "Cedar Honey", "sku": "JAR42"}))
+        saved["a"] = {"cloverId": "HONEY"}
+        matched = mapper.match(site, till, saved)
+        self.assertEqual(matched.pairs, (mapper.Pair("a", "HONEY", "link"),))
+        self.assertEqual((matched.broken_links, matched.clover_only), (("z",), ("NEWJAM",)))
+        self.assertEqual(links.holders(till, saved), {"a": "HONEY"})
+        self.assertEqual(links.reserved(till, saved), {"HONEY"})
 
 
 class StockWordTests(Fixture, CliCase):

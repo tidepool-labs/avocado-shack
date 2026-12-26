@@ -159,6 +159,29 @@ class IntakeTests(unittest.TestCase):
                     self.assertIn("10 oz", row["why"])
                     self.assertIn("5 oz", row["why"])
 
+    def test_a_size_in_any_view_has_to_agree(self):
+        """Bug: only the chosen view's size was compared, so "Boysenberry preserves 16 oz" on the back went along with a 10 oz front."""
+        for back, say in (({"name": "Boysenberry preserves 16 oz"}, "ask"), ({"name": "Boysenberry preserves 16 oz", "brand": "Linn's"}, "ask"),
+                          ({"name": "Boysenberry preserves 454 g"}, "ask"), ({"name": "Boysenberry preserves 500 ml"}, "ask"),
+                          ({"name": "Boysenberry preserves 10 oz 16 oz"}, "ask"), ({**FRONT, "name": "Boysenberry preserves 16 oz"}, "ask"),
+                          ({"name": "Boysenberry preserves 10 oz"}, "linked"), ({"name": "Boysenberry preserves 284 g"}, "linked"),
+                          ({**FRONT, "name": "Boysenberry preserves 284 g"}, "linked"), ({"name": "Boysenberry preserves"}, "linked")):
+            for photos in ({"1.jpg": ([JAM], FRONT), "2.jpg": ([JAM], back)}, {"1.jpg": ([JAM], back), "2.jpg": ([JAM], FRONT)}):
+                with self.subTest(back=back, first=next(iter(photos.values()))[1]):
+                    row, = self.run_(photos)["products"]
+                    self.assertEqual((row["verdict"], bool(row["draft"])), (say, say == "linked"), row["why"])
+                    self.assertEqual("conflicting package sizes" in row["why"], say == "ask")
+        inline = {"name": "Boysenberry preserves 10 oz", "brand": "Linn's"}
+        self.assertEqual(self.run_({"1.jpg": ([JAM], inline), "2.jpg": ([JAM], {"size": "1 pint"})})["products"][0]["verdict"], "ask")
+        new = self.one([UNKNOWN], {"brand": "Acme", "name": "Guava 8 oz 12 oz", "size": "8 oz"})      # one view, two sizes, not on the till
+        self.assertEqual((new["verdict"], new["draft"]), ("ask", None))
+
+    def test_a_barcode_of_zeros_is_no_barcode(self):
+        for zeros in ("00000000", "000000000000", "0000000000000", "00000000000000"):
+            self.assertFalse(intake.check_digit(zeros))
+            got = intake.run([{"photo": "a", "sha": "a", "codes": [zeros], "label": FRONT}], [T("T1", "Linns Boysenberry Preserves 10 Oz", zeros)], [], {})["products"][0]
+            self.assertEqual((got["verdict"], got["barcode"], got["draft"]), ("ask", [], None))
+
     def test_one_barcode_on_two_different_products_is_a_question(self):
         """Bug: the second product went into the first one's row and was linked with it."""
         other = {"name": "Plum chutney", "brand": "Test Maker", "size": "10 oz"}

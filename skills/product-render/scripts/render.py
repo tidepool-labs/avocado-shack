@@ -296,6 +296,8 @@ def render(data, st, model, cache=None):
     else:
         mask = missed(rgb, mask)
         bg, gain, _ = paper(rgb, mask, st)
+        if bg is None:
+            raise Held("not enough paper around the full pack to measure the background; leave more space all round")
         flat = np.clip(rgb * (np.array(st["page_rgb"], np.float32) / bg), 0, 255)
     col, al, mat, _ = place(flat, tidy(mask), st)
     picture = layers(sharpen(col, al, st), al)

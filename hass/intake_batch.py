@@ -61,8 +61,8 @@ SMALL = frozenset("a an and the of in with for by from oz fl lb lbs g kg ml l ct
 
 
 def check_digit(code):
-    """Is this a whole retail barcode (EAN-8, UPC-A, EAN-13, GTIN-14) with its own check digit right?"""
-    if not re.fullmatch(r"\d{8}|\d{12,14}", str(code or "")):
+    """Is this a whole retail barcode (EAN-8, UPC-A, EAN-13, GTIN-14) with its own check digit right? Zeros alone are a placeholder."""
+    if not re.fullmatch(r"\d{8}|\d{12,14}", str(code or "")) or not key(code):
         return False
     return sum(int(c) * (3 if i % 2 else 1) for i, c in enumerate(reversed(str(code)))) % 10 == 0
 
@@ -199,10 +199,26 @@ def same_amount(a, b):
     return abs(ounces[2] * (29.5735 if metric[0] == "fluid" else 28.3495) - metric[2]) <= max(1, metric[2] * 0.005)
 
 
+def stated(label):
+    """The sizes a label gives in its size field and in its name. None: the size field holds something that is not one clear size."""
+    if set(tokens(SIZE.sub(" ", lower(label.get("size"))))) - PLAIN:
+        return None
+    return amounts(label.get("size")) + amounts(label.get("name"))
+
+
+def one_size(labels):
+    """Can all sizes that the views of one product give be the same? A view without a size says nothing."""
+    given = [stated(lab) for lab in labels]
+    if None in given and any(given):
+        return False
+    every = [a for one in given for a in one or ()]
+    return all(same_amount(a, b) for a in every for b in every)
+
+
 def same_size(label, name):
     """True or False when label and till name each give one clear size, else None: no size, a pack of several, or two sizes that don't belong together."""
-    mine, theirs = amounts(label.get("size")) + amounts(label.get("name")), amounts(name)
-    if not mine or not theirs or set(tokens(SIZE.sub(" ", lower(label.get("size"))))) - PLAIN:
+    mine, theirs = stated(label), amounts(name)
+    if not mine or not theirs:
         return None
     if not all(same_amount(a, b) for side in (mine, theirs) for a in side for b in side):
         return None
@@ -332,8 +348,10 @@ def run(looks, till, site, links, makers=()):
         got = set().union(*(seen[n]["codes"] for n in members))
         sizes = {re.sub(r"(?<=\d) *(?=[a-z×])|(?<=[x×]) *(?=\d)", " ", norm_name(str(seen[n]["label"].get("size") or ""))) for n in members} - {""}
         apart = next(((a, b) for i, a in enumerate(members) for b in members[:i] if disagree(seen[a]["label"], seen[b]["label"])), None)
-        if len(sizes) > 1 or apart:
-            why = ("these photos show conflicting package sizes: " + " / ".join(sorted(sizes)) + "; check which size is correct" if len(sizes) > 1 else
+        clash = len(sizes) > 1 or not one_size([seen[n]["label"] for n in members])
+        if clash or apart:
+            sizes |= {m.group() for n in members for m in SIZE.finditer(lower(seen[n]["label"].get("name")))}
+            why = ("these photos show conflicting package sizes: " + " / ".join(sorted(sizes)) + "; check which size is correct" if clash else
                    "these photos name different products: " + " / ".join(" ".join(filter(None, (seen[n]["label"].get("brand"), seen[n]["label"].get("name")))) for n in apart[::-1]))
             rows.append({"photos": members, "name": label.get("name"), "brand": label.get("brand"), "size": None, "barcode": sorted(got),
                          "verdict": "ask", "why": why,

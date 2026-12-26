@@ -466,7 +466,8 @@ def run(looks, till, site, links, makers=()):
 
 class OneProductReader(label_reader.LabelReader):
     """Hass's label reader with one more question: is this one product or a shelf?"""
-    PROMPT = ("Also return several: true when the photo shows two or more DIFFERENT products (a shelf, a display, a group), false when it "
+    PROMPT = ("Respond with one raw JSON object. Start with { and end with }. Omit all Markdown, code fences and backticks. "
+              "Also return several: true when the photo shows two or more DIFFERENT products (a shelf, a display, a group), false when it "
               "shows one product or more packs of the same one. ") + label_reader.PROMPT
 
     @staticmethod

@@ -92,7 +92,7 @@ settings of `<state>/config.json`:
   people is decided when a text is handed to the relay (`hand_over`), alone with the sign-in file: `off` and `out` wait for a text that is just going out, and when they are done none follows. What the relay has by then is on its way.
   They are not in the transcript. A crash in between can lose one, never repeat it: he asks again.
 - A text with a link or a code has an end (`console_text` in the conversation file). When it ran out before the worker could send it, he gets a sentence that says so instead. Once sent, the
-  outbox keeps only that there was one. The nightly backup takes them out of its copy, and a restored state has the console off. A code whose text could not even be queued doesn't count.
+  outbox keeps only that there was one, and the relay (`relay.sqlite3`) wipes the text of every reply as soon as the Mac has confirmed it. The nightly backup takes them out of its copy, and a restored state has the console off. A code whose text could not even be queued doesn't count.
 - A console link that somebody pastes into the chat loses its secret before the transcript or a model sees the message. The sealed inbox (`inbox.sqlite3`) still has it as it came; the link works once and for ten minutes.
 - Passwords have a line of their own: 3 at a time, 30 in 5 minutes from everybody together. More than that see the page a wrong one gives, and nothing is looked at. A stranger can use this up, or lock
   a password with wrong tries; a link by text, a passkey, a code and the phones that are signed in go on. The answer comes at a full second whatever was found, so its time says nothing about a name or a lock.

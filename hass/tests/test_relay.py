@@ -70,6 +70,20 @@ class ControlTests(unittest.TestCase):
             relay.unseal_control(env, SECRET, now=self.NOW, seen=seen)
         self.assertEqual(ctx.exception.code, "replay")
 
+    def test_a_text_the_mac_has_is_wiped_from_the_file(self):
+        with tempfile.TemporaryDirectory(prefix="hass-relay-") as tmp:
+            store, file = relay.RelayStore(Path(tmp)), Path(tmp) / "relay.sqlite3"
+            link, other = "https://shop.example/admin/in#" + "k3y" * 700, "still waiting"
+            a, b = store.add("c", link, 0, 100), store.add("c", other, 0, 100)
+            store.pull(5, 100)
+            self.assertIn(b"k3yk3y", file.read_bytes())  # handed is not delivered: it may be asked for again
+            self.assertEqual([r["text"] for r in store.pull(5, 161)], [link, other])
+            store.ack([a], 162)
+            self.assertNotIn(b"k3yk3y", file.read_bytes())
+            self.assertEqual(store.db.execute("SELECT id, text, acked_at FROM relay ORDER BY id").fetchall(),
+                             [(a, "", 162), (b, other, None)])
+            self.assertEqual([r["text"] for r in store.pull(5, 300)], [other])
+
     def test_envelope_key_stale_and_closed_shapes(self):
         env = self.seal({"op": "replies", "items": [{"id": 1, "chat": "c", "text": "t", "pictures": 0}]})
         self.assertEqual(env["mac"], bridge._mac(relay.control_key(SECRET), {k: v for k, v in env.items() if k != "mac"}))

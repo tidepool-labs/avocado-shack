@@ -257,6 +257,24 @@ class LinkPriorityTests(unittest.TestCase):
                 self.assertEqual(links.reserved(till, saved), {"HONEY"})
                 self.assertEqual(links.reviewed(doc, snapshot, content, saved), ({honey: saved[honey]}, {}))
 
+    def test_an_absent_products_stored_id_stays_reserved(self):
+        # match once dropped links of products it was not given, so a missing link took their item by SKU or name.
+        till = [mapper.parse_item({"id": "HONEY", "name": "Fir Fig Jam", "sku": "JAR42"})]
+        content = {"products": [P("a", "Fir Fig Jam")]}
+        site = [mapper.parse_site_product(p) for p in content["products"]]
+        saved = {"a": {"cloverId": "GONE", "sku": "JAR42"}, "z": {"cloverId": "HONEY"}}
+        matched = mapper.match(site, till, saved)
+        self.assertEqual((matched.pairs, matched.broken_links, matched.clover_only), ((), ("a",), ()))
+        self.assertEqual(links.holders(till, saved), {"z": "HONEY"})
+        self.assertEqual(links.reserved(till, saved), {"HONEY"})
+        doc = {"pairs": [{"site": "a", "siteName": "Fir Fig Jam", "till": "HONEY", "tillName": "Fir Fig Jam"}], "unlinked": []}
+        with self.assertRaisesRegex(ValueError, "till item held twice"):
+            links.reviewed(doc, types.SimpleNamespace(items=till), content, saved)
+
+        # An unlinked product cannot take the absent owner's item by exact name either.
+        matched = mapper.match(site, till, {"z": saved["z"]})
+        self.assertEqual((matched.pairs, matched.site_only, matched.clover_only), ((), ("a",), ()))
+
     def test_only_an_unambiguous_sku_can_replace_a_missing_id(self):
         till = [mapper.parse_item({"id": "NEWJAM", "name": "Fir Fig Jam", "sku": "JAR42"})]
         site = [mapper.parse_site_product(P("z", "Fir Fig Jam")), mapper.parse_site_product(P("a", "Cedar Honey"))]

@@ -310,11 +310,11 @@ def match(products, items, links=None):
     for p in products:
         product_names.setdefault(norm_name(p.name), []).append(p)
     ordered = sorted(products, key=lambda x: x.id)
-    linked = {p.id: links[p.id] for p in ordered if links.get(p.id)}
-    resolved = resolve_links(items, linked)
-    pairs, ambiguous = list(resolved.values()), []
-    broken = [pid for pid in linked if pid not in resolved]
-    claimed = {p.item_id for p in pairs}
+    # Every stored link is resolved, as links.holders does: a product not given here still holds its item.
+    resolved = resolve_links(items, links)
+    pairs, ambiguous = [resolved[p.id] for p in ordered if p.id in resolved], []
+    broken = [p.id for p in ordered if links.get(p.id) and p.id not in resolved]
+    claimed = {pair.item_id for pair in resolved.values()}
     # Exact names only for products with no stored link, among the items no link claimed.
     for p in ordered:
         if links.get(p.id):

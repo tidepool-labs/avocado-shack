@@ -28,7 +28,7 @@ get 38 http://theavocadoman.com/admin/; get 39 https://www.theavocadoman.com/adm
 get 301 "https://$workers_dev_host/admin/"; get 302 "https://$preview_host/admin/"
 get 303 -X PUT "$u/admin/"; get 304 --path-as-is "$u/%61dmin/"
 ```
-Use the actual workers.dev and preview hostnames. When nobody answers for 39, 301 or 302 at all (`000`), look in the account that the name is off, then `stand --again` for it, `sent 301` and, by hand, `got 301 none`. 31 and 32: once (`/admin` gives 404). Check the first three in the loop still reach the shop. The others never reach the port (PUT gives 405), except 304 can arrive once as `/admin/`.
+Use the actual workers.dev and preview hostnames. When nobody answers for 39, 301 or 302 at all (`000`), look in the account that the name is off, then `stand --again` for that number and, while the witness listens again, `sent NUMBER` and by hand `got NUMBER none`. 31 and 32: once (`/admin` gives 404). Check the first three in the loop still reach the shop. The others never reach the port (PUT gives 405), except 304 can arrive once as `/admin/`.
 ### 4. What can be a form
 ```sh
 get 41 --http1.1 -H "$t" -H "$t" --data 'a=b' "$u/admin/sign-in"
@@ -37,7 +37,7 @@ printf 'a=%033000d' 0 | get 43 -H "$t" --data-binary @- "$u/admin/sign-in"
 ```
 41 to 43: never. For exact framing use TLS over HTTP/1.1; send one harmless POST per connection, never a follow-on request:
 ```sh
-raw() { timeout "${1:-40}" openssl s_client -quiet -brief -alpn http/1.1 -connect theavocadoman.com:443 -servername theavocadoman.com -verify_hostname theavocadoman.com -verify_return_error; }
+raw() { timeout 40 openssl s_client -quiet -brief -alpn http/1.1 -connect theavocadoman.com:443 -servername theavocadoman.com -verify_hostname theavocadoman.com -verify_return_error; }
 rawgot() ( raw >"$out/body" 2>"$out/tls" || :; read -r proto status rest <"$out/body" || :; status=${status%"$(printf '\r')"}
   case "$proto:$status" in HTTP/1.[01]:[1-5][0-9][0-9]) grep -qx "$(printf '\r')" "$out/body" || status=000;; *) status=000;; esac
   cat "$out/tls" >&2; cat "$out/body"; got "$1" "$status"; )
@@ -49,13 +49,13 @@ m=$(sent 46) && { head4 "$m"; printf 'Content-Length: 13\r\nTransfer-Encoding: c
 44 to 46: absent, or once as a clean form `a=b`. On 45 the Worker gives up after 25 seconds and answers 400. An answer whose headers are not all there is noted as 000.
 ### 5. Cut off, then no answer
 ```sh
-cut() ( rc=0; raw 5 >"$out/body" 2>"$out/tls" || rc=$?; cat "$out/tls" >&2; status=000
-  if [ "$rc" = 124 ] && [ ! -s "$out/body" ] && grep -qx 'Verification: OK' "$out/tls"; then status=cut; fi; got "$1" "$status"; )
+cut() ( rc=0; saw=$(curl -q -sS --http1.1 -m 5 -o "$out/body" -w '%{http_code} %{size_upload}' -H "$t" -H 'Content-Length: 30' -b "probe=$2" --data 'a=' "$u/admin/sign-in") || rc=$?
+  echo "curl $rc, answer and bytes sent: $saw"; if [ "$rc $saw" = '28 000 2' ]; then status=cut; else status=000; fi; got "$1" "$status"; )
 m=$(sent 51) && { head4 "$m"; printf 'Content-Length: 30\r\n\r\na='; } | rawgot 51
-m=$(sent 53) && { head4 "$m"; printf 'Content-Length: 30\r\n\r\na='; } | cut 53
+m=$(sent 53) && cut 53 "$m"
 m=$(sent 52) && show 52 -H "$t" --data "probe=$m" "$u/admin/code"
 ```
-51: never, and like 45 it gets its 400 after 25 seconds. 408 is right too. 53: never; here we hang up after 5 seconds (`cut`); that such a form does reach the Worker is what 51 shows. 52: exactly once, full form; visitor gets 503, not a stand-in page.
+51: never, and like 45 it gets its 400 after 25 seconds. 408 is right too. 53: never; here curl sends 2 of 30 bytes, says so, and hangs up after 5 seconds (`cut`). 52: exactly once, full form; visitor gets 503, not a stand-in page.
 ### 6. What went there and came back
 ```sh
 m=$(sent 61) && { show 61 -b "probe=$m" "$u/admin/" && show 61 -b "probe=$m" "$u/admin/"; }

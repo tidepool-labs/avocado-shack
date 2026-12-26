@@ -65,6 +65,15 @@ class LabelReaderTests(unittest.TestCase):
                 self.assertEqual(self.read({**LION, "name": name}), {"brand": LION["brand"], "category": "mushrooms", "printed_claims": [name]})
         self.assertEqual(self.read({**LION, "brand": "Organic Valley"}), {"name": LION["name"], "category": "mushrooms", "printed_claims": ["Organic Valley"]})
 
+    def test_shared_claim_variants_are_not_identity_or_description_and_are_kept_once(self):
+        for text in ("GMO‑free", "Preservative free", "Sulfite-Free", "Sulphite free", "No pesticides", "Organically", "Cage-free"):
+            for field in ("name", "brand"):
+                with self.subTest(text=text, field=field):
+                    found = self.read({**LION, field: text, "description": text, "features": ["Paper box", text],
+                                       "printed_claims": [text, "Made in USA"]})
+                    self.assertEqual(found, {**{k: v for k, v in LION.items() if k != field}, "features": ["Paper box"],
+                                             "printed_claims": [text, "Made in USA"]})
+
     def test_bad_values_are_dropped_one_by_one(self):
         for bad, keep in (({"category": "gadgets"}, ("name", "brand")), ({"brand": "B" * 61}, ("name", "category")),
                           ({"name": "Lion's\x00Mane"}, ("brand", "category")), ({"name": "Lion\u202eMane"}, ("brand", "category")),

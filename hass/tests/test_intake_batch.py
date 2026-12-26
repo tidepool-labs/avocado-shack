@@ -437,6 +437,60 @@ class LookTests(unittest.TestCase):
         self.assertEqual(self.look(path, json.loads(json.dumps(reads)), good), first)
         self.assertEqual(len(good.seen), 1)
 
+    def test_bad_identity_on_first_read_or_resume_never_blocks_the_other_picture(self):
+        a, b = self.photo("bad.jpg"), self.dir / "good.png"
+        Image.new("RGB", (60, 40), "green").save(b)
+        a_sha, b_sha = (hashlib.sha256(p.read_bytes()).hexdigest() for p in (a, b))
+        photos = [(p, p.name) for p in (a, b)]
+        kept = self.dir / "reads"
+        kept.mkdir()
+        (kept / f"{b_sha}.json").write_text(json.dumps({"codes": [UNKNOWN], "label": {"name": "Pears", "brand": "Grove", "size": "16 oz"}}))
+        for field, value in (("name", "12 oz"), ("name", "12 ounces"), ("brand", "8 fluid ounces"),
+                             ("name", "GMO‑free Honey"), ("brand", "No pesticides"), ("brand", "unknown")):
+            raw = {**FRONT, field: value, "category": "pantry"}
+            for cached in (False, True):
+                with self.subTest(field=field, value=value, cached=cached):
+                    path = kept / f"{a_sha}.json"
+                    saved = json.dumps({"label": raw, "codes": [JAM]}, indent=2).encode()
+                    if cached:
+                        path.write_bytes(saved)
+                    reads = intake.kept_reads(self.dir)
+                    scanner = mock.Mock(return_value=[JAM])
+                    response = {"done": True, "message": {"content": json.dumps(raw)}}
+                    transport = mock.Mock(return_value=(200, json.dumps(response).encode()))
+                    reader = intake.OneProductReader("http://127.0.0.1:1", "fixture", transport=transport)
+                    persist = mock.Mock()
+                    looks = intake.look_all(photos, reads, reader, ("pantry",), persist, mock.Mock(), scanner=scanner)
+                    self.assertEqual((transport.call_count, scanner.call_count, persist.call_count), (0, 0, 0) if cached else (1, 1, 1))
+                    if cached:
+                        self.assertEqual(path.read_bytes(), saved)
+                        self.assertEqual(reads[a_sha]["label"], raw)
+                        path.unlink()  # only the synthetic receipt; the next case starts with a fresh read
+                    self.assertNotIn(field, looks[0]["label"])
+                    self.assertEqual(looks[0]["label"]["size"], FRONT["size"])
+                    self.assertEqual(looks[0]["label"]["category"], "pantry")
+                    self.assertFalse(any("waits" in look for look in looks))
+                    site = [{"id": "unbranded", "name": FRONT["name"]}]
+                    report = intake.run(looks, TILL, site, {})
+                    bad, good = report["products"]
+                    self.assertEqual((bad["verdict"], bad["draft"], bad["on_site"]), ("ask", None, None))
+                    self.assertEqual((good["draft"]["name"], good["draft"]["photo"]), ("Pears", b.name))
+                    self.assertNotIn("Draft: None", intake.page(report, looks, datetime(2026, 12, 26)))
+
+    def test_a_removed_saved_name_cannot_turn_a_shared_barcode_conflict_into_a_match(self):
+        bad, good = self.photo("bad.jpg"), self.dir / "good.png"
+        Image.new("RGB", (60, 40), "blue").save(good)
+        printed = [f"Label line {i}" for i in range(24)] + ["Certified " + "x" * 420]
+        older = {**FRONT, "name": "GMO‑free Fig Jam", "features": ["No pesticides"], "printed_claims": ["No pesticides", *printed]}
+        reads = {hashlib.sha256(p.read_bytes()).hexdigest(): {"codes": [JAM], "label": label}
+                 for p, label in ((bad, older), (good, FRONT))}
+        looks = [self.look(p, reads, None) for p in (bad, good)]
+        self.assertEqual(looks[0]["label"]["printed_claims"], ["GMO‑free Fig Jam", "No pesticides", *printed])
+        self.assertNotIn("features", looks[0]["label"])
+        row, = intake.run(looks, TILL, [], {})["products"]
+        self.assertEqual(row["photos"], [bad.name, good.name])
+        self.assertEqual((row["verdict"], row["draft"]), ("ask", None))
+
     def test_a_file_that_is_still_being_copied_waits(self):
         path, reader = self.photo(), Reader(FRONT)
         with mock.patch.object(intake, "SETTLED", 60):

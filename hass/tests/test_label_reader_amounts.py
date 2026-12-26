@@ -6,12 +6,14 @@ Run: python3 -m unittest hass.tests.test_label_reader_amounts -v
 
 import unittest
 
-from hass.label_reader import keep, question
+from hass.label_reader import identity_text, keep, question
 
-CATS = ["fruit", "mushrooms", "vegetables", "12 oz"]
+CATS = ["fruit", "mushrooms", "vegetables", "12 oz", "12 ounces"]
 DROPPED = ["0 12345 67890 5", "012345678905", "$4.99", "4,99 €", "12 oz", "12 OZ.", "1.5 L", "500ml", "16 fl oz",
-           "6 ct", "1/2", "£3", "2 lbs", "  12   oz  ", "１２ oz"]
-KEPT = ["Route 1 Honey", "7 Sisters Salsa", "Cuvée 1999", "Lion's Mane", "V8", "3 Little Pigs", "Oz Farm"]
+           "6 ct", "1/2", "£3", "2 lbs", "  12   oz  ", "１２ oz", "12 ounces", "1 LITRE", "500 grams", "8 fluid ounces",
+           "2 pounds", "1,200 grams", ".5-litre", "1 1/2 pounds", "2 × 8 fluid ounces"]
+KEPT = ["Route 1 Honey", "7 Sisters Salsa", "Cuvée 1999", "Lion's Mane", "V8", "3 Little Pigs", "Oz Farm", "12 ounces Coffee",
+        "6-pack", "2 x 500 mls", "2 x 1/2 lb"]
 
 
 class AmountValues(unittest.TestCase):
@@ -20,6 +22,8 @@ class AmountValues(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(keep({"name": value}, CATS), {})
                 self.assertEqual(keep({"brand": value}, CATS), {})
+                self.assertIsNone(identity_text("name", value, title=True))
+                self.assertIsNone(identity_text("brand", value))
 
     def test_real_names_with_digits_still_pass(self):
         for value in KEPT:
@@ -45,6 +49,8 @@ class AmountValues(unittest.TestCase):
         self.assertEqual(keep({"category": "12 oz"}, CATS), {"category": "12 oz"})
         self.assertEqual(keep({"category": "12 OZ"}, CATS), {"category": "12 oz"})
         self.assertEqual(keep({"category": "16 fl oz"}, CATS), {})  # still must be a catalog category
+        self.assertEqual(keep({"name": "12 ounces", "category": "12 OUNCES", "size": "12 ounces"}, CATS),
+                         {"category": "12 ounces", "size": "12 ounces"})
 
     def test_zero_width_joiner_digits_dropped_by_format_rule(self):
         for value in ("1\u200d2 3", "0 12345\u200d 67890"):

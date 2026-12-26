@@ -88,10 +88,12 @@ settings of `<state>/config.json`:
 - The block is read again for every request: `"on": false`, or a person taken out, works at once. The port needs a restart.
 - `python3 -B hass/console_server.py off --host host.json` switches it off, `out --name mike` takes one person out. Use these, not an editor: they change the settings while they are
   alone with the sign-in file, so no sign-in slips in between, and they end every session, link, code and remembered device of those concerned. That comes first; when one says "failed", do it again; when it goes on, something holds the file: stop the server first.
-  A damaged sign-in file is set aside (`console-damaged-…`, in no backup): then everybody is signed out and begins with a new link. Passwords and passkeys stay for later.
-- The server leaves each text as a small file in `<state>/console`. Hass collects them before he sends (`console_words.collect`). He takes only the four texts the console has (`signin.py`), word for word, a code only
-  with six digits and an end within five minutes, and at most 20 an hour for one person, counted when they are handed over to be sent; anything else is thrown away. (While the Mac is away, what was handed over waits for it.) A sign-in file that is damaged holds up none of his other replies. Whether its reader is one of the console's
-  people is decided when a text is handed to the relay (`hand_over`), alone with the sign-in file: `off` and `out` wait for a text that is just going out, and when they are done none follows. What the relay has by then is on its way.
+  With a healthy file, passwords and passkeys stay for later; a damaged file or one with a changed schema is set aside (`console-damaged-…`, in no backup), and everybody starts over.
+  After a suspected break-in, use `off --fresh`: it switches off first, sets aside the whole console folder with its passwords, passkeys and waiting texts without opening the sign-in file, then looks whether anything still listens on its port or has a visitor there.
+  If it reports `port` and the server is still running, stop it yourself (`systemctl --user stop hass-console`) and run `off --fresh` again.
+- The server leaves each text as a small file in `<state>/console`. Before he sends, Hass looks at up to 100 entries and queues texts only for the console's people (`console_words.collect`). He takes only the four texts the console has (`signin.py`), word for word, a code only
+  with six digits and an end within five minutes, and at most 20 an hour for one person, counted when they are handed over to be sent; anything else is thrown away. (While the Mac is away, what was handed over waits for it.) A text that can't be handed over waits and does not block ordinary replies. Hass checks the reader again
+  when the text is handed to the relay (`hand_over`), alone with the sign-in file: ordinary `off` and `out` wait for a text that is just going out, and when they are done none follows. What the relay has by then is on its way.
   They are not in the transcript. A crash in between can lose one, never repeat it: he asks again.
 - A text with a link or a code has an end (`console_text` in the conversation file). When it ran out before the worker could send it, he gets a sentence that says so instead. Once sent, the
   outbox keeps only that there was one, and the relay (`relay.sqlite3`) wipes the text of every reply as soon as the Mac has confirmed it. The nightly backup takes them out of its copy, and a restored state has the console off. A code whose text could not even be queued doesn't count.
@@ -101,7 +103,7 @@ settings of `<state>/config.json`:
 - Forms up to 32 KB and one after the other, 8 visitors at a time, 20 seconds in all for each, waiting included; what is not kept by then never happens. A form that waited while the console was switched off does nothing. The log has the method, the page and the outcome.
 - In the chat: `console` gives a new link, `sign out everywhere` ends every session of the one who asks. Both only for a person of the block, from his own address in his own
   private chat; without the block they are words like any others. Signing out also works after the console was switched off. The link is not in the transcript either.
-- Before it listens, the server shuts itself in (`hass/confine.py`, the kernel's Landlock and seccomp): it can read the system, its code, `config.json` and the saved till data, write only in `<state>/console` and answer on the
+- Before it listens, the server shuts itself in (`hass/confine.py`, the kernel's Landlock and seccomp): the kernel lets through only a short list of calls (`confine.CALLS`) and nothing it inherited stays open but its log and its port. It can read the parts of Python it uses, the `hass` folder, `config.json` and the saved till data, write only in `<state>/console` and answer on the
   one port it opened before. It can open no socket of any kind, so it also can't ask this user's service manager to start something, and run no program. It needs `python3 -I` and an x86_64 machine. The till's key files, the chats and the prepared changes are outside. When `config.json` or the till data become a new file (`off` and `out` do that), it refuses, ends with 3 and
   the service starts it again. After `off` it stays down: switching on again needs a start. If the kernel can't do that, it doesn't start. `deploy/hass/hass-console.service` is a template; nothing installs it. The usual lines
   of a service file (`InaccessiblePaths=`, `ProtectHome=`, `IPAddressDeny=`) do nothing on this machine for a service of an ordinary user, and nobody says so.
@@ -148,11 +150,12 @@ of invented records. For a later, separately admitted source the gate:
 - counts only inside the source's proven coverage (partial coverage is a labelled subtotal), puts a refund at the
   Pacific moment it happened, counts distinct orders, and keeps units per recorded unit, never added across units.
 
-## Sales figures (T014)
+## Sales figures (T014, T016)
 
-`hass/owner_dashboard/sales.py`, not yet on a page (T016). It only combines what the gate lets through, so today every
-figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate's reason. Proof: V04 in
-`hass/tests/test_owner_dashboard_sales_figures.py`, against a hand-worked reference of invented records.
+The overview and **Sales** (`/sells?view=sales`) use the same reconciled figures from `sales.py`.
+The site already allows the stock page to take a query. Its default stays **Stock decreases**.
+The private server currently supplies only the till snapshot, so Sales explains what is missing.
+See `test_owner_dashboard_sales_figures.py` and `test_owner_dashboard_sales_page.py` for hand-calculated examples.
 
 - Net item sales = merchandise − discounts − refunds; average sale = net item sales / completed orders (exact, rounded
   only on the page; unavailable at zero orders); net units = units sold − units returned, per recorded unit. A combined
@@ -163,11 +166,13 @@ figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate
 - Rankings by item or recorded category use net item sales over the covered part, ties by key. A refund ranks under its
   item, else under the item of the original line it names; a line linked to no item stays in the total and is reported
   as unattributed, never ranked. Chart buckets follow the period's grain; hour of day and weekday use the Pacific
-  occurrence time.
+  occurrence time. A covered hour with zero sales, a gap, a partial subtotal and an hour outside the
+  requested period are distinct. A repeated Pacific hour has two chart rows. The hour-of-day total
+  shows partial coverage when either occurrence is missing.
 
 ## Stock movement and runway (T012, T015)
 
-`hass/owner_dashboard/movement.py`, not yet on a page (T016). Proof: V03–V04 in
+`hass/owner_dashboard/movement.py` supplies the stock and item pages. Proof: V03–V04 in
 `hass/tests/test_owner_dashboard_movement.py`, against hand-written expected values for invented reads and sales.
 
 - **Observed stock decreases — includes stock edits; not sales.** Read only from the till cache's own per-read counts

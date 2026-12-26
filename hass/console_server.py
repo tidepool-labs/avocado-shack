@@ -9,6 +9,7 @@ settings every page is the same fixed refusal.
 can be kept between the last look at the settings and the change, and both end every session, link, code and remembered device of those concerned.
 That comes first. "failed" means: they may be signed out, but the settings may be the old ones; do it again. When it goes on failing, something holds the
 sign-in file: stop the server, then do it again. A sign-in file that is damaged is set aside: then everybody is signed out and begins with a new link.
+Use `off --fresh` after a suspected break-in: it switches off first, sets the whole console folder aside without opening it, then checks the port.
 Editing the file by hand also counts from the next look on, but it ends nothing and has no such lock: use the commands.
 
 It listens on 127.0.0.1 only. The website is plain files and can't check a sign-in, so one day the path /admin alone is passed on to here; that is
@@ -47,6 +48,7 @@ import signal
 import socket
 import sqlite3
 import sys
+import sysconfig
 import threading
 import time
 from contextlib import closing, contextmanager
@@ -55,6 +57,10 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
+from zoneinfo import TZPATH
+
+import cryptography
+from cryptography.hazmat.backends import default_backend
 
 if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -65,7 +71,7 @@ from hass.owner_dashboard import DashboardConfig, signin, views  # noqa: E402
 
 LOG = logging.getLogger("hass.console")
 MOUNT = "/admin"
-ROOT, SYSTEM = Path(__file__).resolve().parents[1], ("/usr", "/lib", "/lib64", "/etc/ld.so.cache", "/dev/null", "/dev/urandom")
+ROOT, SYSTEM = Path(__file__).resolve().parents[1], ("/dev/urandom", "/etc/localtime")
 MAX_FORM, MAX_FIELDS, VISITORS, SECONDS = 32 * 1024, 12, 8, 20
 TRIES_AT_ONCE, TRIES, TRIES_IN, ANSWER = 3, 30, 300, 1.0   # ANSWER: many times what a check takes (0.07 seconds)
 FORM = "application/x-www-form-urlencoded"
@@ -127,6 +133,43 @@ def shut(state, name=None):
             raise
         store.set_aside()   # the file can't be used. This has to work without it
         return store.shut(change, chat)
+
+
+def _taken(port):
+    """Whether a process here still listens on the console's port or has a visitor on it. From the kernel's own list: trying to bind it would also fail for a
+    minute after a clean stop, because of connections that are over (06, TIME_WAIT)."""
+    with open("/proc/net/tcp", encoding="ascii") as fh:
+        rows = [line.split() for line in fh][1:]
+    return any(row[1].endswith(f":{port:04X}") and row[3] != "06" for row in rows)
+
+
+def shut_fresh(state):
+    """Off, for when somebody may have been inside: without the sign-in file, which he could have changed or could be holding. The settings, then the whole
+    folder, then a look at the port. Returns the step that is left, or None."""
+    try:
+        data = conversation._config_bytes(state)
+        if data is None:
+            return "settings"
+        doc = json.loads(data.decode("utf-8"))
+        block = doc["settings"].get("console")
+        if isinstance(block, dict) and block.get("on") is not False:
+            block["on"] = False
+            editor._write_json(Path(state) / "config.json", doc)
+    except (conversation.ConfigError, OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError):
+        return "settings"
+    try:
+        console_store.Store(state).set_aside()
+    except FileNotFoundError:   # already gone
+        pass
+    except OSError:
+        return "folder"
+    port = block.get("port") if isinstance(block, dict) else None
+    if type(port) is not int or not 1024 <= port <= 65535:
+        return "port"
+    try:
+        return "port" if _taken(port) else None
+    except (OSError, ValueError, IndexError):   # can't be told: then it is not "ok"
+        return "port"
 
 
 def _made(paths):
@@ -339,16 +382,45 @@ class Server(ThreadingHTTPServer):
         LOG.warning("request failed: %s", sys.exc_info()[0].__name__)
 
 
+def _runtime_reads():
+    """Only the parts of this Python install we use, not its prefixes or import search path."""
+    default_backend()   # passkey validation can load the OpenSSL backend and its provider on first use
+    stdlib = Path(sysconfig.get_path("stdlib"))
+    files = [p for p in stdlib.iterdir() if p.name in sys.stdlib_module_names or p.suffix == ".py" and p.stem in sys.stdlib_module_names]
+    files.append(stdlib / "lib-dynload")   # DESTSHARED can still name the build prefix in a relocated Python
+    if dynload := sysconfig.get_config_var("DESTSHARED"):
+        files.append(Path(dynload))
+    files.extend(Path(p) for p in SYSTEM)
+    files.extend(Path(p) / "America/Los_Angeles" for p in TZPATH)
+    files.append(Path(cryptography.__file__).parent)
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            parts = line.rstrip("\n").split(maxsplit=5)
+            if len(parts) == 6 and "x" in parts[1] and parts[5].startswith("/") and not parts[5].endswith(" (deleted)"):
+                path = Path(parts[5])
+                if path.suffix == ".so" or ".so." in path.name:
+                    files.append(path)
+    # System packages can live behind distro aliases such as /lib. shut_in still opens each resolved path with no links.
+    return sorted({p.resolve() for p in files if p.exists()}) + [ROOT / "hass"]   # the pages' templates, CSS and scripts are here too
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="hass/console_server.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=("serve", "check", "off", "out"))
     ap.add_argument("--name")
     ap.add_argument("--host", required=True)
+    ap.add_argument("--fresh", action="store_true")
     args = ap.parse_args(argv)
+    if args.fresh and args.cmd != "off":
+        ap.error("--fresh is only for off")
     try:
         cfg = host.load_host(args.host)
         if (args.cmd == "out") != bool(args.name):
             raise Off("name")
+        if args.fresh:
+            left = shut_fresh(cfg["state"])
+            print(json.dumps({"result": "failed", "why": left} if left else {"result": "ok"}))
+            return 1 if left else 0
         if args.cmd in ("off", "out"):
             print(json.dumps({"result": "ok", "signedOut": shut(cfg["state"], args.name)}))
             return 0
@@ -356,6 +428,9 @@ def main(argv=None):
             raise Off("clover")
         _, port, people = settings(cfg["state"])
     except host.HostConfigError as exc:
+        if args.fresh:
+            print(json.dumps({"result": "failed", "why": "settings"}))
+            return 1
         print(json.dumps({"result": "config", "fields": exc.fields}))
         return 2
     except Off as exc:
@@ -374,10 +449,14 @@ def main(argv=None):
             if not sys.flags.isolated:   # python3 -I: else a file in this user's own folders could be taken for one of Python's
                 raise confine.Unconfined(0, "not isolated")
             own.mkdir(mode=0o700, exist_ok=True)
-            os.environ["SQLITE_TMPDIR"] = str(own)   # the only place it can write, for a big sort
-            system = {os.path.realpath(p) for p in (*SYSTEM, sys.prefix, sys.base_prefix, *sys.path, ROOT)}
-            confine.shut_in([p for p in (*system, *reads) if os.path.exists(p)], [own])
-        except OSError as exc:   # better no console than one that could read the till's keys
+            os.environ["SQLITE_TMPDIR"] = str(own)
+            # SQLite can remember the starter's temp directory from its first open. Set its own choice before any visitor threads.
+            with closing(sqlite3.connect(":memory:")) as db:
+                db.execute("PRAGMA temp_store_directory = '" + str(own).replace("'", "''") + "'")
+            system = _runtime_reads()
+            confine.close_extra(server.fileno())
+            confine.shut_in([*system, *(p for p in reads if p.exists())], [own])
+        except (OSError, sqlite3.Error) as exc:   # better no console than one that could read the till's keys
             server.server_close()
             print(json.dumps({"result": "unconfined", "why": type(exc).__name__}))
             return 2

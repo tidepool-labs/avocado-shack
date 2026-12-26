@@ -77,6 +77,20 @@ class FromIntake(unittest.TestCase):
         self.assertIn("Picture from b.jpg", page)
         self.assertIn("a.jpg: too small", page)
 
+    def test_screenshot_names_hold_even_when_the_same_bytes_have_a_saved_picture(self):
+        capture = "Screenshot_20261226-0930"
+        self.photos(a="good panel", b="good pack", **{capture: "good panel"})
+        code, _, made = self.run_all(product("a.jpg"))
+        self.assertEqual((code, len(made)), (0, 1))
+        self.asked.clear()
+        code, page, made = self.run_all(product(capture + ".jpg"))
+        self.assertEqual((code, len(made), self.asked), (1, 0, []))
+        self.assertIn("screenshot", page)
+        code, page, made = self.run_all(product(capture + ".jpg", "b.jpg"))
+        self.assertEqual((code, len(made), self.asked), (0, 1, ["good pack"]))
+        self.assertIn("screenshot", page)
+        self.assertIn("Picture from b.jpg", page)
+
     def test_a_failed_label_never_falls_through_to_the_code_panel(self):
         self.photos(a="good barcode", b="held label", c="good label", d="good neighbour")
         jam = product("a.jpg", "b.jpg", "c.jpg", first="b.jpg")

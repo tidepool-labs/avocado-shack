@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -33,6 +34,14 @@ class Held(Exception):
     """This photo cannot be rendered to the standard; the text says why in plain words."""
 
 
+SCREENSHOT = "this looks like a screenshot. Use an original photo of the product"
+
+
+def screenshot_name(photo):
+    # A phone's default capture name, with or without a date or sequence number.
+    return re.fullmatch(r"screen[ _-]*(?:shot|capture)(?:[ ._-]*\(?[0-9].*)?", Path(photo).stem, re.I) is not None
+
+
 def sha(data) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -46,6 +55,11 @@ def load_style(path=STYLE):
 def open_photo(data):
     im = Image.open(io.BytesIO(data))
     im.load()
+    # A renamed capture can still identify itself. Read only the Software
+    # fields, never infer this from portrait proportions or free-form notes.
+    for maker in (im.info.get("Software"), im.getexif().get(305)):
+        if isinstance(maker, str) and re.fullmatch(r"screen[ _-]*(?:shot|capture)", maker.strip(), re.I):
+            raise Held(SCREENSHOT)
     return ImageOps.exif_transpose(im).convert("RGB")
 
 
@@ -287,6 +301,8 @@ def main(argv=None):
     for photo in photos:
         stem = Path(photo).stem
         try:
+            if screenshot_name(photo):
+                raise Held(SCREENSHOT)
             webp, note = render(Path(photo).read_bytes(), st, args.model, args.cache)
         except (Held, OSError) as e:
             webp, note = b"", {"style": st["version"], "fails": [str(e)]}

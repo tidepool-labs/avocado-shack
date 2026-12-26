@@ -145,6 +145,9 @@ def picture(product, inbox, out, st, model, cache):
     if views is None:  # standalone reports made before intake selected the alternatives
         views = [first, *(p for p in product["photos"] if p != first)]
     for photo in views:
+        if render.screenshot_name(photo):
+            tried[photo] = render.SCREENSHOT
+            continue
         try:
             path = (Path(inbox) / photo).resolve()
             if not path.is_relative_to(Path(inbox).resolve()) or not path.is_file():

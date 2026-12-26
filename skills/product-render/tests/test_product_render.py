@@ -12,7 +12,7 @@ from unittest import mock
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, PngImagePlugin
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import checks  # noqa: E402
@@ -92,6 +92,43 @@ class ProductRender(unittest.TestCase):
 
     def verdict(self, webp):
         return checks.fails(checks.measure(webp, *self.rest), ST)
+
+    def test_a_known_screen_capture_cannot_supply_the_picture_of_a_new_listing(self):
+        # Same good pack pixels, even after the file has been renamed.
+        for kind, mark in (("PNG", "Screenshot"), ("PNG", " Screen Shot "), ("JPEG", "ScreenCapture")):
+            with self.subTest(kind=kind, mark=mark):
+                b = io.BytesIO()
+                im = Image.open(io.BytesIO(self.data))
+                if kind == "PNG":
+                    info = PngImagePlugin.PngInfo()
+                    info.add_text("Software", mark)
+                    im.save(b, kind, pnginfo=info)
+                else:
+                    exif = Image.Exif()
+                    exif[305] = mark
+                    im.save(b, kind, exif=exif)
+                with self.assertRaisesRegex(render.Held, "screenshot"):
+                    run(b.getvalue())
+        info = PngImagePlugin.PngInfo()
+        info.add_text("Software", "Photo editor")
+        info.add_text("Comment", "screenshot")
+        b = io.BytesIO()
+        Image.open(io.BytesIO(self.data)).save(b, "PNG", pnginfo=info)
+        self.assertEqual(run(b.getvalue())[0], self.webp)
+
+    def test_a_screenshot_name_holds_even_with_no_metadata_and_no_stale_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root / "Screen Shot 2026-12-26 at 09.30.00.png"
+            source.write_bytes(self.data)
+            stale = source.with_suffix(".webp")
+            stale.write_bytes(b"older picture")
+            with mock.patch.object(render, "render", return_value=(self.webp, self.note)) as draw, mock.patch("builtins.print"):
+                code = render.main(["--out", d, "--model", str(source), str(source)])
+            self.assertEqual(code, 1)
+            draw.assert_not_called()
+            self.assertFalse(stale.exists())
+            self.assertIn("screenshot", json.loads(source.with_suffix(".json").read_text())["fails"][0])
 
     def test_an_outline_the_model_guessed_on_one_side_is_held(self):
         """A cracker box lost its lower right corner in front of a shelf: 3.8 px soft. Six good packs had 1.9 at most."""

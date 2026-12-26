@@ -5,6 +5,7 @@ Believable bugs caught: a console that can read the till's keys, send something 
 when the kernel can't shut it in; one that inherits a file, can change its metadata, get a descriptor from a Unix stream, or start a process;
 one that is shut in so well that it can't sign anybody in, or that opens the peer table before closing what it inherited.
 A holder that gives up its port on an edit or can read the state folder after it shuts in; a server that starts without a holder or shares visitors with another server.
+A server that can still read Hass's live till cache, can write its copy, or needs a restart on the first copy or its replacement.
 """
 import array
 import json
@@ -19,8 +20,9 @@ import textwrap
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as StillWaiting
-from contextlib import ExitStack, closing, contextmanager, nullcontext
-from datetime import datetime, timezone
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stdout
+from datetime import datetime, timedelta, timezone
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -29,8 +31,9 @@ from urllib.parse import urlencode
 import http.client
 
 from hass import confine, console_server, console_store
-from hass.owner_dashboard import signin, views
-from hass.tests.owner_dashboard_fixtures import IDENTITY
+from hass.clover import cache, console_copy
+from hass.owner_dashboard import display, signin, views
+from hass.tests.owner_dashboard_fixtures import IDENTITY, OTHER_STORE, item
 from hass.tests import test_console_server as fixture
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -468,6 +471,89 @@ class TheRealServer(fixture.Case):
             self.assertEqual((run.returncode, json.loads(out)), (3, {"result": "replaced"}))
             self.assertNotIn("Error", errors)
 
+    def test_first_copy_and_replacement_are_seen_without_live_cache_access(self):
+        port = free_port()
+        path = cache.console_path(self.state)
+        path.unlink()
+        path.parent.rmdir()   # no folder or copy when serve starts
+        source = f"""
+            from hass import console_server
+            live, folder = {str(cache.path_for(self.state))!r}, {str(path.parent)!r}
+            with open(live, 'rb') as fh: assert fh.read(1)
+            serve = console_server.Server.serve_forever
+            def check(self):
+                for file, mode in ((live, 'rb'), (os.path.join(folder, 'canary'), 'wb')):
+                    try: open(file, mode).close()
+                    except PermissionError: pass
+                    else: raise AssertionError((file, mode))
+                return serve(self)
+            console_server.Server.serve_forever = check
+        """
+        with self.running(port, before=source) as run:
+            self.ready(run, port)
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            link = console_store.Store(self.state).new_link(fixture.MIKE, now)
+            cookies = fixture.OverTheSocket.cookies(self.ask(port, "POST", "/admin/sign-in", t=link))
+
+            def page(uri="/"):
+                status, _, body = self.ask(port, "GET", "/admin" + uri, cookies)
+                self.assertEqual(status, 200)
+                return body
+
+            def empty():
+                self.assertIn(b"Till snapshot: none read yet.", page())
+                for name in (b"First copy", b"New copy", b"Another till"):
+                    self.assertNotIn(name, page("/inventory"))
+
+            empty()
+            first = item("FX-SWAP", "First copy", "9", unit_name="each")
+            cache.write_items(self.state, [first], now - timedelta(minutes=60), IDENTITY)
+            console_copy.refresh(self.state, wrote=True)
+            self.assertIn(b"First copy", page("/inventory"))
+            cache.write_items(self.state, [{**first, "name": "New copy", "stock": "1"}], now - timedelta(minutes=45), IDENTITY)
+            self.assertIn(b"First copy", page("/inventory"))   # the live pull alone changes nothing for a visitor
+            console_copy.refresh(self.state, wrote=True)
+            time.sleep(0.6)   # let the check for replaced settings run
+            shown = page("/inventory")
+            self.assertIn(b"New copy", shown)
+            self.assertNotIn(b"First copy", shown)
+            sells = page("/sells?period=all")
+            self.assertIn(b"New copy", sells)
+            self.assertIn(b'<td class="num">8 each</td>', sells)
+            cache.record_failure(self.state, "unreachable", now, identity=IDENTITY)
+            console_copy.refresh(self.state, wrote=True)
+            failed = page()
+            self.assertIn(b"the till could not be reached on the last try", failed)
+            self.assertIn(display.when(now - timedelta(minutes=45)).encode(), failed)
+            cache.write_items(self.state, [item("FX-OTHER", "Another till")], now, OTHER_STORE)
+            console_copy.refresh(self.state, wrote=True)
+            empty()
+            cache.write_items(self.state, [first], now, IDENTITY)
+            console_copy.refresh(self.state, wrote=True)
+            path.chmod(0o644)
+            empty()
+            self.assertIsNone(run.poll())
+
+    def test_check_reports_the_copy_not_the_live_file(self):
+        host, path = self.host_json(free_port()), cache.console_path(self.state)
+
+        def check(word):
+            with redirect_stdout(StringIO()) as out:
+                self.assertEqual(console_server.main(["check", "--host", host]), 0)
+            self.assertEqual(json.loads(out.getvalue()), {"result": "ok", "people": 2, "copy": word})
+
+        check("ok")
+        path.chmod(0o644)
+        check("none")
+        path.unlink()
+        path.symlink_to(cache.path_for(self.state))
+        check("none")
+        path.unlink()
+        check("none")
+        path.write_bytes(b"not a database")
+        path.chmod(0o600)
+        check("none")
+
     def test_it_closes_inherited_files_and_reads_only_its_parts_of_the_release_and_system(self):
         port, canary = free_port(), self.state.parent / "inherited"
         canary.write_text("canary")
@@ -605,7 +691,7 @@ class TheRealServer(fixture.Case):
                 self.assertNotIn(b"not in the log", log)
 
     def test_what_it_may_touch(self):
-        """The settings and the till data to read, its own folder to write. Not the folder they are in, where the chats and the prepared changes are."""
+        """Read the settings and the copy folder only; write only to the sign-in folder."""
         order = mock.Mock()
         with console_server._bound(0) as door, mock.patch.object(confine, "shut_in", side_effect=confine.Unconfined(0, "x")) as asked, mock.patch.object(confine, "close_extra") as close, \
                 mock.patch.object(console_server.Server, "open_peer_table") as table, mock.patch("builtins.print"), mock.patch.dict(os.environ), ISOLATED:
@@ -616,7 +702,7 @@ class TheRealServer(fixture.Case):
         (read, write), state = asked.call_args[0], self.state.resolve()
         self.assertEqual([Path(p).resolve() for p in write], [state / "console"])
         inside = {Path(p).resolve() for p in read if Path(p).resolve().is_relative_to(state)}
-        self.assertEqual(inside, {state / "config.json", state / "clover" / "cache.sqlite3"})
+        self.assertEqual(inside, {state / "config.json", cache.console_path(state).parent})
         for path in read:
             self.assertFalse(state.is_relative_to(Path(path).resolve()), path)
         self.assertNotIn(Path(console_server.TCP_TABLE).resolve(), {Path(p).resolve() for p in read})

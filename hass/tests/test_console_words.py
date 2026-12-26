@@ -8,6 +8,7 @@ when the console was switched off; a folder that makes Hass look at every file; 
 import json
 import os
 import sqlite3
+import tempfile
 import threading
 from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta
@@ -15,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from hass import console_passkeys, console_server, console_store, console_words, conversation, transcript, voice
+from hass import console_passkeys, console_server, console_store, console_words, conversation, relay, transcript, voice
 from hass.owner_dashboard import signin
 from hass.tests.test_conversation import ConversationTestCase, GROUP
 
@@ -418,6 +419,34 @@ class Words(ConversationTestCase):
         self.assertEqual(log.output, ["ERROR:hass.console:a console text was not sent: OSError"])
         self.assertEqual([row["text"] for row in self.conv.outbox.unsent()], [CODE])
         self.assertEqual((self.replies(), self.replies()), ([CODE], []))
+
+    def test_console_texts_leave_room_for_an_ordinary_reply_to_graham(self):
+        """The real relay, while the Mac is away: of what waits for it in his chat it takes two and no more, and Hass drops a reply that it refuses."""
+        self.turn(True)
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        store = relay.RelayStore(folder)
+        self.addCleanup(store.db.close)
+        sender = relay.RelaySender(store, MCHAT, lambda: int(self.now.timestamp()), g_chat=GCHAT)
+
+        def waiting(chat=GCHAT):
+            return [text for (text,) in store.db.execute("SELECT text FROM relay WHERE chat=? AND acked_at IS NULL ORDER BY id", (chat,))]
+        self.say("console", sender=GRAHAM, chat=GCHAT)
+        self.conv.flush(sender)
+        [first] = waiting()
+        for _ in range(2):   # he asks again, and once more
+            self.say("console", sender=GRAHAM, chat=GCHAT)
+            self.conv.flush(sender)
+        self.assertEqual(waiting(), [first])
+        [last] = self.conv.outbox.unsent()   # the second one is gone: it was ended by the third
+        self.conv.outbox.add(GCHAT, "An ordinary reply.")
+        self.assertEqual((self.conv.flush(sender), waiting()), (1, [first, "An ordinary reply."]))
+        self.assertEqual([row["id"] for row in self.conv.outbox.unsent()], [last["id"]])
+        store.db.execute("UPDATE relay SET acked_at=1")   # the Mac is back
+        self.assertEqual((self.conv.flush(sender), waiting()), (1, [last["text"]]))
+        self.assertIsNotNone(self.store.redeem(last["text"].rsplit("#", 1)[1], self.now))
+        for _ in range(3):   # in an owner's chat there is no such limit
+            console_words.drop(self.repo.state, MCHAT, FOR_MIKE)
+        self.assertEqual((self.conv.flush(sender), waiting(MCHAT)), (3, [FOR_MIKE] * 3))
 
     def test_what_cannot_go_to_one_person_does_not_keep_the_other_waiting(self):
         self.two()

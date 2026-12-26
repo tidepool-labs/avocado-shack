@@ -30,6 +30,7 @@ from unittest import mock
 from urllib.parse import urlencode
 
 from hass import console_credentials, console_passkeys, console_server as server, console_store, console_words, conversation, editor, voice
+from hass.clover import console_copy
 from hass.owner_dashboard import signin, views
 from hass.tests.owner_dashboard_fixtures import IDENTITY, NOW, every_status_rows, till_state
 from hass.tests.test_console_passkeys import Phone
@@ -49,6 +50,7 @@ class Case(unittest.TestCase):
         with closing(sqlite3.connect(self.state / "conversation.sqlite3")) as db:
             db.executescript(conversation.SCHEMA)
         self.set(BLOCK)
+        console_copy.refresh(self.state, wrote=True)
 
     def set(self, block, **more):
         settings = {"ownerSenders": ["mike@shop.example"], "ownerChats": [MIKE], "approvalTtlSeconds": 900,
@@ -228,6 +230,17 @@ class OverTheSocket(Case):
         for _, text, _, _ in self.outbox():
             self.assertEqual((voice.check(text, ids_ok=True), voice.plain(text)), ([], text))   # it goes out as written
         self.assertEqual([p.name for p in self.state.iterdir() if "transcript" in p.name], [])
+
+    def test_every_number_page_has_what_it_reads(self):
+        """Also a page that is new: one that needs the history of the counts must be named in console_server.py, else it fails here and not on the owner's phone."""
+        phone = self.phone()
+        key = re.search(rb'item\?[^"]*key=([^"&]+)', self.ask("GET", "/admin/inventory", headers=phone)[2])
+        assert key is not None
+        for path in views.ROUTES:
+            with self.subTest(path):
+                self.assertEqual(self.ask("GET", f"/admin{path}" + (f"?key={key[1].decode()}" if path == "/item" else ""), headers=phone)[0], 200)
+        source = views.ConsoleTillSource(self.state, IDENTITY, history=False)
+        self.assertRaises(LookupError, source.moves, source.snapshot(NOW), NOW, "today")
 
     def test_a_wrong_password_texts_nobody_and_looks_the_same(self):
         self.post("/admin/new-password", self.phone(), password=PASSWORD)

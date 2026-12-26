@@ -201,3 +201,16 @@ class SalesPage(unittest.TestCase):
         page = get(projection)
         self.assertIn(b"No qualified sales source", page.body)
         self.assertNotIn(b"$", page.body)
+
+    def test_the_small_chart_matches_the_amounts_above_below_and_on_the_zero_line(self):
+        body = get(figures.qualified(), now=NOW + timedelta(minutes=1)).body.decode()
+        plot = body.split('<figure class="trend">')[1].split("</figure>")[0]
+        self.assertIn("Net item sales by hour · partial", plot)
+        self.assertIn('aria-hidden="true" focusable="false"', plot)
+        self.assertEqual(plot.count('class="quiet"'), 9)
+        self.assertEqual(plot.count('class="gap"'), 1)
+        # One scale. The 2250-cent and 700-cent bars end at the zero line. -900 starts there.
+        self.assertEqual(re.findall(r'<rect class="(\w+)" x="\d+" y="([\d.]+)" width="8" height="([\d.]+)"', plot),
+                         [("positive", "0.000", "71.429"), ("positive", "49.206", "22.222"),
+                          ("negative", "71.429", "28.571")])
+        self.assertNotIn(b"<svg", get().body)

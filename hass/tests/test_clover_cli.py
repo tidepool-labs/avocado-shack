@@ -1,6 +1,8 @@
 """HASS-CLOVER-2: `hass/clover/cli.py check | sync | status` against recorded fixtures only. No network: every socket entry point is
 patched, and the one test that uses the REAL transport proves it tried to connect to the allow-listed host and was stopped by the patch.
 Only a FAKE token and the fake merchant FAKEMERCH0001 are used.
+Believable bugs caught: a console reader pinning the writer; a failed pull or a missing read token leaving a deceptively fresh copy;
+a copy error changing the sync result or replacing a usable copy; turning the console off keeping the old copy.
 Run: python3 -B -m unittest hass.tests.test_clover_cli
 """
 import contextlib
@@ -12,14 +14,16 @@ import re
 import shutil
 import sqlite3
 import stat
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from hass import voice
-from hass.clover import cache, chat, cli
+import hass.clover
+from hass import editor, voice
+from hass.clover import cache, chat, cli, console_copy
 from hass.clover import client as cl
 from hass.clover.credential import Token
 from hass.clover.transport import ReplayTransport
@@ -159,6 +163,149 @@ class CheckTests(CliCase):
 
 
 class SyncTests(CliCase):
+    def set_console(self, block):
+        (self.state / "config.json").write_text(json.dumps({"settings": {"console": block}}))
+
+    def test_console_copy_replaces_a_locked_inode_and_removes_it_when_off(self):
+        path = cache.console_path(self.state)
+        self.run_cli("sync", transport=ReplayTransport(good()))
+        self.assertFalse(path.parent.exists())
+        self.set_console({"on": True})
+        self.assertEqual(self.run_cli("sync", transport=ReplayTransport(good()))[0], 0)
+        folder_inode, old_inode = path.parent.stat().st_ino, path.stat().st_ino
+        self.assertNotEqual(path.stat().st_ino, cache.path_for(self.state).stat().st_ino)
+        self.assertEqual((stat.S_IMODE(path.parent.stat().st_mode), stat.S_IMODE(path.stat().st_mode)), (0o700, 0o600))
+        with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as old:
+            old.execute("BEGIN")
+            query = "SELECT value FROM meta WHERE key='asOf'"
+            self.assertEqual(old.execute(query).fetchone(), (cache._iso(T0),))
+            with contextlib.closing(sqlite3.connect(path, timeout=0)) as would_block:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    would_block.execute("BEGIN EXCLUSIVE")
+            self.now += timedelta(hours=1)
+            with editor._writer_lock(self.state) as held:
+                self.assertTrue(held)
+                code, out, _ = self.run_cli("sync", transport=ReplayTransport(good()))
+            self.assertEqual((code, out["result"], out.get("copy")), (0, "ok", None))
+            self.assertNotEqual(path.stat().st_ino, old_inode)
+            self.assertEqual(old.execute(query).fetchone(), (cache._iso(T0),))
+            pull = cache.read_console(self.state, ident(), history=True)
+            assert pull is not None
+            snapshot, reachable, facts, history = pull
+            assert snapshot is not None
+            self.assertEqual((snapshot.fetched_at, reachable, facts["itemCount"]), (self.now, True, len(snapshot.items)))
+            self.assertEqual([taken for taken, _ in history], [T0, self.now])
+        self.set_console({"on": 1})   # truthy is not on
+        self.assertEqual(self.run_cli("sync", transport=ReplayTransport(good()))[0], 0)
+        self.assertFalse(path.exists())
+        self.assertTrue(cache.path_for(self.state).exists())
+        self.set_console({"on": True})
+        self.assertEqual(self.run_cli("sync", transport=ReplayTransport(good()))[0], 0)
+        self.assertEqual(path.parent.stat().st_ino, folder_inode)
+        self.assertTrue(path.exists())
+
+    def test_no_copy_is_left_when_the_console_is_switched_off_during_a_sync(self):
+        """An older sync saw "on". Then somebody switches off and a second sync runs from its start to its end, at each place where the first one can be: before there is a
+        folder, before the lock, and while it holds the lock and copies."""
+        path = cache.console_path(self.state)
+        for owner, name in ((console_copy, "prepare"), (console_copy.fcntl, "flock"), (console_copy, "_publish")):
+            with self.subTest(name):
+                self.set_console({"on": True})
+                if name != "prepare":   # else there is no folder yet
+                    self.assertEqual(self.run_cli("sync", transport=ReplayTransport(good()))[0], 0)
+                    self.assertTrue(path.exists())
+                real, seen = getattr(owner, name), []
+
+                def first(*args):
+                    if not seen:
+                        seen.append(None)
+                        self.set_console({"on": False})
+                        seen[0] = self.run_cli("sync", transport=ReplayTransport(good()))[:2]
+                    return real(*args)
+                with mock.patch.object(owner, name, side_effect=first):
+                    code, out, _ = self.run_cli("sync", transport=ReplayTransport(good()))
+                self.assertEqual((code, out["result"], out.get("copy")), (0, "ok", None))
+                self.assertEqual((seen[0][0], seen[0][1].get("copy")), (0, "failed" if name == "_publish" else None))   # it can't get the lock then, and says so
+                self.assertFalse(path.exists())
+                self.assertEqual(list(path.parent.iterdir()), [])
+
+    def test_console_reads_meta_items_and_history_in_one_transaction(self):
+        self.set_console({"on": True})
+        self.run_cli("sync", transport=ReplayTransport(good()))
+        read_items = cache._snapshot
+
+        def replace_while_reading(db, meta):
+            self.assertTrue(db.in_transaction)
+            cache.write_items(self.state, [], T0 + timedelta(hours=1), ident())
+            console_copy.refresh(self.state, wrote=True)
+            return read_items(db, meta)
+
+        with mock.patch.object(cache, "_snapshot", side_effect=replace_while_reading):
+            pull = cache.read_console(self.state, ident(), history=True)
+        assert pull is not None and pull[0] is not None
+        self.assertEqual((pull[0].fetched_at, len(pull[0].items), pull[2]["itemCount"], [taken for taken, _ in pull[3]]), (T0, 6, 6, [T0]))
+
+    def test_console_copy_keeps_good_age_and_records_both_kinds_of_failure(self):
+        self.set_console({"on": True})
+        self.run_cli("sync", transport=ReplayTransport(good()))
+        self.now += timedelta(minutes=30)
+        down = ReplayTransport({ITEMS: (503, {}, {})})
+        self.assertEqual(self.run_cli("sync", transport=down)[:2], (1, {"result": "unreachable", "status": "5xx", "failures": 1}))
+        for word in ("unreachable", "token"):
+            if word == "token":
+                self.now += timedelta(hours=1)
+                self.token_file.unlink()
+                code, out, _ = self.run_cli("sync", transport=down)
+                self.assertEqual((code, out["result"], out["failures"]), (2, "token", 2))
+            pull = cache.read_console(self.state, ident())
+            assert pull is not None
+            snapshot, reachable, facts, _ = pull
+            assert snapshot is not None
+            self.assertEqual((snapshot.fetched_at, len(snapshot.items), reachable), (T0, 6, False))
+            self.assertEqual((facts["lastAttempt"], facts["lastResult"]), (cache._iso(self.now), word))
+        self.set_console(None)
+        self.assertEqual(self.run_cli("sync", transport=down)[1]["result"], "skipped")
+        self.assertFalse(cache.console_path(self.state).exists())
+
+    def test_copy_publish_error_keeps_the_old_copy_and_live_sync_result(self):
+        self.set_console({"on": True})
+        path = cache.console_path(self.state)
+        self.assertEqual(self.run_cli("sync", transport=ReplayTransport(good()))[0], 0)
+        old = path.read_bytes()
+        self.now += timedelta(hours=1)
+        with mock.patch.object(console_copy.os, "replace", side_effect=PermissionError("private canary")) as replace:
+            code, out, text = self.run_cli("sync", transport=ReplayTransport(good()))
+        replace.assert_called_once()
+        self.assertEqual(replace.call_args.args[1], path)
+        self.assertEqual((code, out.pop("copy")), (0, "failed"))
+        self.assertNotIn("private canary", text)
+        self.assertEqual(path.read_bytes(), old)
+        self.assertEqual(list(path.parent.iterdir()), [path])
+        live = cache.facts(self.state, ident())
+        assert live is not None
+        self.assertEqual(live["asOf"], cache._iso(self.now))
+        self.set_console({"on": False})
+        self.assertEqual(self.run_cli("sync", transport=ReplayTransport(good()))[:2], (code, out))
+
+    def test_a_copy_module_that_cannot_be_loaded_does_not_stop_the_sync(self):
+        self.set_console({"on": True})
+        with mock.patch.dict(sys.modules, {"hass.clover.console_copy": None}), mock.patch.object(hass.clover, "console_copy"):
+            del hass.clover.console_copy   # so the import is asked again, and refused
+            code, out, _ = self.run_cli("sync", transport=ReplayTransport(good()))
+        self.assertEqual((code, out["result"], out["copy"]), (0, "ok", "failed"))
+
+    def test_copy_does_not_retry_a_busy_live_source(self):
+        self.set_console({"on": True})
+        self.run_cli("sync", transport=ReplayTransport(good()))
+        path = cache.console_path(self.state)
+        old_inode = path.stat().st_ino
+        with contextlib.closing(sqlite3.connect(cache.path_for(self.state))) as live:
+            live.execute("BEGIN EXCLUSIVE")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "busy"):
+                console_copy.refresh(self.state, wrote=True)
+        self.assertEqual(path.stat().st_ino, old_inode)
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
     def rows(self):
         db = sqlite3.connect(cache.path_for(self.state))
         self.addCleanup(db.close)

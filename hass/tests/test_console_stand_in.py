@@ -1,6 +1,6 @@
 """Count what reached the actual socket and never keep the request itself."""
 from base64 import b64encode
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import fcntl
 from hashlib import sha256
 from http.server import HTTPServer
@@ -46,6 +46,17 @@ def post(path, body, framing=None, headers=(), kind=(FORM,)):
     if framing is None:
         framing = (b"Content-Length: " + str(len(body)).encode(),)
     return request(path, b"POST", (*kind, *headers, *framing), body)
+
+
+class Patient(HTTPServer):
+    def close_request(self, request):
+        """Reads what is still coming before it hangs up. Handler answers a form that is too long without reading it, and to close then would reset the connection,
+        now and then before the other side has sent all or read the answer."""
+        with suppress(OSError):
+            request.settimeout(2)
+            while request.recv(65536):
+                pass
+        request.close()
 
 
 def reply(sock):
@@ -206,7 +217,7 @@ class StandIn(unittest.TestCase):
                 return views.BAD_REQUEST
             return SimpleNamespace(status=200, headers=(), body=b"accepted", outcome="-")
 
-        origin = HTTPServer(("127.0.0.1", 0), Handler)
+        origin = Patient(("127.0.0.1", 0), Handler)
         setattr(origin, "console", SimpleNamespace(answer=form_only))
         thread = Thread(target=origin.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()

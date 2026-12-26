@@ -219,19 +219,18 @@ class TillDesk:
             with self.engine.journal.locked() as db:
                 return (m[1], m[2]) if db.execute("SELECT 1 FROM changes WHERE code=? AND sender=? AND chat=?", (m[2], sender, chat)).fetchone() else None
 
-    def last_change(self, sender, chat):
-        """(code, what, Pacific day, its website ops) of this owner's newest saved till change that was not put back, or None. A bare `undo` names it."""
-        if self.engine is None:
-            return None
+    def saved(self, code, sender, chat):
+        """(change id, the change it takes back or None, what, can it be put back?) of this owner's till change, or None when the till did not take it."""
+        if (made := batch.result(self.engine, code)) is not None:
+            done = [r for r, o in zip(made["rows"], made["outcome"]) if o["status"] == "done"]
+            what = voice.quote(done[0]["name"]) if len(done) == 1 else made["label"]
+            entry, can = made if done else None, bool(done) and f"undo {code}" in batch.report(made, code)
         with self.engine.journal.locked() as db:
-            row = db.execute("SELECT code, draft, day FROM changes c WHERE status='applied' AND sender=? AND chat=? AND json_extract(draft,'$.undo_of') IS NULL"
-                             " AND NOT EXISTS(SELECT 1 FROM changes u WHERE u.status='applied' AND u.rowid > c.rowid"
-                             " AND json_extract(u.draft,'$.undo_of')=json_extract(c.draft,'$.change_id')) ORDER BY rowid DESC LIMIT 1", (sender, chat)).fetchone()
-        if row is None:
-            return None
-        entry = json.loads(row["draft"])
-        rows = entry.get("rows") or [{"name": entry["label"]}]
-        return row["code"], voice.quote(rows[0]["name"]) if len(rows) == 1 else entry["label"], row["day"], entry["site_ops"]
+            row = db.execute("SELECT result, status FROM changes WHERE code=? AND sender=? AND chat=?", (code, sender, chat)).fetchone()
+        if made is None:
+            entry = json.loads(row["result"]) if row and row["status"] == "applied" else None
+            what, can = (voice.quote(entry["label"]), d.undoable(entry)) if entry else ("", False)
+        return (entry["change_id"], entry["undo_of"], what, can) if row and entry else None
 
     def parse(self, text):
         """("low",), ("how_many", query), ("in_stock", query), ("sold_out", query), ("write",) or None (not a till message).

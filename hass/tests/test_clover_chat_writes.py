@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from hass import cloud_codex, conversation, editor
-from hass.clover import chat, client as cl
+from hass.clover import approvals as till_approvals, chat, client as cl
 from hass.clover.client import CloverWriteClient
 from hass.clover.config import from_settings
 from hass.content_model import shop_today
@@ -471,45 +471,118 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
             rows = db.execute("SELECT text, disposition FROM events WHERE direction='in' ORDER BY id").fetchall()
         self.assertEqual(rows, [("change price of Sunshine olive oil to 14.00", "till-draft"), (f"yes {code}", "till-approved")])
 
-    def test_a_bare_undo_names_the_till_change_and_never_takes_back_an_older_website_change(self):
-        """Bug (rehearsal of the first real changes): right after a till change `undo` said "There's nothing to undo", or offered to undo the website change before it."""
-        engine = self.desk.engine
-        engine.clock = lambda: self.now.timestamp()
-        self.assertEqual((self.say("undo"), self.replies()), ("no-target", ["There's nothing to undo."]))
-        first = self.draft("change price of Hass avocado to 2.00")[1]
-        self.assertEqual((self.say("undo"), self.replies()), ("no-target", ["There's nothing to undo."]))       # only a draft so far
+    def web(self, pid, word):
+        """A website change the owner asked for by itself: proposed, one yes, saved. Its code."""
+        ops = [{"op": "product.set_availability", "args": {"id": pid, "available": word}}]
+        with mock.patch.object(self.interp, "interpret", return_value={"ops": ops, "revises": None}):
+            self.assertEqual(self.say(f"website {word}"), "proposed", self.replies())
+        self.replies()
+        self.assertEqual(self.say("yes"), "approved")
+        self.replies()
+        self.assertEqual((self.drafts()[-1]["state"], self.site_word(pid)), ("applied", word))
+        return self.drafts()[-1]["code"]
+
+    def bare(self):
+        """What a bare `undo` answers. It never drafts anything on the till."""
+        before = self.journal()
+        said, texts = self.say("undo"), self.replies()
+        self.assertEqual(self.journal(), before)
+        self.assertNotIn(till_approvals.SITE_OPEN, texts)                # every website part before it had its answer
+        return said, texts[0]
+
+    def last(self, name, code):
+        return "undo-other", f"Your last change on the till was {name}. To put it back, say undo {code}."
+
+    NOTHING = ("no-target", "There's nothing to undo.")
+
+    def test_a_bare_undo_names_the_newest_till_change_of_this_owner(self):
+        """Bug (rehearsal of the first real changes): right after a till change `undo` said "There's nothing to undo"."""
+        self.assertEqual(self.bare(), self.NOTHING)
+        code = self.draft("change price of Hass avocado to 2.00")[1]
+        self.assertEqual(self.bare(), self.NOTHING)                      # only a draft so far
+        self.yes(code)
+        self.assertEqual(self.bare(), self.last("Hass avocado", code))
+        for before, after in ((OWNER, "other"), ("other", OWNER)):       # another owner's change is not named
+            self.conv.db.execute("UPDATE till_done SET sender=? WHERE sender=?", (after, before))
+            self.assertEqual(self.bare(), self.NOTHING if after == "other" else self.last("Hass avocado", code))
+        self.assertEqual(self.say(f"undo {code}"), "till-undo")
+        self.yes(re.search(r"Reply yes ([0-9a-f]{8})", self.replies()[0])[1])
+        self.assertEqual(self.bare(), self.NOTHING)                      # put back, and an undo is not undone
+
+    def test_a_bare_undo_goes_by_when_a_change_was_made_not_by_when_it_was_offered(self):
+        first, second = (self.draft(f"change price of {name} to 2.00")[1] for name in ("Hass avocado", "Sunshine olive oil"))
+        with mock.patch.object(self.desk.engine, "handle", side_effect=OSError):
+            self.assertEqual(self.yes(first), [chat.TILL_DOWN])          # a yes that did not reach the till takes no place in the order
+        self.assertEqual(self.bare(), self.NOTHING)
+        self.yes(second)
         self.yes(first)
-        till = f"Your last change on the till was Hass avocado. To put it back, say undo {first}."
-        self.assertEqual((self.say("undo"), self.replies()), ("undo-other", [till]))
-        self.assertEqual(self.journal()[-1]["code"], first)                                                       # nothing drafted
-        with engine.journal.locked() as db:                                                                     # another owner's change is not named
-            db.execute("UPDATE changes SET sender='other'")
-        self.assertEqual((self.say("undo"), self.replies()), ("no-target", ["There's nothing to undo."]))
-        with engine.journal.locked() as db:
-            db.execute("UPDATE changes SET sender=?", (OWNER,))
-
-        done = {"change_id": "chg-1", "commit": "c" * 40, "ops_json": "[]", "summary": "Lemons are back", "code": "abcd1234", "created_at": self.now.isoformat()}
-        with mock.patch.object(self.conv, "_drafts", side_effect=lambda where="", *a: [done] if where.startswith("change_id IS NOT NULL") else []), mock.patch.object(self.conv, "_visible_undo", return_value=True), \
-                mock.patch.object(conversation, "_is_undo", return_value=False), mock.patch.object(self.conv, "_has_revert", return_value=True):
-            done["state"] = "applied"
-            self.assertEqual(self.say("undo"), "undo-other")                                                      # the same day: both named, nothing chosen
-            self.assertEqual(self.replies(), [till + " The last change on the website was Lemons are back. To undo that one, say undo abcd1234."])
-            done["created_at"] = (self.now - timedelta(days=1)).isoformat()
-            self.assertEqual((self.say("undo"), self.replies()), ("undo-other", [till]))
-            done["created_at"] = (self.now + timedelta(days=1)).isoformat()                                       # a newer website change: as before
-            self.assertEqual(self.say("undo"), "no-target")
-            self.assertIn("bring the change back", self.replies()[0])                                              # the website's own answer, not the till's
-
+        self.assertEqual(self.bare(), self.last("Hass avocado", first))
         self.assertEqual(self.say(f"undo {first}"), "till-undo")
         self.yes(re.search(r"Reply yes ([0-9a-f]{8})", self.replies()[0])[1])
-        self.assertEqual((self.say("undo"), self.replies()), ("no-target", ["There's nothing to undo."]))       # put back, and an undo is not undone
+        self.assertEqual(self.bare(), self.last("Sunshine olive oil", second))
 
-    def test_a_bare_undo_of_a_change_on_both_names_one_code(self):
-        self.link_eggs()
-        self.desk.engine.clock = lambda: self.now.timestamp()
+    def test_a_bare_undo_and_website_changes_before_and_after_the_till(self):
+        pid = self.link_eggs()
+        self.web(pid, "limited")
         code = self.draft("Eggs, dozen is sold out")[1]
-        self.yes(code)
-        self.assertEqual((self.say("undo"), self.replies()), ("undo-other", [f"Your last change on the till was Eggs, dozen. To put it back, say undo {code}."]))
+        self.yes(code)                                                   # the till, and "no" on the website with the same yes
+        self.assertEqual(self.site_word(pid), "no")
+        self.assertEqual(self.bare(), self.last("Eggs, dozen", code))    # not the older website change, and one code for both
+        self.web(pid, "yes")
+        self.web(pid, "no")                                              # the same words as the till's own website part, asked for by itself later
+        said, text = self.bare()
+        self.assertNotIn("on the till", text)
+        self.assertNotEqual((said, text), self.NOTHING)
+        late = self.draft("change price of Hass avocado to 2.00")[1]     # the same day, and after it
+        self.yes(late)
+        self.assertEqual(self.bare(), self.last("Hass avocado", late))
+
+    def test_a_bare_undo_never_promises_what_cannot_be_put_back(self):
+        price = self.draft("change price of Hass avocado to 2.00")[1]
+        self.yes(price)
+        self.item("FAKEITEM00001")["itemStock"] = {"modifiedTime": 1}    # never counted
+        start = self.draft("set Sunshine olive oil to 7")[1]
+        self.yes(start)
+        self.assertEqual(self.bare(), ("undo-other", "Your last change on the till was Sunshine olive oil. I can't put that one back. "
+                                                     f"The one before it that I can put back is Hass avocado on the till: say undo {price}."))
+        self.say(f"undo {start}")
+        refused = self.replies()[0]
+        self.assertIn("That change started the count for this item", refused)
+        self.assertNotIn("Reply yes", refused)
+        for kind, before, after, can in (("delete_item", {}, {"deleted": True}, False), ("create_item", {}, {"hidden": True}, False), ("create_item", {}, {"hidden": False}, True),
+                                         ("set_stock", {"stock": None}, {"stock": "7"}, False), ("set_stock", {"stock": "2"}, {"stock": "7"}, True), ("set_price", {}, {}, True)):
+            self.assertEqual(chat.d.undoable({"kind": kind, "before": before, "after": after}), can, kind)
+
+    def test_a_stop_between_the_till_and_the_website_is_told_once_and_nothing_is_sent_again(self):
+        """AGE-9066 A1: the till's part was answered and closed, the website's part was lost without a word."""
+        class Cut(BaseException):
+            pass
+        for cut in ("prepare", "apply"):
+            with self.subTest(cut=cut):
+                pid = self.link_eggs(shelf=cut == "prepare")
+                if cut == "apply":
+                    self.item("FAKEITEM00003")["itemStock"]["quantity"] = 2
+                    self.web(pid, "limited")
+                code = self.draft("Eggs, dozen is sold out")[1]
+                real = self.conv.editor.prepare
+                def prepare(ops):
+                    if self.item("FAKEITEM00003")["itemStock"]["quantity"] == 0: raise Cut   # after the till part  # noqa: E701
+                    return real(ops)
+                self.n += 1
+                yes = conversation.Inbound(f"cut-{cut}", CHAT, OWNER, f"yes {code}", False, "new", self.now.isoformat())
+                with mock.patch.object(self.conv.editor, cut, prepare if cut == "prepare" else mock.Mock(side_effect=Cut)), self.assertRaises(Cut):
+                    self.conv.handle(yes)
+                word, writes = self.site_word(pid), sum(r.method != "GET" for r in self.till.seen)
+                self.conv.db.close()
+                self.conv = self.open(conversation.Editor(str(self.state)))                  # the restart
+                self.conv.till = self.desk
+                self.assertEqual(self.conv.handle(yes), "duplicate")                         # and the same message once more
+                self.assertEqual(self.conv.handle(yes), "duplicate")
+                said = self.replies()
+                self.assertEqual(said.count(till_approvals.SITE_OPEN), 1, said)
+                self.assertEqual(sum(text.startswith("Done, and I read the till back: Eggs, dozen now shows 0.") for text in said), 1, said)
+                self.assertEqual((self.item("FAKEITEM00003")["itemStock"]["quantity"], sum(r.method != "GET" for r in self.till.seen)), (0, writes))
+                if cut == "prepare": self.assertEqual(self.site_word(pid), word)             # a newer word would stand  # noqa: E701
 
     def test_sold_out_carries_the_site_word_under_one_yes_and_its_undo_restores_it(self):
         pid = self.link_eggs()

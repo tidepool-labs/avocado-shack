@@ -1,0 +1,10 @@
+/* Only on the owner data pages. The sign-in forms use the shared styles alone. */
+.report { min-width: 100%; font-variant-numeric: tabular-nums; }
+.report td, .report th { white-space: normal; overflow-wrap: anywhere; min-width: 6rem; }
+.report td:last-child { min-width: 10rem; }
+.report meter { display: block; width: 100%; accent-color: #23664b; }
+.report meter.neg { transform: scaleX(-1); }
+.report meter::-webkit-meter-optimum-value { background: #347957; }
+.report meter.neg::-webkit-meter-optimum-value { background: #a34325; }
+.report meter.neg::-moz-meter-bar { background: #a34325; }
+.card > .table-scroll { background: #fff; margin: 0.5rem 0 1rem; }

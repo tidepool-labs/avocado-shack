@@ -44,12 +44,13 @@ ACCOUNT = PRIVATE + "\n" + PASSKEY
 def _headers(script=None):
     """The headers of a page of ours, which may run only this script. `same-origin`: with `no-referrer` a browser says `Origin: null` with our own forms."""
     more = {} if script == PRIVATE else {"Referrer-Policy": "same-origin"}
+    headers = views.PRIVATE_HEADERS if script == PRIVATE else views.FORM_HEADERS
     if script:
         allowed = b64encode(sha256(script.encode("utf-8")).digest()).decode("ascii")
         connect = "connect-src 'self'; " if script in (PRIVATE, ACCOUNT) else ""
-        more["Content-Security-Policy"] = dict(views.PRIVATE_HEADERS)["Content-Security-Policy"].replace(
+        more["Content-Security-Policy"] = dict(headers)["Content-Security-Policy"].replace(
             "style-src", f"script-src 'sha256-{allowed}'; {connect}style-src")
-    return tuple((name, more.get(name, value)) for name, value in views.PRIVATE_HEADERS)
+    return tuple((name, more.get(name, value)) for name, value in headers)
 
 
 HEADERS = {script: _headers(script) for script in (None, PASSKEY, LINK, PRIVATE, ACCOUNT)}
@@ -129,7 +130,7 @@ def _go(where, *cookies, outcome="shown"):
 
 
 def _show(title, body, status=200, outcome="shown", script=None):
-    page = views._page(title, body + (f"<script>{script}</script>" if script else ""))
+    page = views._page(title, body + (f"<script>{script}</script>" if script else ""), css=views.BASE_CSS)
     return views.Response(status, page, outcome, HEADERS[script])
 
 

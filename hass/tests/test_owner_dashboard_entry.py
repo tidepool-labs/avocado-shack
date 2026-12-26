@@ -5,10 +5,14 @@ Check authorization ahead of *every* data reader, including when the route or se
 """
 import base64
 import hashlib
+import json
+import os
 import re
+import subprocess
 import unittest
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from hass.owner_dashboard import OFF, DashboardConfig, signin, views
@@ -120,7 +124,7 @@ class Entry(unittest.TestCase):
             head = front(self.store, {}, method="HEAD")
         self.assertEqual((page.status, head.status, head.body), (200, 200, b""))
         self.assertEqual(page.headers, head.headers)
-        self.assertIn(b'<main hidden data-owner-ms="120000">', page.body)
+        self.assertIn(b'<main hidden data-owner-ms="120000" data-owner-until="', page.body)
         scripts = re.findall(b"<script>(.*?)</script>", page.body, re.S)
         self.assertEqual(scripts, [signin.PRIVATE.encode()])
         self.assertEqual(page.body.count(b"<script"), 1)
@@ -130,9 +134,47 @@ class Entry(unittest.TestCase):
         self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
         self.assertEqual(headers["Referrer-Policy"], "no-referrer")
         self.assertIn("no-store", headers["Cache-Control"])
-        for outside in (b"fetch(", b"XMLHttpRequest", b"localStorage", b"sessionStorage", b"document.cookie",
+        self.assertIn("connect-src 'self';", headers["Content-Security-Policy"])
+        self.assertEqual(scripts[0].count(b"fetch("), 1)
+        self.assertIn(b'fetch("account"', scripts[0])
+        for outside in (b"XMLHttpRequest", b"localStorage", b"sessionStorage", b"document.cookie",
                         b"indexedDB", b"sendBeacon", b"fixture-a"):
             self.assertNotIn(outside, page.body)
+
+    def test_account_head_revalidates_without_opening_a_reader_or_creating_a_challenge(self):
+        self.store.session.return_value = ("fixture-a", END)
+        checked = front(self.store, self.sources, "HEAD", "/account")
+        self.assertEqual((checked.status, checked.body), (200, b""))
+        self.assertEqual(dict(checked.headers)["X-Owner-Until"], END.isoformat())
+        self.store.session.return_value = None
+        expired = front(self.store, self.sources, "HEAD", "/account")
+        self.assertEqual((expired.status, expired.body), (303, b""))
+        self.assertNotIn("X-Owner-Until", dict(expired.headers))
+        self.assertEqual({call[0] for call in self.store.mock_calls}, {"session"})
+        self.assertUnread()
+
+    @unittest.skipUnless(os.environ.get("PLAYWRIGHT_MODULE"), "PLAYWRIGHT_MODULE is not set")
+    def test_an_in_flight_page_delivered_after_sign_out_stays_hidden(self):
+        def page(path, method="GET", **readers):
+            got = front(self.store, readers, method, path)
+            return {"status": got.status, "headers": dict(got.headers), "body": got.body.decode()}
+
+        self.store.session.return_value = ("fixture-a", END)
+        self.store.mine.return_value = ()
+        self.store.new_passkey.return_value = (b"", b"", ())
+        with till_state((NOW, [item("abc", MARKER, "1")])) as state:
+            documents = {"inventory": page("/inventory", till=views.TillSource(state, IDENTITY)),
+                         "account": page("/account")}
+        for doc in documents.values():
+            self.assertEqual(doc["status"], 200)
+            self.assertIn("<main hidden", doc["body"])
+        allowed = page("/account", "HEAD")
+        self.store.session.return_value = None
+        denied = page("/account", "HEAD")
+        result = subprocess.run(["node", str(Path(__file__).with_name("owner_dashboard_delivery.cjs"))],
+                                input=json.dumps(dict(documents=documents, allowed=allowed, denied=denied)),
+                                text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

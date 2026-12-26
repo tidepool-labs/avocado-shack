@@ -6,7 +6,7 @@
   const logout = main.querySelector('form[action="sign-out"]');
   const lifetime = Number(main.dataset.ownerMs);
   const began = Date.now() - performance.now();
-  let channel, timer, cleared = false, ended = false;
+  let channel, timer, cleared = false, ended = false, signingOut = false;
 
   function clear() {
     if (ended) return;
@@ -29,8 +29,12 @@
     main.hidden = false;
   }
 
+  function remaining() {
+    return lifetime - Math.max(performance.now(), Date.now() - began);
+  }
+
   function check() {
-    const left = lifetime - Math.max(performance.now(), Date.now() - began);
+    const left = remaining();
     if (!(left > 0)) return finish();
     // A long session can exceed the browser's maximum timer interval.
     timer = setTimeout(check, Math.min(left, 2147483647));
@@ -44,7 +48,11 @@
     }
   }
 
-  window.addEventListener("pagehide", clear);
+  window.addEventListener("pagehide", function () {
+    // The normal form is navigating away after sign-out. Notify pages opened during the POST too.
+    if (signingOut && !ended) channel.postMessage("close");
+    clear();
+  });
   window.addEventListener("pageshow", resume);
   document.addEventListener("visibilitychange", function () {
     // A device prompt can temporarily obscure the account form.
@@ -54,13 +62,26 @@
   try {
     channel = new BroadcastChannel("shop-sign-out");
     channel.onmessage = finish;
-    if (logout) logout.addEventListener("submit", function () { channel.postMessage("close"); });
+    if (logout) logout.addEventListener("submit", function () {
+      signingOut = true;
+      channel.postMessage("close");
+    });
   } catch (_) {
-    // No shared browser storage is required for expiry or re-entry.
+    return finish();
   }
   check();
-  if (!cleared) {
-    if (document.hidden && !logout) clear();
-    else main.hidden = false;
-  }
+  if (cleared) return;
+  if (document.hidden && !logout) return clear();
+
+  // A sign-out before this script ran cannot be replayed by BroadcastChannel. Check after
+  // subscribing, with a fresh request to the same console. A redirect is never approval.
+  fetch("account", {
+    method: "HEAD", mode: "same-origin", credentials: "same-origin",
+    cache: "no-store", redirect: "manual", referrerPolicy: "no-referrer"
+  }).then(function (response) {
+    if (cleared) return;
+    if (!(remaining() > 0) || response.status !== 200 || !main.dataset.ownerUntil ||
+        response.headers.get("X-Owner-Until") !== main.dataset.ownerUntil) return finish();
+    main.hidden = false;
+  }).catch(finish);
 }());

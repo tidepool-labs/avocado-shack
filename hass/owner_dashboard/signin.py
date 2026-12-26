@@ -46,7 +46,9 @@ def _headers(script=None):
     more = {} if script == PRIVATE else {"Referrer-Policy": "same-origin"}
     if script:
         allowed = b64encode(sha256(script.encode("utf-8")).digest()).decode("ascii")
-        more["Content-Security-Policy"] = dict(views.PRIVATE_HEADERS)["Content-Security-Policy"].replace("style-src", f"script-src 'sha256-{allowed}'; style-src")
+        connect = "connect-src 'self'; " if script in (PRIVATE, ACCOUNT) else ""
+        more["Content-Security-Policy"] = dict(views.PRIVATE_HEADERS)["Content-Security-Policy"].replace(
+            "style-src", f"script-src 'sha256-{allowed}'; {connect}style-src")
     return tuple((name, more.get(name, value)) for name, value in views.PRIVATE_HEADERS)
 
 
@@ -330,15 +332,18 @@ def _private_page(response, grant, now, *, account=False):
     left = (grant.expires - periods.utc(now)) // timedelta(milliseconds=1)
     if left <= 0:
         return FIRST
+    until = grant.expires.isoformat()
     body = response.body
     if body:
         if body.count(b"<main>") != 1 or body.count(b"</main>") != 1:
             return views.FAILED
-        opening = (b"<main" if account else b"<noscript>Enable JavaScript to view private numbers.</noscript><main hidden")
-        body = body.replace(b"<main>", opening + f' data-owner-ms="{left}">'.encode(), 1)
+        opening = (f'<noscript>Enable JavaScript to open the shop.</noscript>'
+                   f'<main hidden data-owner-ms="{left}" data-owner-until="{until}">')
+        body = body.replace(b"<main>", opening.encode(), 1)
         if not account:
             body = body.replace(b"</main>", b"<script>" + PRIVATE.encode() + b"</script></main>", 1)
-    return replace(response, body=body, headers=HEADERS[ACCOUNT if account else PRIVATE])
+    headers = HEADERS[ACCOUNT if account else PRIVATE] + (("X-Owner-Until", until),)
+    return replace(response, body=body, headers=headers)
 
 
 def _front(request, form, now, config, store, sources, people, tell):
@@ -372,6 +377,9 @@ def _front(request, form, now, config, store, sources, people, tell):
     grant = access.authorize(request, config, sign_in, now)
     if signed_in and grant is None:
         return FIRST
+    if request.method == "HEAD" and request.path == "/account":
+        # Check after delivery, once the page is listening for sign-out. No challenge or data read.
+        return _private_page(views.Response(200, b"", "shown"), grant, clock(), account=True)
     try:
         response = page(_Visit(request, form, now, store, people, tell, grant and grant.entitlement.principal))
         if signed_in and response.body:

@@ -481,6 +481,38 @@ class Words(ConversationTestCase):
         self.assertIn("You are signed out of the console", store.db.execute("SELECT text FROM relay ORDER BY id DESC").fetchone()[0])
         self.assertEqual((answer["text"], self.conv.outbox.unsent()), (store.db.execute("SELECT text FROM relay ORDER BY id DESC").fetchone()[0], []))
 
+    def test_an_answer_that_cannot_go_holds_up_nobody(self):
+        """It goes behind the ordinary replies, and when it can't be sent it waits like the console's other texts."""
+        self.turn(True)
+        sent = []
+
+        def send(chat, words, attachments):
+            if "signed out" in words:
+                raise OSError("canary")
+            sent.append((chat, words))
+        for who, chat in ((MIKE, MCHAT), (GRAHAM, GCHAT)):
+            self.say("sign out everywhere", sender=who, chat=chat)
+        self.conv.outbox.add(MCHAT, "One reply.")
+        self.conv.outbox.add(GCHAT, "Another reply.")
+        with mock.patch.object(self.out, "send", side_effect=send), self.assertLogs("hass.console", "ERROR") as log:
+            self.assertEqual(self.conv.flush(self.out), 2)
+        self.assertNotIn("canary", str(log.output))
+        self.assertEqual(sent, [(MCHAT, "One reply."), (GCHAT, "Another reply.")])
+        self.assertEqual([row["chat"] for row in self.conv.outbox.unsent()], [MCHAT, GCHAT])
+        self.conv.outbox.add(MCHAT, "One more.")
+        with mock.patch.object(self.out, "send", side_effect=lambda chat, words, attachments: sent.append((chat, words))):
+            self.assertEqual(self.conv.flush(self.out), 3)
+        self.assertEqual(sent[2], (MCHAT, "One more."))   # before the two older answers
+
+    def test_a_fault_in_the_look_for_an_answer_drops_no_reply(self):
+        self.turn(True)
+        self.conv.outbox.add(GCHAT, "An ordinary reply.")
+        for name in ("is_answer", "is_checked"):
+            with self.subTest(name), mock.patch.object(console_words, name, side_effect=sqlite3.OperationalError("canary")), self.assertRaises(sqlite3.OperationalError):
+                self.conv.flush(self.out)
+            self.assertEqual(len(self.conv.outbox.unsent()), 1)
+        self.assertEqual(self.conv.flush(self.out), 1)
+
     def test_every_answer_to_a_console_word_is_counted_apart(self):
         """Too many links, and a sign-in file that can't be used. And a number that is free again gives the next reply nothing of it."""
         self.turn(True)

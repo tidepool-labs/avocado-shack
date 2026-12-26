@@ -313,6 +313,7 @@ class Outbox:
         for row in console_words.last(self.db, self.unsent()):
             head = self._late(row["reply_to"]) or self._delayed(row["created_at"])  # the longer wait is the one named
             words = console_words.text_now(self.db, row, self._now())  # AGE-8149: a console link or code that ran out is not sent
+            checked, answer = console_words.is_checked(self.db, row["id"]), console_words.is_answer(self.db, row["id"])  # asked out here: a fault in it drops nobody's reply
             try:
                 tracked = callable(getattr(adapter, "send_card", None))
                 required, card = self._resolve_card(row, tracked)
@@ -327,18 +328,16 @@ class Outbox:
                     try: adapter.send_card(row["id"], row["chat"], head + row["text"], *card)
                     except Exception:  # noqa: BLE001  P1F: never fall back to an ordinary picture send; it stays unconfirmed
                         self._refuse_card(adapter, row)
-                elif console_words.is_checked(self.db, row["id"]):  # AGE-8149: only to who is one of the console's people right now
+                elif checked or answer:  # AGE-8149: a link, code or notice goes only to who is one of the console's people right now
                     if row["chat"] in stuck: continue
                     try:
-                        went = console_words.hand_over(self, adapter, row, head + words)
+                        went = console_words.send_answer(adapter, row, head + words) if answer else console_words.hand_over(self, adapter, row, head + words)
                     except Exception as exc:   # it waits, and his others with it: each could take as long as this one
                         console_words.LOG.error("a console text was not sent: %s", type(exc).__name__)
                         stuck.add(row["chat"])
                         continue
                     if went is None: break  # the sign-in file is in use; only console texts are left now
                     if not went: continue
-                elif console_words.is_answer(self.db, row["id"]):  # AGE-8149
-                    if not console_words.send_answer(adapter, row, head + words): continue
                 elif self.job_dispatch is None:
                     adapter.send(row["chat"], head + words, json.loads(row["attachments"]))
                 elif not self.job_dispatch(adapter, row, head + words):

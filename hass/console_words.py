@@ -210,7 +210,7 @@ def _until(db, row_id):
 
 def last(db, rows):
     """These outbox rows with the console's behind Hass's other replies, else in their order."""
-    return sorted(rows, key=lambda row: is_checked(db, row["id"]))
+    return sorted(rows, key=lambda row: 2 if is_checked(db, row["id"]) else is_answer(db, row["id"]))   # an answer first: it never waits for the sign-in file
 
 
 def room(adapter, chat):

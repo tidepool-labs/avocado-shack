@@ -48,7 +48,7 @@ CALLS = {
 }
 MMAP, MPROTECT, IOCTL, SENDTO, CLONE, FCNTL = 9, 10, 16, 44, 56, 72
 PROT_EXEC, READ_IMPLIES_EXEC = 4, 0x0400000
-CLONE_THREAD, PTHREAD_FLAGS = 0x10000, 0x7d0f00   # glibc pthread flags, also allowing CLONE_CHILD_SETTID
+CLONE_THREAD, PTHREAD_FLAGS = 0x10000, 0x3d0f00   # only the flags glibc uses to start a pthread
 NEWER = 424      # ENOSYS lets libc fall back, for example from clone3 to clone. The x32 numbers are also above this.
 LOAD, SAME, FROM, BIT, GIVE, ALLOW, REFUSE = 0x20, 0x15, 0x35, 0x45, 0x06, 0x7FFF0000, 0x00050000
 

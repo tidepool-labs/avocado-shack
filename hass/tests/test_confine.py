@@ -3,7 +3,7 @@ Run: python3 -B -m unittest hass.tests.test_confine
 
 Believable bugs caught: a console that can read the till's keys, send something out, or have a program started by the service manager; a rule that holds for one thread only; a server that goes on
 when the kernel can't shut it in; one that inherits a file, can change its metadata, get a descriptor from a Unix stream, or start a process;
-one that is shut in so well that it can't sign anybody in.
+one that is shut in so well that it can't sign anybody in, or that opens the peer table before closing what it inherited.
 """
 import array
 import json
@@ -49,7 +49,8 @@ def script(path, source):
 class ShutIn(unittest.TestCase):
     def test_what_it_can_still_do(self):
         """In a process of its own, because it is for good. Tried in the thread that asked for it and in one that came later."""
-        with TemporaryDirectory() as made, closing(socket.create_server(("127.0.0.1", 0))) as open_door:
+        with TemporaryDirectory() as made, closing(socket.create_server(("127.0.0.1", 0))) as open_door, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sink:
+            sink.bind(("127.0.0.1", 0))
             base = Path(made).resolve()
             for name in ("mine", "code", "keys"):
                 (base / name).mkdir()
@@ -90,8 +91,8 @@ class ShutIn(unittest.TestCase):
                     tried("NOT connect", lambda: socket.create_connection(("127.0.0.1", {open_door.getsockname()[1]}), 5).close())
                     tried("NOT connect to a socket file", by_file)
                     tried("NOT open one for UDP", lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).close())
-                    tried("NOT send by an old one", lambda: loose.sendto(b"x", ("127.0.0.1", 9)))
-                    tried("NOT send by an old one, the long way", lambda: loose.sendmsg([b"x"], [], 0, ("127.0.0.1", 9)))
+                    tried("NOT send by an old one", lambda: loose.sendto(b"x", {sink.getsockname()!r}))
+                    tried("NOT send by an old one, the long way", lambda: loose.sendmsg([b"x"], [], 0, {sink.getsockname()!r}))
                     tried("NOT signal", lambda: os.kill(parent, 0))
                     tried("NOT run", lambda: subprocess.run(["/bin/true"]))
                     libc = ctypes.CDLL(None, use_errno=True)
@@ -193,6 +194,10 @@ class ShutIn(unittest.TestCase):
                 probe(False)
                 confine.shut_in([], [])
                 probe(True)
+                # No CLONE_SIGHAND, so even without the filter this can't start a thread. The obsolete bit must be refused by the filter.
+                try: call(56, ctypes.c_ulong(0x10000 | 0x400000), 0, 0, 0, 0)
+                except OSError as exc: assert exc.errno == errno.EPERM, exc
+                else: raise AssertionError('clone with CLONE_DETACHED')
                 # A thread assertion must fail this process, not just print a warning.
                 threading.excepthook = lambda _: os._exit(1)
                 late = threading.Thread(target=probe, args=(True,)); late.start(); late.join()
@@ -327,6 +332,7 @@ class TheRealServer(fixture.Case):
                     db.rollback()
                 self.assertEqual(waiting.result(timeout=10)[0], 200)
 
+            # New connections, made after ready checked that the server shut itself in. All places have working threads at once.
             with ExitStack() as crowd:
                 held = []
                 for _ in range(console_server.VISITORS):
@@ -389,9 +395,10 @@ class TheRealServer(fixture.Case):
                         with open(path, 'rb') as check: assert check.read(1)
                     if extensions and os.path.isdir(extensions): assert os.listdir(extensions)
                     for fd in (3, 120):
-                        try: os.fstat(fd)
+                        try: entry = os.fstat(fd)
                         except OSError as exc: assert exc.errno == errno.EBADF
-                        else: raise AssertionError('inherited fd ' + str(fd))
+                        else:
+                            assert fd == self._peer_table and os.path.samestat(entry, os.stat(console_server.TCP_TABLE)), ('inherited fd', fd)
                     for path in paths:
                         try: open(path, 'rb').close()
                         except PermissionError: pass
@@ -454,7 +461,7 @@ class TheRealServer(fixture.Case):
                         except PermissionError as exc: assert exc.errno == errno.EPERM
                         else: raise AssertionError('journal ancillary data')
                     assert os.read(2, 1) == b'j'
-                    try: fcntl.fcntl(self.fileno() + 1, fcntl.F_GETFD)
+                    try: fcntl.fcntl(max(self.fileno(), self._peer_table) + 1, fcntl.F_GETFD)
                     except OSError as exc: assert exc.errno == errno.EBADF
                     else: raise AssertionError('journal received a descriptor')
                 finally:
@@ -493,15 +500,42 @@ class TheRealServer(fixture.Case):
 
     def test_what_it_may_touch(self):
         """The settings and the till data to read, its own folder to write. Not the folder they are in, where the chats and the prepared changes are."""
-        with mock.patch.object(confine, "shut_in", side_effect=confine.Unconfined(0, "x")) as asked, mock.patch.object(confine, "close_extra"), mock.patch("builtins.print"), mock.patch.dict(os.environ), ISOLATED:
+        order = mock.Mock()
+        with mock.patch.object(confine, "shut_in", side_effect=confine.Unconfined(0, "x")) as asked, mock.patch.object(confine, "close_extra") as close, \
+                mock.patch.object(console_server.Server, "open_peer_table") as table, mock.patch("builtins.print"), mock.patch.dict(os.environ), ISOLATED:
+            for name, action in (("close_extra", close), ("open_peer_table", table), ("shut_in", asked)):
+                order.attach_mock(action, name)
             console_server.main(["serve", "--host", self.host_json(free_port())])
+        self.assertEqual([call[0] for call in order.mock_calls], ["close_extra", "open_peer_table", "shut_in"])
         (read, write), state = asked.call_args[0], self.state.resolve()
         self.assertEqual([Path(p).resolve() for p in write], [state / "console"])
         inside = {Path(p).resolve() for p in read if Path(p).resolve().is_relative_to(state)}
         self.assertEqual(inside, {state / "config.json", state / "clover" / "cache.sqlite3"})
         for path in read:
             self.assertFalse(state.is_relative_to(Path(path).resolve()), path)
+        self.assertNotIn(Path(console_server.TCP_TABLE).resolve(), {Path(p).resolve() for p in read})
         self.assertFalse({"/etc", "/", str(Path.home())} & set(map(str, read)))
+
+    def test_it_stops_if_the_peer_table_cannot_be_opened(self):
+        port = free_port()
+        real, order = os.open, []
+
+        def open_file(path, flags, *args, **kw):
+            if path == console_server.TCP_TABLE:
+                self.assertEqual(flags, os.O_RDONLY | os.O_CLOEXEC)
+                order.append("open table")
+                raise PermissionError("canary")
+            return real(path, flags, *args, **kw)
+
+        with mock.patch.object(os, "open", open_file), mock.patch.object(confine, "close_extra", side_effect=lambda _: order.append("close extra")), \
+                mock.patch.object(confine, "shut_in") as shut, mock.patch.object(console_server.Server, "serve_forever") as serve, \
+                mock.patch("builtins.print") as out, mock.patch.dict(os.environ), ISOLATED:
+            self.assertEqual(console_server.main(["serve", "--host", self.host_json(port)]), 2)
+        self.assertEqual((order, json.loads(out.call_args[0][0])), (["close extra", "open table"], {"result": "unconfined", "why": "PermissionError"}))
+        shut.assert_not_called()
+        serve.assert_not_called()
+        with socket.create_server(("127.0.0.1", port)):
+            pass   # the failed start closed its listener
 
     def test_it_does_not_start_when_it_cannot_shut_itself_in(self):
         with mock.patch.object(confine, "shut_in", side_effect=confine.Unconfined(0, "x")), mock.patch.object(confine, "close_extra"), mock.patch.object(console_server, "Server") as server, mock.patch("builtins.print") as out, mock.patch.dict(os.environ), ISOLATED:

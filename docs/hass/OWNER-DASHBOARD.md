@@ -107,6 +107,8 @@ settings of `<state>/config.json`:
   one port it opened before. It can open no socket of any kind, so it also can't ask this user's service manager to start something, and run no program. It needs `python3 -I` and an x86_64 machine. The till's key files, the chats and the prepared changes are outside. When `config.json` or the till data become a new file (`off` and `out` do that), it refuses, ends with 3 and
   the service starts it again. After `off` it stays down: switching on again needs a start. If the kernel can't do that, it doesn't start. `deploy/hass/hass-console.service` is a template; nothing installs it. The usual lines
   of a service file (`InaccessiblePaths=`, `ProtectHome=`, `IPAddressDeny=`) do nothing on this machine for a service of an ordinary user, and nobody says so.
+  After closing inherited files and before shutting itself in, the server opens `/proc/self/net/tcp` read only, then checks each connection against that open file before reading from the visitor.
+  It hangs up without an answer unless the client's socket belongs to the server's own user, so the tunnel must run as that same user.
 - `python3 -B hass/console_server.py check --host host.json` says whether it would start. Proof: `hass/tests/test_console_server.py`.
 
 ## Pages (T009)

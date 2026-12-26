@@ -21,6 +21,7 @@ import hashlib
 import html
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -41,6 +42,36 @@ CSS = ("body{font:16px/1.45 system-ui;margin:1rem auto;max-width:60rem;padding:0
 def rules(style):
     """Changes whenever the look or a check changes, so no picture stays that today's checks would hold."""
     return render.sha(b"".join(Path(p).read_bytes() for p in (style, HERE / "render.py", HERE / "checks.py")))
+
+
+def picture_style(path):
+    """Check the fields used by render and checks before changing any saved pictures."""
+    st = render.load_style(path)
+    if not (isinstance(st["version"], str) and st["version"].strip() and re.fullmatch(r"#[0-9a-fA-F]{6}", st["page"])):
+        raise ValueError("invalid picture style")
+    widths = st["phone_widths"]
+    if not isinstance(widths, list) or not widths or not all(type(n) is int and n > 0 for n in [st["size"], st["min_photo_px"], st["clear"]["reach"], *widths]):
+        raise ValueError("invalid picture sizes")
+    required = (
+        (st, "bare_frame webp_quality"),
+        (st["frame"], "widest tallest look ground pull_to_ground max_enlarge"),
+        (st["clear"], "line_sigma line_from line_range min_length both_ways stands_off fade"),
+        (st["near"], "fade curve haze"),
+        (st["light"], "cast plain_from"),
+        (st["sharpen"], "amount sigma threshold"),
+        (st["limits"], "frame_edge label_detail colour_mean colour_worst light_change cast dark_added lost_product outline_width"),
+    )
+    numbers = [section[k] for section, names in required for k in names.split()]
+    for pair in (st["light"]["paper_gain"], st["limits"]["size_in_frame"]):
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("invalid picture range")
+        numbers.extend(pair)
+    if not all(type(n) in (int, float) and math.isfinite(n) for n in numbers):
+        raise ValueError("invalid picture setting")
+    if min(st["clear"]["line_sigma"], st["clear"]["line_range"], st["clear"]["fade"], st["near"]["fade"], st["sharpen"]["sigma"]) <= 0:
+        raise ValueError("invalid picture filter")
+    st["rules"] = rules(path)
+    return st
 
 
 def write(path, data):
@@ -238,9 +269,6 @@ def main(argv=None):
     ap.add_argument("--model", default=os.environ.get("PRODUCT_RENDER_MODEL", str(matte.MODEL)))
     ap.add_argument("--cache", default=os.environ.get("PRODUCT_RENDER_CACHE", str(matte.CACHE)))
     args = ap.parse_args(argv)
-    if not Path(args.model).is_file():
-        print(f"outline model missing: {args.model} (see SKILL.md, set-up)", file=sys.stderr)
-        return 2
     try:
         import pillow_heif
         pillow_heif.register_heif_opener()      # iPhone photos
@@ -261,8 +289,25 @@ def main(argv=None):
 
 
 def make(args, out):
-    st = render.load_style(args.style)
-    st["rules"] = rules(args.style)
+    # An interrupted setup must not leave last time's cards visible. Never use an unreadable style to display the error.
+    def notice(text):
+        write(args.page, page_text([], text, {"page": "inherit"}).encode())
+
+    notice("Still preparing pictures. If this run stopped, check the setup and try again.")
+    try:
+        st = picture_style(args.style)
+    except (OSError, ValueError, KeyError, IndexError, TypeError, OverflowError):
+        notice("Cannot read the picture style. Restore the complete style file and try again.")
+        return 2
+    # A cached picture or outline can bypass model loading. Verify the file once per run, even at a reused path.
+    matte.model_sha.cache_clear()
+    try:
+        ready = Path(args.model).is_file() and matte.model_sha(args.model) == matte.MODEL_SHA
+    except OSError:
+        ready = False
+    if not ready:
+        notice("The approved outline model is missing, unreadable or different. Restore it and try again.")
+        return 2
     try:
         drafts = read_drafts(args.report)
     except (OSError, ValueError):

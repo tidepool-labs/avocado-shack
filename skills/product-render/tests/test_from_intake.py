@@ -58,10 +58,15 @@ class FromIntake(unittest.TestCase):
         (self.dir / "report.json").write_text(json.dumps({"products": list(products), "unusable": []}))
         return self.run_report()
 
-    def run_report(self):
-        (self.dir / "model").write_bytes(b"m")
+    def run_report(self, *, model=b"m", style=None):
+        if model is None:
+            (self.dir / "model").unlink(missing_ok=True)
+        else:
+            (self.dir / "model").write_bytes(model)
         args = ["--report", self.dir / "report.json", "--inbox", self.inbox, "--out", self.out, "--page", self.dir / "p.html", "--model", self.dir / "model"]
-        with mock.patch.object(render, "render", self.render), mock.patch("builtins.print"):
+        if style is not None:
+            args += ["--style", style]
+        with mock.patch.object(fi.matte, "MODEL_SHA", render.sha(b"m")), mock.patch.object(render, "render", self.render), mock.patch("builtins.print"):
             code = fi.main([str(a) for a in args])
         return code, (self.dir / "p.html").read_text(), sorted(p.name for p in self.out.glob("*.webp"))
 
@@ -313,6 +318,56 @@ class FromIntake(unittest.TestCase):
         self.assertEqual(page.count("<article>"), 4)
         self.assertIn("d.jpg: too small", page)
         self.assertIn("4 drafts, 3 with a picture", page)
+
+    def test_setup_failure_withdraws_cards_but_retains_saved_pairs_for_recovery(self):
+        self.photos(a="good a")
+        self.run_all(product("a.jpg", name="Marmalade"))
+        report = self.dir / "report.json"
+        source = report.read_bytes()
+        style = self.dir / "private-style.json"
+
+        def files():
+            return {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.out.iterdir()}
+
+        saved = files()
+        for model, text, reason in ((None, None, "model"), (b"wrong", None, "model"),
+                                    (b"m", None, "style"), (b"m", "{", "style"), (b"m", "null", "style"),
+                                    (b"m", '{"page":"#fff8ec"}', "style"),
+                                    (b"m", json.dumps({**ST, "limits": {}}), "style"),
+                                    (b"m", json.dumps({**ST, "near": {**ST["near"], "fade": 0}}), "style"),
+                                    (b"m", json.dumps({**ST, "clear": {**ST["clear"], "reach": 0.5}}), "style")):
+            with self.subTest(problem=reason, style=text):
+                if text is not None:
+                    style.write_text(text)
+                # The current batch withdrew the product. Setup cannot clear its saved pair or leave it visible.
+                report.write_text('{"products":[]}')
+                rc, page, _ = self.run_report(model=model, style=style if reason == "style" else None)
+                self.assertEqual(rc, 2)
+                self.assertIn(reason, page)
+                self.assertIn("noindex", page)
+                self.assertNotIn("Marmalade", page)
+                self.assertNotIn(str(self.dir), page)
+                self.assertEqual(files(), saved)
+                report.write_bytes(source)
+                rc, page, _ = self.run_report()
+                self.assertEqual(rc, 0)
+                self.assertIn("Marmalade", page)
+                self.assertEqual(files(), saved)
+                self.assertEqual(self.asked, ["good a"])
+
+    def test_setup_runs_under_the_page_lock_before_using_even_a_cached_picture(self):
+        self.photos(a="good a")
+        _, previous, _ = self.run_all(product("a.jpg", name="Marmalade"))
+        with fi.only_run(self.out, self.dir / "p.html"):
+            self.assertEqual(self.run_report(model=None)[:2], (75, previous))
+        with mock.patch.object(render, "load_style", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_report()
+        page = (self.dir / "p.html").read_text()
+        self.assertNotIn("Marmalade", page)
+        self.assertIn("preparing", page)
+        self.assertEqual(self.run_report(model=b"wrong")[0], 2)
+        self.assertEqual(self.run_report()[0], 0)
+        self.assertEqual(self.asked, ["good a"])
 
     def test_invalid_reports_hide_old_cards_and_keep_pictures_for_recovery(self):
         self.photos(a="good a")

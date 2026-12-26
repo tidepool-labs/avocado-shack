@@ -12,8 +12,10 @@ import tempfile
 import unittest
 import urllib.error
 from datetime import datetime, timedelta, timezone
+from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 from hass import conversation, editor, host, publish_live as p, release_journal as r, voice
@@ -612,6 +614,109 @@ class ReleaseCase(unittest.TestCase):
         git(self.site, 'reset', '--hard', self.site_before)
         self.assertEqual(self.live.operate('resolve', cid, resolution='reverted')['state'], 'reverted')
         self.assertEqual(self.live.load()[0]['last_site_commit'], self.site_before)
+
+    def _rollback_entry(self) -> dict[str, Any]:
+        # The old checkout and bare main really match; a different commit records all three kinds of change.
+        after = {'index.html': b'new page', 'new.webp': b'new photo'}
+        for rel, data in after.items(): (self.site / rel).write_bytes(data)
+        git(self.site, 'rm', '-q', 'style.css')
+        git(self.site, 'add', '-A')
+        git(self.site, 'commit', '-q', '-m', 'synthetic release')
+        now, writer = self.now.isoformat(), self.repo.head()
+        j = dict(change_id='chg-000000000123', code='proof', kind='baseline', orig=None, draft_hash='fixture',
+                 writer_before=writer, writer_after=writer, site_before=self.site_before, today=self.live.day(),
+                 seq=1, push_attempts=[now], state='unknown', notified=[], at=now,
+                 site_commit=git(self.site, 'rev-parse', 'HEAD'), manifest={rel: p.sha(data) for rel, data in after.items()},
+                 removed=['style.css'], checked_at=now, next_check=(self.now + timedelta(minutes=2)).isoformat())
+        git(self.site, 'reset', '--hard', self.site_before)
+        self.live.books.write(j)
+        self.live.cfg['liveUrl'] = 'https://fixture.invalid'
+        self.live.conv = None
+        return j
+
+    def test_resolve_reverted_requires_each_old_visitor_and_fresh_probe(self):
+        j = self._rollback_entry()
+        old = {'': self.base['index.html'], 'style.css': self.base['style.css'], 'new.webp': 404}
+        probes = set()
+        cases = ((('', False), b'new page'), (('', True), b'new page'), (('style.css', True), 404),
+                 (('new.webp', False), b'fallback 200'), (('new.webp', True), b'new photo'),
+                 (('new.webp', True), 503), (('new.webp', False), ValueError('redirect')),
+                 (('', False), OSError('offline')), (None, None))
+        for state in ('unknown', 'unconfirmed'):
+            for wrong, outcome in cases:
+                with self.subTest(state=state, wrong=wrong, outcome=outcome):
+                    self.live.books.write(j, state)
+                    calls = {}
+
+                    def fetch(url, base):
+                        self.assertEqual(base, 'https://fixture.invalid')
+                        self.assertTrue(url.startswith(base + '/'))
+                        path, _, query = url[len(base) + 1:].partition('?')
+                        request = (path, bool(query))
+                        calls[request] = query
+                        answer = outcome if request == wrong else old[path]
+                        if isinstance(answer, Exception): raise answer
+                        if isinstance(answer, int): raise urllib.error.HTTPError(url, answer, 'fixture', Message(), None)
+                        return answer
+
+                    self.live.fetch = fetch
+                    with mock.patch.object(self.live.books, 'write', wraps=self.live.books.write) as write:
+                        result = self.live.operate('resolve', j['change_id'], resolution='reverted')
+                        if wrong is not None:
+                            write.assert_not_called()
+                            self.assertEqual(result['result'], 'unconfirmed')
+                            self.assertEqual(self.entry()['state'], state)
+                            continue
+                        self.assertEqual(self.entry()['state'], 'reverted')
+                        self.assertEqual(result['result'], 'ok')
+                        self.assertEqual(write.call_count, 1)
+                    self.assertEqual(calls.keys(), {(path, tagged) for path in old for tagged in (False, True)})
+                    tagged = {query for query in calls.values() if query}
+                    self.assertTrue(tagged.isdisjoint(probes | {'hass=' + j['change_id']}))
+                    probes.update(tagged)
+
+    def test_resolve_reverted_refuses_partial_journal_and_leaves_overdue_entry_pending(self):
+        j = self._rollback_entry()
+        self.now += timedelta(hours=1)  # No due background read may settle or edit this manual attempt.
+        for incomplete in ({**j, 'manifest': {'index.html': j['manifest']['index.html']}},
+                           {k: v for k, v in j.items() if k != 'removed'}):
+            with self.subTest(incomplete=incomplete.keys()):
+                self.live.books.write(incomplete, 'unconfirmed')
+                with mock.patch.object(self.live, 'fetch', return_value=b'stale') as fetch, mock.patch.object(self.live.books, 'write') as write:
+                    self.assertEqual(self.live.operate('resolve', j['change_id'], resolution='reverted')['result'], 'unconfirmed')
+                    fetch.assert_not_called()
+                    write.assert_not_called()
+                self.assertEqual(self.entry()['state'], 'unconfirmed')
+
+    def test_resolve_reverted_rechecks_local_and_remote_after_good_reads(self):
+        j = self._rollback_entry()
+        for drift in ('local', 'remote'):
+            with self.subTest(drift=drift):
+                seen = []
+
+                def fetch(url, base):
+                    seen.append(url)
+                    if len(seen) == 1:
+                        if drift == 'local': git(self.site, 'reset', '--hard', j['site_commit'])
+                        else: git(self.site, 'push', '-q', 'origin', j['site_commit'] + ':refs/heads/main')
+                    if '/new.webp' in url: raise urllib.error.HTTPError(url, 410, 'fixture', Message(), None)
+                    return self.base['style.css' if '/style.css' in url else 'index.html']
+
+                self.live.fetch = fetch
+                with mock.patch.object(self.live.books, 'write') as write, self.assertRaisesRegex(ValueError, 'site-state'):
+                    self.live.operate('resolve', j['change_id'], resolution='reverted')
+                write.assert_not_called()
+                self.assertEqual(len(seen), 6)
+                self.assertEqual(self.entry()['state'], 'unknown')
+                git(self.site, 'reset', '--hard', self.site_before)
+
+    def test_resolve_live_still_accepts_a_fully_served_release(self):
+        j = self._rollback_entry()
+        git(self.site, 'push', '-q', 'origin', j['site_commit'] + ':refs/heads/main')
+        for state in ('unknown', 'unconfirmed'):
+            with self.subTest(state=state):
+                self.live.books.write(j, state)
+                self.assertEqual(self.live.operate('resolve', j['change_id'], resolution='live')['state'], 'live')
 
     def test_real_archive_build_checks(self):
         # Exercise the production builder and subprocess against a full isolated source archive.

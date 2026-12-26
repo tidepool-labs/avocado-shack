@@ -7,6 +7,15 @@ Migration passed. Completion report and evidence: reports/hermes-handoff/.
 
 # Avocado Shack build ledger
 
+## AGE-596 — Private shop dashboard (December 26, 2026)
+
+The [owner dashboard](docs/hass/OWNER-DASHBOARD.md) shows the source and time of a till
+read and separates stock decreases from measured sales. Sales, slow movers, cost and margin
+stay unavailable without qualified records. The phone checks used invented data and verified
+the signed-out and switched-off responses. The public build excludes the dashboard.
+Installation, the private route and personal enrollment remain with the console operator
+and the owners.
+
 ## AGE-4148 — Listing previews (December 15, 2026)
 
 The content check separates ordinary sentences about grinding beans at home from disguised email addresses.

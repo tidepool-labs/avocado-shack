@@ -1,10 +1,83 @@
 /* Only on the owner data pages. The sign-in forms use the shared styles alone. */
+:root { --ink: #193028; --muted: #4e625b; --line: #d4ded6; --panel: #f1f6f0; --focus: #1557bf;
+        --out: #9d3020; --low: #855008; --none: #45488c; --leaf: #15583e; scroll-padding-top: 6rem; }
+body { background: #f7f9f5; overflow-wrap: anywhere; }
+main { padding: 1rem 0.8rem 3rem; }
+h1 { font-size: 1.65rem; line-height: 1.22; margin: 0.3rem 0 0.85rem; letter-spacing: -0.025em; }
+p { margin: 0.65rem 0; }
+a { color: var(--leaf); text-underline-offset: 0.17em; }
+a:hover { text-decoration-thickness: 2px; }
+summary:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+
+nav ul { gap: 0.3rem; margin: 0; }
+nav a { display: flex; padding: 0.4rem 0.65rem; min-height: 2.6rem; height: 100%; justify-content: center;
+        align-items: center; text-align: center; border-radius: 0.5rem; background: #fff;
+        font-size: 0.9375rem; font-weight: 550; line-height: 1.25; }
+nav a[aria-current] { background: var(--leaf); border-color: var(--leaf); font-weight: 700; }
+nav[aria-label="Period"] { position: sticky; top: 0; z-index: 2; background: #f7f9f5; padding: 0.6rem 0 0.4rem; }
+nav[aria-label="Period"] ul { gap: 0; border: 1px solid var(--line); border-radius: 0.625rem; background: #e9efe8; }
+nav[aria-label="Period"] a { background: transparent; border: none; border-radius: 0.55rem; min-width: 5rem; }
+nav[aria-label="Period"] a[aria-current] { background: #c7e7a1; color: #173c22; }
+.period-range, .note, .card.wide > p:first-of-type { font-size: 0.9rem; }
+.period-range { margin: 0 0 1rem; }
+
+.card { background: #fff; border-radius: 0.9rem; padding: 1rem; min-width: 0; margin: 0 0 1rem; }
+.card > :last-child { margin-bottom: 0; }
+.tag { display: inline-block; border: none; font-size: 0.78rem; color: var(--leaf); background: #e9f4df;
+       border-radius: 0.4rem; padding: 0.12rem 0.4rem; }
+.tally { margin: 0.85rem 0; font-variant-numeric: tabular-nums; }
+.tally li { background: var(--panel); border: none; border-radius: 0.6rem; padding: 0.55rem 0.75rem; font-size: 0.9rem; }
+.tally strong { font-size: 1.55rem; letter-spacing: -0.025em; }
+.wide .tally li:nth-child(2) { color: var(--out); background: #fcefe8; }
+.wide .tally li:nth-child(3) { color: var(--low); background: #fff5d9; }
+.wide .tally li:nth-child(4) { color: var(--none); background: #f0f1fa; }
+.alert-groups > div { padding-bottom: 0.2rem; border-top: 1px solid var(--line); }
+
+.filters > div { min-width: 0; }
+.filters input, .filters select, .filters button { border: 1px solid #899d90; background: #fff; border-radius: 0.5rem; color: var(--ink); }
+.filters button { cursor: pointer; background: var(--leaf); color: #fff; border-color: var(--leaf); font-weight: 600; }
+.table-scroll { background: #fff; border-radius: 0.6rem; }
+.sells td:last-child { white-space: normal; }
+.sells thead th { white-space: nowrap; }
+.sells th[scope="row"] { min-width: 6rem; }
+.report tr > :first-child { position: sticky; left: 0; background: #fff; border-right: 1px solid var(--line); }
+.report thead tr > :first-child { background: var(--panel); }
 .report { min-width: 100%; font-variant-numeric: tabular-nums; }
 .report td, .report th { white-space: normal; overflow-wrap: anywhere; min-width: 6rem; }
-.report td:last-child { min-width: 10rem; }
+.report td:last-child { min-width: 12rem; }
 .report meter { display: block; width: 100%; accent-color: #23664b; }
 .report meter.neg { transform: scaleX(-1); }
 .report meter::-webkit-meter-optimum-value { background: #347957; }
 .report meter.neg::-webkit-meter-optimum-value { background: #a34325; }
 .report meter.neg::-moz-meter-bar { background: #a34325; }
+.trend { margin: 0.75rem 0; }
+.trend figcaption { font-weight: 650; }
+.trend svg { display: block; width: 100%; height: 7rem; margin: 0.3rem 0; }
+.trend line, .trend path { vector-effect: non-scaling-stroke; stroke: #8fa49b; stroke-width: 1; }
+.trend .positive { fill: #28714e; }
+.trend .negative { fill: #b24928; }
+.trend .quiet, .trend .gap { stroke: #516960; stroke-width: 2; }
+.trend div { display: flex; justify-content: space-between; font-size: 0.875rem; color: var(--muted); }
 .card > .table-scroll { background: #fff; margin: 0.5rem 0 1rem; }
+
+@media (max-width: 47.99rem) {   /* a phone: name, count, status and price; the item's own page has the rest */
+  nav[aria-label="Dashboard pages"] ul { display: grid; grid-template-columns: 1fr 1.34fr 1.42fr; }
+  nav[aria-label="Period"] li { flex: 1 1 0; }
+  nav[aria-label="Period"] a { min-width: 0; padding: 0.35rem 0.15rem; }
+  nav a { padding: 0.35rem 0.1rem; font-size: 0.875rem; }
+  .filters[role="search"] { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; gap: 0.65rem; }
+  .filters[role="search"] > div:first-of-type { grid-column: 1 / -1; }
+  .card { padding: 0.85rem; }
+  .items, .sells { min-width: 0; font-size: 0.925rem; }
+  .sells td, .sells th { padding: 0.55rem 0.3rem; }
+  .sells tr > :first-child { display: none; }
+  .sells th[scope="row"] { width: 36%; }
+  .report { font-size: 0.94rem; }
+  .report td, .report th { min-width: 5.5rem; }
+  .report tr > :first-child { z-index: 1; min-width: 6.75rem; max-width: 7.5rem; }
+}
+@media (min-width: 48rem) {
+  main { padding: 1.5rem 1.5rem 3rem; }
+  .alert-groups { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.25rem; }
+  .overview .card:not(.wide) .tally { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

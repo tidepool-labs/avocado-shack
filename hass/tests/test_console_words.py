@@ -364,7 +364,7 @@ class Words(ConversationTestCase):
         path = console_store.path_for(self.repo.state)
         for why, spoil in (("not a database", lambda: path.write_bytes(b"canary" * 999)), ("open to others", lambda: path.parent.chmod(0o755)),
                            ("a link", lambda: (path.unlink(), path.symlink_to("elsewhere"))), ("not to be read", lambda: path.chmod(0)),
-                           ("a folder nobody may enter", lambda: path.parent.chmod(0))):
+                           ("a folder nobody may enter", lambda: path.parent.chmod(0)), ("a folder that takes no new file", lambda: (path.unlink(), path.parent.chmod(0o500)))):
             for name in (None, "mike"):
                 with self.subTest(why, name=name):
                     self.two()
@@ -415,6 +415,22 @@ class Words(ConversationTestCase):
         with mock.patch.object(console_store.Store, "shut", side_effect=full):
             self.assertRaises(sqlite3.OperationalError, console_server.shut, self.repo.state)
         self.assertEqual((self.aside(), len(console_server.settings(self.repo.state)[2])), (0, 2))
+
+    def test_settings_that_cannot_be_written_leave_the_sign_in_file_alone(self):
+        """It is healthy: else everybody's passwords and passkeys would be gone, and the console still on."""
+        path = console_store.path_for(self.repo.state)
+        for name in (None, "mike"):
+            with self.subTest(name=name):
+                self.two()
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("INSERT OR REPLACE INTO passkeys(id, who, key, count, made) VALUES(x'01', ?, x'02', 0, 0)", (GCHAT,))
+                with mock.patch.object(console_server.editor, "_write_json", side_effect=PermissionError) as wrote:
+                    self.assertRaises(PermissionError, console_server.shut, self.repo.state, name)
+                self.assertEqual((wrote.call_count, self.aside()), (1, 0))
+                self.assertEqual(set(console_server.settings(self.repo.state)[2]), {"mike", "graham"})
+                console_server.shut(self.repo.state, name)   # and once they can be written, it works
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual((db.execute("SELECT count(*) FROM passkeys").fetchone()[0], self.aside()), (1, 0))
 
     def test_the_hour_counts_what_was_handed_over(self):
         """Texts that waited longer than an hour, because sending didn't work, don't go out together with an hour's worth of new ones."""

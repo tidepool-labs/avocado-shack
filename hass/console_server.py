@@ -122,7 +122,7 @@ def shut(state, name=None):
     store = console_store.Store(state)
     try:
         return store.shut(change, chat)
-    except (console_store.StoreUnsafe, PermissionError, sqlite3.Error) as exc:
+    except (console_store.StoreUnsafe, sqlite3.Error) as exc:   # of the sign-in file only. When the settings can't be written, that file is healthy and stays
         if console_store.passes(exc):   # somebody is using it: do it again
             raise
         store.set_aside()   # the file can't be used. This has to work without it

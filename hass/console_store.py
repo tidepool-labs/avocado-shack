@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS spent(hash TEXT PRIMARY KEY, at INTEGER NOT NULL);
 
 
 class StoreUnsafe(Exception):
-    """The folder or file is not private to this user, or not a plain file. The text is that word, never a path."""
+    """The folder or file is not private to this user, not a plain file, or closed to us too. The text is that word, never a path."""
 
 
 class TooMany(Exception):
@@ -67,6 +67,8 @@ def _safe(path):
             st = os.lstat(part)
         except FileNotFoundError:
             return False
+        except PermissionError:
+            raise StoreUnsafe("unsafe") from None
         if not kind(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
             raise StoreUnsafe("unsafe")
     return True
@@ -97,7 +99,10 @@ class Store:
         `after` runs when the change is kept for good, still alone with the file."""
         if not _safe(self._path):
             self._path.parent.mkdir(mode=0o700, exist_ok=True)
-            os.close(os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+            try:
+                os.close(os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+            except PermissionError:
+                raise StoreUnsafe("unsafe") from None
             if not _safe(self._path):
                 raise StoreUnsafe("unsafe")
         with closing(sqlite3.connect(self._path, isolation_level=None, timeout=min(10, self._wait()))) as db:

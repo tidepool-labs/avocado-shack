@@ -52,6 +52,26 @@ class IdentifyTests(unittest.TestCase):
         self.assertEqual(evidence["visible_claims"], ["Organic"])
         self.assertNotIn("description", evidence)
 
+    def test_impossible_size_is_omitted_without_losing_other_photo_evidence(self):
+        invalid = ("1/0 oz", "1 1/0 lb", "0 oz", "0.00 kg", "0/3 g", "0,0 ml", "0 0/3 lb", "1/00 oz",
+                   "1 2 oz", "1.2/3 oz")
+        valid = ("1/2 oz", "1 1/2 lb", "12 fl oz", "0.5 l", "0,5 kg", "454 g", "1 0/3 lb", "0 1/3 lb")
+        for size in (*invalid, *valid, None):
+            with self.subTest(size=size):
+                output = dict(EXAMPLES[1], item="Raspberry Jam", size_text=size, has_person_or_screen=True,
+                              confidence=dict(EXAMPLES[1]["confidence"], size=0.98))
+                calls = []
+
+                def run(request):
+                    calls.append(request)
+                    return runner_output(output)
+
+                reading = Identifier(PINNED, runner=run).read((b"fixture",))
+                expected = output if size in valid else dict(output, size_text=None, confidence=dict(output["confidence"], size=0))
+                self.assertEqual(reading.evidence, expected)
+                self.assertEqual((len(calls), reading.receipt["schema_valid"], reading.receipt["fallback"],
+                                  reading.receipt["error"]), (1, True, False, None))
+
     def test_nonproduct_cannot_supply_label_evidence(self):
         # S2→S3 / case 18: clearing only the item lets a rejected photo's
         # brand contradict the maker once the owner supplies the item name.

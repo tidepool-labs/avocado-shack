@@ -116,9 +116,8 @@ class OwnerNamedBrandTests(unittest.TestCase):
 
     def test_size_variant_upgrades_to_its_brand_twin(self):
         ctx = self.ctx(size_text='12 fl oz', source_read='Fair Hills Farm apple juice 12 fl oz')
+        self.assertEqual(self.writer.bindings(ctx, 'name').get('size_text'), ('12 fl oz', None))
         result = self.writer.write(ctx, choose('name-item-size'))
-        if result.selections['name'] == {'template_id': 'name-item-size'}:
-            self.skipTest('label size not bindable in this fixture')
         self.assertEqual(result.selections['name'], {'template_id': 'name-brand-item-size'})
         self.assertEqual(result.text['name'], 'Fair Hills Farm apple juice 12 fl oz')
 

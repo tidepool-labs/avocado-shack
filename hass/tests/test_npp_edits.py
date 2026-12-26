@@ -313,6 +313,32 @@ class EditLoopJobTests(unittest.TestCase):
         self.assertEqual(len(self.transport.cards), 3)
         self.assertTrue(list(self.transport.cards.values())[-1][0].startswith(f"Post this? Reply yes {code}-3,"))
 
+    def test_now_price_words_revise_only_the_waiting_card(self):
+        # Explicit corrections revise a delivered card; uncertainty, cost and a question do not.
+        for words in ("price is now $5", "it's $5 now"):
+            with self.subTest(before_card=words):
+                self.assertFalse(self.stages.takes_turn(words, "working"))
+        self.say("sell $2", photos=1)
+        self.work()
+        self.confirm(1)
+        code = self.job()["job_id"]
+        jobs = self.conv.npp
+        assert jobs is not None
+        for words in ("price is now $5 or $6", "I paid $5 now", "is it $5 now?"):
+            with self.subTest(words=words):
+                self.assertNotEqual(self.say(words), "npp-working")
+                self.work()
+                self.assertIsNone(jobs.version(code, 2))
+        for version, (words, price) in enumerate((("price is now $5", "5.00"), ("it's $6.50 now", "6.50")), 2):
+            with self.subTest(words=words):
+                self.assertEqual(self.say(words), "npp-working")
+                self.work()
+                row = jobs.version(code, version)
+                assert row is not None
+                self.assertEqual(json.loads(row["listing_json"])["sellingPrice"], price)
+                self.confirm(version)
+        self.assertEqual(self.conv.db.execute("SELECT COUNT(*) FROM approvals").fetchone()[0], 0)
+
     def test_a_yes_replying_to_the_current_card_resolves_that_exact_card(self):
         # Contract S11: a reply to the card names its delivered receipt; a reply to an older card is "replaced", an unknown
         # reference is not a card. Bug: any reply reference made the yes "not ready", so replying to the card never published.

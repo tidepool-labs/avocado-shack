@@ -254,10 +254,17 @@ def _count(item):
 
 
 def _price(item):
+    if item.price_type == "VARIABLE":
+        return "variable"  # A stored amount cannot establish a fixed price.
     if item.price_cents is None or item.price_cents < 0:
         return '<span class="muted">not set</span>'
-    per = f" / {escape(item.unit)}" if item.price_type == "PER_UNIT" and item.unit else ""
-    return format_money(item.price_cents) + per
+    if item.price_type == "FIXED":
+        return format_money(item.price_cents)
+    if item.price_type == "PER_UNIT":
+        unit = (item.unit or "").strip()
+        label = escape(unit) if unit and unit.isprintable() else '<br><span class="muted">unknown unit</span>'
+        return f"{format_money(item.price_cents)} / {label}"
+    return '<span class="muted">price type unknown</span>'
 
 
 _PAGE_CURRENT = ' aria-current="page"'

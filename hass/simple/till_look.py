@@ -51,9 +51,17 @@ def count(item, short=False) -> str:
 
 
 def price(item) -> str:
-    if item.price_cents is None:
+    if item.price_type == "VARIABLE":
         return "no fixed price, it is typed at the register"
-    return f"{format_money(item.price_cents)} " + (f"per {item.unit_name}" if item.unit_name else "each") + " on the till"
+    if item.price_cents is None:
+        return "I can't confirm the price because the till is missing the amount"
+    amount = format_money(item.price_cents)
+    if item.price_type == "PER_UNIT":
+        unit = (item.unit_name or "").strip()
+        if not unit:
+            return "I can't confirm how it rings up because the till is missing the unit"
+        return f"{amount} per {unit} on the till"
+    return f"{amount} each on the till"
 
 
 def _line(item, short=False, say=count) -> str:

@@ -176,6 +176,61 @@ class IntakeTests(unittest.TestCase):
         new = self.one([UNKNOWN], {"brand": "Acme", "name": "Guava 8 oz 12 oz", "size": "8 oz"})      # one view, two sizes, not on the till
         self.assertEqual((new["verdict"], new["draft"]), ("ask", None))
 
+    def test_a_pack_count_in_any_view_has_to_agree_with_the_till(self):
+        """The reader keeps count separately; one unit's matching weight does not establish the package."""
+        front = {"name": "Milk Chocolate", "brand": "Fir", "size": "6 oz"}
+        six = {"count": "6 pack"}
+        till = [T("T1", "Fir Milk Chocolate 6 oz", JAM)]
+        cases = (
+            ([front], "linked", "same barcode"),
+            ([{**front, "count": "1"}], "linked", "same barcode"),
+            ([{**front, "size": "6 oz (170 g)", "count": "1"}], "linked", "same barcode"),
+            ([{**front, "size": "6 x 6 oz"}], "ask", "size can't be compared"),
+            ([{**front, "count": "6"}], "ask", "6 to a pack"),
+            ([{**front, **six}], "ask", "6 to a pack"),
+            ([{**front, "count": "Pack of 6"}], "ask", "6 to a pack"),
+            ([{**front, "count": "six pack"}], "ask", "6 to a pack"),
+            ([{**front, "count": "6 bars"}], "ask", "6 to a pack"),
+            ([{**front, "count": "6 ct."}], "ask", "6 to a pack"),
+            ([{**front, "count": "1 box of 6 bars"}], "ask", "pack count is not clear"),
+            ([front, six], "ask", "6 to a pack"),
+            ([front, {"count": "Pack of 6"}], "ask", "6 to a pack"),
+            ([{**front, "count": "1"}, six], "ask", "disagree on how many"),
+            ([{**front, "count": "6"}, {"count": "12"}], "ask", "disagree on how many"),
+        )
+        codes = (JAM, "0" + JAM)
+        for panels, expected, why in cases:
+            for ordered in (panels, panels[::-1]) if len(panels) > 1 else (panels,):
+                with self.subTest(ordered=ordered):
+                    looks = []
+                    for i, panel in enumerate(ordered):
+                        label = intake.OneProductReader.keep(panel, ["pantry"])
+                        self.assertEqual(label.get("count"), panel.get("count"))
+                        looks.append({"photo": f"{i}.jpg", "sha": str(i), "codes": [codes[i]], "label": label})
+                    row, = intake.run(looks, till, [], {})["products"]
+                    self.assertEqual(row["photos"], [look["photo"] for look in looks])
+                    self.assertEqual((row["verdict"], bool(row["draft"])), (expected, expected == "linked"), row["why"])
+                    self.assertIn(why, row["why"])
+
+    def test_a_pack_count_needs_an_explicit_till_count(self):
+        for name, count, has_till, expected in (("Milk Chocolate 6", "6", True, "ask"),
+                                                ("Milk Chocolate 6 Pack", "6", True, "linked"),
+                                                ("Milk Chocolate Pack of 6", "six pack", True, "linked"),
+                                                ("Milk Chocolate Six Pack", "6 bars", True, "linked"),
+                                                ("Milk Chocolate 6 ct.", "Pack of 6", True, "linked"),
+                                                ("Milk Chocolate Pack of Six", "6 ct.", True, "linked"),
+                                                ("Milk Chocolate Pack of 12", "six pack", True, "ask"),
+                                                ("Milk Chocolate Pack of 6", "1", True, "ask"),
+                                                ("Milk Chocolate 12 Pack", "6", True, "ask"),
+                                                ("Milk Chocolate 6 x 6 oz", "6", True, "linked"),
+                                                ("Milk Chocolate", "6 pack", False, "ask")):
+            with self.subTest(name=name, count=count, has_till=has_till):
+                label = intake.OneProductReader.keep({"name": name, "brand": "Fir", "size": "6 oz", "count": count}, ["pantry"])
+                looks = [{"photo": "front.jpg", "sha": "front", "codes": [JAM], "label": label}]
+                till = [T("T1", f"Fir {name} 6 oz", JAM)] if has_till else []
+                row, = intake.run(looks, till, [], {})["products"]
+                self.assertEqual((row["verdict"], bool(row["draft"])), (expected, expected == "linked"), row["why"])
+
     def test_a_barcode_of_zeros_is_no_barcode(self):
         for zeros in ("00000000", "000000000000", "0000000000000", "00000000000000"):
             self.assertFalse(intake.check_digit(zeros))
@@ -278,6 +333,45 @@ class IntakeTests(unittest.TestCase):
         row = self.one([], FRONT, site=[{"id": "p-4", "name": "Boysenberry Preserves", "brand": "Linn's"}])
         self.assertEqual((row["on_site"], row["draft"]), ("p-4", None))
 
+    def test_a_website_name_cannot_overrule_the_till_or_break_a_tie(self):
+        looks = [{"photo": "jar.jpg", "sha": "jar", "codes": [JAM], "label": FRONT}]
+        till = [TILL[0], T("large", "Linns Boysenberry Preserves 16 Oz", UNKNOWN)]
+        first = {"id": "a", "name": "Boysenberry Preserves", "displayBrand": "Linn's"}
+        second = {"id": "b", "name": FRONT["name"], "brand": FRONT["brand"]}
+        cases = (
+            ([first], {"a": "large"}, None),
+            ([first], {"a": "missing"}, None),
+            ([first, second], {}, None),
+            ([first, second], {"a": "large"}, None),
+            ([first, second], {"a": "T1", "b": "T1"}, None),
+            ([first, second], {"a": "large", "b": "T1"}, "b"),
+            ([first], {}, "a"),
+        )
+        for site, targets, expected in cases:
+            for order in (1, -1):
+                with self.subTest(targets=targets, order=order, names=len(site)):
+                    links = {pid: {"cloverId": targets[pid]} for pid in list(targets)[::order]}
+                    report = intake.run(looks, till[::order], site[::order], links)
+                    row, = report["products"]
+                    self.assertEqual(row["till"], [{"id": "T1", "name": TILL[0].name}])
+                    self.assertEqual((row["on_site"], row["draft"]), (expected, None))
+                    self.assertEqual(row["verdict"], "linked" if expected else "ask")
+                    page = intake.page(report, looks, datetime(2026, 12, 26))
+                    self.assertEqual("Already on the website" in page, bool(expected))
+                    if not expected:
+                        self.assertIn("website", row["why"])
+                        self.assertIn("<h2>Questions: 1</h2>", page)
+                        self.assertIn("Till: " + TILL[0].name, page)
+                        self.assertNotIn("Draft:", page)
+
+    def test_a_stored_website_link_does_not_confirm_an_unverified_pack(self):
+        site = [{"id": "a", "brand": FRONT["brand"], "name": FRONT["name"]}]
+        row = self.one([JAM], {**FRONT, "count": "6 pack"}, site=site, links={"a": {"cloverId": "T1"}})
+        self.assertEqual((row["verdict"], row["on_site"], row["draft"]), ("ask", None, None))
+        self.assertIn("6 to a pack", row["why"])
+        self.assertIn("website", row["why"])
+        self.assertEqual(row["till"][0]["id"], "T1")
+
     def test_a_product_that_may_be_listed_under_a_longer_name_is_asked_not_drafted(self):
         site = [{"id": "p-1", "name": "True Boysenberry Preserves Jar", "brand": "Linn's"}, {"id": "p-2", "name": "Blueberry Preserves", "brand": "Linn's"}]
         row = self.one([JAM], FRONT, site=site)
@@ -342,6 +436,60 @@ class LookTests(unittest.TestCase):
         first = self.look(path, reads, good)
         self.assertEqual(self.look(path, json.loads(json.dumps(reads)), good), first)
         self.assertEqual(len(good.seen), 1)
+
+    def test_bad_identity_on_first_read_or_resume_never_blocks_the_other_picture(self):
+        a, b = self.photo("bad.jpg"), self.dir / "good.png"
+        Image.new("RGB", (60, 40), "green").save(b)
+        a_sha, b_sha = (hashlib.sha256(p.read_bytes()).hexdigest() for p in (a, b))
+        photos = [(p, p.name) for p in (a, b)]
+        kept = self.dir / "reads"
+        kept.mkdir()
+        (kept / f"{b_sha}.json").write_text(json.dumps({"codes": [UNKNOWN], "label": {"name": "Pears", "brand": "Grove", "size": "16 oz"}}))
+        for field, value in (("name", "12 oz"), ("name", "12 ounces"), ("brand", "8 fluid ounces"),
+                             ("name", "GMO‑free Honey"), ("brand", "No pesticides"), ("brand", "unknown")):
+            raw = {**FRONT, field: value, "category": "pantry"}
+            for cached in (False, True):
+                with self.subTest(field=field, value=value, cached=cached):
+                    path = kept / f"{a_sha}.json"
+                    saved = json.dumps({"label": raw, "codes": [JAM]}, indent=2).encode()
+                    if cached:
+                        path.write_bytes(saved)
+                    reads = intake.kept_reads(self.dir)
+                    scanner = mock.Mock(return_value=[JAM])
+                    response = {"done": True, "message": {"content": json.dumps(raw)}}
+                    transport = mock.Mock(return_value=(200, json.dumps(response).encode()))
+                    reader = intake.OneProductReader("http://127.0.0.1:1", "fixture", transport=transport)
+                    persist = mock.Mock()
+                    looks = intake.look_all(photos, reads, reader, ("pantry",), persist, mock.Mock(), scanner=scanner)
+                    self.assertEqual((transport.call_count, scanner.call_count, persist.call_count), (0, 0, 0) if cached else (1, 1, 1))
+                    if cached:
+                        self.assertEqual(path.read_bytes(), saved)
+                        self.assertEqual(reads[a_sha]["label"], raw)
+                        path.unlink()  # only the synthetic receipt; the next case starts with a fresh read
+                    self.assertNotIn(field, looks[0]["label"])
+                    self.assertEqual(looks[0]["label"]["size"], FRONT["size"])
+                    self.assertEqual(looks[0]["label"]["category"], "pantry")
+                    self.assertFalse(any("waits" in look for look in looks))
+                    site = [{"id": "unbranded", "name": FRONT["name"]}]
+                    report = intake.run(looks, TILL, site, {})
+                    bad, good = report["products"]
+                    self.assertEqual((bad["verdict"], bad["draft"], bad["on_site"]), ("ask", None, None))
+                    self.assertEqual((good["draft"]["name"], good["draft"]["photo"]), ("Pears", b.name))
+                    self.assertNotIn("Draft: None", intake.page(report, looks, datetime(2026, 12, 26)))
+
+    def test_a_removed_saved_name_cannot_turn_a_shared_barcode_conflict_into_a_match(self):
+        bad, good = self.photo("bad.jpg"), self.dir / "good.png"
+        Image.new("RGB", (60, 40), "blue").save(good)
+        printed = [f"Label line {i}" for i in range(24)] + ["Certified " + "x" * 420]
+        older = {**FRONT, "name": "GMO‑free Fig Jam", "features": ["No pesticides"], "printed_claims": ["No pesticides", *printed]}
+        reads = {hashlib.sha256(p.read_bytes()).hexdigest(): {"codes": [JAM], "label": label}
+                 for p, label in ((bad, older), (good, FRONT))}
+        looks = [self.look(p, reads, None) for p in (bad, good)]
+        self.assertEqual(looks[0]["label"]["printed_claims"], ["GMO‑free Fig Jam", "No pesticides", *printed])
+        self.assertNotIn("features", looks[0]["label"])
+        row, = intake.run(looks, TILL, [], {})["products"]
+        self.assertEqual(row["photos"], [bad.name, good.name])
+        self.assertEqual((row["verdict"], row["draft"]), ("ask", None))
 
     def test_a_file_that_is_still_being_copied_waits(self):
         path, reader = self.photo(), Reader(FRONT)

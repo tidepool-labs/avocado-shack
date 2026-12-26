@@ -19,6 +19,7 @@ Rules, in this order:
   2. A barcode with a right check digit on exactly one till item may link, and only if the label says the same: the maker is in both, the rest
      of the name is the same words and numbers in the same order, and both give the same size. Everything else is a question: a word or number
      more on one side, no readable maker, a size missing or unclear, the same barcode twice on the till, or photos that name different products.
+     A separate pack count on any view must not conflict, and a multipack needs the same explicit count on the till, not just one unit's size.
   3. A name never links. It only lists till items to choose from.
   4. A shelf photo with several products is reported, never split and never joined to anything.
   5. A draft needs a readable maker, product, size and barcode, with no open question or possible website listing. Each view is
@@ -175,6 +176,12 @@ def group(seen):
 
 
 SIZE = re.compile(r"(\d+(?:\.\d+)?|\.\d+)\s*-?\s*(fl\.?\s*oz|fluid ounces?|oz|ounces?|lbs?|pounds?|kg|g|grams?|ml|l|lit(?:er|re)s?)\b")
+COUNT_WORDS = dict(zip("one two three four five six seven eight nine ten eleven twelve".split(), map(str, range(1, 13))))
+COUNT_NUMBER = rf"(?:[0-9]+|(?:{'|'.join(COUNT_WORDS)})\b)"
+COUNT_UNIT = r"(?:packs?|pk|ct|count|bars?|pieces?|units?|items?)"
+COUNT_PHRASE = rf"(?:packs?\s+of\s+({COUNT_NUMBER})(?![.,/][0-9])|({COUNT_NUMBER})[\s-]*{COUNT_UNIT})"
+PACK_COUNT = re.compile(rf"(?:{COUNT_PHRASE}|({COUNT_NUMBER}))\.?", re.I)
+NAMED_COUNT = re.compile(rf"(?<![\w.,/+-])(?:{COUNT_PHRASE}\b|({COUNT_NUMBER})\s*[x×]\s*(?={SIZE.pattern}))", re.I)
 UNITS = {"fl": ("fluid", False, 1), "ml": ("fluid", True, 1), "l": ("fluid", True, 1000), "li": ("fluid", True, 1000), "oz": ("oz", False, 1), "ou": ("oz", False, 1),
          "lb": ("dry", False, 16), "po": ("dry", False, 16), "kg": ("dry", True, 1000), "g": ("dry", True, 1), "gr": ("dry", True, 1)}
 PLAIN = frozenset("net wt weight vol volume contents e jar bottle bag box can".split())   # what may stand beside a size and leave it clear
@@ -224,6 +231,40 @@ def same_size(label, name):
         return None
     across = [same_amount(a, b) for a in mine for b in theirs]
     return None if None in across else all(across)
+
+
+def count_number(match):
+    """The one count captured by the matched form, or empty if it said zero."""
+    text = next(value for value in match.groups() if value is not None).lower()
+    return COUNT_WORDS.get(text, text.lstrip("0"))
+
+
+def named_counts(text):
+    """Count marks such as '6 pack' or '6 x 6 oz', never a bare number or a weight."""
+    return {count_number(m) for m in NAMED_COUNT.finditer(text or "")} - {""}
+
+
+def pack_question(labels, till_name):
+    """Check the reader's separate count against all views and an otherwise matching till name."""
+    counts = set()
+    for lab in labels:
+        raw = lab.get("count")
+        if raw is None or isinstance(raw, str) and not raw.strip():
+            continue
+        match = PACK_COUNT.fullmatch(raw.strip()) if isinstance(raw, str) else None
+        if not match or not (count := count_number(match)):
+            return "the pack count is not clear; check how many are sold together"
+        counts.add(count)
+    if not counts:
+        return None  # leave the existing inline-size checks alone when no separate count was read
+    for lab in labels:
+        counts.update(named_counts(lab.get("name")) | named_counts(lab.get("size")))
+    if len(counts) > 1:
+        return f"the label readings disagree on how many come in the package ({' / '.join(sorted(counts))}); check the pack count"
+    count, = counts
+    if count != "1" and named_counts(till_name) != counts:
+        return f"the label says {count} to a pack; check how many are sold together on the till"
+    return None
 
 
 def fits_better(label, hit, till):
@@ -309,6 +350,25 @@ def picture_views(members, seen):
     return plain or complete, not plain
 
 
+def size_words(labels):
+    return {re.sub(r"(?<=\d) *(?=[a-z×])|(?<=[x×]) *(?=\d)", " ", norm_name(str(lab.get("size") or ""))) for lab in labels} - {""}
+
+
+def website_match(label, till_id, listed, by_name, links):
+    """A verified direct link can settle namesakes. A name cannot settle conflicting links."""
+    direct = listed.get(till_id, ())
+    if len(direct) > 1:
+        return None, "several website listings link to this till item. Check which listing belongs to this pack"
+    if direct:
+        return direct[0], None
+    names = by_name.get((norm_name(label.get("brand") or ""), norm_name(label.get("name") or "")), ())
+    if len(names) > 1:
+        return None, "several website listings have this name. Check which one matches this pack"
+    if names and names[0] in links:
+        return None, "the website listing with this name has a till link we could not confirm for this pack"
+    return (names[0] if names else None), None
+
+
 def run(looks, till, site, links, makers=()):
     """One row per product, plus photos that could not be used. ``looks``: one dict per photo in folder order, from ``look`` below.
     ``till`` items need id, name, code, hidden; ``site`` is the product list; ``makers`` the maker names on the site."""
@@ -324,16 +384,18 @@ def run(looks, till, site, links, makers=()):
         else:
             found = {key(c): c for c in [*one["codes"], one["label"].get("barcode")] if check_digit(c)}
             seen[name] = {"codes": set(found), "label": one["label"], "face": one.get("face"), "at": at, "sha": one["sha"],
-                          "has_barcode": bool(one["codes"] or one["label"].get("barcode"))}
+                          "has_barcode": bool(one["codes"] or one["label"].get("barcode")), "earlier_label": one.get("earlier_label")}
         same.setdefault(one.get("sha"), name)
     brands = {norm_name(s["label"].get("brand") or "") for s in seen.values()} - {""}
     for s in seen.values():   # the back of a jar often shows the brand alone: that is not the product's name
         if not s["label"].get("brand") and norm_name(s["label"].get("name") or "") in brands:
             s["label"] = {**s["label"], "brand": s["label"]["name"], "name": None}
-    listed = {v.get("cloverId"): p for p, v in links.items() if isinstance(v, dict)}
-    by_name = {}
+    listed, by_name = {}, {}
+    for pid, link in links.items():
+        if isinstance(link, dict) and isinstance(link.get("cloverId"), str) and link["cloverId"]:
+            listed.setdefault(link["cloverId"], []).append(pid)
     for p in site:
-        by_name.setdefault((norm_name(p.get("displayBrand") or p.get("brand") or ""), norm_name(p["name"])), p["id"])
+        by_name.setdefault((norm_name(p.get("displayBrand") or p.get("brand") or ""), norm_name(p["name"])), []).append(p["id"])
     known = {norm_name(m): m for m in makers}
     order, rows, groups = list(seen), [], group(seen)
     named = {}   # words of (maker, name) -> {first photo: words of the sizes read} of every product with those words in this folder
@@ -346,33 +408,52 @@ def run(looks, till, site, links, makers=()):
                                             bool(seen[n]["label"].get("size")), len(seen[n]["label"])))
         label = seen[front]["label"]
         got = set().union(*(seen[n]["codes"] for n in members))
-        sizes = {re.sub(r"(?<=\d) *(?=[a-z×])|(?<=[x×]) *(?=\d)", " ", norm_name(str(seen[n]["label"].get("size") or ""))) for n in members} - {""}
+        labels = [seen[n]["label"] for n in members]
+        sizes = size_words(labels)
         apart = next(((a, b) for i, a in enumerate(members) for b in members[:i] if disagree(seen[a]["label"], seen[b]["label"])), None)
-        clash = len(sizes) > 1 or not one_size([seen[n]["label"] for n in members])
-        if clash or apart:
-            sizes |= {m.group() for n in members for m in SIZE.finditer(lower(seen[n]["label"].get("name")))}
-            why = ("these photos show conflicting package sizes: " + " / ".join(sorted(sizes)) + "; check which size is correct" if clash else
-                   "these photos name different products: " + " / ".join(" ".join(filter(None, (seen[n]["label"].get("brand"), seen[n]["label"].get("name")))) for n in apart[::-1]))
+        clash = len(sizes) > 1 or not one_size(labels)
+        earlier = [seen[n]["earlier_label"] or lab for n, lab in zip(members, labels)]
+        # Discarded text can keep an old conflict on hold, but can never support a match or appear in the report.
+        earlier_clash = earlier != labels and (len(size_words(earlier)) > 1 or not one_size(earlier)
+                                               or any(disagree(a, b) for i, a in enumerate(earlier) for b in earlier[:i]))
+        if clash or apart or earlier_clash:
+            if clash:
+                sizes |= {m.group() for lab in labels for m in SIZE.finditer(lower(lab.get("name")))}
+                why = "these photos show conflicting package sizes: " + " / ".join(sorted(sizes)) + "; check which size is correct"
+            elif apart:
+                why = "these photos name different products: " + " / ".join(" ".join(filter(None, (seen[n]["label"].get("brand"), seen[n]["label"].get("name")))) for n in apart[::-1])
+            else:
+                why = "the saved label readings may disagree; check the labels before matching this pack"
             rows.append({"photos": members, "name": label.get("name"), "brand": label.get("brand"), "size": None, "barcode": sorted(got),
                          "verdict": "ask", "why": why,
                          "till": [], "on_site": None, "maybe_on_site": [], "draft": None, "neighbours": []})
             continue
         say, why, items = verdict(got, label, till, links)
-        already = listed.get(items[0].id) if say == "linked" else None
-        already = already or by_name.get((norm_name(label.get("brand") or ""), norm_name(label.get("name") or "")))
         others = named.get((same_words(label.get("brand")), same_words(label.get("name"))), {})
         own = others.get(members[0], set())
         twins = [first for first, sizes in others.items() if first != members[0] and ("" in sizes | own or sizes & own)]   # not joined, so not proven the same
         if twins and say != "linked":
             say, why = "ask", "another photo has the same words in another order, or a size is not readable: one product, or two?"
-        i, brand = order.index(members[0]), label.get("brand")
+        till_name = items[0].name if say == "linked" else None
+        pack_why = pack_question(labels, till_name) or (pack_question(earlier, till_name) if earlier != labels else None)
+        if pack_why:
+            say, why = "ask", f"{why}; {pack_why}" if say == "ask" else pack_why
+        brand = label.get("brand")
+        title = label_reader.identity_text("name", label.get("name"), title=True)
+        already, question = (website_match(label, items[0].id if say == "linked" else None, listed, by_name, links)
+                             if brand and title else (None, None))
+        if question:
+            say, why = "ask", f"{why}. {question.capitalize()}" if say == "ask" else question
+        i = order.index(members[0])
         maybe = [] if already else alike(label, site)
         draft = None
-        if say != "ask" and not (brand and label.get("size")):
+        if say != "ask" and not title:
+            say, why = "ask", "the product name is not readable; a clear photo of the front is needed"
+        elif say != "ask" and not (brand and label.get("size")):
             why += "; no draft until the maker and package size are readable"
         elif say in ("linked", "not on the till") and len(got) == 1 and not already and not maybe:
             views, check_front = picture_views(members, seen)
-            draft = {"name": label_reader.identity_text("name", label["name"], title=True), "maker": known.get(norm_name(brand or ""), brand),
+            draft = {"name": title, "maker": known.get(norm_name(brand or ""), brand),
                      "maker_known": norm_name(brand or "") in known, "size": label.get("size"), "category": label.get("category"),
                      "photo": views[0], "picture_photos": views, "check_front": check_front,
                      "photo_sha256": {n: seen[n]["sha"] for n in members},
@@ -389,8 +470,9 @@ class OneProductReader(label_reader.LabelReader):
               "shows one product or more packs of the same one. ") + label_reader.PROMPT
 
     @staticmethod
-    def keep(result, categories):
-        return {**label_reader.keep(result, categories), **({"several": True} if result.get("several") is True else {})}
+    def keep(result, categories, *, saved=False):
+        several = result.get("several")
+        return {**label_reader.keep(result, categories, saved=saved), **({"several": True} if several is True or (saved and several) else {})}
 
 
 def open_heic():
@@ -472,7 +554,8 @@ def look(path, name, reads, reader, categories, scanner=scan):
     except OSError:
         return {"photo": name, "why": "the file is gone or cannot be read; copy it again"}
     sha = hashlib.sha256(data).hexdigest()
-    if sha not in reads:
+    cached = sha in reads
+    if not cached:
         if isinstance(reads, SavedReads) and reads.old_unreadable:
             return {"photo": name, "why": "the earlier readings cannot be opened; restore that file before asking for this photo again"}
         if reader is None:
@@ -493,7 +576,12 @@ def look(path, name, reads, reader, categories, scanner=scan):
             or not all(isinstance(claim, str) for claim in saved["label"].get("printed_claims", []))
             or (saved.get("face") and (not isinstance(saved["face"], str) or not re.fullmatch("[a-f0-9]{64}", saved["face"])))):
         return {"photo": name, "why": "the saved reading is damaged; check this photo's record before trying again"}
-    return {**saved, "photo": name, "sha": sha}
+    # Recheck old reads in memory; keep the receipt byte-for-byte and never call the reader again for it.
+    original = saved["label"]
+    label = OneProductReader.keep(original, categories, saved=True) if cached else original
+    fields = ("name", "brand", "size", "count")
+    earlier = {k: original.get(k) for k in fields} if any(label.get(k) != original.get(k) for k in fields) else None
+    return {**saved, "label": label, "earlier_label": earlier, "photo": name, "sha": sha}
 
 
 def look_all(photos, reads, reader, categories, keep, tell, scanner=scan):

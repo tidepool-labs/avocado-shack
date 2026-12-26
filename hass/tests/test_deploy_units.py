@@ -27,7 +27,7 @@ class UnitTest(unittest.TestCase):
             self.assertEqual(service["UMask"], "0077", svc)
             self.assertEqual(service["NoNewPrivileges"], "true", svc)
             self.assertEqual(service["PrivateTmp"], "true", svc)
-            exec_ = service["ExecStart"].split()
+            exec_ = [part for part in service["ExecStart"].split() if part != "-I"]  # AGE-8149: Python without this user's own folders, only stricter
             self.assertEqual(exec_[:2], ["/usr/bin/python3", "-B"], svc)
             self.assertTrue(exec_[2].startswith(RUNTIME), svc)  # never the writer worktree or ~/repos
             self.assertNotIn("0.0.0.0", service["ExecStart"], svc)
@@ -67,7 +67,7 @@ class UnitTest(unittest.TestCase):
     def test_the_console_stays_down_when_it_is_switched_off(self):
         cp = parse("hass-console.service")
         service = cp["Service"]
-        self.assertTrue(service["ExecStart"].endswith("hass/console_server.py serve --host %h/.local/state/hass/host/host.json"))
+        self.assertEqual(service["ExecStart"], "/usr/bin/python3 -B -I %h/.local/share/hass/runtime/hass/console_server.py serve --host %h/.local/state/hass/host/host.json")
         self.assertEqual((service["Restart"], service["RestartPreventExitStatus"], cp["Unit"]["StartLimitBurst"]), ("on-failure", "2", "20"))
         self.assertIn("not installed by default", cp["Unit"]["Description"])
 

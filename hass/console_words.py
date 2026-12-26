@@ -86,10 +86,20 @@ def _dropped(path, now):
 
 
 def collect(conv):
-    """Hass's side, before he sends: what waits there goes to the outbox. Whether it may go on from there is decided in hand_over. Never raises:
-    his other texts go on. A file goes away before its text is kept for good, so a crash can lose one (its reader asks again) but never repeat it."""
+    """Hass's side, before he sends: only texts for the console's people go to the outbox. hand_over checks again. Never raises: his other texts go on.
+    A file goes away before its text is kept for good, so a crash can lose one (its reader asks again) but never repeat it."""
     try:
-        waiting = sorted(islice(console_store.path_for(conv.sdir).parent.glob("text-*.json"), MOST))
+        with os.scandir(console_store.path_for(conv.sdir).parent) as entries:
+            waiting = sorted(entry.path for entry in islice(entries, MOST) if entry.name.startswith("text-") and entry.name.endswith(".json"))
+        if not waiting:
+            return
+        from hass import console_server   # lazy: it imports this module
+        try:
+            people = console_server.settings(conv.sdir)[2].values()
+        except console_server.Off:
+            people = ()
+    except FileNotFoundError:   # no console folder
+        return
     except Exception as exc:  # noqa: BLE001
         return LOG.error("texts were not collected: %s", type(exc).__name__)
     for path in waiting:
@@ -98,9 +108,13 @@ def collect(conv):
                 got = _dropped(path, conv._now())
             except OSError:   # a link, or not to be opened
                 got = None
+            if not got or got[0] not in people:
+                os.unlink(path)
+                LOG.warning("a text was thrown away")
+                continue
             conv.db.execute("BEGIN IMMEDIATE")
             try:
-                if got and not _enough(conv.db, got[0], conv._now()):
+                if not _enough(conv.db, got[0], conv._now()):
                     put(conv.db, got[0], got[1], conv._now(), got[2], checked=True)
                 else:
                     LOG.warning("a text was thrown away")

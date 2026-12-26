@@ -14,18 +14,19 @@ imports no writer. `people` maps the name somebody types, in small letters, to a
   (`__Host-`), only over https, not readable by scripts, and not sent along when another site posts here. A post must also say that it comes from our own
   address (Origin). A browser says so only when the page lets it, so pages with a form have the referrer policy `same-origin`.
 - Whether that person may look is still decided by access.authorize: enrolled, not revoked, session not over. It is asked again when the page is made.
-- Two small scripts, for the link and for the passkey, in the page itself and allowed by their hash. They send nothing; they fill in the form. All links are
-  relative, so the whole console can live under a path of the website.
+- Scripts for the link, the passkey and clearing a private page are inline, each allowed by its hash.
+  All links are relative, so the whole console can live under a path of the website.
 """
 import secrets
 from base64 import b64encode, urlsafe_b64decode, urlsafe_b64encode
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 from html import escape
 from pathlib import Path
+from time import monotonic
 
-from . import OFF, access, periods, views
+from . import OFF, DashboardConfig, access, periods, views
 
 COOKIE, DEVICE, WAITING = "__Host-console", "__Host-device", "__Host-code"
 DEVICE_SECONDS, CODE_SECONDS = 365 * 86_400, 300
@@ -36,35 +37,43 @@ PASSKEY_TEXT = "Face ID or a fingerprint was just set up for your Avocado Shack 
 PASSWORD_TEXT = "The password of your Avocado Shack console was just changed. If that wasn't you, text me: sign out everywhere."
 _MAX = 6000   # no field of ours is this long: a passkey's answer is the longest
 PASSKEY, LINK = ((Path(__file__).resolve().parent / "static" / name).read_text(encoding="utf-8") for name in ("passkey.js", "link.js"))
+PRIVATE = (Path(__file__).resolve().parent / "static" / "private-page.js").read_text(encoding="utf-8")
+ACCOUNT = PRIVATE + "\n" + PASSKEY
 
 
 def _headers(script=None):
     """The headers of a page of ours, which may run only this script. `same-origin`: with `no-referrer` a browser says `Origin: null` with our own forms."""
-    more = {"Referrer-Policy": "same-origin"}
+    more = {} if script == PRIVATE else {"Referrer-Policy": "same-origin"}
     if script:
         allowed = b64encode(sha256(script.encode("utf-8")).digest()).decode("ascii")
-        more["Content-Security-Policy"] = dict(views.PRIVATE_HEADERS)["Content-Security-Policy"].replace("style-src", f"script-src 'sha256-{allowed}'; style-src")
+        connect = "connect-src 'self'; " if script in (PRIVATE, ACCOUNT) else ""
+        more["Content-Security-Policy"] = dict(views.PRIVATE_HEADERS)["Content-Security-Policy"].replace(
+            "style-src", f"script-src 'sha256-{allowed}'; {connect}style-src")
     return tuple((name, more.get(name, value)) for name, value in views.PRIVATE_HEADERS)
 
 
-HEADERS = {script: _headers(script) for script in (None, PASSKEY, LINK)}
+HEADERS = {script: _headers(script) for script in (None, PASSKEY, LINK, PRIVATE, ACCOUNT)}
 WEAK = {"short": "That password is too short. Take at least 12 characters: three or four words are good.", "long": "That password is too long.",
         "common": "That password is too easy to guess. Three or four words of your own are good."}
 AGAIN = '<p><a href="sign-in">Try again</a></p>'
 
 
 class LinkSignIn:
-    """The configured sign-in for access.authorize. `clock` returns the aware time now."""
+    """One request. Only the same owner may still receive the page after it is built."""
 
     def __init__(self, store, clock):
         self.store, self.clock = store, clock
+        self._principal = None
 
     def __repr__(self):
         return "LinkSignIn()"
 
     def verify(self, request):
         got = self.store.session(_cookie(request, COOKIE), self.clock())
-        return access.Session(*got) if got else None
+        if not got or (self._principal is not None and got[0] != self._principal):
+            return None
+        self._principal = got[0]
+        return access.Session(*got)
 
 
 @dataclass(frozen=True)
@@ -250,7 +259,7 @@ def _account(visit, note=""):
                    '<form class="filters" method="post" action="new-password"><label for="password">New password, at least 12 characters</label>'
                    '<input id="password" name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="200"><button type="submit">Save the password</button></form></section>'
                    '<section class="card"><h2>Sign out everywhere</h2><p>Signs out every phone and computer, this one too.</p>'
-                   '<form class="filters" method="post" action="sign-out"><button type="submit">Sign out everywhere</button></form></section>', 400 if note else 200, script=PASSKEY)
+                   '<form class="filters" method="post" action="sign-out"><button type="submit">Sign out everywhere</button></form></section>', 400 if note else 200, script=ACCOUNT)
 
 
 def _new_passkey(visit):
@@ -304,14 +313,52 @@ def front(request, form=(), *, now, config=OFF, store=None, sources=None, people
     return replace(response, body=b"") if request.method == "HEAD" else response
 
 
+def _owners(config, people):
+    """Only the two owner names, mapped by the host to distinct, individually enrolled principals."""
+    if not isinstance(config, DashboardConfig) or not config.switched_on():
+        return False
+    if not isinstance(people, dict) or not people or not people.keys() <= {"mike", "graham"}:
+        return False
+    if not all(isinstance(who, str) and who.strip() for who in people.values()):
+        return False
+    named = frozenset(people.values())
+    return len(named) == len(people) and config.owners <= named
+
+
+def _private_page(response, grant, now, *, account=False):
+    """Discard a late page and limit a delivered page to the remaining session. No principal or session ID in HTML."""
+    if grant is None:
+        return FIRST
+    left = (grant.expires - periods.utc(now)) // timedelta(milliseconds=1)
+    if left <= 0:
+        return FIRST
+    until = grant.expires.isoformat()
+    body = response.body
+    if body:
+        if body.count(b"<main>") != 1 or body.count(b"</main>") != 1:
+            return views.FAILED
+        opening = (f'<noscript>Enable JavaScript to open the shop.</noscript>'
+                   f'<main hidden data-owner-ms="{left}" data-owner-until="{until}">')
+        body = body.replace(b"<main>", opening.encode(), 1)
+        if not account:
+            body = body.replace(b"</main>", b"<script>" + PRIVATE.encode() + b"</script></main>", 1)
+    headers = HEADERS[ACCOUNT if account else PRIVATE] + (("X-Owner-Until", until),)
+    return replace(response, body=body, headers=headers)
+
+
 def _front(request, form, now, config, store, sources, people, tell):
-    if store is None or tell is None or not config.switched_on():
+    if store is None or tell is None or not _owners(config, people):
         return views.DENIED
-    sign_in = LinkSignIn(store, lambda: now)
+    start = monotonic()
+
+    def clock():
+        return now + timedelta(seconds=monotonic() - start)
+
+    sign_in = LinkSignIn(store, clock)
     if request.path not in PAGES:
         response = views.handle(request, now=now, config=config, sign_in=sign_in, sources=sources)
-        if response.outcome == "shown" and access.authorize(request, config, sign_in, now) is None:
-            return FIRST   # signed out while the till was being read
+        if response.outcome == "shown":
+            return _private_page(response, access.authorize(request, config, sign_in, clock()), clock())
         return FIRST if response.outcome == "denied" and request.method in views.METHODS else response
     look, post, signed_in = PAGES[request.path]
     if request.method in views.METHODS:
@@ -330,10 +377,13 @@ def _front(request, form, now, config, store, sources, people, tell):
     grant = access.authorize(request, config, sign_in, now)
     if signed_in and grant is None:
         return FIRST
+    if request.method == "HEAD" and request.path == "/account":
+        # Check after delivery, once the page is listening for sign-out. No challenge or data read.
+        return _private_page(views.Response(200, b"", "shown"), grant, clock(), account=True)
     try:
         response = page(_Visit(request, form, now, store, people, tell, grant and grant.entitlement.principal))
-        if signed_in and response.body and access.authorize(request, config, sign_in, now) is None:
-            return FIRST   # whatever has something of his on it, also the answer to a form; signed out while it was made
+        if signed_in and response.body:
+            return _private_page(response, access.authorize(request, config, sign_in, clock()), clock(), account=True)
         return response
     except _Bad:
         return views.BAD_REQUEST

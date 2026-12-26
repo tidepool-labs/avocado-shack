@@ -142,7 +142,11 @@ class TheRealServer(fixture.Case):
 
     def test_it_signs_in_shows_the_till_and_texts_from_inside(self):
         port = free_port()
-        command = [sys.executable, "-I", "-B", str(ROOT / "hass" / "console_server.py"), "serve", "--host", self.host_json(port)]
+        start = self.state.parent / "start.py"   # -I leaves PYTHONPATH out, as it should; CI has the libraries there, so the test adds them itself
+        start.write_text("import os, runpy, sys\nsys.path += [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p]\n"
+                         f"runpy.run_path({str(ROOT / 'hass' / 'console_server.py')!r}, run_name='__main__')\n")
+        self.addCleanup(start.unlink)
+        command = [sys.executable, "-I", "-B", str(start), "serve", "--host", self.host_json(port)]
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
             try:
                 def ask(method, path, headers=(), **form):

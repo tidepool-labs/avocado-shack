@@ -382,6 +382,10 @@ class RelaySender:
     def owner_chats(self) -> tuple:
         return (self.owner_chat, *self.other_owner_chats)
 
+    def spare(self, chat) -> bool:
+        """AGE-8149: whether one more text to this chat still leaves room for a reply. In G's chat no more than G_PENDING_MAX wait for the Mac, and the next one is refused."""
+        return self.g_chat is None or chat != self.g_chat or self.store.unacked(chat) < G_PENDING_MAX - 1
+
     def send(self, chat, text, attachments=()):
         """Stores the reply for the Mac to pull; returns the relay id (HASS-FAST-1: the stage log joins reply to message by it)."""
         if self.g_chat is not None and chat == self.g_chat and (attachments or self.store.unacked(chat) >= G_PENDING_MAX):

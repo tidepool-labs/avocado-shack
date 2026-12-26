@@ -29,8 +29,9 @@ from datetime import timedelta
 from decimal import Decimal
 
 from hass.clover import cache
+from hass.clover.mapper import norm_name
 
-from . import coverage
+from . import coverage, sales_source
 from .periods import PACIFIC, Range, local_instant, utc
 
 LABEL = "Observed stock decreases \u2014 includes stock edits; not sales"
@@ -208,6 +209,8 @@ def runways(view, projection, now):
 
 
 def _estimate(item, lines, window):
+    if item.modified is None or item.modified > window.start:
+        return Runway("none", reason="history-incomplete", basis=window)
     if item.unit is None or any(e.units is None or e.unit != item.unit for e in lines):
         return Runway("none", reason="unit-uncertain", basis=window)
     gross = sum((e.units for e in lines), Decimal(0))
@@ -215,3 +218,62 @@ def _estimate(item, lines, window):
         return Runway("none", reason="no-demand", basis=window)
     per_day = gross / DEMAND_DAYS
     return Runway("estimate", item.on_hand / per_day, per_day, None, window)
+
+
+@dataclass(frozen=True)
+class Slow:
+    key: str                         # stable till item id
+    name: str
+    unit: str                        # the item's counted unit, which every one of its sale lines carries
+    units: Decimal                   # gross units sold in the covered dates (positive)
+    per_day: Decimal                 # units / covered days
+
+
+@dataclass(frozen=True)
+class SlowMovers:
+    state: str                       # shown | unavailable
+    reason: "str | None"
+    coverage: coverage.SourceCoverage
+    days: "Decimal | None" = None    # covered days (elapsed time / 24 h) the averages rest on
+    rows: tuple = ()                 # Slow, by unit, then lowest units per day first, ties by name and key
+    unsold: tuple = ()               # ((key, name), ...) eligible items with no recorded sale in the covered dates
+    uncertain: tuple = ()            # ((key, name), ...) item history or unit does not support comparison
+
+
+WITHHELD = "the sales source's last update is too old or cannot be trusted"
+_DAY_US = Decimal(86400 * 1_000_000)
+
+
+def slow_movers(view, projection, window, now):
+    """The SlowMovers over `window` (a periods.Range, or None) from the current InventoryView and a sales_source
+    Projection at page instant `now`."""
+    metric = sales_source.total(projection, "units", window, now)
+    cov = metric.coverage
+    if metric.value is None:
+        return SlowMovers("unavailable", cov.reason, cov)
+    if not coverage.quotable(cov):
+        return SlowMovers("unavailable", WITHHELD, cov)
+    if view.state != "shown" or not view.counts_quoted:
+        return SlowMovers("unavailable", "till counts not quoted" if view.state == "shown" else "no till snapshot", cov)
+    elapsed = sum((p.end - p.start for p in cov.spans), timedelta())
+    days = Decimal(elapsed // timedelta(microseconds=1)) / _DAY_US
+    lines = {}
+    for event in projection.events:
+        if event.kind == "completed-sale" and event.item is not None and any(event.at in p for p in cov.spans):
+            lines.setdefault(event.item, []).append(event)
+    rows, unsold, uncertain = [], [], []
+    for item in sorted(view.items, key=lambda i: (norm_name(i.name), i.key)):
+        if not item.actionable or item.on_hand is None:
+            continue
+        sold = lines.get(item.key, [])
+        if (item.modified is None or item.modified > cov.spans[0].start or not item.unit
+                or any(e.units is None or e.unit != item.unit for e in sold)):
+            uncertain.append((item.key, item.name))
+        else:
+            gross = sum((e.units for e in sold), Decimal(0))
+            if gross > 0:
+                rows.append(Slow(item.key, item.name, item.unit, gross, gross / days))
+            else:
+                unsold.append((item.key, item.name))
+    rows.sort(key=lambda r: (r.unit, r.per_day, norm_name(r.name), r.key))
+    return SlowMovers("shown", None, cov, days, tuple(rows), tuple(unsold), tuple(uncertain))

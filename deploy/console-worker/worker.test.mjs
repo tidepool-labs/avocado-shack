@@ -55,7 +55,8 @@ test("what is no form of ours stops here", async () => {
     packed: { body: "t=a", headers: { ...FORM, "content-encoding": "gzip" } }, "too long": { body: "x".repeat(32 * 1024 + 1), headers: FORM },
     "too long, in pieces that say nothing": { body: pieces(33), headers: FORM },
     "more than it says": { body: pieces(1), headers: { ...FORM, "content-length": "10" } }, "less than it says": { body: pieces(1), headers: { ...FORM, "content-length": "2048" } },
-    "two lengths": { body: pieces(1), headers: { ...FORM, "content-length": "1024, 1024" } }, "a length in another way": { body: pieces(1), headers: { ...FORM, "content-length": "+1024" } } })) {
+    "two lengths": { body: pieces(1), headers: { ...FORM, "content-length": "1024, 1024" } }, "a length in another way": { body: pieces(1), headers: { ...FORM, "content-length": "+1024" } },
+    "a length and pieces": { body: pieces(1), headers: { ...FORM, "content-length": "1024", "transfer-encoding": "chunked" } } })) {
     const { got, seen } = await ask("/admin/sign-in", { method: "POST", ...init });
     assert.deepEqual([got.status, seen.length], [400, 0], why);
   }
@@ -63,6 +64,7 @@ test("what is no form of ours stops here", async () => {
   assert.equal((await ask("/admin/sign-out", { method: "POST", headers: FORM })).seen[0].body.byteLength, 0);
   assert.equal((await ask("/admin/sign-out", { method: "POST", headers: { ...FORM, "content-length": "0" } })).seen.length, 1);
   assert.equal((await ask("/admin/sign-in", { method: "POST", body: pieces(1), headers: { ...FORM, "content-length": "1024" } })).seen.length, 1);
+  assert.equal((await ask("/admin/sign-in", { method: "POST", body: pieces(1), headers: { ...FORM, "transfer-encoding": "chunked" } })).seen.length, 1);
   let ended = false;
   const endless = new ReadableStream({ pull(c) { c.enqueue(new Uint8Array(1024)); }, cancel() { ended = true; } });
   assert.deepEqual([(await ask("/admin/sign-in", { method: "POST", body: endless, headers: FORM })).got.status, ended], [400, true]);

@@ -12,6 +12,7 @@ from unittest.mock import Mock
 
 from hass.owner_dashboard import DashboardConfig, access, periods, sales_source, views
 from hass.tests import test_owner_dashboard_sales_figures as figures
+from hass.tests import test_owner_dashboard_movement as moves
 from hass.tests.owner_dashboard_fixtures import IDENTITY, SALES_SOURCE, item, sale_record, till_state
 
 NOW = figures.NOW
@@ -42,6 +43,45 @@ def table(body, caption):
 
 
 class SalesPage(unittest.TestCase):
+    def test_rates_in_each_unit_and_no_linked_sales_are_separate_from_stock_drops(self):
+        def catalog(count):
+            return [item(k, name, count, unit_name=unit, modified=NOW - timedelta(days=32), hidden=k == "H")
+                    for k, name, unit in (("I-AVO", "Avocado", "each"), ("I-LIME", "Lime", "lb"),
+                                          ("I-HONEY", "Honey", "each"), ("N", "Idle", "each"), ("H", "Hidden", "lb"))]
+
+        with till_state((NOW - timedelta(hours=1), catalog("15")), (NOW, catalog("1"))) as state:
+            till = views.TillSource(state, IDENTITY)
+            body = get(figures.qualified(), till=till).body.decode()
+            unavailable = get(till=till).body.decode()
+            stock = get(figures.qualified(), query=(), till=till).body.decode()
+        self.assertEqual(list(table(body, "Slow movers").items()), [
+            ("Honey", ["each", "1", "2"]), ("Avocado", ["each", "3", "6"]), ("Lime", ["lb", "1.5", "3"])])
+        self.assertIn("0.5 covered days", body)
+        self.assertIn("No recorded sales linked", body)
+        self.assertIn("<li>Idle</li>", body)
+        self.assertNotIn("Hidden", body)
+        self.assertNotIn("never sold", body)
+        self.assertIn("Incomplete history", body)   # less than 28 days of sales
+        self.assertNotIn("<table", unavailable)
+        self.assertNotIn("$20.50", stock)
+
+    def test_estimated_days_have_their_own_dated_basis(self):
+        with till_state((moves.NOW_R - timedelta(minutes=5), moves.RUNWAY_ROWS)) as state:
+            body = get(moves.projection(), now=moves.NOW_R, till=views.TillSource(state, IDENTITY)).body.decode()
+        self.assertEqual(table(body, "Estimated days left"), {"Run Each": ["10 each", "0.5", "20"]})
+        self.assertIn("2026-10-23 00:00 PDT to 2026-11-20 00:00 PST", body)
+        self.assertIn("2026-11-20 11:55 PST", body)
+        self.assertIn("2026-11-20 11:50 PST", body)
+        self.assertIn("Unit uncertain", body)
+        self.assertNotIn("$", body)
+
+    def test_the_last_hour_of_missing_sales_cannot_lower_a_rate(self):
+        with till_state((NOW, [item("I-AVO", "Sample", "3", unit_name="each", modified=NOW - timedelta(days=2))])) as state:
+            body = get(figures.qualified(), till=views.TillSource(state, IDENTITY), now=NOW + timedelta(hours=1)).body.decode()
+        self.assertEqual(table(body, "Slow movers")["Sample"], ["each", "3", "6"])
+        self.assertIn("Partial sales coverage", body)
+        self.assertIn("Gaps from 2026-12-03 12:00 PST to 2026-12-03 13:00 PST", body)
+
     def test_period_and_navigation_and_default_refusal(self):
         for key in periods.KEYS:
             page = get(query=REPORT + (("period", key),))

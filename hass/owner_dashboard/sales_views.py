@@ -3,7 +3,7 @@ from datetime import time, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from html import escape
 
-from . import access, coverage, periods, sales, sales_source
+from . import access, coverage, movement, periods, sales, sales_source
 from .display import dates, intervals, money, number, table, when
 
 LABELS = {"net": "Net item sales", "orders": "Completed orders", "average": "Average sale",
@@ -160,6 +160,71 @@ def _ranking(result, names):
     return body
 
 
+def _rounded(value):
+    rounded = value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return "under 0.01" if value > 0 and rounded == 0 else number(rounded)
+
+
+def _slow(result):
+    if result.state != "shown":
+        return f"<h3>Slow movers</h3><p>Unavailable · {escape(result.reason or EMPTY)}</p>"
+    basis = "Partial sales coverage" if result.coverage.gaps else "Sales coverage"
+    parts = ["<h3>Slow movers</h3>",
+             f'<p>Gross units per 24 hours over {_rounded(result.days)} covered days. '
+             'Lowest rate first within each unit. Only items currently available and counted are compared.</p>',
+             f'<p class="note">{basis} · {dates(result.coverage)}</p>']
+    if result.rows:
+        parts.append(table("Slow movers", ("Item", "Unit", "Sold", "Per day"),
+                           [(escape(r.name), escape(r.unit), number(r.units), _rounded(r.per_day)) for r in result.rows]))
+    if not result.rows and not result.unsold and not result.uncertain:
+        parts.append("<p>No eligible items in this snapshot.</p>")
+    for reason, group in (("No recorded sales linked to these items in the covered dates", result.unsold),
+                          ("Item history or units could not be verified throughout the covered dates", result.uncertain)):
+        if group:
+            parts.append(f"<details><summary>{reason}</summary><ul>"
+                         + "".join(f"<li>{escape(name)}</li>" for _, name in group) + "</ul></details>")
+    return "".join(parts)
+
+
+_WHY = {"no-sales-source": "No sales source", "units-not-reconciled": "Units did not reconcile",
+        "history-incomplete": "Incomplete history", "unit-uncertain": "Unit uncertain", "no-demand": "No linked sales",
+        "no-count": "No count", "counts-not-quoted": "Count withheld"}
+
+
+def _runway(view, projection, now):
+    window = movement.demand_window(now)
+    found = movement.runways(view, projection, now)
+    estimates, others = [], {}
+    for item in view.items:
+        if not item.actionable:
+            continue
+        row = found[item.key]
+        if row.state == "estimate":
+            estimates.append((escape(item.name), f"{number(item.on_hand)} {escape(item.unit)}",
+                              _rounded(row.per_day), _rounded(row.days)))
+        else:
+            reason = "Out of stock" if row.state == "out" else _WHY[row.reason]
+            others.setdefault(reason, []).append(item.name)
+    parts = ["<h3>Days of stock left · estimate</h3>",
+             f"<p>Current count divided by average daily units sold over the 28 completed Pacific days "
+             f"from {intervals((window,))}. Returns do not reduce demand.</p>"]
+    if estimates:
+        parts.append(table("Estimated days left", ("Item", "Count", "Units per day", "Days left"), estimates))
+    else:
+        parts.append("<p>No estimate available.</p>")
+    for why, items in sorted(others.items()):
+        parts.append(f"<details><summary>{why} · {len(items)}</summary><ul>"
+                     + "".join(f"<li>{escape(name)}</li>" for name in items) + "</ul></details>")
+    return "".join(parts)
+
+
+def _demand(view, projection, span, now):
+    if view is None or view.state != "shown" or not view.counts_quoted:
+        return "<h3>Slow movers and stock estimates</h3><p>Unavailable without a usable till snapshot.</p>"
+    return (_slow(movement.slow_movers(view, projection, span.current, now))
+            + _runway(view, projection, now))
+
+
 def render(grant, sources, view, key, now):
     projection = read(grant, sources, now)
     if projection is None:
@@ -177,6 +242,7 @@ def render(grant, sources, view, key, now):
     return "\n".join((
         stamp, '<details><summary>Sales figures and comparison</summary>' + _figures(figures) + '</details>',
         _chart(sales.series(projection, span, now) if net.value is not None else (), span.grain, net),
+        _demand(view, projection, span, now),
         f'<p class="note">Ranking and timing coverage · {dates(net.coverage)}</p>',
         *(_ranking(sales.ranking(projection, span.current, now, by), names) for by in sales.RANK_BY),
         *(_profile(sales.profile(projection, span.current, now, by), day) for by in sales.PROFILE_BY)))

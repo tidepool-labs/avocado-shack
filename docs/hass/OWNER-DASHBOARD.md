@@ -168,7 +168,7 @@ See `test_owner_dashboard_sales_figures.py` and `test_owner_dashboard_sales_page
   requested period are distinct. A repeated Pacific hour has two chart rows. The hour-of-day total
   shows partial coverage when either occurrence is missing.
 
-## Stock movement and runway (T012, T015)
+## Stock movement, slow movers and runway (T012, T015–T016)
 
 `hass/owner_dashboard/movement.py` supplies the stock and item pages. Proof: V03–V04 in
 `hass/tests/test_owner_dashboard_movement.py`, against hand-written expected values for invented reads and sales.
@@ -181,6 +181,9 @@ See `test_owner_dashboard_sales_figures.py` and `test_owner_dashboard_sales_page
 - The cache keeps no unit per read, so a pair counts only when the item's till record has not changed since the pair
   began; an item with no such pair is listed as excluded, never as a zero decrease. Totals are per unit, never added
   across units. Withheld (expired or unknown-age) counts show no decreases at all.
+- The **Slow movers** table ranks gross units sold per 24 hours of verified coverage, lowest first within
+  each unit. The list keeps items without recorded sales separate. A change since the first covered instant, an
+  uncertain unit or an unquoted count prevents comparison. A stock decrease never supplies demand.
 - **Runway** is an estimate only from reconciled sales units (the sales gate): all 28 completed Pacific days before
   today proven covered, no conflicting revisions, every sale line in the item's own counted unit; runway = current
   count / (gross units sold / 28), returns not netted. Out of stock shows out. No sales source qualifies today, so no

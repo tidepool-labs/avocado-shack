@@ -16,6 +16,7 @@ import stat
 import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
@@ -40,7 +41,7 @@ CREATE TABLE IF NOT EXISTS spent(hash TEXT PRIMARY KEY, at INTEGER NOT NULL);
 
 
 class StoreUnsafe(Exception):
-    """The folder or file is not private to this user, not a plain file, or closed to us too. The text is that word, never a path."""
+    """The folder or file cannot be trusted. The text is one word, never a path."""
 
 
 class TooMany(Exception):
@@ -72,6 +73,17 @@ def _safe(path):
         if not kind(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
             raise StoreUnsafe("unsafe")
     return True
+
+
+def _schema(db):
+    return db.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").fetchall()
+
+
+@lru_cache(maxsize=1)
+def _expected_schema():
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(SCHEMA)
+        return _schema(db)
 
 
 class Store:
@@ -110,8 +122,12 @@ class Store:
                 db.execute("PRAGMA locking_mode=EXCLUSIVE")   # COMMIT does not let go of the file then, only closing it does
             db.execute("BEGIN EXCLUSIVE")
             try:
-                for line in SCHEMA.strip().splitlines():
-                    db.execute(line)
+                found = _schema(db)
+                if not found:
+                    for line in SCHEMA.strip().splitlines():
+                        db.execute(line)
+                elif found != _expected_schema():   # a trigger or a view could keep what we delete. So new tables one day need a step of their own here
+                    raise StoreUnsafe("schema")
                 yield db
                 self._wait()
                 db.execute("COMMIT")

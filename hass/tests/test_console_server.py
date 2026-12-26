@@ -4,7 +4,8 @@ Run: python3 -B -m unittest hass.tests.test_console_server
 Believable bugs caught: a console that opens without its switch; a text to a chat Hass does not know; a switch or a removed person that only counts after
 a restart; another host name let in; a form read without a limit, or for a page that takes none; one slow visitor or a crowd that shuts the owners out;
 a form that waited and still counts after its time, or after the console was switched off;
-a page that waits for the text of a right password; a code in the transcript or a secret in the log.
+a page that waits for the text of a right password; a code in the transcript or a secret in the log; a changed schema that keeps a session alive;
+an emergency switch-off that waits for the console or says it is gone while the port is still taken.
 """
 import http.client
 import json
@@ -555,6 +556,10 @@ class OverTheSocket(Case):
 
 
 class CommandLine(Case):
+    def run_cli(self, *args):
+        with mock.patch.object(server.host, "load_host", return_value={"state": str(self.state)}), mock.patch("builtins.print") as out:
+            return server.main([*args, "--host", "host.json"]), json.loads(out.call_args[0][0])
+
     def test_off_and_out_break_off(self):
         """At every point where it can break, what it signed out stays signed out once the settings have changed, and doing it again works."""
         write, real = server.editor._write_json, console_store.Store
@@ -608,10 +613,7 @@ class CommandLine(Case):
     def test_off_and_out(self):
         store = console_passkeys.Passkeys(self.state, BLOCK["site"])
         phones = [store.redeem(store.new_link(who, NOW), NOW)[0] for who in (MIKE, GRAHAM)]
-
-        def run(*args):
-            with mock.patch.object(server.host, "load_host", return_value={"state": str(self.state)}), mock.patch("builtins.print") as out:
-                return server.main([*args, "--host", "host.json"]), json.loads(out.call_args[0][0])
+        run = self.run_cli
         for wrong in (("out",), ("out", "--name", "nobody"), ("off", "--name", "mike")):
             self.assertEqual(run(*wrong)[1]["result"], "off")
         self.assertEqual(server.settings(self.state)[2], BLOCK["people"])
@@ -626,6 +628,108 @@ class CommandLine(Case):
         self.assertEqual(after, {**before, "console": {**BLOCK, "on": False, "people": {"graham": GRAHAM}}})   # nothing else in it moved
         self.set({**BLOCK, "people": "broken"})   # settings that can't be used: off still works
         self.assertEqual(run("off")[0], 0)
+
+    def test_off_and_out_set_aside_a_changed_schema(self):
+        root = self.state
+        for kind, sql in (("trigger", "CREATE TRIGGER keep_phone BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'fixture'); END"),
+                          ("view", "ALTER TABLE sessions RENAME TO saved_sessions; CREATE VIEW sessions AS SELECT * FROM saved_sessions"),
+                          ("table", "CREATE TABLE extra(who TEXT)"), ("index", "CREATE INDEX extra ON sessions(until)")):
+            for cmd in (("off",), ("out", "--name", "mike")):
+                with self.subTest(kind=kind, cmd=cmd):
+                    self.state = root / f"{kind}-{cmd[0]}"
+                    self.state.mkdir(mode=0o700)
+                    self.set(BLOCK)
+                    store = console_store.Store(self.state)
+                    phones = [store.redeem(store.new_link(who, NOW), NOW)[0] for who in (MIKE, GRAHAM)]
+                    with closing(sqlite3.connect(console_store.path_for(self.state))) as db:
+                        db.executescript(sql)
+                    self.assertEqual([store.session(p, NOW)[0] for p in phones], [MIKE, GRAHAM])
+                    with self.assertRaisesRegex(console_store.StoreUnsafe, "^schema$"):
+                        store.sign_out(MIKE)
+                    before = set(self.state.glob("console-damaged-*"))
+                    self.assertEqual(self.run_cli(*cmd), (0, {"result": "ok", "signedOut": 0}))
+                    self.assertEqual(len(set(self.state.glob("console-damaged-*")) - before), 1)
+                    if cmd[0] == "off":
+                        with self.assertRaisesRegex(server.Off, "^off$"):
+                            server.settings(self.state)
+                    else:
+                        self.assertEqual(server.settings(self.state)[2], {"graham": GRAHAM})
+                    self.assertEqual([store.session(p, NOW) for p in phones], [None, None])
+                    self.set(BLOCK)
+                    self.assertEqual([store.session(p, NOW) for p in phones], [None, None])
+
+    def test_fresh_sets_the_locked_folder_aside_before_it_checks_the_port(self):
+        path = console_store.path_for(self.state)
+        store = console_store.Store(self.state)
+        phone = store.redeem(store.new_link(MIKE, NOW), NOW)[0]
+        console_words.drop(self.state, MIKE, server.signin.PASSKEY_TEXT)
+        texts = [p.name for p in path.parent.glob("text-*.json")]
+        real = server._taken
+
+        def look(port):
+            with self.assertRaisesRegex(server.Off, "^off$"):
+                server.settings(self.state)
+            self.assertFalse(path.parent.exists())
+            return real(port)
+
+        with closing(sqlite3.connect(path, isolation_level=None)) as busy, socket.socket() as bound:
+            busy.execute("BEGIN EXCLUSIVE")
+            bound.bind(("127.0.0.1", 0))
+            bound.listen()
+            self.set({**BLOCK, "port": bound.getsockname()[1]})
+            with mock.patch.object(console_store.sqlite3, "connect", side_effect=AssertionError("fresh opened SQLite")), mock.patch.object(server, "_taken", look):
+                self.assertEqual(self.run_cli("off", "--fresh"), (1, {"result": "failed", "why": "port"}))
+                [aside] = self.state.glob("console-damaged-*")
+                self.assertTrue((aside / path.name).is_file())
+                self.assertEqual([p.name for p in aside.glob("text-*.json")], texts)
+                with socket.create_connection(bound.getsockname()) as visitor:
+                    inside = bound.accept()[0]
+                    bound.close()   # nobody listens any more, but he still has a visitor
+                    self.assertEqual(self.run_cli("off", "--fresh")[1]["why"], "port")
+                    inside.close()   # his end first, as the server does it: this connection stays in the kernel's list for a minute
+                    self.assertEqual(visitor.recv(1), b"")
+                self.assertEqual(self.run_cli("off", "--fresh"), (0, {"result": "ok"}))
+                self.assertEqual(self.run_cli("off", "--fresh"), (0, {"result": "ok"}))
+                self.assertEqual(list(self.state.glob("console-damaged-*")), [aside])
+                self.assertFalse(path.parent.exists())
+        self.set(BLOCK)
+        self.assertIsNone(store.session(phone, NOW))
+
+    def test_fresh_with_no_folder(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.set({**BLOCK, "port": probe.getsockname()[1]})
+        self.assertFalse(console_store.path_for(self.state).parent.exists())
+        self.assertEqual(self.run_cli("off", "--fresh"), (0, {"result": "ok"}))
+        with self.assertRaisesRegex(server.Off, "^off$"):
+            server.settings(self.state)
+
+    def test_fresh_with_settings_that_cannot_be_written_stops_before_the_folder(self):
+        store = console_store.Store(self.state)
+        session = store.redeem(store.new_link(MIKE, NOW), NOW)[0]
+        with mock.patch.object(server.editor, "_write_json", side_effect=PermissionError("canary")) as write, mock.patch.object(server, "_taken") as probe:
+            self.assertEqual(self.run_cli("off", "--fresh"), (1, {"result": "failed", "why": "settings"}))
+            write.assert_called_once()
+            probe.assert_not_called()
+        self.assertEqual(list(self.state.glob("console-damaged-*")), [])
+        self.assertEqual(store.session(session, NOW)[0], MIKE)
+        self.assertEqual(server.settings(self.state)[2], BLOCK["people"])
+
+    def test_fresh_with_a_folder_that_cannot_be_moved_leaves_settings_off(self):
+        def cannot_move(_):
+            with self.assertRaisesRegex(server.Off, "^off$"):
+                server.settings(self.state)
+            raise PermissionError("canary")
+
+        with mock.patch.object(console_store.Store, "set_aside", autospec=True, side_effect=cannot_move), mock.patch.object(server, "_taken") as probe:
+            self.assertEqual(self.run_cli("off", "--fresh"), (1, {"result": "failed", "why": "folder"}))
+            probe.assert_not_called()
+
+    def test_out_does_not_take_fresh(self):
+        with mock.patch("sys.stderr"), mock.patch.object(server.host, "load_host") as load, self.assertRaises(SystemExit) as end:
+            server.main(["out", "--name", "mike", "--fresh", "--host", "host.json"])
+        self.assertEqual(end.exception.code, 2)
+        load.assert_not_called()
 
     def test_it_does_not_start_while_it_is_off(self):
         self.set(None)

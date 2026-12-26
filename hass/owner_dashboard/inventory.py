@@ -138,17 +138,24 @@ def load(state, identity, now):
             return _unavailable("unreadable")
         if facts is None or "refused" in facts or not _same_pull(snapshot, facts):
             continue                     # a pull (or another till's) landed between the two reads: read again
-        as_of = snapshot.fetched_at.astimezone(timezone.utc)
-        fresh = coverage.inventory_freshness(as_of, now, reachable)
-        if facts.get("itemCount") != len(snapshot.items):
-            return _unavailable("incomplete", fresh, as_of)
-        keys = [raw.id for raw in snapshot.items]
-        if not all(isinstance(k, str) and k for k in keys) or len(set(keys)) != len(keys):
-            return _unavailable("bad-key", fresh, as_of)
-        quoted = fresh in QUOTED
-        items = sort_items(_item(raw, quoted) for raw in snapshot.items)
-        return InventoryView("shown", None, fresh, as_of, items, quoted)
+        return from_pull(snapshot, reachable, facts, now)
     return _unavailable("changing")
+
+
+def from_pull(snapshot, reachable, facts, now):
+    """Build the view from a single, already checked till pull."""
+    if snapshot is None:
+        return _unavailable("never-read", "unknown" if reachable else "unreachable")
+    as_of = snapshot.fetched_at.astimezone(timezone.utc)
+    fresh = coverage.inventory_freshness(as_of, now, reachable)
+    if facts.get("itemCount") != len(snapshot.items):
+        return _unavailable("incomplete", fresh, as_of)
+    keys = [raw.id for raw in snapshot.items]
+    if not all(isinstance(k, str) and k for k in keys) or len(set(keys)) != len(keys):
+        return _unavailable("bad-key", fresh, as_of)
+    quoted = fresh in QUOTED
+    items = sort_items(_item(raw, quoted) for raw in snapshot.items)
+    return InventoryView("shown", None, fresh, as_of, items, quoted)
 
 
 def alerts(view):

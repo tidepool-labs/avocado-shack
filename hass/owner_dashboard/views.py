@@ -108,9 +108,30 @@ class TillSource:
 
     def moves(self, view, now, *keys):
         """The Movement of `view`'s items over each period of `keys`, from one read of the history; All time starts at the first read the cache still has."""
-        history = cache.history(self.state, self.identity)
-        first = min((taken for taken, _ in history), default=None)
-        return [movement.observed(view, history, periods.bounds(key, now, first).current) for key in keys]
+        return _moves(cache.history(self.state, self.identity), view, now, keys)
+
+
+class ConsoleTillSource:
+    """One request's copy. The dashboard gate calls snapshot before any movement read."""
+    def __init__(self, state, identity, *, history):
+        self.state, self.identity, self.want_history = state, identity, history
+        self.history = None
+
+    def snapshot(self, now):
+        pull = cache.read_console(self.state, self.identity, history=self.want_history)
+        snapshot, reachable, facts, history = pull if pull is not None else (None, True, None, [])
+        self.history = history if self.want_history else None
+        return inventory.from_pull(snapshot, reachable, facts, now)
+
+    def moves(self, view, now, *keys):
+        if self.history is None:   # better no page than one that says that nothing moved
+            raise LookupError("this page did not ask for the history")
+        return _moves(self.history, view, now, keys)
+
+
+def _moves(history, view, now, keys):
+    first = min((taken for taken, _ in history), default=None)
+    return [movement.observed(view, history, periods.bounds(key, now, first).current) for key in keys]
 
 
 class _BadParameter(ValueError):

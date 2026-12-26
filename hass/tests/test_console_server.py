@@ -5,11 +5,12 @@ Believable bugs caught: a console that opens without its switch; a text to a cha
 a restart; another host name let in; a form read without a limit, or for a page that takes none; one slow visitor or a crowd that shuts the owners out;
 a form that waited and still counts after its time, or after the console was switched off;
 a page that waits for the text of a right password; a code in the transcript or a secret in the log; a changed schema that keeps a session alive;
-an emergency switch-off that waits for the console or says it is gone while the port is still taken.
+an emergency switch-off that waits for the console or says it is gone while the port is still taken; a connection from another user that gets a visitor's place.
 """
 import http.client
 import json
 import logging
+import os
 import re
 import socket
 import sqlite3
@@ -18,6 +19,7 @@ import time
 import unittest
 from contextlib import closing
 from datetime import datetime, timedelta
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -66,6 +68,36 @@ class Settings(Case):
         self.assertRaises(server.Off, server.settings, self.state)
         (self.state / "config.json").unlink()
         self.assertRaises(server.Off, server.settings, self.state)
+
+
+class PeerTable(unittest.TestCase):
+    def test_both_addresses_and_ports_and_one_live_owner(self):
+        head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        peer, local = ("127.0.0.2", 0xABCD), ("127.0.0.1", 0x2117)
+
+        def row(client="0200007F:ABCD", server_end="0100007F:2117", uid: int | str = 1234, inode=8765):
+            return f"   9: {client} {server_end} 01 00000000:00000000 00:00000000 00000000  {uid} 0 {inode} 1 0000000000000000   \n"
+
+        good = row()
+        for why, text, allowed in (("ours", good, True), ("other user", row(uid=4321), False), ("no live owner", row(uid=1234, inode=0), False),
+                                   ("other client address", row(client="0300007F:ABCD"), False), ("other local address", row(server_end="0300007F:2117"), False),
+                                   ("other client port", row(client="0200007F:ABCE"), False), ("other local port", row(server_end="0100007F:2118"), False),
+                                   ("network byte order", row(client="7F000002:ABCD"), False), ("server end first", row("0100007F:2117", "0200007F:ABCD"), False),
+                                   ("no row", "", False), ("two rows", good + row(uid=4321), False), ("other owner first", row(uid=4321) + good, False),
+                                   ("broken uid", row(uid="?"), False), ("broken line after match", good + "broken\n", False), ("cut off", good.rstrip(), False),
+                                   ("long table", row(client="0300007F:ABCD") * 1500 + good, True)):
+            with self.subTest(why):
+                self.assertIs(server._own_peer(StringIO(head + text), peer, local, 1234), allowed)
+        self.assertFalse(server._own_peer(StringIO(good), peer, local, 1234))
+
+    def test_closing_the_server_closes_its_table(self):
+        with server.Server(0, None) as one:
+            fd = one._peer_table
+            assert fd is not None
+            os.fstat(fd)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+        one.server_close()
 
 
 class OverTheSocket(Case):
@@ -121,6 +153,42 @@ class OverTheSocket(Case):
         self.collect()
         with closing(sqlite3.connect(self.state / "conversation.sqlite3")) as db:
             return db.execute("SELECT chat, text, attachments, sent_at FROM outbox ORDER BY id").fetchall()
+
+    def test_another_user_gets_no_place_or_byte_and_the_log_is_quiet(self):
+        address = "127.0.0.1", self.server.server_address[1]
+        with self.assertLogs(server.LOG, "WARNING") as log, mock.patch.object(self.server, "_uid", self.server._uid + 1), \
+                mock.patch.object(self.server._places, "acquire", wraps=self.server._places.acquire) as place:
+            for _ in range(4):
+                with socket.create_connection(address, timeout=5) as stranger:
+                    self.assertEqual(stranger.recv(1), b"")   # not even a request was needed to close it
+            place.assert_not_called()
+        self.assertEqual(log.output, ["WARNING:hass.console:local connection refused"])
+        self.assertEqual(self.ask("GET", "/admin/sign-in")[0], 200)
+        self.server._peer_warning -= 60
+        with self.assertLogs(server.LOG, "WARNING") as later, mock.patch.object(self.server, "_uid", self.server._uid + 1):
+            with socket.create_connection(address, timeout=5) as stranger:
+                self.assertEqual(stranger.recv(1), b"")
+        self.assertEqual(later.output, log.output)
+
+    def test_a_bad_table_gets_one_fresh_read(self):
+        real, first = server._own_peer, True
+        address = "127.0.0.1", self.server.server_address[1]
+
+        def changed(table, *args):
+            nonlocal first
+            if first:
+                first = False
+                table.read()   # a scan missed the socket; leave the fd at EOF
+                return False
+            return real(table, *args)
+
+        with mock.patch.object(server, "_own_peer", side_effect=changed) as scan:
+            self.assertEqual(self.ask("GET", "/admin/sign-in")[0], 200)
+            self.assertEqual(scan.call_count, 2)
+        with self.assertLogs(server.LOG, "WARNING"), mock.patch.object(server, "_own_peer", side_effect=OSError("read failed")) as scan:
+            with socket.create_connection(address, timeout=5) as stranger:
+                self.assertEqual(stranger.recv(1), b"")
+            self.assertEqual(scan.call_count, 2)
 
     def test_from_the_link_to_the_numbers_and_with_a_password_on_another_device(self):
         phone = self.phone()
@@ -686,8 +754,9 @@ class CommandLine(Case):
                     inside = bound.accept()[0]
                     bound.close()   # nobody listens any more, but he still has a visitor
                     self.assertEqual(self.run_cli("off", "--fresh")[1]["why"], "port")
-                    inside.close()   # his end first, as the server does it: this connection stays in the kernel's list for a minute
+                    inside.close()   # his end first, as when the server is stopped: this connection stays in the kernel's list for a minute, and nobody has it
                     self.assertEqual(visitor.recv(1), b"")
+                    self.assertEqual(self.run_cli("off", "--fresh"), (0, {"result": "ok"}))   # the visitor still holds on to his end
                 self.assertEqual(self.run_cli("off", "--fresh"), (0, {"result": "ok"}))
                 self.assertEqual(self.run_cli("off", "--fresh"), (0, {"result": "ok"}))
                 self.assertEqual(list(self.state.glob("console-damaged-*")), [aside])

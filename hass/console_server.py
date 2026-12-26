@@ -76,6 +76,10 @@ MAX_FORM, MAX_FIELDS, VISITORS, SECONDS = 32 * 1024, 12, 8, 20
 TRIES_AT_ONCE, TRIES, TRIES_IN, ANSWER = 3, 30, 300, 1.0   # ANSWER: many times what a check takes (0.07 seconds)
 FORM = "application/x-www-form-urlencoded"
 NAME = re.compile(r"[a-z][a-z'-]{0,19}")
+TCP_TABLE = "/proc/self/net/tcp"
+TCP_HEAD = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode".split()
+TCP_ROW = re.compile(r" *[0-9]+: +([0-9A-F]{8}:[0-9A-F]{4}) +([0-9A-F]{8}:[0-9A-F]{4}) +[0-9A-F]{2} +[0-9A-F]{8}:[0-9A-F]{8}"
+                     r" +[0-9A-F]{2}:[0-9A-F]{8} +[0-9A-F]{8} +([0-9]+) +[0-9]+ +([0-9]+)(?: +[ -~]*)?\n")
 
 
 class Off(Exception):
@@ -137,10 +141,10 @@ def shut(state, name=None):
 
 def _taken(port):
     """Whether a process here still listens on the console's port or has a visitor on it. From the kernel's own list: trying to bind it would also fail for a
-    minute after a clean stop, because of connections that are over (06, TIME_WAIT)."""
+    minute after a stop, because of connections that are over. Those are in the list too, but no process has them any more: their inode is 0."""
     with open("/proc/net/tcp", encoding="ascii") as fh:
         rows = [line.split() for line in fh][1:]
-    return any(row[1].endswith(f":{port:04X}") and row[3] != "06" for row in rows)
+    return any(row[1].endswith(f":{port:04X}") and row[9] != "0" for row in rows)
 
 
 def shut_fresh(state):
@@ -348,15 +352,71 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_HEAD = do_POST = _answer
 
 
+def _own_peer(table, peer, local, uid):
+    """Look for the client's socket, not the one we accepted. The kernel prints the IPv4 bytes as a native integer, and the port as a number."""
+    def endpoint(address):
+        ip, port = address
+        return f"{int.from_bytes(socket.inet_aton(ip), sys.byteorder):08X}:{port:04X}"
+
+    if next(table, "").split() != TCP_HEAD:
+        return False
+    ends, found = (endpoint(peer), endpoint(local)), None
+    for line in table:
+        row = TCP_ROW.fullmatch(line)
+        if row is None:
+            return False
+        client, server, owner, inode = row.groups()
+        if (client, server) == ends:
+            if found is not None:
+                return False
+            found = int(owner) == uid and int(inode) != 0   # a socket with no inode has no owner to check
+    return found is True
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads, request_queue_size = True, 16
 
-    def __init__(self, port, console, reads=None):
+    def __init__(self, port, console, reads=None, *, defer_peer_table=False):
         """`reads`: the files of Hass this process may read, as _made() saw them before. The right is for that very file: when another one took its place, the server ends
         (`replaced`) and is started again. Until then it can't read the new one, so it refuses."""
         self.console, self._places = console, threading.BoundedSemaphore(VISITORS)
         self._reads, self.replaced = reads or {}, False
+        self._peer_table, self._uid, self._peer_warning = None, os.geteuid(), -float("inf")
         super().__init__(("127.0.0.1", port), Handler)
+        if not defer_peer_table:
+            try:
+                self.open_peer_table()
+            except OSError:
+                self.server_close()
+                raise
+
+    def open_peer_table(self):
+        self._peer_table = os.open(TCP_TABLE, os.O_RDONLY | os.O_CLOEXEC)
+
+    def server_close(self):
+        super().server_close()
+        if self._peer_table is not None:
+            os.close(self._peer_table)
+            self._peer_table = None
+
+    def verify_request(self, request, client_address):
+        # Only the accept thread reads this fd, before a visitor gets a place. The table can move during a scan; try one fresh scan if it did not let him in.
+        # The socket is bound to one IPv4 address, so server_address is the local end of every accepted socket.
+        for _ in range(2):
+            if self._peer_table is None:
+                break
+            try:
+                with open(self._peer_table, encoding="ascii", closefd=False, newline="\n") as table:
+                    table.seek(0)
+                    if _own_peer(table, client_address, self.server_address, self._uid):
+                        return True
+            except (OSError, ValueError):
+                pass
+        now = time.monotonic()
+        if now - self._peer_warning >= 60:
+            self._peer_warning = now
+            LOG.warning("local connection refused")
+        return False
 
     def service_actions(self):   # twice a second
         if not self.replaced and _made(self._reads) != self._reads:
@@ -444,7 +504,7 @@ def main(argv=None):
         state = Path(cfg["state"])
         own, reads = console_store.path_for(state).parent, _made((state / "config.json", cache.path_for(state)))
         console = Console(state, cache.identity_of(from_settings(cfg["clover"])), partial(console_words.drop, state))
-        server = Server(port, console, reads)   # opens its port; nobody is answered before serve_forever
+        server = Server(port, console, reads, defer_peer_table=True)   # opens its port; nobody is answered before serve_forever
         try:
             if not sys.flags.isolated:   # python3 -I: else a file in this user's own folders could be taken for one of Python's
                 raise confine.Unconfined(0, "not isolated")
@@ -455,6 +515,7 @@ def main(argv=None):
                 db.execute("PRAGMA temp_store_directory = '" + str(own).replace("'", "''") + "'")
             system = _runtime_reads()
             confine.close_extra(server.fileno())
+            server.open_peer_table()
             confine.shut_in([*system, *(p for p in reads if p.exists())], [own])
         except (OSError, sqlite3.Error) as exc:   # better no console than one that could read the till's keys
             server.server_close()

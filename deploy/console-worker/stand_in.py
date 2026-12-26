@@ -19,6 +19,8 @@ from urllib.parse import unquote_to_bytes
 
 HEAD_LIMIT, FORM_LIMIT, VISITORS, SECONDS, WINDOW = 16 * 1024, 32 * 1024, 8, 3, 120
 FORM = b"application/x-www-form-urlencoded"
+STATUS = re.compile(r"[1-5][0-9]{2}|000|closed")
+PAIR = {"71", "72"}
 MARK = re.compile(rb"(?<![A-Za-z0-9])standin-[0-9a-f]{32}(?![A-Za-z0-9])")
 TOKEN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 STYLE = b"p { color: #234; }"
@@ -33,7 +35,7 @@ PAGE = b"<!doctype html><title>Stand-in</title><style>" + STYLE + b"</style><p>s
 def make_marks():
     tries = {}
 
-    def add(n, count, path, method="GET", body: bytes | None = b"", cookie=True, extra=None):
+    def add(n, count, status, path, method="GET", body: bytes | None = b"", cookie=True, extra=None):
         key, mark = str(n), "standin-" + token_hex(16)
         headers = {"host": "theavocadoman.com", **(extra or {})}
         if cookie:
@@ -42,30 +44,32 @@ def make_marks():
             body = b"probe=" + mark.encode()
         if method == "POST":
             headers["content-type"] = FORM.decode()
-        tries[key] = dict(mark=mark, count=count, method=method, path=path, headers=headers,
+        tries[key] = dict(mark=mark, count=count, status=status.split(), method=method, path=path, headers=headers,
                           size=len(body), hash=sha256(body).hexdigest())
 
-    for n, count, path in ((31, 1, "/admin/"), (32, 1, "/admin"), (61, 2, "/admin/"), (73, 0, "/")):
-        add(n, count, path)
+    for n, count, status, path in ((31, 1, "200", "/admin/"), (32, 1, "404", "/admin"),
+                                   (61, 2, "200", "/admin/"), (73, 0, "200 404", "/")):
+        add(n, count, status, path)
     for n, path in enumerate(("/administrator", "/", "/admin?x", "/admin/other", "/admin/sign-in?x"), 33):
-        add(n, 0, path)
+        add(n, 0, "200 404" if n <= 35 else "404" if n == 36 else "400", path)
     for n in (38, 39, 301, 302):
-        add(n, 0, "/admin/")   # if seen at the origin at all, its host should be the console's
-    add(303, 0, "/admin/", "PUT")
-    add(304, [0, 1], "/admin/")
+        add(n, 0, "404", "/admin/")
+    add(303, 0, "405", "/admin/", "PUT")
+    add(304, {"404": 0, "200": 1}, "404 200", "/admin/")
     for n in range(41, 47):
-        add(n, 0 if n < 44 else [0, 1], "/admin/sign-in", "POST", b"a=" + b"0" * 33000 if n == 43 else b"a=b")
-    add(51, 0, "/admin/sign-in", "POST", b"a=")
-    add(52, 1, "/admin/code", "POST", None, False)
-    add(62, 1, "/admin/account", extra={"origin": "https://theavocadoman.com", "sec-fetch-site": "same-origin",
+        status = "400" if n < 44 else "400 303" + (" closed" if n == 45 else "")
+        add(n, 0 if n < 44 else {"400": 0, "303": 1, "closed": 0}, status,
+            "/admin/sign-in", "POST", b"a=" + b"0" * 33000 if n == 43 else b"a=b")
+    add(51, 0, "closed 400", "/admin/sign-in", "POST", b"a=")
+    add(52, 1, "503", "/admin/code", "POST", None, False)
+    add(62, 1, "200", "/admin/account", extra={"origin": "https://theavocadoman.com", "sec-fetch-site": "same-origin",
                                         "cookie": "".join(value.split(";", 1)[0] + "; " for _, value in COOKIES)})
-    add(72, 1, "/admin/sign-in", "POST", None, False)
-    add(71, 1, "/admin/sign-in", "POST", b"probe=" + tries["72"]["mark"].encode())
+    add(72, 1, "303", "/admin/sign-in", "POST", None, False)
+    add(71, 1, "303", "/admin/sign-in", "POST", b"probe=" + tries["72"]["mark"].encode())
     tries["72"]["headers"]["cookie"] = tries["71"]["headers"]["cookie"]
     for n in range(801, 822):
-        add(n, {"303": 1, "429": 0} if n < 821 else 1, "/admin/sign-in", "POST", None, False)
-    return dict(run=token_hex(16), tries=tries)
-
+        add(n, {"303": 1, "429": 0} if n < 821 else 1, "303 429" if n < 821 else "303", "/admin/sign-in", "POST", None, False)
+    return dict(run=token_hex(16), round=0, tries=tries)
 
 def fill(sock, end, buf, size, cut):
     left = end - monotonic()
@@ -168,13 +172,13 @@ def read_body(sock, end, method, headers, buf, wrong):
         sock.setblocking(False)
         with suppress(OSError):   # look only at bytes already waiting; never serve a second request
             if buf or sock.recv(1, socket.MSG_PEEK):
-                wrong.append("bytes after request")
+                wrong.append("extra bytes seen")
     except ValueError as exc:
         wrong.append(str(exc))
     return body
 
 
-def answer(sock, end, method, path, wrong):
+def answer(sock, end, method, path, wrong, marked):
     status, extra = "404 Not Found", ()
     if wrong:
         status = "400 Bad Request"
@@ -183,7 +187,7 @@ def answer(sock, end, method, path, wrong):
             return   # fully read and logged, then close without answering
         status, extra = {
             b"/admin/sign-in": ("303 See Other", (("Location", "./"),)),
-            b"/admin/": ("200 OK", COOKIES), b"/admin/account": ("200 OK", ()),
+            b"/admin/": ("200 OK", COOKIES if marked else ()), b"/admin/account": ("200 OK", ()),
         }[path]
     head = (f"HTTP/1.1 {status}\r\nConnection: close\r\nX-Stand-In: standin-answer-fixed\r\nContent-Type: text/html; charset=utf-8\r\n"
             f"Cache-Control: no-store, private, max-age=0\r\nContent-Security-Policy: {CSP}\r\nContent-Length: {len(PAGE)}\r\n"
@@ -215,7 +219,7 @@ def visit(sock, end, when, marks, log, lock):
                             for key, value in want["headers"].items()}}
         with lock:
             record(log, dict(when=when, tries=checks, framing=wrong) if checks else dict(when=when, visit=True))
-        answer(sock, end, method, target.partition(b"?")[0], wrong)
+        answer(sock, end, method, target.partition(b"?")[0], wrong, bool(found))
 
 
 def open_log(path, mode="r"):
@@ -244,71 +248,98 @@ def open_log(path, mode="r"):
 
 
 def marks_file(file):
-    """What is in it. The file stays locked until it is closed or let go, so between a look and the line that follows from it nobody else adds one."""
+    # Keep the lock across reading and claiming a try.
     fcntl.flock(file, fcntl.LOCK_EX)
     file.seek(0)
     manifest = json.loads(next(file, "null"))
-    rows = list(map(json.loads, file))
-    sent = {row["sent"]: row["when"] for row in rows if "sent" in row}
-    rates = {row["rate"]: row["count"] for row in rows if "rate" in row}
-    if len(sent) + len(rates) != len(rows):   # two for one try, or something else: no table is made of that
-        raise ValueError("a try is there twice")
-    return manifest, sent, rates
+    sent, got = {}, defaultdict(list)
+    for row in map(json.loads, file):
+        if "again" in row and row["round"] == manifest["round"] + 1:
+            manifest["round"] = row["round"]
+            for n, want in row["again"].items():
+                manifest["tries"][n] = dict(want, round=row["round"])
+                sent.pop(n, None)
+                got.pop(n, None)
+        elif "sent" in row and row["sent"] not in sent:
+            sent[row["sent"]] = row["when"]
+        elif "got" in row and row["got"] in sent and row["request"] == len(got[row["got"]]) + 1:
+            got[row["got"]].append(row["status"])
+        else:
+            raise ValueError("bad or duplicate marks row")
+    return manifest, sent, got
 
-
-def table(log, manifest, sent, rates):
-    start = json.loads(next(log, "null"))
-    if start["run"] != manifest["run"]:
-        raise ValueError("wrong marks file")
-    ended, seen, strangers = None, defaultdict(list), []
-    for row in map(json.loads, log):
-        if "end" in row:
-            ended = row["end"]
+def read_log(log, manifest):
+    r, windows, seen, strangers = -1, {}, defaultdict(list), defaultdict(list)
+    for i, row in enumerate(map(json.loads, log), 1):
+        if "start" in row:
+            r = row["round"]
+            if row["run"] != manifest["run"] or not r == len(windows) <= manifest["round"] or (r and windows[r - 1][1] is None):
+                raise ValueError("wrong log round")
+            windows[r] = [row["start"], None]
+        elif r < 0 or windows[r][1] is not None:
+            raise ValueError("arrival outside a log round")
+        elif "end" in row:
+            windows[r][1] = row["end"]
         elif row.get("visit"):
-            strangers.append(row["when"])
+            strangers[r].append(row["when"])
         else:
             for n, checks in row["tries"].items():
-                seen[n].append((row["when"], set(row["framing"]) | {k for k, ok in checks.items() if not ok}))
-    all_right = True
-    print("Try | Arrived | Expected | Result")
+                seen[r, n].append((i, row["when"], set(row["framing"]) | {k for k, ok in checks.items() if not ok}))
+    return windows, seen, strangers
+
+def table(data, manifest, sent, got):
+    windows, seen, strangers = data
+    results = {}
     for n, want in sorted(manifest["tries"].items(), key=lambda pair: int(pair[0])):
-        count, total, at = rates.get(n, want["count"]), len(seen[n]), sent.get(n)
-        allowed = count if isinstance(count, list) else [count] if isinstance(count, int) else []
-        wrong = {fault for _, faults in seen[n] for fault in faults}
-        if allowed and total > max(allowed):
+        r, at, statuses = want.get("round", 0), sent.get(n), got[n]
+        visits, count = seen[r, n], want["count"]
+        total, needed = len(visits), 2 if n == "61" else 1
+        allowed = [count] if isinstance(count, int) else sorted(set(count[s] for s in want["status"]))
+        if isinstance(count, dict) and statuses and statuses[0] in want["status"]:
+            allowed = [count[statuses[0]]]
+        wrong = {fault for _, _, faults in visits for fault in faults}
+        if any(s == "000" or s not in want["status"] for s in statuses):
+            wrong.add("status")
+        if total > max(allowed):
             wrong.add("count")
-        if at is not None and any(not at <= when <= at + WINDOW for when, _ in seen[n]):
+        if at is not None and any(not at <= when <= at + WINDOW for _, when, _ in visits):
             wrong.add("time")
-        timed = at is not None and ended is not None and start["start"] <= at <= ended
-        quiet = at is not None and ended is not None and start["start"] <= at - WINDOW <= at + WINDOW <= ended \
-            and not any(abs(at - t) <= WINDOW for t in strangers)
-        if wrong:
+        start, ended = windows.get(r, (None, None))
+        quiet = at is not None and ended is not None and start <= at - WINDOW and at + WINDOW <= ended
+        if len(statuses) != needed or at is None:
+            result = "unclear"
+        elif wrong:
             result = "wrong: " + ", ".join(sorted(wrong))
-        elif not allowed or not timed or ((not total or total < min(allowed)) and not quiet):
-            result = "unclear, send it again"
+        elif not quiet or any(abs(at - t) <= WINDOW for t in strangers[r]):
+            result = "unclear"
         else:
             result = "right" if total in allowed else "wrong: count"
-        all_right &= result == "right"
-        print(f"{n} | {total} | {' or '.join(map(str, allowed)) or 'needs status'} | {result}")
-    print(f"All right: {'yes' if all_right else 'no'}")
-
+        results[n] = (total, " or ".join(map(str, allowed)), result)
+    pair = {results[n][2] for n in PAIR}
+    r = manifest["tries"]["71"].get("round", 0)
+    if "right" in pair and ("unclear" in pair or pair == {"right"} and seen[r, "71"] != seen[r, "72"]):
+        for n in PAIR:
+            results[n] = (*results[n][:2], "unclear" if "unclear" in pair else "wrong: separate arrivals")
+    print("Try | Arrived | Expected | Result", *(f"{n} | {a} | {e} | {s}" for n, (a, e, s) in results.items()), sep="\n")
+    print(f"All right: {'yes' if all(row[2] == 'right' for row in results.values()) else 'no'}")
+    return {n for n, row in results.items() if row[2] == "unclear"}
 
 def alone(port):
-    """Whether only one socket listens on this port. The door (STAND-IN.md) has it too, but doesn't listen, so it isn't in the kernel's list."""
+    # The door binds but does not listen.
     rows = [line.split() for line in Path("/proc/self/net/tcp").read_text(encoding="ascii").splitlines()[1:]]
     return sum(row[1].endswith(f":{port:04X}") and row[3] == "0A" for row in rows) == 1
 
 
 def shut_out(listener, second):
-    """From here on the kernel lets nobody else bind or listen on this port, not even another program of ours, also not one that was bound before.
-    `second`: a socket at another address that doesn't share the port. Without one the kernel goes by what it remembers and doesn't ask the listener."""
+    # The other address makes the kernel recheck port sharing, even for sockets already bound.
     second.bind(("127.0.0.2", listener.getsockname()[1]))
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 0)
 
 
 def serve(port, minutes, log, manifest):
     lock, jobs = Lock(), set()
-    marks = {want["mark"].encode(): (n, want) for n, want in manifest["tries"].items()}
+    r = manifest["round"]
+    marks = {want["mark"].encode(): (n, want) for n, want in manifest["tries"].items() if want.get("round", 0) == r}
     with socket.socket() as listener, socket.socket() as second, ThreadPoolExecutor(max_workers=VISITORS) as workers:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)   # shares the port with the door; for another user's program it is taken
         listener.bind(("127.0.0.1", port))
@@ -317,7 +348,7 @@ def serve(port, minutes, log, manifest):
         if not alone(listener.getsockname()[1]):   # the console itself, or another stand-in, was there before: the kernel would share the visitors out
             raise ValueError("another server is there")
         end = monotonic() + minutes * 60
-        record(log, dict(run=manifest["run"], start=time()))
+        record(log, dict(run=manifest["run"], round=r, start=time()))
         print(f"Listening on 127.0.0.1:{listener.getsockname()[1]}", flush=True)
         while (left := end - monotonic()) > 0:
             if len(jobs) == VISITORS:
@@ -344,11 +375,11 @@ def main():
     cli.add_argument("--minutes", type=float)
     cli.add_argument("--marks")
     modes = cli.add_mutually_exclusive_group(required=True)
-    modes.add_argument("--log")
-    modes.add_argument("--read")
-    modes.add_argument("--make")
+    for flag in ("--log", "--read", "--make"):
+        modes.add_argument(flag)
     modes.add_argument("--sent", metavar="NUMBER")
-    modes.add_argument("--rate", nargs=2, metavar=("NUMBER", "STATUS"))
+    modes.add_argument("--got", nargs=2, metavar=("NUMBER", "STATUS"))
+    cli.add_argument("--again", nargs="+", metavar="NUMBER")
     args = cli.parse_args()
     if args.log is not None and (args.port is None or not 0 <= args.port <= 65535 or not 0 < (args.minutes or 0) <= 180):
         cli.error("need --port, --log and 0 < --minutes <= 180")
@@ -356,33 +387,52 @@ def main():
         cli.error("only serving uses --port and --minutes")
     if (args.make is None) == (args.marks is None):
         cli.error("use --make on its own, otherwise supply --marks")
+    if args.again and not args.read:
+        cli.error("--again needs --read LOG")
     try:
         if args.make is not None:
             with open_log(args.make, "w+") as file:
                 record(file, make_marks())
             return
-        with open_log(args.marks, "a+" if args.sent is not None or args.rate else "r") as file:
-            manifest, sent, rates = marks_file(file)
+        with open_log(args.marks, "a+" if args.sent or args.got or args.again else "r") as file:
+            manifest, sent, got = marks_file(file)
+            r = manifest["round"]
             if args.sent is not None:
                 want = manifest["tries"][args.sent]
-                if args.sent in sent:
-                    cli.error("try already sent; use a fresh marks file and log to repeat")
+                if args.sent in sent or want.get("round", 0) != r:
+                    cli.error("try already sent or not in this round")
                 record(file, dict(sent=args.sent, when=time()))
                 print(want["mark"])
-            elif args.rate:
-                n, status = args.rate
-                counts = manifest["tries"][n]["count"]
-                if n not in sent or n in rates or not isinstance(counts, dict) or status not in counts:
-                    cli.error("--rate needs a sent try from 801 to 820 and status 303 or 429, once")
-                record(file, dict(rate=n, count=counts[status]))
+            elif args.got:
+                n, status = args.got
+                if (n not in sent or manifest["tries"][n].get("round", 0) != r
+                        or not STATUS.fullmatch(status) or len(got[n]) >= (2 if n == "61" else 1)):
+                    cli.error("--got needs a sent try and one status per request")
+                record(file, dict(got=n, status=status, request=len(got[n]) + 1))
+            elif args.log is not None:
+                with open_log(args.log, "a+" if r else "w+") as log:
+                    fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    log.seek(0)
+                    windows, _, _ = read_log(log, manifest)
+                    if len(windows) != r or (r and windows[r - 1][1] is None):
+                        raise ValueError("log not ready for this round")
+                    fcntl.flock(file, fcntl.LOCK_UN)
+                    serve(args.port, args.minutes, log, manifest)
+                    log.seek(0)
+                    manifest, sent, got = marks_file(file)
+                    table(read_log(log, manifest), manifest, sent, got)
             else:
-                with open_log(args.log if args.log is not None else args.read, "w+" if args.log is not None else "r") as log:
-                    if args.log is not None:
-                        fcntl.flock(file, fcntl.LOCK_UN)   # --sent needs it while this listens
-                        serve(args.port, args.minutes, log, manifest)
-                        log.seek(0)
-                        manifest, sent, rates = marks_file(file)
-                    table(log, manifest, sent, rates)
+                with open_log(args.read) as log:
+                    data = read_log(log, manifest)
+                unclear = table(data, manifest, sent, got)
+                if args.again:
+                    windows, _, _ = data
+                    names = set(args.again)
+                    if (windows.get(r, (None, None))[1] is None or names - unclear
+                            or len(names) != len(args.again) or (names & PAIR and not PAIR <= names)):
+                        cli.error("repeat only unclear tries after the witness ends; 71 and 72 go together")
+                    fresh = make_marks()["tries"]
+                    record(file, dict(again={n: fresh[n] for n in args.again}, round=r + 1))
     except (OSError, ValueError, KeyError, TypeError):
         cli.exit(1, "stand-in: could not open files, listen or read the table\n")
 

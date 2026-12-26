@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import socket
 import stat
 import subprocess
@@ -27,6 +28,7 @@ from hass.owner_dashboard import signin, views
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "deploy/console-worker/stand_in.py"
+GUIDE = SCRIPT.with_name("STAND-IN.md")
 CLI = [sys.executable, "-B", "-I", str(SCRIPT)]
 FORM = b"Content-Type: application/x-www-form-urlencoded"
 NUMBERS = [*range(31, 40), *range(41, 47), 51, 52, 61, 62, 71, 72, 73, *range(301, 305), *range(801, 822)]
@@ -94,6 +96,9 @@ class StandIn(unittest.TestCase):
         self.assertEqual(mark, self.mark(number))
         return mark
 
+    def got(self, number, status):
+        self.cli("--got", number, status)
+
     def start(self, minutes="0.15"):
         self.child = subprocess.Popen([*CLI, "--port", "0", "--log", str(self.log), "--minutes", minutes, "--marks", str(self.marks)],
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -132,13 +137,20 @@ class StandIn(unittest.TestCase):
         # Keep actual sent/received stamps; simulate two minutes of listening at each end.
         rows = self.lines(self.log)
         if coverage:
-            rows[0]["start"] -= 300
-            rows[-1]["end"] += 300
+            for row in rows:
+                if "start" in row:
+                    row["start"] -= 300
+                if "end" in row:
+                    row["end"] += 300
         if far:
             for row in rows:
                 if row.get("visit"):
                     row["when"] -= 180
-        self.log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.write_rows(self.log, rows)
+
+    @staticmethod
+    def write_rows(path, rows):
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
     def test_make_sent_and_private_files(self):
         self.assertEqual(stat.S_IMODE(self.marks.stat().st_mode), 0o600)
@@ -157,7 +169,7 @@ class StandIn(unittest.TestCase):
         self.assertEqual(len(self.lines(self.marks)), 2)
         self.assertIsInstance(self.lines(self.marks)[1]["when"], (float, int))
         self.assertEqual(self.lines(self.marks)[1]["sent"], "31")
-        for args in (("--sent", 31), ("--sent", 999), ("--rate", 31, 303), ("--rate", 801, 303)):
+        for args in (("--sent", 31), ("--sent", 999), ("--got", 31, "oops"), ("--got", 801, 303)):
             self.assertNotEqual(self.cli(*args, check=False).returncode, 0)
         link, linkdir, hard, readlink = [self.log.with_name(name) for name in ("link", "linkdir", "hard", "readlink")]
         link.symlink_to(self.log.with_name("absent"))
@@ -207,6 +219,10 @@ class StandIn(unittest.TestCase):
         self.assertEqual(self.rows()[-1]["tries"]["62"], {**basics, "origin": True, "sec-fetch-site": True})
         self.assertEqual(get, self.ask(post(b"/admin/account", b"a=b", headers=back)))
         self.assertIn(b"404 Not Found", self.ask(request(b"/admin", headers=(cookie(self.mark(32)),))))
+        for headers in ((), (cookie(b"standin-" + b"f" * 32),)):
+            page = self.ask(request(headers=headers))
+            self.assertIn(b"200 OK", page)
+            self.assertNotIn(b"Set-Cookie:", page)
 
     def test_form_rules_on_the_same_bytes_as_handler(self):
         # Real Handler and HTTP parser; no settings, store or sign-in.
@@ -283,7 +299,7 @@ class StandIn(unittest.TestCase):
         self.start()
         self.ask(request(headers=(cookie(self.mark(31)),)) + request(headers=(cookie(self.mark(32)),)))
         row, = self.rows()
-        self.assertEqual((set(row["tries"]), row["framing"]), ({"31"}, ["bytes after request"]))
+        self.assertEqual((set(row["tries"]), row["framing"]), ({"31"}, ["extra bytes seen"]))
 
     def test_slow_visitor_does_not_block_a_quick_one_and_times_out(self):
         self.start()
@@ -323,7 +339,7 @@ class StandIn(unittest.TestCase):
         self.assertIn("headers too large", row["framing"])
 
     def test_one_try_is_claimed_once_however_many_ask_at_the_same_moment(self):
-        for args in (("--sent", "801"), ("--rate", "801", "303")):
+        for args in (("--sent", "801"), ("--got", "801", "303")):
             with self.marks.open("a") as held:   # nobody gets past the lock before all of them wait at it
                 fcntl.flock(held, fcntl.LOCK_EX)
                 asking = [subprocess.Popen([*CLI, *args, "--marks", str(self.marks)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) for _ in range(5)]
@@ -395,8 +411,9 @@ class StandIn(unittest.TestCase):
         self.assertEqual(marked["tries"]["62"], dict.fromkeys(("method", "path", "form", "host", "cookie", "origin", "sec-fetch-site"), False))
         for value in (*words, guessed, self.mark(62), sha256(words[3]).hexdigest().encode()):
             self.assertNotIn(value, self.log.read_bytes())
+        self.got(62, 404)
         table = self.finish()
-        self.assertIn("62 | 1 | 1 | wrong: cookie, form, host, method, origin, path, sec-fetch-site", table)
+        self.assertIn("62 | 1 | 1 | wrong: cookie, form, host, method, origin, path, sec-fetch-site, status", table)
         for word in (*words, guessed, self.mark(62)):
             self.assertNotIn(word.decode(), table)
 
@@ -410,31 +427,39 @@ class StandIn(unittest.TestCase):
         self.sent(33)
         self.ask(request(b"/administrator"))  # reached the witness without its cookie
         self.ask(post(b"/admin/sign-in", b"a=c", (b"Content-Length: 4",), (cookie(self.sent(44)),)), cut=True)
+        for n, status in ((31, 200), (32, 404), (33, 404), (44, 400)):
+            self.got(n, status)
         with self.connect() as slow:
             slow.sendall(b"GET / HTTP/1.1\r\n")   # lifetime wins over a request's own clock
             ended = self.finish()
             self.assertEqual(reply(slow), b"")
         self.assertIn("31 | 2 | 1 | wrong: count, path", ended)
         self.assertIn("32 | 1 | 1 | wrong: time", ended)
-        self.assertIn("44 | 1 | 0 or 1 | wrong: body cut off, form", ended)
+        self.assertIn("44 | 1 | 0 | wrong: body cut off, count, form", ended)
         self.assertEqual(self.cli("--read", self.log).stdout, ended)
         self.assertEqual(stat.S_IMODE(self.log.stat().st_mode), 0o600)
         with self.assertRaises(ConnectionRefusedError):
             self.connect()
         self.cover_window()
         table = self.cli("--read", self.log).stdout
-        self.assertIn("33 | 0 | 0 | unclear, send it again", table)
-        self.assertIn("34 | 0 | 0 | unclear, send it again", table)  # never stamped
+        self.assertIn("33 | 0 | 0 | unclear", table)
+        self.assertIn("34 | 0 | 0 | unclear", table)  # never stamped
         self.assertTrue(table.endswith("All right: no\n"))
 
     def test_all_right_including_quiet_absences_and_observed_rates(self):
-        self.start("0.12")
+        self.start("0.18")
         self.ask(request(b"/not-a-try"))   # outside the window in the simulated clock below
+        outcomes = {33: "200", 34: "404", 35: "200", 36: "404", 38: "404", 39: "404", 301: "404", 302: "404",
+                    303: "405", 51: "closed", 52: "503", 62: "200", 71: "303", 72: "303", 73: "200"}
         for n in NUMBERS:
             mark = self.sent(n)
+            status = outcomes.get(n, "400")
             if n in (31, 32, 61, 304):
+                status = "404" if n == 32 else "200"
                 for _ in range(2 if n == 61 else 1):
                     self.ask(request(b"/admin" if n == 32 else b"/admin/", headers=(cookie(mark),)))
+                if n == 61:
+                    self.got(n, status)
             elif n == 62:
                 self.ask(request(b"/admin/account", headers=(ACCOUNT[0] + mark, *ACCOUNT[1:])))
             elif n == 52:
@@ -444,32 +469,167 @@ class StandIn(unittest.TestCase):
             elif 801 <= n <= 821:
                 if n < 817 or n == 821:
                     self.ask(post(b"/admin/sign-in", b"probe=" + mark))
-                if n < 820:
-                    self.cli("--rate", n, 303 if n < 817 else 429)
-        before = self.finish(9)
-        self.assertIn("820 | 0 | needs status | unclear, send it again", before)
-        self.cli("--rate", 820, 429)
+                status = "303" if n < 817 or n == 821 else "429"
+            if n not in (31, 61, 820):
+                self.got(n, status)
+        self.finish(12)
         self.cover_window(far=True, coverage=False)
-        self.assertIn("33 | 0 | 0 | unclear, send it again", self.cli("--read", self.log).stdout)
+        self.assertIn("33 | 0 | 0 | unclear", self.cli("--read", self.log).stdout)
         self.cover_window()
+        table = self.cli("--read", self.log).stdout
+        self.assertIn("31 | 1 | 1 | unclear", table)
+        self.assertIn("61 | 2 | 2 | unclear", table)
+        self.assertIn("820 | 0 | 0 or 1 | unclear", table)
+        self.got(31, 200)
+        self.got(61, 200)
+        self.got(820, 429)
         table = self.cli("--read", self.log).stdout
         self.assertIn("33 | 0 | 0 | right", table)
         self.assertIn("61 | 2 | 2 | right", table)
         self.assertIn("801 | 1 | 1 | right", table)
         self.assertIn("820 | 0 | 0 | right", table)
         self.assertTrue(table.endswith("All right: yes\n"))
-        self.assertNotEqual(self.cli("--rate", 820, 303, check=False).returncode, 0)   # another answer for the same try: it stays as it was
-        self.assertEqual(self.cli("--read", self.log).stdout, table)
+        for n in (61, 820):
+            self.assertNotEqual(self.cli("--got", n, 303, check=False).returncode, 0)
         rows = self.lines(self.marks)
-        for more in (dict(rate="820", count=1), dict(rate="820", count=0), next(row for row in rows if "sent" in row)):
-            self.marks.write_text("".join(json.dumps(row) + "\n" for row in [*rows, more]))
+        for more in (dict(rows[-1], status="303"), rows[-1], next(row for row in rows if "sent" in row)):
+            self.write_rows(self.marks, [*rows, more])
             self.assertNotEqual(self.cli("--read", self.log, check=False).returncode, 0, more)   # twice: no table at all
-        self.marks.write_text("".join(json.dumps(dict(row, count=1) if row.get("rate") == "820" else row) + "\n" for row in rows))
+        self.write_rows(self.marks, [*rows[:-1], dict(rows[-1], status="303")])
         self.assertIn("820 | 0 | 1 | wrong: count", self.cli("--read", self.log).stdout)
-        self.marks.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.write_rows(self.marks, rows)
         other = self.log.with_name("other")
         self.cli("--make", other, marks=False)
         self.assertNotEqual(self.cli("--read", self.log, "--marks", other, marks=False, check=False).returncode, 0)
+
+        # Put the actual unmarked arrival exactly two minutes before 31, and outside all other windows.
+        origin = self.lines(self.log)
+        sent31 = next(row["when"] for row in rows if row.get("sent") == "31")
+        stranger = next(row for row in origin if row.get("visit"))
+        stranger["when"] = sent31 - 120
+        self.write_rows(self.log, origin)
+        table = self.cli("--read", self.log).stdout
+        self.assertIn("31 | 1 | 1 | unclear", table)
+        self.assertEqual(table.count("unclear"), 1)
+        self.assertNotEqual(self.cli("--again", 32, "--read", self.log, check=False).returncode, 0)
+        self.cli("--again", 31, "--read", self.log)
+        self.assertIn("31 | 0 | 1 | unclear", self.cli("--read", self.log).stdout)
+        self.assertNotEqual(self.cli("--again", 31, "--read", self.log, check=False).returncode, 0)
+        fresh = self.lines(self.marks)[-1]["again"]["31"]["mark"].encode()
+        self.assertNotEqual(fresh, self.mark(31))
+        self.assertNotEqual(self.cli("--sent", 32, check=False).returncode, 0)
+        self.start("0.035")
+        self.assertEqual(self.cli("--sent", 31).stdout.strip().encode(), fresh)
+        self.assertIn(b"Set-Cookie:", self.ask(request(headers=(cookie(fresh),))))
+        self.got(31, 200)
+        self.finish()
+        self.assertEqual(self.lines(self.log)[:len(origin)], origin)
+        self.cover_window()
+        self.assertTrue(self.cli("--read", self.log).stdout.endswith("All right: yes\n"))
+
+    def test_visitor_status_must_match_the_count_and_be_a_real_outcome(self):
+        self.start("0.045")
+        for n, status in ((33, 200), (34, "000"), (35, 503), (44, 303), (45, "closed"), (51, "closed"), (73, 404)):
+            self.sent(n)
+            self.got(n, status)
+        self.finish()
+        self.cover_window()
+        table = self.cli("--read", self.log).stdout
+        for row in ("33 | 0 | 0 | right", "34 | 0 | 0 | wrong: status", "35 | 0 | 0 | wrong: status",
+                    "44 | 0 | 1 | wrong: count", "45 | 0 | 0 | right", "51 | 0 | 0 | right", "73 | 0 | 0 | right"):
+            self.assertIn(row, table)
+
+    def test_the_quiet_minutes_count_from_the_last_answer_of_a_try(self):
+        """61 is two requests under one stamp. A stranger near the second one, or a witness that ended too soon after it, was "right" before."""
+        run = json.loads(self.marks.read_text().splitlines()[0])["run"]
+        manifest = self.lines(self.marks)[0]
+        checks = {key: True for key in ("method", "path", "form", "host", "cookie")}
+        self.write_rows(self.marks, [manifest, {"sent": "61", "when": 1000}, {"got": "61", "status": "200", "request": 1, "when": 1001},
+                                     {"got": "61", "status": "200", "request": 2, "when": 1101}])
+        for stranger, end, result in ((None, 1221, "right"), (None, 1200, "unclear"), (1150, 1300, "unclear"), (1221, 1300, "unclear"), (1222, 1300, "right"),
+                                      (1050, 1300, "unclear"), (880, 1300, "unclear"), (879, 1300, "right")):
+            with self.subTest(stranger=stranger, end=end):
+                self.write_rows(self.log, [{"run": run, "round": 0, "start": 800}, *({"when": when, "tries": {"61": checks}, "framing": []} for when in (1000, 1100)),
+                                           *([] if stranger is None else [{"when": stranger, "visit": True}]), {"end": end}])
+                self.log.chmod(0o600)
+                self.assertIn(f"61 | 2 | 2 | {result}\n", self.cli("--read", self.log).stdout)
+
+    def test_pair_needs_both_outcomes_and_the_same_arrival(self):
+        self.start("0.04")
+        m, f = self.sent(71), self.sent(72)
+        self.ask(post(b"/admin/sign-in", b"probe=" + f, headers=(cookie(m),)))
+        self.got(71, 303)
+        self.finish()
+        self.cover_window()
+        before = self.cli("--read", self.log).stdout
+        self.assertIn("71 | 1 | 1 | unclear", before)
+        self.assertIn("72 | 1 | 1 | unclear", before)
+        self.assertNotEqual(self.cli("--again", 71, "--read", self.log, check=False).returncode, 0)
+        self.got(72, 303)
+        start, both, end = self.lines(self.log)
+        self.write_rows(self.log, [start, *(dict(both, tries={n: both["tries"][n]}) for n in ("71", "72")), end])
+        self.assertIn("71 | 1 | 1 | wrong: separate arrivals", self.cli("--read", self.log).stdout)
+
+    def test_guide_shell_against_the_witness(self):
+        guide = GUIDE.read_text()
+        self.assertIn("not bytes that might have come later", guide)
+        blocks = re.findall(r"```sh\n(.*?)```", guide, re.S)
+        raw = self.log.with_name("tcp.py")
+        raw.write_text("""import socket, sys
+with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as peer:
+    peer.sendall(sys.stdin.buffer.read())
+    peer.shutdown(socket.SHUT_WR)
+    while part := peer.recv(4096):
+        sys.stdout.buffer.write(part)
+""")
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))  # curl connects to a port where nobody listens
+            self.start("0.20")
+            script = self.log.with_name("guide.sh")
+            helpers = blocks[1].replace("curl -q", "curl -q --noproxy '*' -H 'Host: theavocadoman.com'")
+            doors = blocks[2].splitlines()
+            door_lines = "\n".join([*doors[:2], doors[-1]])
+            relay = f'raw() {{ python3 -B {shlex.quote(str(raw))} {self.port}; }}'
+            raw_lines = "\n".join([relay, *blocks[4].splitlines()[1:]])
+            local = f"u=http://127.0.0.1:{self.port}"
+            fail = f'get 38 "http://127.0.0.1:{unused.getsockname()[1]}/admin/"'
+            script.write_text("\n".join([
+                'marks=$1', blocks[0].splitlines()[0], helpers, local, door_lines, blocks[3], raw_lines,
+                *blocks[5:8], 'second_iface=lo', blocks[8], fail,
+            ]))
+            ran = subprocess.run(["sh", str(script), str(self.marks)], cwd=ROOT, capture_output=True, text=True, timeout=11)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(ran.stdout.count("Set-Cookie:"), 9)  # 31 and both copies of 61
+        self.assertIn("Cache-Control: no-store, private, max-age=0", ran.stdout)
+        self.assertIn("Content-Security-Policy:", ran.stdout)
+        self.assertIn("Location: ./", ran.stdout)
+        got = [(int(row["got"]), row["status"]) for row in self.lines(self.marks) if "got" in row]
+        oversized = dict(got)[43]
+        self.assertIn(oversized, ("400", "000"))  # closing with unread bytes can reset before curl sees 400
+        self.assertEqual(got, [(31, "200"), *[(i, "404") for i in range(32, 38)],
+                               (303, "404"), (304, "404"), (41, "400"), (42, "400"), (43, oversized),
+                               *[(i, "400") for i in (44, 45, 46, 51)], (52, "000"),
+                               (61, "200"), (61, "200"), (62, "200"), (71, "303"), (72, "303"),
+                               (73, "404"), *[(i, "303") for i in range(801, 822)], (38, "000")])
+        paired = [row for row in self.rows() if "71" in row.get("tries", {})]
+        self.assertEqual(set(paired[0]["tries"]), {"71", "72"})
+
+    def test_guide_raw_cutoff_needs_verified_tls_and_the_deliberate_timeout(self):
+        blocks = re.findall(r"```sh\n(.*?)```", GUIDE.read_text(), re.S)
+        script = self.log.with_name("cutoff.sh")
+        # Stand in for the TLS client's stderr and exit code. No certificates or network here.
+        script.write_text("\n".join([
+            'marks=$1', blocks[0].splitlines()[0], blocks[1], *blocks[4].splitlines()[1:4],
+            'sent 45 && sent 51',
+            "raw() { printf 'Verification: OK\\n' >&2; return 124; }; rawgot 51 </dev/null",
+            "raw() { return 124; }; rawgot 45 </dev/null",
+            'marks=$1.other; stand --make "$marks" && sent 51',
+            "raw() { printf 'Verification: OK\\n' >&2; return 1; }; rawgot 51 </dev/null",
+        ]))
+        subprocess.run(["sh", "-e", str(script), str(self.marks)], cwd=ROOT, capture_output=True, check=True, timeout=5)
+        got = [(row["got"], row["status"]) for row in self.lines(self.marks) if "got" in row]
+        self.assertEqual(got, [("51", "closed"), ("45", "000")])
+        self.assertEqual(self.lines(self.marks.with_suffix(".jsonl.other"))[-1]["status"], "000")
 
     def test_refuses_existing_and_linked_logs(self):
         self.log.write_text("keep me", encoding="utf-8")

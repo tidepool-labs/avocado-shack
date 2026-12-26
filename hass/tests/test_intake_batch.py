@@ -759,6 +759,29 @@ class LookTests(unittest.TestCase):
         self.assertIn("return several", sent[0])
         self.assertNotIn("return several", label_reader.PROMPT)                            # Mike's own photos are read as before
 
+    def test_openai_image_request_asks_for_raw_json_without_relaxing_reply_checks(self):
+        bare = '{"name":"Pear Chips","brand":"Pinetree","size":"14 oz","category":"pantry"}'
+        parsed = json.loads(bare)
+        cases = ((bare, "stop", parsed, None),
+                 (f"```json\n{bare}\n```", "stop", {}, "shape"),
+                 ('{"name":"Pear Chips","name":"Plum Chips"}', "stop", {}, "shape"),
+                 (bare, "length", {}, "shape"),
+                 ('{"several":true}', "stop", {"several": True}, None))
+        prefix = "Respond with one raw JSON object. Start with { and end with }. Omit all Markdown, code fences and backticks. "
+        for content, finish, want, error in cases:
+            with self.subTest(content=content, finish=finish):
+                reply = {"choices": [{"finish_reason": finish, "message": {"content": content}}]}
+                transport = mock.Mock(return_value=(200, json.dumps(reply).encode()))
+                reader = intake.OneProductReader("http://127.0.0.1:1", "fixture", api="openai", transport=transport)
+                self.assertEqual((reader.read(b"\xff\xd8\xff", ("pantry",)), reader.last_error), (want, error))
+                self.assertEqual(transport.call_count, 1)
+                sent = json.loads(transport.call_args.args[1])
+                system, photo = sent["messages"]
+                self.assertEqual(sent["response_format"], {"type": "json_object"})
+                self.assertTrue(system["content"].startswith(prefix + "Also return several:"))
+                self.assertTrue(system["content"].endswith(label_reader.PROMPT + '["pantry"]'))
+                self.assertIn({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/"}}, photo["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

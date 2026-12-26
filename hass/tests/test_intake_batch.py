@@ -176,6 +176,49 @@ class IntakeTests(unittest.TestCase):
         new = self.one([UNKNOWN], {"brand": "Acme", "name": "Guava 8 oz 12 oz", "size": "8 oz"})      # one view, two sizes, not on the till
         self.assertEqual((new["verdict"], new["draft"]), ("ask", None))
 
+    def test_a_pack_count_in_any_view_has_to_agree_with_the_till(self):
+        """The reader keeps count separately; one unit's matching weight does not establish the package."""
+        front = {"name": "Milk Chocolate", "brand": "Fir", "size": "6 oz"}
+        six = {"count": "6 pack"}
+        till = [T("T1", "Fir Milk Chocolate 6 oz", JAM)]
+        cases = (
+            ([front], "linked", "same barcode"),
+            ([{**front, "count": "1"}], "linked", "same barcode"),
+            ([{**front, "size": "6 oz (170 g)", "count": "1"}], "linked", "same barcode"),
+            ([{**front, "size": "6 x 6 oz"}], "ask", "size can't be compared"),
+            ([{**front, "count": "6"}], "ask", "6 to a pack"),
+            ([{**front, **six}], "ask", "6 to a pack"),
+            ([front, six], "ask", "6 to a pack"),
+            ([{**front, "count": "1"}, six], "ask", "disagree on how many"),
+            ([{**front, "count": "6"}, {"count": "12"}], "ask", "disagree on how many"),
+        )
+        codes = (JAM, "0" + JAM)
+        for panels, expected, why in cases:
+            for ordered in (panels, panels[::-1]) if len(panels) > 1 else (panels,):
+                with self.subTest(ordered=ordered):
+                    looks = []
+                    for i, panel in enumerate(ordered):
+                        label = intake.OneProductReader.keep(panel, ["pantry"])
+                        self.assertEqual(label.get("count"), panel.get("count"))
+                        looks.append({"photo": f"{i}.jpg", "sha": str(i), "codes": [codes[i]], "label": label})
+                    row, = intake.run(looks, till, [], {})["products"]
+                    self.assertEqual(row["photos"], [look["photo"] for look in looks])
+                    self.assertEqual((row["verdict"], bool(row["draft"])), (expected, expected == "linked"), row["why"])
+                    self.assertIn(why, row["why"])
+
+    def test_a_pack_count_needs_an_explicit_till_count(self):
+        for name, count, has_till, expected in (("Milk Chocolate 6", "6", True, "ask"),
+                                                ("Milk Chocolate 6 Pack", "6", True, "linked"),
+                                                ("Milk Chocolate 12 Pack", "6", True, "ask"),
+                                                ("Milk Chocolate 6 x 6 oz", "6", True, "linked"),
+                                                ("Milk Chocolate", "6 pack", False, "ask")):
+            with self.subTest(name=name, count=count, has_till=has_till):
+                label = intake.OneProductReader.keep({"name": name, "brand": "Fir", "size": "6 oz", "count": count}, ["pantry"])
+                looks = [{"photo": "front.jpg", "sha": "front", "codes": [JAM], "label": label}]
+                till = [T("T1", f"Fir {name} 6 oz", JAM)] if has_till else []
+                row, = intake.run(looks, till, [], {})["products"]
+                self.assertEqual((row["verdict"], bool(row["draft"])), (expected, expected == "linked"), row["why"])
+
     def test_a_barcode_of_zeros_is_no_barcode(self):
         for zeros in ("00000000", "000000000000", "0000000000000", "00000000000000"):
             self.assertFalse(intake.check_digit(zeros))

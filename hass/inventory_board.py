@@ -39,6 +39,7 @@ CLASSES = {  # faults the files show by themselves
     "photo-missing": "The picture file is missing", "not-live": "On our list but not on the website", "live-old": "The website shows an older version",
     "till-gone": "Linked, but the till item is gone", "till-hidden": "Linked, but hidden on the till",
     "no-reason": "Not linked, and nobody said why", "barcode-twice": "The till has this barcode on two items",
+    "link-conflict": "Multiple active listings claim the same till item",
 }
 
 
@@ -149,8 +150,12 @@ def _barcode_key(code):
 def rows(content, links, notes, till, live, photo, known, same):
     """One row per active product: (id, name, [(state, words)] per stage, [fault classes])."""
     codes = Counter(_barcode_key(i.code) for i in till.values() if i.code)
+    active = sorted((p for p in content["products"] if p.get("status") == "active"), key=lambda p: p["id"])
+    active_ids = {p["id"] for p in active}
+    claims = Counter(link["cloverId"] for pid, link in links.items() if pid in active_ids and isinstance(link, dict)
+                     and isinstance(link.get("cloverId"), str) and link["cloverId"])
     out = []
-    for p in sorted((p for p in content["products"] if p.get("status") == "active"), key=lambda p: p["id"]):
+    for p in active:
         pid, faults, stage = p["id"], list(known.get(p["id"], [])), []
         look = photo(p)
         stage.append({"floating": (OK, "floating"), "unchecked": (WAIT, "not checked yet"), "old": (WAIT, "old picture")}.get(look, (BAD, "missing")))
@@ -159,7 +164,11 @@ def rows(content, links, notes, till, live, photo, known, same):
         stage.append((BAD, "needs a fix") if known.get(pid) else (OK, "listed"))
         link, note = links.get(pid), notes.get(pid) or {}
         cid = link.get("cloverId") if isinstance(link, dict) else note.get("cloverId") if note.get("why") == "shared" else None
-        if link:
+        if isinstance(link, dict) and isinstance(cid, str) and claims[cid] > 1:
+            stage.append((BAD, "ownership unresolved"))
+            if "link-conflict" not in faults:
+                faults.append("link-conflict")
+        elif link:
             stage.append((OK, "linked"))
         elif note.get("why") in reports.WHY:
             stage.append((WAIT if note["why"] == "ask" else OK, reports.WHY[note["why"]]))

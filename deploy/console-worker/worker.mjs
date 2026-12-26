@@ -34,7 +34,7 @@ async function form(request, soon) {
     if (!all) reader.cancel().catch(() => {});   // too long, or his time is up: nobody goes on taking it in
   }
   const told = request.headers.get("content-length");   // what of the original framing can still be seen here
-  if (told !== null && told !== String(size)) return null;
+  if (told !== null && (told !== String(size) || request.headers.has("transfer-encoding"))) return null;   // both together: two ways to say where it ends
   const whole = new Uint8Array(size);
   let at = 0;
   for (const part of parts) { whole.set(part, at); at += part.byteLength; }

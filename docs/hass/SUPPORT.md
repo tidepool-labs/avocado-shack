@@ -101,6 +101,12 @@ When Hass could not reach the model or got no usable answer, it replies "I could
 - **Next step:** after `pause changes`, commit or stash in the writer worktree, switch it to a non-main branch, or set its Git identity; re-run the check, then the owner sends `resume changes`.
 - **Stop and ask:** the worktree is gone or is the main checkout (re-running `python3 hass/editor.py init` onto a new linked worktree is attended), or changes there are not known.
 
+### `model-limit`
+The worker received a rate or usage limit refusal from the cloud model. Photo and text requests may be affected.
+Health reads a single flag in the conversation database. It makes no cloud request and reads no login file.
+The next successful cloud reply to the worker clears the flag. Local replies, other errors and elapsed time leave it in place.
+Wait for the limit to reset. Check health again after an ordinary request. Only Graham decides whether to change the model or login.
+
 ### `model`
 - **Means:** with `--model` (a loopback address only): the local model did not answer `/api/tags` within 3 s (`unreachable`), answered with an error status (`http <status>`), sent something that is not a model list (`bad reply`), or the `--model-name` model is missing (`model not installed`; a name without a tag means `:latest`). No URL or reply text is printed.
 - `--label-model NAME` checks the FAV-03 label reader's vision model on the same server in that one reply: `interpreter model not installed`, `label model not installed`, or `interpreter and label models not installed`; without `--model-name`, only the label model is checked. Names without a tag mean `:latest`; no model name is printed.

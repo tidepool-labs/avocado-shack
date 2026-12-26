@@ -19,7 +19,8 @@ rows breaking its rules: two active rows for one key, or text left on a forgotte
 backup lists no content bundle; content restores from Git only), media-store (--media DIR: media.py
 verify of the photo store, read-only, never inside the state dir; count only), disk-low (--min-free-mb: the state
 or --backups filesystem has under that many MB free; `<store>: <n> MB free` in 50-MB steps, no path), model (--model:
-one loopback GET /api/tags, 3 s; --model-name must be listed; no URL or reply printed), daily-limit (with a valid
+one loopback GET /api/tags, 3 s; --model-name must be listed; no URL or reply printed), model-limit (the worker
+recorded a cloud rate or usage limit with no later successful cloud call), daily-limit (with a valid
 interpreterDailyCap: owner messages that got the daily-limit reply on the current Pacific day, `<n> message(s) not
 read today, cap <CAP>`; only received_at is read, never text, sender, chat or id; info interpreter `<calls> of <CAP>
 today` from the usage table; a missing table counts 0). Problems carry a
@@ -119,6 +120,8 @@ def _db_checks(sdir: Path, now: datetime, outbox_minutes: int, problems: list, i
                 rows = db.execute(UNVERIFIED_SQL).fetchall()  # an H05 database without checked_at is skipped
                 if n := _older(rows, now - timedelta(hours=unverified_hours), newer=True):
                     problems.append(_problem("unverified", str(n)))
+            if "control" in tables and db.execute("SELECT 1 FROM control WHERE name = 'model-limit'").fetchone():
+                problems.append(_problem("model-limit", "cloud model rate or usage limit reached"))
             if "control" in tables and (row := db.execute(PAUSED_SQL).fetchone()):
                 try:
                     paused_at = datetime.fromisoformat(row[0])

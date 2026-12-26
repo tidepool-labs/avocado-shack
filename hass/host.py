@@ -344,7 +344,9 @@ class Worker:
             self._refresh()
             self.current = msg.provider_id
             self.stage("worker-pickup", msg.provider_id)
-            try: return handle(msg, *a, **kw)
+            try:
+                with cloud_codex.observe_limits(self._model_limit):
+                    return handle(msg, *a, **kw)
             finally:
                 # HASS-FAST-1: this message's replies go out now, not after the rest of the drain (a slow earlier message
                 # used to hold a quick command's reply). A failure here changes nothing: cycle() flushes again and raises as before.
@@ -352,6 +354,19 @@ class Worker:
                 except Exception: pass  # noqa: BLE001,S110
                 self.stage("handled", msg.provider_id)
         rx.handle = refreshed
+
+    def _model_limit(self, limited):
+        """Latch a single anonymous health flag until a cloud call succeeds. A local fallback proves nothing here."""
+        db = self.conv.db
+        try:
+            if limited:
+                db.execute(conversation.CONTROL)
+                db.execute("INSERT OR IGNORE INTO control(name, value, set_at, provider_id)"
+                           " VALUES ('model-limit', '1', ?, '')", (self.clock().isoformat(),))
+            elif db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'control'").fetchone():
+                db.execute("DELETE FROM control WHERE name = 'model-limit'")
+        except sqlite3.Error:
+            LOG.error("Could not record model limit status")
 
     def _refresh(self):
         if (rev := editor_mod.content_revision(self.worktree)) != self.rev:

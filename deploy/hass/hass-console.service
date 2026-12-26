@@ -1,5 +1,7 @@
 [Unit]
 Description=Hass console: the owners' sign-in and number pages, on this machine only (AGE-8149; template, not installed by default)
+Requires=hass-console-door.service
+After=hass-console-door.service
 StartLimitIntervalSec=300
 StartLimitBurst=20
 
@@ -16,6 +18,12 @@ RestartPreventExitStatus=2
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
+MemoryMax=192M
+TasksMax=32
+CPUQuota=100%
+LimitFSIZE=64M
+LimitNOFILE=128
+LimitCORE=0
 
 [Install]
 WantedBy=default.target

@@ -4,6 +4,7 @@ Run: python3 -B -m unittest hass.tests.test_confine
 Believable bugs caught: a console that can read the till's keys, send something out, or have a program started by the service manager; a rule that holds for one thread only; a server that goes on
 when the kernel can't shut it in; one that inherits a file, can change its metadata, get a descriptor from a Unix stream, or start a process;
 one that is shut in so well that it can't sign anybody in, or that opens the peer table before closing what it inherited.
+A holder that gives up the port on off or stays at an old port; a server that starts without a holder or shares visitors with another server.
 """
 import array
 import json
@@ -18,7 +19,7 @@ import textwrap
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as StillWaiting
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -241,16 +242,19 @@ class TheRealServer(fixture.Case):
         path.write_text(json.dumps({"state": str(self.state), "secretFile": "/nonexistent/secret", "approvals": "hold", "runtimeCommit": "0" * 40, "listen": "127.0.0.1:8080",
                                     "allowedPeers": [], "interpreter": {"url": "http://127.0.0.1:11434", "model": "m"}, "clover": clover}))
         path.chmod(0o600)
-        self.addCleanup(path.unlink)
+        self.addCleanup(path.unlink, missing_ok=True)
         return str(path)
 
-    @contextmanager
-    def running(self, port, *, before="", stderr=subprocess.PIPE, pass_fds=()):
-        # -I leaves PYTHONPATH out. CI's library path is added explicitly, without making it a read rule.
+    def starter(self, name, before=""):
+        """A file that runs console_server.py's main. -I leaves PYTHONPATH out. CI's library path is added explicitly, without making it a read rule."""
         source = "import os\nsys.path += [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p]\n"
-        source += textwrap.dedent(before) + "\nfrom hass import console_server\nsys.exit(console_server.main())\n"
-        start = script(self.state.parent / "start.py", source)
-        with subprocess.Popen([sys.executable, "-I", "-B", start, "serve", "--host", self.host_json(port)], stdout=subprocess.PIPE, stderr=stderr, text=True, pass_fds=pass_fds) as run:
+        return script(self.state.parent / name, source + textwrap.dedent(before) + "\nfrom hass import console_server\nsys.exit(console_server.main())\n")
+
+    @contextmanager
+    def running(self, port, *, before="", stderr=subprocess.PIPE, pass_fds=(), holder=True):
+        start = self.starter("start.py", before)
+        with console_server._bound(port) if holder else nullcontext(), \
+                subprocess.Popen([sys.executable, "-I", "-B", start, "serve", "--host", self.host_json(port)], stdout=subprocess.PIPE, stderr=stderr, text=True, pass_fds=pass_fds) as run:
             try:
                 yield run
             finally:
@@ -277,6 +281,100 @@ class TheRealServer(fixture.Case):
         if run.poll() is None:
             run.kill()
         self.fail(run.communicate(timeout=10))
+
+    def test_missing_door_and_taken_port_are_reported(self):
+        port = free_port()
+        with self.running(port, holder=False) as run:
+            out, errors = run.communicate(timeout=10)
+            self.assertEqual((run.returncode, json.loads(out)), (1, {"result": "door", "why": "holder missing"}), errors)
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", port))
+            with self.running(port, holder=False) as run:
+                out, errors = run.communicate(timeout=10)
+                self.assertEqual((run.returncode, json.loads(out)), (1, {"result": "door", "why": "port taken"}), errors)
+            run = subprocess.run(self.hold_command(self.host_json(port)), capture_output=True, text=True, timeout=10)
+            self.assertEqual((run.returncode, json.loads(run.stdout)), (1, {"result": "door", "why": "port taken"}), run.stderr)
+
+    def hold_command(self, host):
+        return [sys.executable, "-I", "-B", self.starter("door.py"), "hold", "--host", host]
+
+    def test_holder_notifies_only_after_shutting_itself_in(self):
+        order = mock.Mock()
+        for why in (None, confine.Unconfined(0, "canary")):
+            with self.subTest(why=why), console_server._bound(0) as door, mock.patch.object(console_server, "_bound", return_value=door), \
+                    mock.patch.dict(os.environ, NOTIFY_SOCKET="@canary"), mock.patch.object(socket, "socket") as make, \
+                    mock.patch.object(confine, "close_extra"), mock.patch.object(confine, "shut_in", side_effect=why) as shut, \
+                    mock.patch.object(console_server, "_hold_port", return_value=12345), mock.patch.object(time, "sleep"):
+                notice = make.return_value.__enter__.return_value
+                order.reset_mock()
+                for name, action in (("connect", notice.connect), ("shut_in", shut), ("send", notice.sendall)):
+                    order.attach_mock(action, name)
+                if why is None:
+                    self.assertEqual(console_server._hold(self.state, 12346), 3)
+                else:
+                    with self.assertRaises(confine.Unconfined):
+                        console_server._hold(self.state, 12346)
+                calls = [mock.call.connect("\0canary"), mock.call.shut_in([self.state], [])]
+                if why is None:
+                    calls.append(mock.call.send(b"READY=1"))
+                self.assertEqual(order.mock_calls, calls)
+
+    @contextmanager
+    def holding(self, path, port, *, pass_fds=()):
+        with subprocess.Popen(self.hold_command(path), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=pass_fds) as door:
+            try:
+                deadline = time.monotonic() + 10
+                while door.poll() is None and time.monotonic() < deadline:
+                    with console_server._bound(port) as trying:
+                        if console_server._at_the_port(trying)[0]:
+                            status = Path(f"/proc/{door.pid}/status").read_text()
+                            if "NoNewPrivs:\t1" in status and "Seccomp:\t2" in status:
+                                break
+                    time.sleep(0.05)
+                else:
+                    door.kill()
+                    self.fail(door.communicate(timeout=5))
+                yield door
+            finally:
+                door.kill()
+
+    def test_holder_needs_only_the_port_and_keeps_it_when_settings_are_replaced(self):
+        port, new_port = free_port(), free_port()
+        while port == new_port:
+            new_port = free_port()
+        path = self.state.parent / "minimal-host.json"
+        path.write_text(json.dumps({"state": str(self.state)}))
+        path.chmod(0o600)
+        canary = self.state.parent / "inherited-holder"
+        canary.touch()
+        self.set({"on": False, "port": port, "site": 1, "people": None}, ownerChats=None)
+        with canary.open() as inherited, self.holding(str(path), port, pass_fds=(inherited.fileno(),)) as door:
+            self.assertNotEqual(Path(f"/proc/{door.pid}/fd/{inherited.fileno()}").resolve(), canary)
+            # off writes with replacement, not in place. Same port, still held by the same process.
+            replace = console_server.editor._write_json
+            replace(self.state / "config.json", {"settings": {"console": {"port": port, "on": False}}})
+            time.sleep(0.65)
+            self.assertIsNone(door.poll())
+            with self.assertRaises(OSError), socket.socket() as other:
+                other.bind(("127.0.0.1", port))
+            replace(self.state / "config.json", {"settings": {"console": {"port": new_port, "on": False}}})
+            out, errors = door.communicate(timeout=10)
+            self.assertEqual((door.returncode, json.loads(out)), (3, {"result": "replaced"}), errors)
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", port))
+        with self.holding(str(path), new_port):
+            pass
+
+    def test_second_server_is_refused_and_a_running_server_outlasts_the_holder(self):
+        port = free_port()
+        with self.holding(self.host_json(port), port) as door, self.running(port, holder=False) as first:
+            self.ready(first, port)
+            with self.running(port, holder=False) as second:
+                out, errors = second.communicate(timeout=10)
+                self.assertEqual((second.returncode, json.loads(out)), (1, {"result": "door", "why": "server already running"}), errors)
+            door.terminate()
+            self.assertEqual(door.wait(timeout=5), -signal.SIGTERM)
+            self.assertEqual(self.ask(port, "GET", "/admin/sign-in")[0], 200)
 
     def test_it_signs_in_shows_the_till_and_texts_from_inside(self):
         port = free_port()
@@ -501,11 +599,11 @@ class TheRealServer(fixture.Case):
     def test_what_it_may_touch(self):
         """The settings and the till data to read, its own folder to write. Not the folder they are in, where the chats and the prepared changes are."""
         order = mock.Mock()
-        with mock.patch.object(confine, "shut_in", side_effect=confine.Unconfined(0, "x")) as asked, mock.patch.object(confine, "close_extra") as close, \
+        with console_server._bound(0) as door, mock.patch.object(confine, "shut_in", side_effect=confine.Unconfined(0, "x")) as asked, mock.patch.object(confine, "close_extra") as close, \
                 mock.patch.object(console_server.Server, "open_peer_table") as table, mock.patch("builtins.print"), mock.patch.dict(os.environ), ISOLATED:
             for name, action in (("close_extra", close), ("open_peer_table", table), ("shut_in", asked)):
                 order.attach_mock(action, name)
-            console_server.main(["serve", "--host", self.host_json(free_port())])
+            console_server.main(["serve", "--host", self.host_json(door.getsockname()[1])])
         self.assertEqual([call[0] for call in order.mock_calls], ["close_extra", "open_peer_table", "shut_in"])
         (read, write), state = asked.call_args[0], self.state.resolve()
         self.assertEqual([Path(p).resolve() for p in write], [state / "console"])
@@ -527,7 +625,7 @@ class TheRealServer(fixture.Case):
                 raise PermissionError("canary")
             return real(path, flags, *args, **kw)
 
-        with mock.patch.object(os, "open", open_file), mock.patch.object(confine, "close_extra", side_effect=lambda _: order.append("close extra")), \
+        with console_server._bound(port), mock.patch.object(os, "open", open_file), mock.patch.object(confine, "close_extra", side_effect=lambda *_: order.append("close extra")), \
                 mock.patch.object(confine, "shut_in") as shut, mock.patch.object(console_server.Server, "serve_forever") as serve, \
                 mock.patch("builtins.print") as out, mock.patch.dict(os.environ), ISOLATED:
             self.assertEqual(console_server.main(["serve", "--host", self.host_json(port)]), 2)

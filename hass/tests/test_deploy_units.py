@@ -5,7 +5,7 @@ from pathlib import Path
 
 DIR = Path(__file__).resolve().parents[2] / "deploy" / "hass"
 RUNTIME = "%h/.local/share/hass/runtime/hass/"
-SERVICES = ("hass-receiver", "hass-worker", "hass-health", "hass-backup", "hass-clover-sync", "hass-clover-report", "hass-console")
+SERVICES = ("hass-receiver", "hass-worker", "hass-health", "hass-backup", "hass-clover-sync", "hass-clover-report", "hass-console", "hass-console-door")
 
 
 def parse(name):
@@ -70,6 +70,27 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(service["ExecStart"], "/usr/bin/python3 -B -I %h/.local/share/hass/runtime/hass/console_server.py serve --host %h/.local/state/hass/host/host.json")
         self.assertEqual((service["Restart"], service["RestartPreventExitStatus"], cp["Unit"]["StartLimitBurst"]), ("on-failure", "2", "20"))
         self.assertIn("not installed by default", cp["Unit"]["Description"])
+
+    def test_the_door_is_ready_first_and_does_not_stop_with_the_console(self):
+        """Believable bugs caught: starting before the port is held, and taking the door down on a console stop."""
+        console = parse("hass-console.service")["Unit"]
+        door = parse("hass-console-door.service")
+        self.assertEqual((console["Requires"], console["After"]), ("hass-console-door.service",) * 2)
+        self.assertNotIn("Install", door)
+        for key in ("PartOf", "BindsTo", "Requires", "PropagatesStopTo", "StopPropagatedFrom"):
+            self.assertNotIn(key, door["Unit"])
+        self.assertNotIn("PropagatesStopTo", console)
+        self.assertFalse(door["Unit"].getboolean("StopWhenUnneeded", False))
+        service = door["Service"]
+        self.assertEqual((service["Type"], service["NotifyAccess"], service["Restart"], service["RestartPreventExitStatus"]), ("notify", "main", "on-failure", "2"))
+        self.assertEqual(service["ExecStart"], "/usr/bin/python3 -B -I %h/.local/share/hass/runtime/hass/console_server.py hold --host %h/.local/state/hass/host/host.json")
+
+    def test_the_console_has_the_probed_limits(self):
+        """Believable bug caught: the service still runs, but a limit on what it can use has disappeared."""
+        service = parse("hass-console.service")["Service"]
+        for key, value in (("MemoryMax", "192M"), ("TasksMax", "32"), ("CPUQuota", "100%"), ("LimitFSIZE", "64M"), ("LimitNOFILE", "128"), ("LimitCORE", "0")):
+            with self.subTest(key=key):
+                self.assertEqual(service.get(key), value)
 
     def test_clover_sync_is_a_read_only_hourly_oneshot(self):
         """HASS-CLOVER-2: a template only (the operator installs it after review); the token is never in the unit."""

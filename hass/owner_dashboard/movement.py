@@ -151,7 +151,8 @@ def observed(view, history, window):
         shared = common(group)
         value = sum((drops[row.key][n] for row in group for n in shared), Decimal(0)) if shared else None
         totals.append((unit, value, assess(shared)))
-    unlisted = len({k for _, counts in reads for k in counts} - {i.key for i in view.items})
+    unlisted = len({k for at, counts in reads if window is not None and at in window for k in counts}
+                   - {i.key for i in view.items})
     return Movement(LABEL, "shown", None, assess(common(rows)), tuple(rows), tuple(totals), tuple(excluded), unlisted)
 
 

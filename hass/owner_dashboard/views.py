@@ -34,7 +34,7 @@ from hass.clover import cache
 from hass.clover.mapper import format_money, norm_name
 
 from . import OFF
-from . import access, inventory, movement, periods
+from . import access, display, inventory, movement, periods
 
 _HERE = Path(__file__).resolve().parent
 CSS = (_HERE / "static" / "dashboard.css").read_text(encoding="utf-8")
@@ -184,7 +184,7 @@ _PANELS = (("Sales", "Not available: no qualified sales source. The till cache h
            ("Website", "Not available yet."),
            ("Hass activity", "Not available yet."))
 _ALERT_ROWS = 10           # per alert list on the overview; the inventory page lists every row
-_PAGES = (("/", "Overview", "./"), ("/sells", "What sells", "sells"), ("/inventory", "Inventory", "inventory"))   # relative links, so a mount prefix works
+_PAGES = (("/", "Overview", "./"), ("/inventory", "Inventory", "inventory"), ("/sells", "Stock decreases", "sells"))
 _BELOW_ZERO = ("A count below zero is not the shelf count: each sale takes one off, and the starting count was never typed in. "
                "\"Out\" says nothing about the shelf there.")
 _UNIVERSAL_NOTE = "Hidden and unavailable items never raise an alert; they stay in the full list."
@@ -204,7 +204,7 @@ def _status(view):
             return "Till snapshot: not available."
         tail = f" ({_FRESHNESS['unreachable']})" if view.freshness == "unreachable" else ""
         return f"Till snapshot: none read yet{tail}."
-    stamp = f"{view.as_of.astimezone(periods.PACIFIC):%Y-%m-%d %H:%M} Pacific"
+    stamp = display.when(view.as_of)
     return f"Till snapshot ({_FRESHNESS[view.freshness]}): last good read {stamp}."
 
 
@@ -246,9 +246,8 @@ def _range(key, now):
     span = periods.bounds(key, now)
     if span.current is None:
         return "All time: each measure starts at its earliest proven record; there is no earlier period to compare."
-    start, end = (moment.astimezone(periods.PACIFIC) for moment in (span.current.start, span.current.end))
-    return (f"{_LABEL[key]}: {start:%a %Y-%m-%d %H:%M} to {end:%a %Y-%m-%d %H:%M} Pacific, "
-            f"compared with the {span.comparison} to the same point.")
+    return (f"{_LABEL[key]} · {display.intervals((span.current,))} Pacific. "
+            f"Comparisons use the {span.comparison} to the same point.")
 
 
 def _nav(path, key, now, keep=()):
@@ -403,12 +402,41 @@ def _inventory_list(grant, params, sources, now):
 
 
 def _counted(cov):
-    """How much of the period a number stands on: \"45 of 46 h\". A zero over part of the period says nothing about the rest."""
-    seen, missed = (sum((s.end - s.start).total_seconds() for s in part) / 3600 for part in (cov.spans, cov.gaps))
-    return f"{round(seen) or 'under 1'} of {round(seen + missed) or 'under 1'} h"
+    partial = " (partial)" if cov.gaps else ""
+    return f"{display.duration(cov.spans)} of {display.duration(cov.spans + cov.gaps)}{partial}"
 
 
-_LEFT_OUT = {"no-count-now": "the till keeps no count", "item-changed": "the item was edited on the till in this period",
+def _read_times(cov):
+    gaps = f" Gaps from {display.intervals(cov.gaps)}." if cov.gaps else ""
+    return f"Counted from {display.intervals(cov.spans)}.{gaps}"
+
+
+def _breakdown(moves):
+    """Only total named, like units over the exact intervals common to the included items."""
+    totals = []
+    for unit, value, cov in moves.totals:
+        if not unit:
+            continue
+        if value is None:
+            totals.append(f"<li>{escape(unit)} has no shared interval.</li>")
+        else:
+            totals.append(f"<li><strong>{_number(value)} {escape(unit)}</strong> · {_read_times(cov)}</li>")
+    detail = "".join(f"<li><strong>{escape(r.name)}</strong> · {r.pairs} {'pair' if r.pairs == 1 else 'pairs'}. {_read_times(r.coverage)}</li>"
+                     for r in moves.rows)
+    missing = (f"<p>Items in these reads missing from the current till list and omitted here: {moves.unlisted}.</p>"
+               if moves.unlisted else "")
+    if not detail:
+        return missing
+    by_unit = ("<h2>Decreases by unit</h2><p>Only intervals shared by the listed items in each named unit count. "
+               "Items without a unit have no combined total.</p><ul>" + "".join(totals) + "</ul>") if totals else ""
+    minutes = int(movement.MAX_GAP.total_seconds() // 60)
+    return (f'{by_unit}<details><summary>Which till reads counted?</summary>'
+            f'<p>Both reads must fall inside the period and be at most {minutes} minutes apart. '
+            'Restocks do not cancel drops. A missing count or an uncertain unit leaves a gap.</p>'
+            f'<ul>{detail}</ul></details>{missing}')
+
+
+_LEFT_OUT = {"no-count-now": "the till keeps no count", "item-changed": "earlier item details could not be verified",
              "no-comparable-pair": "no two readings close enough together"}
 
 
@@ -434,14 +462,16 @@ def _sells(grant, params, sources, now):
         rows = "\n".join(f'<tr><td class="num">{n}</td><th scope="row">{_item_link(items[r.key], key)}</th>'
                          f'<td class="num">{_number(r.decrease)}{" " + escape(r.unit) if r.unit else ""}</td><td class="num">{_counted(r.coverage)}</td></tr>'
                          for n, r in enumerate(gone, 1))
-        head = "".join(f'<th scope="col">{c}</th>' for c in ("", "Item", "Went out", "Counted over"))
-        table = (f'<table class="sells"><caption>{len(gone)} items</caption><thead><tr>{head}</tr></thead>\n<tbody>\n{rows}\n</tbody></table>'
+        head = "".join(f'<th scope="col">{c}</th>' for c in ("#", "Item", "Decrease", "Time counted"))
+        table = (f'<div class="table-scroll" role="region" aria-labelledby="drops" tabindex="0">'
+                 f'<table class="sells"><caption id="drops">{len(gone)} items with drops</caption><thead><tr>{head}</tr></thead>\n<tbody>\n{rows}\n</tbody></table></div>'
                  if gone else "<p>No count went down in the hours that could be counted. The list below says how many that were.</p>" if moves.rows else
                  "<p>Nothing could be counted in this period, so this page can't say what went out.</p>")
         body = "\n".join(p for p in (table, _names("No drop seen", [(r.name, "counted over " + _counted(r.coverage)) for r in moves.rows if r.decrease == 0]),
-                                     _names("Not counted", [(name, _LEFT_OUT[why]) for _, name, why in moves.excluded])) if p)
-    return _page("What sells", _TEMPLATES["sells"].substitute(_nav("/sells", key, now), status=escape(_status(view)),
-                                                              label=escape(movement.LABEL), body=body))
+                                     _names("Not counted", [(name, _LEFT_OUT[why]) for _, name, why in moves.excluded]),
+                                     _breakdown(moves)) if p)
+    return _page("Stock decreases", _TEMPLATES["sells"].substitute(_nav("/sells", key, now), status=escape(_status(view)),
+                                                                   label=escape(movement.LABEL), body=body))
 
 
 def _item_page(grant, params, sources, now):
@@ -453,19 +483,24 @@ def _item_page(grant, params, sources, now):
     if item is None:
         raise _BadParameter("no such item")
     none = '<span class="muted">none</span>'
-    changed = f"{item.modified.astimezone(periods.PACIFIC):%Y-%m-%d %H:%M} Pacific" if item.modified else '<span class="muted">unknown</span>'
+    changed = display.when(item.modified) if item.modified else '<span class="muted">unknown</span>'
     facts = [("Price", _price(item)), ("Count", f'{_count(item)} <span class="st st-{item.count_state}">{_STATUS[item.count_state]}</span>'),
              ("On the till", _SHOWN[item.visibility]), ("SKU", escape(item.sku or "") or none), ("Barcode", escape(item.barcode or "") or none),
              ("Category", escape(", ".join(item.categories)) or none), ("Last edited on the till", changed)]
-    recent = ("today", "week", "month")
+    recent = tuple(dict.fromkeys(("today", "week", "month", key)))
+    intervals = []
     for k, moved in zip(recent, sources["till"].moves(replace(view, items=(item,)), now, *recent)):
         rows = moved.rows
+        if rows:
+            intervals.append(f"<li><strong>{_LABEL[k]}</strong> · {_read_times(rows[0].coverage)}</li>")
         facts.append((f"Went out, {_LABEL[k].lower()}", f"{_number(rows[0].decrease)}{' ' + escape(rows[0].unit) if rows[0].unit else ''} "
                       f'<span class="muted">counted over {_counted(rows[0].coverage)}</span>' if rows else '<span class="muted">not counted</span>'))
     below = f'<p class="note">{escape(_BELOW_ZERO)}</p>' if item.on_hand is not None and item.on_hand < 0 else ""
     body = _TEMPLATES["item"].substitute(_nav("/item", key, now, [("key", item.key)]), name=escape(item.name), status=escape(_status(view)),
                                          facts="".join(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in facts),
-                                         detail=_detail(view), below=below, label=escape(movement.LABEL))
+                                         detail=_detail(view), below=below, label=escape(movement.LABEL),
+                                         reads=('<details><summary>Which till reads counted?</summary><ul>'
+                                                + "".join(intervals) + "</ul></details>") if intervals else "")
     return _page(item.name, body)
 
 

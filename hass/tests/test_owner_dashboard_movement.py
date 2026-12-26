@@ -125,6 +125,7 @@ class ObservedDecreases(unittest.TestCase):
         self.assertEqual(got.excluded, EXCLUDED)
         self.assertEqual(totals_of(got), TOTALS)
         self.assertEqual(got.unlisted, 1)                                # MV-H: history only, never shown
+        self.assertEqual(movement.observed(self.view, self.history, Range(T3, PAGE)).unlisted, 0)
         cov = got.coverage                                               # counted for every row: T4-T6 only
         self.assertEqual((cov.state, cov.basis, cov.freshness, cov.as_of), ("partial", "estimated", "fresh", T6))
         self.assertEqual(cov.spans, LATE)

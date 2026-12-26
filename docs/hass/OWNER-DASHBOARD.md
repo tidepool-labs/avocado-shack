@@ -122,10 +122,9 @@ Two pages, both behind the gate and both read only. Proof: V02 page journey in
   unreadable, Count withheld); a missing count is never 0. Bad or out-of-range values are a fixed 400.
 - The period selector is carried between pages but never changes the inventory. Expired (over 24 h) or unknown-age
   counts are withheld on both pages; another till's cache shows nothing at all.
-- **What sells** (`/sells`, AGE-7674): what left the till's own counts in the chosen period, most first, from `movement.py`. It
-  carries that module's label (count edits are in it, it is not sales), says that a sale rung up without picking the item is missing, and, per item, over how many hours of the period it could be counted.
-  Items with no drop seen are listed with those hours too, because a zero over part of the period says nothing about the rest; items that could
-  not be counted are listed with the reason. With no usable readings the page says it can't tell, never "nothing".
+- **Stock decreases** (`/sells`) shows drops between comparable till reads, including count edits. It separates items with no
+  observed drop from items without usable readings. Expand **Which till reads counted?** for each item's Pacific intervals
+  and gaps. Each named unit has a subtotal only across intervals shared by its counted rows. Unnamed units stay separate.
 - **One item** (`/item?key=`): price, count, SKU, barcode, category, visibility, last edit, and what went out today, this week and
   this month. An unknown item is the fixed 400. A count below zero is explained: no starting count was ever typed in.
 - On a phone the item list shows name, count, status and price; the other columns are on the item's page.
@@ -196,7 +195,7 @@ figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate
 
 | Source | Decision | Owning task |
 | --- | --- | --- |
-| Till inventory | Use the existing private, same-till cache snapshot with its freshness rules (fresh to 20 min, no counts after 24 h). A missing count is not zero. Never trigger a sync. | T008 |
+| Till inventory | Use the existing private, same-till cache snapshot with its freshness rules (fresh to 75 min, no counts after 24 h). A missing count is not zero. Never trigger a sync. | T008 |
 | Stock movement | Observed count decreases only, labelled as including stock edits, never as sales. | T015 |
 | Sales, refunds, orders | Unavailable: the cache holds no orders, payments or refunds. Needs a separately qualified read-only source. | T010 |
 | Purchase costs, margin | Unavailable without effective-dated costs, item links and qualified sales. A current note never fills history. | T017 |

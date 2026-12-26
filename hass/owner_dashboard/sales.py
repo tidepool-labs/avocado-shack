@@ -206,6 +206,17 @@ def _amount(event):
     return -event.refund_cents
 
 
+def cost_lines(projection, window, now):
+    """Return the signed cents already counted in net sales, plus eligible units for costing.
+
+    No qualified cost basis exists for adjustments. Keep their signed amounts in coverage.
+    """
+    events, cov = _counted(projection, window, now)
+    if events is None:
+        return None, cov, _why(cov)
+    return tuple((_amount(e), e if e.kind == "completed-sale" else None) for e in events), cov, None
+
+
 def _attribution(event, originals):
     """(item or None, category) a line is ranked under."""
     if event.kind == "completed-sale":

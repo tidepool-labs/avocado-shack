@@ -153,7 +153,8 @@ _BASIS_WORDS = r"lbs?|pounds?|each|items?|baskets?"
 _SALE_BASIS = re.compile(
     r"(?P<amount>\$\s*\d+(?:\.[\do]+)?|\b(?:dollars?|bucks?|cents?|usd)\b|\b\d+(?:\.\d+)?)"
     r"(?P<basis>\s*(?:/|(?:per|a|an|for|by)\b|(?:per|a)(?=[a-z]+$)).*"
-    r"|\s+(?:" + _BASIS_WORDS + r"|apiece)\b.*"
+    r"|\s+(?:" + _BASIS_WORDS + r"|apiece)\b\s+(?:(?:or|and)\s+)?"
+    r"(?=(?:per|a|an|" + _BASIS_WORDS + r"|apiece)\b|/).*"
     r"|\s+(?:" + "|".join(UNIT_WORDS) + r"|kilos?|kilograms?|liters?|litres?))$", re.I,
 )
 
@@ -214,7 +215,8 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
         if (explicit and not (purchase or cost or qty)
                 and (money or retail or not explicit["amount"][0].isdigit())
                 and not _INLINE_COST.search(priced[:explicit.start()])):
-            suffix = explicit["basis"]
+            # A correction like "per lb instead" doesn't introduce another basis.
+            suffix = re.sub(r"\s+instead$", "", explicit["basis"], flags=re.I)
             units = {_parse_sold_by(unit) or "basket" for unit in re.findall(basis, suffix, re.I)}
             if not ((re.fullmatch(basis + r"+", suffix, re.I) and len(units) == 1)
                     or re.fullmatch(r"\s*(?:apiece|a\s+piece|per\s+(?:unit|piece))", suffix, re.I)):

@@ -3,6 +3,8 @@ and makes no cloud connection: CodexTransport hands the chat request to cloud_co
 text back in the chat shape for the unchanged openai parser. A failure is _Failed("codex-<code>") plus `ALERTS hass-cloud: <code>`
 (once per code per hour); never a prompt, image, body or credential. Check: python3 -B hass/cloud_codex.py check --host H."""
 import json, logging, os, re, shutil, subprocess, sys, threading, time  # noqa: E401
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hass.clover import chat  # noqa: E402
@@ -77,11 +79,38 @@ def with_profile(request, profile):
     """AGE-1713: the runner request, plus "profile" when the block names an anthropicProfile (Claude through that Hermes profile)."""
     return {**request, "profile": profile} if profile else request
 
+
+# One common boundary for simple (including photo and correction calls) and classic reads.
+# Only a worker handling a message opts in. A probe or another worker cannot clear its alert.
+_limit_observer = ContextVar("hass_limit_observer", default=None)
+
+
+@contextmanager
+def observe_limits(record):
+    scope = _limit_observer.set(record)
+    try:
+        yield
+    finally:
+        _limit_observer.reset(scope)
+
+
 class Runner:
     """runner(request) -> the runner's one JSON line as a dict (one subprocess per call; request on stdin, never argv)."""
     def __init__(self, launcher=None):
         self.launcher, self.found = launcher, None
+
     def __call__(self, request):
+        result = self._run(request)
+        record = _limit_observer.get()
+        if record is not None and isinstance(result, dict):
+            # Both providers map a 429 to rate. "usage" is a malformed request.
+            if result.get("ok") is False and result.get("code") == "rate":
+                record(True)
+            elif result.get("ok") is True and isinstance(result.get("text"), str) and result["text"].strip():
+                record(False)
+        return result
+
+    def _run(self, request):
         from hass.photo_polish import find_hermes
         self.found = self.found or find_hermes(self.launcher or shutil.which("hermes") or os.path.expanduser("~/.local/bin/hermes"))
         if self.found is None: return {"ok": False, "code": "hermes"}

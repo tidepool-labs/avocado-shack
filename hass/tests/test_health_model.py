@@ -2,12 +2,13 @@
 
 Fake transports and one loopback test server; temp 0700 state dirs and an injected clock. Never the real model or state.
 """
-import contextlib, hashlib, http.server, io, json, os, shutil, tempfile, threading, unittest  # noqa: E401
+import contextlib, hashlib, http.server, io, json, os, shutil, sqlite3, tempfile, threading, unittest  # noqa: E401
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
-from hass import health
+from hass import cloud_codex, health, host
 
 NOW = datetime(2026, 11, 2, 17, 0, tzinfo=timezone.utc)
 SETTINGS = {"ownerSenders": ["owner@example.invalid"], "ownerChat": "chat@example.invalid", "approvalTtlSeconds": 600}
@@ -109,6 +110,44 @@ class HealthModelTest(unittest.TestCase):
         for transport, notify in runs:
             code, doc, _ = self.run_health("--model", URL, "--seen", seen, transport=transport)
             self.assertEqual((code, doc["notify"]), (1 if doc["problems"] else 0, notify))
+
+    def test_worker_limit_survives_other_steps_until_a_cloud_success(self):
+        # The simple photo path bypasses interpreter_audit. Exercise the worker and common runner,
+        # replacing the external call only. No host config, network, model or real inbox.
+        db = sqlite3.connect(self.state / health.DB, isolation_level=None)
+        self.addCleanup(db.close)
+        conv = SimpleNamespace(db=db, settings=SETTINGS, interpreter=None, flush=mock.Mock())
+        runner = cloud_codex.Runner()
+        rx = SimpleNamespace(handle=lambda msg: runner({}))
+        with mock.patch.object(host.editor_mod, "content_revision", return_value="fixture"):
+            host.Worker(conv, rx, None, self.tmp, None, clock=lambda: NOW)
+            message = SimpleNamespace(provider_id=MARK)
+            alert = self.tmp / "alerts"
+            flags = ("--seen", str(self.tmp / "seen"), "--alert-log", str(alert))
+
+            def step(result, worker=True):
+                with mock.patch.object(runner, "_run", return_value=result) as call:
+                    self.assertIs(rx.handle(message) if worker else runner({}), result)
+                    call.assert_called_once()
+
+            step({"ok": False, "code": "usage"})  # runner syntax error
+            self.assertEqual(self.run_health(*flags)[0], 0)
+            step({"ok": False, "code": "rate", "detail": MARK})
+            code, doc, _ = self.run_health(*flags, "--model", URL, transport=reply(200, TAGS))
+            self.assertEqual((code, doc["notify"], doc["problems"]), (1, True, [
+                {"check": "model-limit", "detail": "cloud model rate or usage limit reached"}]))
+            self.assertNotIn(MARK, str(db.execute("SELECT * FROM control").fetchall()))
+            step({"ok": False, "code": "timeout"})
+            step({"ok": True, "text": " "})
+            step({"ok": True, "text": MARK}, worker=False)  # a probe must not clear the worker's flag
+            code, doc, _ = self.run_health(*flags)
+            self.assertEqual((code, doc["notify"]), (1, False))
+            step({"ok": True, "text": MARK})
+            code, doc, _ = self.run_health(*flags)
+            self.assertEqual((code, doc["ok"], doc["notify"]), (0, True, True))
+            lines = alert.read_text()
+            self.assertNotIn(MARK, lines)
+            self.assertEqual([row.split()[-1] for row in lines.splitlines()], ["ok", "model-limit", "ok"])
 
     def test_bad_flags_are_usage_errors_and_read_nothing(self):
         for extra in (["--model", "https://127.0.0.1"], ["--model", "http://192.168.1.2:11434"],

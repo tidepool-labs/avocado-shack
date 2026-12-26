@@ -165,9 +165,12 @@ def picture(product, inbox, out, st, model, cache):
                 matches = old.get("picture_sha256") == render.sha(webp_at.read_bytes())
             except OSError:
                 matches = False
-            if (matches and old.get("result") == "pass" and old.get("fails") == [] and old.get("photo") == photo
+            # A pass without a known background cannot tell the card whether to ask for inspection.
+            background = old.get("background")
+            if (background in ("busy", "plain") and matches and old.get("result") == "pass"
+                    and old.get("fails") == [] and old.get("photo") == photo
                     and old.get("photo_sha256") == hashes[photo] and old.get("rules") == st["rules"]):
-                return {"name": name, "photo": photo, "tried": tried, "busy": old.get("background") == "busy"}
+                return {"name": name, "photo": photo, "tried": tried, "busy": background == "busy"}
         try:
             webp, note = render.render(data, st, model, cache)
         except (render.Held, OSError, ValueError, Image.DecompressionBombError) as e:

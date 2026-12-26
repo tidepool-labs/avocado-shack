@@ -79,7 +79,7 @@ const json = body => ({contentType: 'application/json', body: JSON.stringify(bod
     }
     console.log('PASS: home, /hike, /hike/, 404 and deep 404 load and work with zero CSP violations (390 and 1440)');
 
-    // 2. Synthetic owner states under the policy: notice, special, banner, availability, next hike, .ics, Maps link.
+    // 2. Synthetic owner states under the policy; public catalog still omits stock.
     {
       const {ctx, seen} = await watch(browser, fake.base, {viewport: {width: 1440, height: 900}});
       const event = {id: 'csp-1', title: 'Synthetic CSP hike', status: 'scheduled', startsAt: '2036-12-06T09:00:00-08:00', timezone: 'America/Los_Angeles',
@@ -94,7 +94,8 @@ const json = body => ({contentType: 'application/json', body: JSON.stringify(bod
       assert.equal(await page.evaluate(() => window.__pwn), undefined, 'owner text never ran');
       assert.equal(await page.locator('main > .weekly-specials').isVisible(), true, 'special shown');
       assert.equal(await page.locator('[data-banner]').isVisible(), true, 'banner shown');
-      assert.match(await page.locator('body').innerText(), /Available today/, 'checked availability badge');
+      assert.equal(await page.locator('#catalog-grid .availability, #avail-filter').count(), 0, 'no public stock display');
+      assert.doesNotMatch(await page.request.get(fake.base + '/catalog-products.js').then(r => r.text()), /"availability(?:State|CheckedOn)"/, 'no public stock fields');
       assert.match(await page.locator('#next-hike-line').innerText(), /^Next hike: .*December 6.* - Synthetic CSP hike$/, 'next-hike line');
       await page.goto(fake.base + '/hike/'); await page.locator('#upcoming-hikes article').first().waitFor();
       const maps = await page.locator('#upcoming-hikes a[href^="https://www.google.com/maps/"]').first().getAttribute('href');
@@ -104,7 +105,7 @@ const json = body => ({contentType: 'application/json', body: JSON.stringify(bod
       const ics = fs.readFileSync(await download.path(), 'utf8');
       assert.ok(ics.startsWith('BEGIN:VCALENDAR\r\n') && ics.includes('SUMMARY:Synthetic CSP hike') && ics.includes('LOCATION:Test trailhead'), '.ics bytes');
       clean(seen, 'synthetic owner states'); await ctx.close();
-      console.log('PASS: notice with hostile text, special, banner, availability, next-hike line, .ics download and Maps link work under the policy');
+      console.log('PASS: notice with hostile text, special, banner, next-hike line, .ics download and Maps link work under the policy; public stock stays absent');
     }
 
     // 3. Negative controls: the same real home page with forbidden sources injected after the policy meta.

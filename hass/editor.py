@@ -22,8 +22,9 @@ from hass.ops import (  # noqa: E402
     NeedsDetails, NotFound, OpContext, Refused, check_args, has_control_chars, load_registry)
 
 CONTENT_PATHS = tuple(f"hass/content/{n}.json" for n in ("products", "makers", "community", "store"))
+CATALOG_CARD_PATH = f"hass/templates/{sitegen.CATALOG_CARD}"
 HOME_PARTS = tuple(f"hass/templates/home/{n}.html" for n in (  # AVB-19-B1: the home/hike page parts (sitegen.front_parts)
-    "banner", "footer", "hike-footer", "hike-nav", "market", "nav", "newsletter", "our-way", "strip", "visit"))
+    "banner", "catalog-card", "footer", "hike-footer", "hike-nav", "market", "nav", "newsletter", "our-way", "strip", "visit"))
 INFO_PATHS = tuple(page + "/index.html" for page in sitegen.INFO_PAGES)
 REVISION_PATHS = tuple(sorted(CONTENT_PATHS + HOME_PARTS + ("hass/templates/index.html", "hass/templates/hike/index.html",
                                                         "hass/templates/info/index.html")))
@@ -47,7 +48,10 @@ def content_revision(root, *, previous=False) -> str:
         newsletter = tuple(f"hass/templates/{rel}" for rel in sitegen.NEWSLETTER_TEMPLATES)
         paths = tuple(sorted(paths + newsletter + (sitegen.SITE_PREFIX + sitegen.NEWSLETTER_CSS,)))
     for rel in paths:
-        data = (Path(root) / rel).read_bytes()
+        path = root / rel
+        if rel == CATALOG_CARD_PATH and not path.exists() and not path.is_symlink():
+            continue  # older writer trees have not opted into static cards
+        data = path.read_bytes()
         if previous and (old := template_compat.previous_bytes(rel, data)) is not None: data, used = old, True
         digest.update(rel.encode() + b"\0" + str(len(data)).encode() + b"\0" + data)
     return "sha256:" + digest.hexdigest() if used or not previous else ""

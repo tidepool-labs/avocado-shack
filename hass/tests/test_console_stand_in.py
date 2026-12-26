@@ -14,6 +14,7 @@ import re
 import select
 import shlex
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -582,7 +583,7 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as pee
 """)
         with socket.socket() as unused:
             unused.bind(("127.0.0.1", 0))  # curl connects to a port where nobody listens
-            self.start("0.20")
+            self.start("0.6")
             script = self.log.with_name("guide.sh")
             helpers = blocks[1].replace("curl -q", "curl -q --noproxy '*' -H 'Host: theavocadoman.com'")
             doors = blocks[2].splitlines()
@@ -595,7 +596,7 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as pee
                 'marks=$1', blocks[0].splitlines()[0], helpers, local, door_lines, blocks[3], raw_lines,
                 *blocks[5:8], 'second_iface=lo', blocks[8], fail,
             ]))
-            ran = subprocess.run(["sh", str(script), str(self.marks)], cwd=ROOT, capture_output=True, text=True, timeout=11)
+            ran = subprocess.run(["sh", str(script), str(self.marks)], cwd=ROOT, capture_output=True, text=True, timeout=33)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertEqual(ran.stdout.count("Set-Cookie:"), 9)  # 31 and both copies of 61
         self.assertIn("Cache-Control: no-store, private, max-age=0", ran.stdout)
@@ -606,7 +607,8 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as pee
         self.assertIn(oversized, ("400", "000"))  # closing with unread bytes can reset before curl sees 400
         self.assertEqual(got, [(31, "200"), *[(i, "404") for i in range(32, 38)],
                                (303, "404"), (304, "404"), (41, "400"), (42, "400"), (43, oversized),
-                               *[(i, "400") for i in (44, 45, 46, 51)], (53, "000"), (52, "000"),
+                               *[(i, "400") for i in (44, 45, 46, 51)], (53, "000"), (52, "000"),  # the witness hangs up before our 5 seconds are over
+                              
                                (61, "200"), (61, "200"), (62, "200"), (71, "303"), (72, "303"),
                                (73, "404"), *[(i, "303") for i in range(801, 822)], (38, "000")])
         paired = [row for row in self.rows() if "71" in row.get("tries", {})]
@@ -616,7 +618,7 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as pee
         """An answer that breaks off, or none, was noted as if somebody had seen it."""
         blocks = re.findall(r"```sh\n(.*?)```", GUIDE.read_text(), re.S)
         lines = blocks[4].splitlines()
-        self.assertIn('timeout "${1:-40}"', lines[0])   # longer than the Worker waits for a form
+        self.assertIn("timeout 40", lines[0])   # longer than the Worker waits for a form
         self.assertIn("SECONDS = 25", (ROOT / "deploy/console-worker/worker.mjs").read_text())
         script = self.log.with_name("raw.sh")
         # In the place of the TLS client. No network here.
@@ -632,23 +634,55 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as pee
         self.assertEqual(got, [("44", "000"), ("45", "000"), ("46", "000"), ("51", "400")])
 
     def test_a_form_we_cut_off_and_a_name_nobody_answers_for(self):
-        """`cut` only when the way was open and verified and nothing came back until we hung up. `none` only for the names that are switched off."""
+        """`cut` only when our two bytes went out and not one byte came back until we hung up. `none` only for the names that are switched off."""
         blocks = re.findall(r"```sh\n(.*?)```", GUIDE.read_text(), re.S)
-        cut = blocks[5].splitlines()[:2]
-        self.assertTrue(cut[0].startswith("cut() ( rc=0; raw 5 >"))
+        cut = blocks[5].splitlines()[1]
+        self.assertIn(' got 53 "$(stand --cut "$u" ', cut)
+        key, cert = self.log.with_name("key.pem"), self.log.with_name("cert.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1", "-subj", "/CN=localhost",
+                        "-addext", "subjectAltName=DNS:localhost", "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True, timeout=10)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        heard = {}
+
+        def origin(number, answer=b"", hang_up=False, secure=False):
+            """A server that notes what came, answers so and stays, or hangs up."""
+            server = self.enterContext(socket.create_server(("127.0.0.1", 0)))
+
+            def serve():
+                sock, _ = server.accept()
+                sock.settimeout(9)
+                with suppress(ssl.SSLError, ConnectionError), tls.wrap_socket(sock, server_side=True) if secure else sock as sock:
+                    data = b""
+                    while not data.endswith(b"\r\n\r\na=") and (more := sock.recv(4096)):
+                        data += more
+                    heard[number] = data
+                    sock.sendall(answer)
+                    while not hang_up and sock.recv(4096):
+                        pass
+            thread = Thread(target=serve, daemon=True)   # one that nobody came to must not hold up the run
+            thread.start()
+            self.addCleanup(thread.join, 1)
+            return f"{'https' if secure else 'http'}://localhost:{server.getsockname()[1]}"
+        nobody = self.enterContext(socket.socket())
+        nobody.bind(("127.0.0.1", 0))
+        places = {"53": origin("53", secure=True), "31": origin("31"), "41": origin("41", hang_up=True), "42": f"http://localhost:{nobody.getsockname()[1]}",
+                  "43": origin("43", b"HTTP/1.1 400 Bad Request\r\nContent-Length: 9\r\n\r\n"), "44": origin("44", b"HTTP/1.1 4"), "45": origin("45", b"H"),
+                  "46": origin("46", b"H", secure=True)}
         script = self.log.with_name("cut.sh")
         script.write_text("\n".join([
-            'marks=$1', blocks[0].splitlines()[0], blocks[1], *cut, 'for n in 53 41 42 43 301 303; do sent $n; done',
-            "raw() { printf 'Verification: OK\\n' >&2; return 124; }; cut 53 </dev/null",
-            "raw() { return 124; }; cut 41 </dev/null",
-            "raw() { printf 'Verification: OK\\n' >&2; return 0; }; cut 42 </dev/null",
-            "raw() { printf 'Verification: OK\\n' >&2; printf 'HTTP/1.1 400'; return 124; }; cut 43 </dev/null",
-            "got 301 none; got 303 none",
+            "marks=$1", blocks[0].splitlines()[0], blocks[1], *(f"u={u}; {cut.replace('53', n)}" for n, u in places.items()),
+            f"u={origin('51', secure=True)}; SSL_CERT_FILE=/dev/null; {cut.replace('53', '51')}",   # a certificate nobody vouches for
+            "for n in 301 303; do sent $n; got $n none; done",
         ]))
-        subprocess.run(["sh", "-e", str(script), str(self.marks)], cwd=ROOT, capture_output=True, check=True, timeout=5)
+        subprocess.run(["sh", "-e", str(script), str(self.marks)], cwd=ROOT, env=dict(os.environ, SSL_CERT_FILE=str(cert)), capture_output=True, check=True, timeout=30)
+        for number in ("53", "31"):
+            self.assertTrue(heard[number].startswith(b"POST /admin/sign-in HTTP/1.1\r\n") and b"Content-Length: 30\r\n" in heard[number]
+                            and b"Cookie: probe=" + self.mark(number) + b"\r\n" in heard[number] and heard[number].endswith(b"\r\n\r\na="), heard[number])
+        self.assertFalse(heard.get("51"))
         rows = self.lines(self.marks)
         self.assertEqual([(row["got"], row["status"]) for row in rows if "got" in row],
-                         [("53", "cut"), ("41", "000"), ("42", "000"), ("43", "000"), ("301", "none"), ("303", "none")])
+                         [("53", "cut"), ("31", "cut"), *((n, "000") for n in ("41", "42", "43", "44", "45", "46", "51")), ("301", "none"), ("303", "none")])
         self.write_rows(self.log, [{"run": rows[0]["run"], "round": 0, "start": 0}, {"end": rows[-1]["when"] + 500}])
         self.log.chmod(0o600)
         table = self.cli("--read", self.log).stdout

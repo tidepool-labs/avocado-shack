@@ -39,6 +39,7 @@ import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 if __package__ in (None, ''): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # `python3 hass/publish_live.py` (runbook form)
@@ -1326,6 +1327,41 @@ class LiveEditor(conversation.Editor):
                 except (OSError, ValueError): return False
         return matched and len(paths) <= 10 and len(removed) <= 10
 
+    def _reverted_matches(self, j):
+        """Build the reverse proof from pinned Git objects, not mutable checkout bytes or forward digests."""
+        before, after = j['site_before'], j['site_commit']
+        if self.git('--no-replace-objects', 'rev-list', '--parents', '-n', '1', after).split() != [after, before]:
+            return False
+        raw = self.git('--no-replace-objects', 'diff-tree', '-r', '--no-commit-id', '--raw', '--no-renames',
+                       '--no-abbrev', '-z', before, after)
+        fields = raw.rstrip('\0').split('\0') if raw else []
+        changes = dict(zip(fields[1::2], fields[::2], strict=True))
+        removed = set(j.get('removed', ()))
+        if not changes or changes.keys() != j['manifest'].keys() | removed:
+            return False  # An empty or partial journal cannot prove the rollback.
+        if len({self.served_path(rel) for rel in changes}) != len(changes):
+            return False
+        old_blobs, absent = {}, []
+        regular = ('100644', '100755')
+        for rel, detail in changes.items():
+            old_mode, new_mode, old_blob, _new_blob, status = detail.removeprefix(':').split()
+            if rel in removed:
+                if status != 'D' or old_mode not in regular: return False
+                old_blobs[rel] = old_blob
+            elif status == 'A' and old_mode == '000000' and new_mode in regular:
+                absent.append(rel)
+            elif status == 'M' and old_mode in regular and new_mode in regular:
+                old_blobs[rel] = old_blob
+            else:
+                return False
+        if len(old_blobs) > 10 or len(absent) > 10: return False  # Same proof limits as live_matches.
+        # Git's usual helper returns text; hash the raw blob so binary files and trailing newlines survive.
+        old = {rel: sha(subprocess.run(['git', '-C', str(self.site), '--no-replace-objects', 'cat-file', 'blob', oid],
+                                      capture_output=True, check=True, timeout=60).stdout)
+               for rel, oid in old_blobs.items()}
+        probe_id = j['change_id'] + '-revert-' + uuid4().hex
+        return self.live_matches({'change_id': probe_id, 'manifest': old, 'removed': absent}, visitor=True)
+
     def _reconcile(self, notify=True):
         _books, entries = self.load()
         for j in entries:
@@ -1479,9 +1515,9 @@ class LiveEditor(conversation.Editor):
                 journal.atomic(self.root / 'publish.json', dict(anchor_site_commit=head, anchor_build_today=found,
                     anchor_seq=max([j['seq'] for j in entries] + [0]), anchor_at=self.clock().isoformat()))
                 return {'result': 'adopted'}
-            # A manual live settlement must judge the named release itself. An
+            # A manual settlement must judge the named release itself. An
             # overdue background observation is not the operator's fresh receipt.
-            if not (command == 'resolve' and resolution == 'live'):
+            if not (command == 'resolve' and resolution in ('live', 'reverted')):
                 self._reconcile()
             books, entries = self.load()
             if command == 'status': return {'result': 'ok', **books, 'caps_used': self.cap_used(books), 'open': [{'change_id': j['change_id'], 'state': j['state']} for j in entries if j['state'] not in journal.CLOSED]}
@@ -1530,7 +1566,13 @@ class LiveEditor(conversation.Editor):
                 self.pipeline(j)
             elif command == 'resolve':
                 if j['state'] not in ('unknown', 'unconfirmed') or resolution not in ('live', 'reverted'): return {'result': 'wrong-state'}
-                if resolution == 'reverted': self.site_state(j['site_before'])
+                if resolution == 'reverted':
+                    self.site_state(j['site_before'])
+                    try:
+                        confirmed = self._reverted_matches(j)
+                    except (OSError, ValueError, subprocess.SubprocessError): confirmed = False
+                    if not confirmed: return {'result': 'unconfirmed', 'change_id': cid}
+                    self.site_state(j['site_before'])  # Git may have drifted while serving the proof.
                 else:
                     try:
                         confirmed = (self.remote() == j['site_commit'] and self.live_matches(j, visitor=True)

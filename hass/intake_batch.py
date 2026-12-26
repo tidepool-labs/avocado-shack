@@ -350,6 +350,21 @@ def picture_views(members, seen):
     return plain or complete, not plain
 
 
+def website_match(label, till_id, listed, by_name, links):
+    """A verified direct link can settle namesakes. A name cannot settle conflicting links."""
+    direct = listed.get(till_id, ())
+    if len(direct) > 1:
+        return None, "several website listings link to this till item. Check which listing belongs to this pack"
+    if direct:
+        return direct[0], None
+    names = by_name.get((norm_name(label.get("brand") or ""), norm_name(label.get("name") or "")), ())
+    if len(names) > 1:
+        return None, "several website listings have this name. Check which one matches this pack"
+    if names and names[0] in links:
+        return None, "the website listing with this name has a till link we could not confirm for this pack"
+    return (names[0] if names else None), None
+
+
 def run(looks, till, site, links, makers=()):
     """One row per product, plus photos that could not be used. ``looks``: one dict per photo in folder order, from ``look`` below.
     ``till`` items need id, name, code, hidden; ``site`` is the product list; ``makers`` the maker names on the site."""
@@ -371,10 +386,12 @@ def run(looks, till, site, links, makers=()):
     for s in seen.values():   # the back of a jar often shows the brand alone: that is not the product's name
         if not s["label"].get("brand") and norm_name(s["label"].get("name") or "") in brands:
             s["label"] = {**s["label"], "brand": s["label"]["name"], "name": None}
-    listed = {v.get("cloverId"): p for p, v in links.items() if isinstance(v, dict)}
-    by_name = {}
+    listed, by_name = {}, {}
+    for pid, link in links.items():
+        if isinstance(link, dict) and isinstance(link.get("cloverId"), str) and link["cloverId"]:
+            listed.setdefault(link["cloverId"], []).append(pid)
     for p in site:
-        by_name.setdefault((norm_name(p.get("displayBrand") or p.get("brand") or ""), norm_name(p["name"])), p["id"])
+        by_name.setdefault((norm_name(p.get("displayBrand") or p.get("brand") or ""), norm_name(p["name"])), []).append(p["id"])
     known = {norm_name(m): m for m in makers}
     order, rows, groups = list(seen), [], group(seen)
     named = {}   # words of (maker, name) -> {first photo: words of the sizes read} of every product with those words in this folder
@@ -407,8 +424,9 @@ def run(looks, till, site, links, makers=()):
             say, why = "ask", "another photo has the same words in another order, or a size is not readable: one product, or two?"
         if pack_why := pack_question(labels, items[0].name if say == "linked" else None):
             say, why = "ask", f"{why}; {pack_why}" if say == "ask" else pack_why
-        already = listed.get(items[0].id) if say == "linked" else None
-        already = already or by_name.get((norm_name(label.get("brand") or ""), norm_name(label.get("name") or "")))
+        already, question = website_match(label, items[0].id if say == "linked" else None, listed, by_name, links)
+        if question:
+            say, why = "ask", f"{why}. {question.capitalize()}" if say == "ask" else question
         i, brand = order.index(members[0]), label.get("brand")
         maybe = [] if already else alike(label, site)
         draft = None

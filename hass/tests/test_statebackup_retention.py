@@ -139,6 +139,23 @@ class RetentionTests(unittest.TestCase):
         self.assertNotIn("removed", made)
         self.assertEqual(set(self.out.iterdir()), {self.path(d) for d in range(33)})
 
+    def test_another_state_with_the_same_worktree_and_unsourced_copies_are_never_expired(self):
+        self.seed(32)
+        other = self.tmp / "another"
+        shutil.copytree(self.state, other)
+        before = {p: contents(p) for p in self.out.iterdir()}
+        made = backup.create(other, self.out, now=when(32), nightly=True)
+        self.assertEqual((made["result"], made["kept"], made["removed"], made["protected"]), ("ok", 1, 0, 32))
+        self.assertEqual({p: contents(p) for p in before}, before)
+        legacy = self.path(0) / backup.MANIFEST
+        doc = json.loads(legacy.read_bytes())
+        del doc["source"]
+        legacy.write_text(json.dumps(doc))
+        code, result = self.service(33)
+        self.assertEqual((code, result["kept"], result["removed"], result["protected"]), (0, 30, 2, 2))
+        self.assertTrue(self.path(0).exists() and self.path(32).exists())
+        self.assertFalse(any(self.path(d).exists() for d in (1, 2)))
+
     def test_busy_exists_refusal_partial_and_publish_failure_do_not_expire(self):
         self.seed(31)
         before = contents(self.out)

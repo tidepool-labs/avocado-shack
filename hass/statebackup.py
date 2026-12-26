@@ -12,7 +12,8 @@ if present, the latter two while holding their own flock; plus Clover links, lin
 never writer.lock, a till lock file, a journal, a symlink or an unknown entry) into a new private
 <out>/hass-state-<UTC stamp>/ (out: an existing 0700 user dir; built aside, renamed in) and writes MANIFEST.json last.
 Only a create triggered by hass-backup.timer expires older verified copies after verifying the new one and
-identifying 30 complete recovery points for this writer. Missing timer metadata leaves all copies in place.
+identifying 30 complete recovery points of this state directory (MANIFEST "source"). Missing timer metadata leaves
+all copies in place, and copies made before "source" was recorded are never expired.
 verify re-checks every hash and mode, refuses extra entries and symlinks and runs the sqlite integrity check on each
 store, and that config.json is an object naming the manifest's exact worktree; listed photo originals and sidecars must pair one-to-one
 and match media.originals. restore verifies first, then builds a NEW state dir bound
@@ -460,7 +461,9 @@ def _create_locked(sdir, cfg, dest_root, mroot, nroot, now, retention_fd):
                         return {'result': 'unsettled', 'problems': [f'not settled: {rel}']}
             except _StoreBusy: return {"result": "busy", "problems": [f"till store in use: {rel}"]}  # a write is in flight; retry
             hashes[rel] = hashlib.sha256(_read(dest / rel)).hexdigest()
-        doc = {"schemaVersion": 1, "createdAt": now.isoformat(), "worktree": cfg["worktree"], "files": hashes}
+        # Two states can share a worktree and an output, so retention needs the state itself: its path and inode.
+        doc = {"schemaVersion": 1, "createdAt": now.isoformat(), "worktree": cfg["worktree"], "files": hashes,
+               "source": {"state": str(sdir.resolve()), "inode": sdir.stat().st_ino}}
         if closed_gate or any(rel.startswith("clover/") and rel != CLOVER for rel in files):
             # Older readers only restore manifest files, not flags. Never copy source marker bytes.
             _private_dirs(dest / GATE_DIR)
@@ -837,8 +840,8 @@ def _standalone_bundle(path, commit):
     return False
 
 
-def _recovery_point(fd, path, cfg, expected=None):
-    """Only a complete, standalone copy from this writer can count toward 30 or be expired.
+def _recovery_point(fd, path, cfg, source, expected=None):
+    """Only a complete, standalone copy of this state (source) can count toward 30 or be expired.
     Keep verify/restore compatible with older formats that are insufficient evidence for deletion."""
     device = os.fstat(fd).st_dev
     if not _private_dir(path.lstat(), device): return None
@@ -848,7 +851,8 @@ def _recovery_point(fd, path, cfg, expected=None):
     doc = _manifest(path)
     if not doc or doc["worktree"] != cfg["worktree"] or type(doc["schemaVersion"]) is not int: return None
     if expected is not None and doc != expected: return None
-    if (doc.keys() - {"schemaVersion", "createdAt", "worktree", "files", "contentCommit", "media"}
+    if doc.get("source") != source: return None  # another state, or a copy made before sources were recorded
+    if (doc.keys() - {"schemaVersion", "createdAt", "worktree", "source", "files", "contentCommit", "media"}
             or "contentCommit" not in doc or BUNDLE not in doc["files"]
             or "media" in doc and (not isinstance(doc["media"], dict) or doc["media"].keys() != {"originals"})):
         return None
@@ -882,7 +886,7 @@ def _retain(fd, final, published, doc, cfg):
         root = os.fstat(fd)
         if (not _private_dir(root, root.st_dev) or not os.path.samestat(root, final.parent.lstat())
                 or not os.path.samestat(published, final.lstat())): raise _Changed
-        current = _recovery_point(fd, final, cfg, doc)
+        current = _recovery_point(fd, final, cfg, doc["source"], doc)
         if current is None:
             return {"result": "unverified", "removed": 0, "problems": ["new recovery point not verified"]}
         os.fsync(fd)
@@ -891,7 +895,7 @@ def _retain(fd, final, published, doc, cfg):
             if name == final.name or not NAME_RE.fullmatch(name): continue
             try: datetime.strptime(name, STAMP)
             except ValueError: continue
-            point = _recovery_point(fd, final.parent / name, cfg)
+            point = _recovery_point(fd, final.parent / name, cfg, doc["source"])
             if point is None:
                 protected += 1
                 continue

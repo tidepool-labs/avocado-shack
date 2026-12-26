@@ -40,9 +40,14 @@ def outline(im, model, cache, key):
     """Soft outline 0..1 at the photo's own size. Kept in ``cache`` under the photo's sha256, so a second run is quick."""
     kept = Path(cache) / f"{key}-{MODEL_SHA[:12]}.png" if cache else None
     if kept and kept.is_file():
-        m = Image.open(kept).convert("L")
-        if m.size == im.size:
-            return np.asarray(m, np.float32) / 255
+        try:
+            with Image.open(kept) as cached:
+                m = cached.convert("L")
+        except (OSError, SyntaxError):
+            pass  # A damaged derived outline is a cache miss.
+        else:
+            if m.size == im.size:
+                return np.asarray(m, np.float32) / 255
     run = session(str(model))
     x = np.asarray(im.resize((1024, 1024), Image.Resampling.LANCZOS), np.float32) / 255
     y = np.squeeze(run.run(None, {run.get_inputs()[0].name: ((x - MEAN) / STD).transpose(2, 0, 1)[None]})[-1])

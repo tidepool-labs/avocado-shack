@@ -47,6 +47,12 @@ class FromIntake(unittest.TestCase):
         return self.webp, {"style": st["version"], "photo_sha256": render.sha(data), "picture_sha256": render.sha(self.webp), "fails": fails, "background": "busy" if "busy" in words else "plain"}
 
     def run_all(self, *products):
+        # A fresh intake binds the bytes of each view. An explicit map replays a saved report.
+        products = json.loads(json.dumps(products))
+        for item in products:
+            if item.get("draft") and "photo_sha256" not in item["draft"]:
+                item["draft"]["photo_sha256"] = {n: render.sha((self.inbox / n).read_bytes()) for n in item["photos"]
+                                                if Path(n).name == n and (self.inbox / n).is_file()}
         (self.dir / "report.json").write_text(json.dumps({"products": list(products), "unusable": []}))
         (self.dir / "model").write_bytes(b"m")
         args = ["--report", self.dir / "report.json", "--inbox", self.inbox, "--out", self.out, "--page", self.dir / "p.html", "--model", self.dir / "model"]
@@ -121,6 +127,38 @@ class FromIntake(unittest.TestCase):
         self.assertEqual(len(self.asked), 2)
         self.photos(a="good a")
         self.assertNotIn("look whether a part", self.run_all(product("a.jpg"))[1])
+
+    def test_old_questions_and_replaced_views_cannot_stand_in_for_the_product(self):
+        self.photos(a="good old", b="good spare", c="good other")
+        first = product("a.jpg", "b.jpg")
+        first["draft"]["photo_sha256"] = {"a.jpg": render.sha(b"good old"), "b.jpg": render.sha(b"good spare")}
+        self.run_all(first)
+        self.photos(a="different product")
+        pending = {**product("c.jpg", name="Honey"), "verdict": "ask"}
+        code, page, made = self.run_all(first, pending)
+        self.assertEqual((code, self.asked, len(made)), (0, ["good old", "good spare"], 1))
+        self.assertIn("a.jpg: the photo changed", page)
+        self.assertIn("Picture from b.jpg", page)
+        first["draft"]["photo_sha256"] = {}
+        code, page, made = self.run_all(first)
+        self.assertEqual((code, made), (1, []))
+        self.assertIn("read the photos again", page)
+
+    def test_bad_picture_note_is_never_a_pass_or_a_batch_failure(self):
+        self.photos(a="good a", b="good b")
+        jam, honey = product("a.jpg"), product("b.jpg", name="Honey")
+        self.run_all(jam)
+        note = self.out / (fi.name_of(jam) + ".json")
+        note.write_text("{")
+        foreign = self.out / "foreign.json"
+        foreign.write_text("{")
+        self.assertEqual(self.run_all(jam, honey)[0], 0)
+        self.assertEqual(self.asked, ["good a", "good a", "good b"])
+        current = json.loads(note.read_text())
+        note.write_text(json.dumps({**current, "result": "fail", "fails": ["changed print"]}))
+        self.assertEqual(self.run_all(jam, honey)[0], 0)
+        self.assertEqual(self.asked[-2:], ["good b", "good a"])
+        self.assertEqual(foreign.read_text(), "{")
 
     def test_a_file_name_says_the_maker_once_and_stays_the_same(self):
         one = product("a.jpg", name="Gorilla Wood Glue")

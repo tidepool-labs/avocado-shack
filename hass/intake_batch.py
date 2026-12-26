@@ -14,14 +14,15 @@ Rules, in this order:
   1. Photos belong together when they show the same barcode, or the same maker, name and size, all three read. Nothing else joins them: a
      photo with only a barcode, or only a front, is asked about with its neighbours in the folder, never joined by guess. The same maker
      and name with a size that was not read, or the same words in another order (12 x 6 oz and 6 x 12 oz, milk chocolate and chocolate
-     milk), may be one product or two: that is asked, and only a product found by barcode is drafted. One exception: two nearly identical
+     milk), may be one product or two: that is asked. One exception: two nearly identical
      pictures (a burst) with the same words and nothing that speaks against it are one product.
   2. A barcode with a right check digit on exactly one till item may link, and only if the label agrees: it shares more than the maker with
      the till name, no other till item fits it better, and the sizes are the same where both are given. A barcode saved on the wrong item
      of a maker is a question that way. So is a till item with the same barcode twice, or a label that says something else.
   3. A name never links. It only lists till items to choose from.
   4. A shelf photo with several products is reported, never split and never joined to anything.
-  5. A product that is on the website, or may be under a longer or shorter name, gets no draft: one listing per product.
+  5. A draft needs a readable maker, product, size and barcode, with no open question or possible website listing. Each view is
+     identified by its bytes so a new photo with the same filename cannot become the picture of an earlier product.
 Verdicts: ``linked`` | ``ask`` | ``not on the till``. A product without a readable name is always ``ask``.
 """
 import argparse
@@ -249,7 +250,7 @@ def run(looks, till, site, links, makers=()):
             unusable.append({"photo": name, "why": "several products in one photo; take one photo per product, front first, then the barcode side"})
         else:
             found = {key(c): c for c in [*one["codes"], one["label"].get("barcode")] if check_digit(c)}
-            seen[name] = {"codes": set(found), "label": one["label"], "face": one.get("face"), "at": at}
+            seen[name] = {"codes": set(found), "label": one["label"], "face": one.get("face"), "at": at, "sha": one["sha"]}
         same.setdefault(one.get("sha"), name)
     brands = {norm_name(s["label"].get("brand") or "") for s in seen.values()} - {""}
     for s in seen.values():   # the back of a jar often shows the brand alone: that is not the product's name
@@ -267,7 +268,8 @@ def run(looks, till, site, links, makers=()):
             if lab.get("brand") and lab.get("name"):
                 named.setdefault((same_words(lab["brand"]), same_words(lab["name"])), {}).setdefault(members[0], set()).add(same_words(lab.get("size")))
     for members in groups:
-        front = max(members, key=lambda n: (bool(seen[n]["label"].get("name")) + bool(seen[n]["label"].get("brand")), len(seen[n]["label"])))
+        front = max(members, key=lambda n: (bool(seen[n]["label"].get("name")) + bool(seen[n]["label"].get("brand")),
+                                            bool(seen[n]["label"].get("size")), len(seen[n]["label"])))
         label = seen[front]["label"]
         got = set().union(*(seen[n]["codes"] for n in members))
         sizes = {re.sub(r"(?<=\d) *(?=[a-z×])|(?<=[x×]) *(?=\d)", " ", norm_name(str(seen[n]["label"].get("size") or ""))) for n in members} - {""}
@@ -291,9 +293,12 @@ def run(looks, till, site, links, makers=()):
         i, brand = order.index(members[0]), label.get("brand")
         maybe = [] if already else alike(label, site)
         draft = None
-        if label.get("name") and not already and not maybe and (say == "linked" or not twins):
+        if say != "ask" and not (brand and label.get("size")):
+            why += "; no draft until the maker and package size are readable"
+        elif say in ("linked", "not on the till") and len(got) == 1 and not already and not maybe:
             draft = {"name": label_reader.identity_text("name", label["name"], title=True), "maker": known.get(norm_name(brand or ""), brand),
                      "maker_known": norm_name(brand or "") in known, "size": label.get("size"), "category": label.get("category"), "photo": front,
+                     "photo_sha256": {n: seen[n]["sha"] for n in members},
                      "check": label.get("printed_claims", [])}
         rows.append({"photos": members, "name": label.get("name"), "brand": brand, "size": label.get("size"), "barcode": sorted(got),
                      "verdict": say, "why": why, "till": [{"id": t.id, "name": t.name} for t in items], "on_site": already, "maybe_on_site": maybe, "draft": draft,
@@ -355,30 +360,49 @@ def kept_reads(work):
     for sha, one in old.items():
         if not (kept / f"{sha}.json").exists():
             write(kept / f"{sha}.json", json.dumps(one))
-    return {p.stem: json.loads(p.read_text("utf-8")) for p in kept.glob("*.json")}
+    reads = {}
+    for p in kept.glob("*.json"):
+        try:
+            reads[p.stem] = json.loads(p.read_text("utf-8"))
+        except (OSError, ValueError):
+            reads[p.stem] = None  # keep the file for inspection, don't ask the reader again without warning
+    return reads
 
 
 def look(path, name, reads, reader, categories, scanner=scan):
     """One photo -> {"photo", "sha", "codes", "label"} or {"photo", "why"}, with "waits" when the next run has to look again. A failed reading
     is not kept. Without a ``reader`` only kept readings count."""
-    info = path.stat()
-    if info.st_size > MAX_BYTES:
-        return {"photo": name, "why": "the file is too large"}
-    if 0 <= time.time() - info.st_ctime < SETTLED:      # every write moves this one; a copy can keep the photo's own old date in the other
-        return {"photo": name, "why": "still being copied; the next run reads it", "waits": "copy"}
-    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    try:
+        with path.open("rb") as photo:
+            info = os.fstat(photo.fileno())
+            if info.st_size > MAX_BYTES:
+                return {"photo": name, "why": "the file is too large"}
+            if 0 <= time.time() - info.st_ctime < SETTLED:      # a copy can keep the photo's old modification time
+                return {"photo": name, "why": "still being copied; the next run reads it", "waits": "copy"}
+            data = photo.read(MAX_BYTES + 1)
+            if info.st_ctime_ns != os.fstat(photo.fileno()).st_ctime_ns or len(data) != info.st_size:
+                return {"photo": name, "why": "still being copied; the next run reads it", "waits": "copy"}
+    except OSError:
+        return {"photo": name, "why": "the file is gone or cannot be read; copy it again"}
+    sha = hashlib.sha256(data).hexdigest()
     if sha not in reads:
         if reader is None:
             return {"photo": name, "why": "not read yet; the reader was not answering, the next run goes on", "waits": "reader"}
         try:
-            im = upright(path)
+            im = upright(io.BytesIO(data))
         except (OSError, ValueError, Image.DecompressionBombError):
             return {"photo": name, "why": "the file does not open; export it from Photos as JPEG"}
         label = reader.read(jpeg(im, LONG_SIDE, 90), categories)
         if reader.last_error:
             return {"photo": name, "why": f"not read yet ({reader.last_error}); the next run asks again", "waits": "reader"}
         reads[sha] = {"codes": scanner(im), "label": label, "face": face(im), "thumb": base64.b64encode(jpeg(im, 320, 70)).decode("ascii")}
-    return {"photo": name, "sha": sha, **reads[sha]}
+    saved = reads[sha]
+    if (not isinstance(saved, dict) or not isinstance(saved.get("label"), dict) or not isinstance(saved.get("codes"), list)
+            or not all(isinstance(c, str) for c in saved["codes"])
+            or any(not isinstance(saved["label"].get(k), (str, type(None))) for k in ("name", "brand", "size", "barcode"))
+            or (saved.get("face") and not re.fullmatch("[a-f0-9]{64}", str(saved["face"])))):
+        return {"photo": name, "why": "the saved reading is damaged; check this photo's record before trying again"}
+    return {**saved, "photo": name, "sha": sha}
 
 
 def look_all(photos, reads, reader, categories, keep, tell, scanner=scan):

@@ -81,6 +81,17 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual([r["photos"] for r in out["products"]], [["1.jpg", "2.jpg", "3.jpg", "5.jpg"], ["4.jpg"]])
         self.assertEqual(out["products"][0]["verdict"], "linked")
 
+    def test_only_a_complete_unambiguous_product_can_send_verified_views_to_the_renderer(self):
+        for codes, label in (([TEA], FRONT), ([], FRONT), ([JAM, UNKNOWN], FRONT), ([UNKNOWN], {"name": "Guava"})):
+            with self.subTest(codes=codes):
+                row = self.one(codes, label)
+                self.assertIsNone(row["draft"])
+                self.assertTrue(row["why"])
+        views = {"front.jpg": ([], FRONT), "rear.jpg": ([JAM], FRONT)}
+        row, = self.run_(views)["products"]
+        self.assertEqual(row["draft"]["photo_sha256"], {n: n for n in views})
+        self.assertIsNotNone(self.one([UNKNOWN], {"name": "Guava", "brand": "Acme", "size": "8 oz"})["draft"])
+
     def test_a_lone_barcode_photo_is_never_joined_to_its_neighbour(self):
         out = self.run_({"1.jpg": ([], FRONT), "2.jpg": ([JAM], {})})
         self.assertEqual([r["verdict"] for r in out["products"]], ["ask", "ask"])
@@ -137,7 +148,8 @@ class IntakeTests(unittest.TestCase):
             self.assertIn("one product, or two", out[0]["why"])
             self.assertEqual(out[0]["neighbours"], ["2.jpg"])
         out = self.run_({"1.jpg": ([JAM], bare), "2.jpg": ([UNKNOWN], bare)})["products"]                      # two barcodes: never lent to each other
-        self.assertEqual([(r["verdict"], r["barcode"], bool(r["draft"])) for r in out], [("linked", [JAM.lstrip("0")], True), ("ask", [UNKNOWN], False)])
+        self.assertEqual([(r["verdict"], r["barcode"], bool(r["draft"])) for r in out], [("linked", [JAM.lstrip("0")], False), ("ask", [UNKNOWN], False)])
+        self.assertIn("size", out[0]["why"])
 
     def test_questions_instead_of_guesses(self):
         for codes, label, why in [([TEA], {"name": "Green tea", "brand": "X"}, "more than one item"),
@@ -354,6 +366,23 @@ class LookTests(unittest.TestCase):
         bad.write_bytes(b"x")
         out = intake.run([self.look(bad, {}, Reader({}))], TILL, [], {})
         self.assertIn("JPEG", out["unusable"][0]["why"])
+
+    def test_one_disappearing_photo_or_broken_saved_reading_does_not_lose_the_rest(self):
+        bad, good = self.photo("bad.jpg"), self.photo("good.jpg")
+        Image.new("RGB", (60, 40), "green").save(good)
+        kept = self.dir / "reads"
+        kept.mkdir()
+        saved = kept / (intake.hashlib.sha256(bad.read_bytes()).hexdigest() + ".json")
+        saved.write_text('{"partial":')
+        photos = [(p, p.name) for p in (bad, self.dir / "gone.jpg", good)]
+        reader = Reader(FRONT)
+        reads = intake.kept_reads(self.dir)
+        looks = intake.look_all(photos, reads, reader, (), lambda _: None, lambda *_: None, scanner=lambda im: [JAM])
+        self.assertIn("saved reading", looks[0]["why"])
+        self.assertIn("file", looks[1]["why"])
+        self.assertEqual(looks[2]["sha"], intake.hashlib.sha256(good.read_bytes()).hexdigest())
+        self.assertEqual(len(reader.seen), 1)
+        self.assertEqual(saved.read_text(), '{"partial":')
 
     def test_one_run_at_a_time_for_a_work_folder_and_for_a_page(self):
         page = self.dir / "intake.html"

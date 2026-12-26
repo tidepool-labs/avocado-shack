@@ -420,8 +420,8 @@ class Words(ConversationTestCase):
         self.assertEqual([row["text"] for row in self.conv.outbox.unsent()], [CODE])
         self.assertEqual((self.replies(), self.replies()), ([CODE], []))
 
-    def test_console_texts_leave_room_for_an_ordinary_reply_to_graham(self):
-        """The real relay, while the Mac is away: of what waits for it in his chat it takes two and no more, and Hass drops a reply that it refuses."""
+    def test_console_texts_never_take_the_place_of_a_reply_to_graham(self):
+        """The real relay, while the Mac is away: of his replies it takes two and no more, and Hass drops one that it refuses. That stays as it is without a console."""
         self.turn(True)
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         store = relay.RelayStore(folder)
@@ -438,8 +438,13 @@ class Words(ConversationTestCase):
             self.conv.flush(sender)
         self.assertEqual(waiting(), [first])
         [last] = self.conv.outbox.unsent()   # the second one is gone: it was ended by the third
-        self.conv.outbox.add(GCHAT, "An ordinary reply.")
-        self.assertEqual((self.conv.flush(sender), waiting()), (1, [first, "An ordinary reply."]))
+        replies = ["One reply.", "Another reply."]
+        for words in replies:
+            self.conv.outbox.add(GCHAT, words)
+        self.assertEqual((self.conv.flush(sender), waiting()), (2, [first, *replies]))
+        self.assertEqual([row["id"] for row in self.conv.outbox.unsent()], [last["id"]])
+        self.conv.outbox.add(GCHAT, "A third one.")
+        self.assertEqual((self.conv.flush(sender), waiting()), (0, [first, *replies]))   # refused, as ever
         self.assertEqual([row["id"] for row in self.conv.outbox.unsent()], [last["id"]])
         store.db.execute("UPDATE relay SET acked_at=1")   # the Mac is back
         self.assertEqual((self.conv.flush(sender), waiting()), (1, [last["text"]]))
@@ -447,6 +452,25 @@ class Words(ConversationTestCase):
         for _ in range(3):   # in an owner's chat there is no such limit
             console_words.drop(self.repo.state, MCHAT, FOR_MIKE)
         self.assertEqual((self.conv.flush(sender), waiting(MCHAT)), (3, [FOR_MIKE] * 3))
+
+    def test_after_off_a_console_text_costs_graham_no_reply_and_does_not_stay(self):
+        """He asks for a link and signs out, the Mac is away, then the console is switched off: his next reply goes, and what the console still had for him is gone at once."""
+        self.turn(True)
+        store = relay.RelayStore(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        self.addCleanup(store.db.close)
+        sender = relay.RelaySender(store, MCHAT, lambda: int(self.now.timestamp()), g_chat=GCHAT)
+        for words in ("console", "sign out everywhere"):
+            self.say(words, sender=GRAHAM, chat=GCHAT)
+        console_words.drop(self.repo.state, GCHAT, FOR_GRAHAM)
+        self.assertEqual(self.conv.flush(sender), 2)
+        self.assertEqual(len(self.conv.outbox.unsent()), 1)   # the notice waits for the link's place
+        self.switch(False)
+        self.conv.outbox.add(GCHAT, "An ordinary reply.")
+        with self.assertLogs("hass.console", "WARNING"):
+            self.assertEqual(self.conv.flush(sender), 1)
+        self.assertEqual(self.conv.outbox.unsent(), [])
+        self.assertEqual((store.unacked(GCHAT), store.unacked(GCHAT, aside=True)), (2, 1))
+        self.assertEqual(store.db.execute("SELECT text FROM relay ORDER BY id DESC").fetchone(), ("An ordinary reply.",))
 
     def test_what_cannot_go_to_one_person_does_not_keep_the_other_waiting(self):
         self.two()

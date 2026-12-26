@@ -16,8 +16,9 @@ Rules, in this order:
      and name with a size that was not read, or the same words in another order (12 x 6 oz and 6 x 12 oz, milk chocolate and chocolate
      milk), may be one product or two: that is asked, and only a product found by barcode is drafted. One exception: two nearly identical
      pictures (a burst) with the same words and nothing that speaks against it are one product.
-  2. A barcode with a right check digit on exactly one till item may link, and only if label and till name share a word. A till item with
-     the same barcode twice, or a label that says something else, is a question.
+  2. A barcode with a right check digit on exactly one till item may link, and only if the label agrees: it shares more than the maker with
+     the till name, no other till item fits it better, and the sizes are the same where both are given. A barcode saved on the wrong item
+     of a maker is a question that way. So is a till item with the same barcode twice, or a label that says something else.
   3. A name never links. It only lists till items to choose from.
   4. A shelf photo with several products is reported, never split and never joined to anything.
   5. A product that is on the website, or may be under a longer or shorter name, gets no draft: one listing per product.
@@ -35,6 +36,7 @@ import re
 import sys
 import tempfile
 import time
+import unicodedata
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -70,7 +72,8 @@ def key(code):
 def words(*texts):
     out = set()
     for t in texts:
-        out |= {w[:-1] if len(w) > 3 and w.endswith("s") else w for w in re.findall(r"[a-z]+|\d+", norm_name(str(t or "")).replace("'", ""))}
+        plain = "".join(c for c in unicodedata.normalize("NFKD", norm_name(str(t or ""))) if not unicodedata.combining(c))   # Chèvre is Chevre on the till
+        out |= {w[:-1] if len(w) > 3 and w.endswith("s") else w for w in re.findall(r"[a-z]+|\d+", plain.replace("'", ""))}
     return {w for w in out if w not in SMALL and len(w) > 1}
 
 
@@ -140,6 +143,43 @@ def group(seen):
     return list(out.values())
 
 
+SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*-?\s*(fl\.?\s*oz|fluid ounces?|oz|ounces?|lbs?|pounds?|kg|g|grams?|ml|l|lit(?:er|re)s?)\b")
+UNITS = {"fl": ("fluid", 1), "ml": ("fluid", 1 / 29.57), "l": ("fluid", 33.81), "li": ("fluid", 33.81), "oz": ("oz", 1), "ou": ("oz", 1),
+         "lb": ("dry", 16), "po": ("dry", 16), "kg": ("dry", 35.27), "g": ("dry", 1 / 28.35), "gr": ("dry", 1 / 28.35)}
+
+
+def amounts(text):
+    """[(kind, ounces)] of the sizes in a text; the kind is "oz" when it doesn't say whether fluid or by weight."""
+    text = re.sub(r"(?<=\d),(?=\d{3})", "", str(text or "").lower())
+    return [(UNITS[unit[:2]][0], float(n) * UNITS[unit[:2]][1]) for n, unit in SIZE.findall(text)]
+
+
+def other_size(label, name):
+    """Do label and till name give sizes that can't be the same? One pack of several, or a size on one side only, is no answer: False."""
+    size = label.get("size") or label.get("name")
+    mine, theirs = amounts(size), amounts(name)
+    if re.search(r"\d\s*[x×]\s*\d|pack|\bct\b", f"{size} {name}".lower()):
+        return False
+    pairs = [(a, b) for kind, a in mine for other, b in theirs if kind == other or "oz" in (kind, other)]
+    return bool(pairs) and not any(abs(a - b) <= 0.06 * max(a, b) for a, b in pairs)
+
+
+def fits_better(label, hit, till):
+    """The till items the label speaks for more than for ``hit``: they share all of its words and more, or the same and have fewer words of their own."""
+    mine = words(label.get("brand"), label.get("name"))
+
+    def of(t):
+        theirs = words(t.name)
+        return mine & theirs, {w for w in theirs - mine if not w.isdigit()}
+    same, extra = of(hit)
+    out = []
+    for t in till:
+        both, more = of(t)
+        if t.id != hit.id and (both > same or both == same and more < extra):
+            out.append((-len(both), len(more), t.name, t))
+    return [row[3] for row in sorted(out, key=lambda row: row[:3])]
+
+
 def candidates(label, till, limit=5):
     """Till items that share words with the label, best first. Two shared words, or every word of a short till name. When some share the
     brand, only those stay; when some of them share more than the brand, only those."""
@@ -180,8 +220,14 @@ def verdict(codes, label, till, links):
         if hits:
             if hits[0].hidden:
                 return "ask", "the till item with this barcode is hidden", hits
-            if not words(label.get("brand"), label["name"]) & words(hits[0].name):
+            maker, theirs = words(label.get("brand")), words(hits[0].name)
+            mine = words(label["name"])
+            if not (mine | maker) & theirs or mine - maker and theirs - maker and not (mine - maker) & theirs:
                 return "ask", f"the label and the till name do not agree: {label.get('brand') or ''} {label['name']} / {hits[0].name}".replace("  ", " "), hits
+            if other_size(label, hits[0].name):
+                return "ask", f"the barcode is on this till item, but the sizes differ: {label.get('size') or label['name']} / {hits[0].name}", hits
+            if better := fits_better(label, hits[0], till):
+                return "ask", f"the till has this barcode on {hits[0].name}, but the label fits another item better; is the barcode on the wrong one?", [*hits, *better[:4]]
             return "linked", "same barcode", hits
     near = candidates(label, [t for t in till if not t.hidden])
     if near:

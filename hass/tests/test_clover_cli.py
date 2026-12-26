@@ -229,6 +229,56 @@ class SyncTests(CliCase):
                 self.assertFalse(path.exists())
                 self.assertEqual(list(path.parent.iterdir()), [])
 
+    def test_a_switch_off_at_the_very_end_of_a_copy_leaves_none(self):
+        """The first sync has its copy and is about to let the lock go. Somebody switches off, and a second sync can't get the lock."""
+        path = cache.console_path(self.state)
+        self.set_console({"on": True})
+        self.assertEqual(self.run_cli("sync", transport=ReplayTransport(good()))[0], 0)
+        for name in (".cache-left", ".cache-left-journal"):   # a copy that was killed
+            (path.parent / name).write_bytes(b"x")
+        close, second = os.close, []
+
+        def last(fd):
+            if not second and os.path.sameopenfile(fd, held[0]) and path.stat().st_ino != before:
+                second.append(None)
+                self.set_console({"on": False})
+                second[0] = self.run_cli("sync", transport=ReplayTransport(good()))[1].get("copy")
+            close(fd)
+        before = path.stat().st_ino
+        held = [os.open(path.parent, os.O_RDONLY)]
+        self.addCleanup(close, held[0])
+        with mock.patch.object(console_copy.os, "close", side_effect=last):
+            code, out, _ = self.run_cli("sync", transport=ReplayTransport(good()))
+        self.assertEqual((code, out.get("copy"), second), (0, None, ["failed"]))
+        self.assertEqual(list(path.parent.iterdir()), [])
+
+    def test_a_sync_that_saw_off_never_takes_a_newer_copy_away(self):
+        """The console is off and an old copy is there. At each look of the first sync at the switch somebody switches on, right after it, and a second sync runs from start to end."""
+        path, real, at = cache.console_path(self.state), console_copy.enabled, 0
+        looks = at + 1
+        while at < looks:
+            self.set_console({"on": True})
+            self.run_cli("sync", transport=ReplayTransport(good()))
+            self.set_console({"on": False})
+            seen, second = [], []
+
+            def look(state):
+                on = real(state)
+                if not second:
+                    seen.append(on)
+                    if len(seen) == at + 1:
+                        second.append(None)
+                        self.set_console({"on": True})
+                        second[0] = self.run_cli("sync", transport=ReplayTransport(good()))[1].get("copy")
+                return on
+            with self.subTest(at=at), mock.patch.object(console_copy, "enabled", side_effect=look):
+                self.run_cli("sync", transport=ReplayTransport(good()))
+                if second:   # it got the lock and its copy is there, or it said that it didn't
+                    self.assertEqual((second[0], path.exists()) in ((None, True), ("failed", True), ("failed", False)), True, second)
+                    looks = at + 2
+            at += 1
+        self.assertGreater(at, 3)
+
     def test_console_reads_meta_items_and_history_in_one_transaction(self):
         self.set_console({"on": True})
         self.run_cli("sync", transport=ReplayTransport(good()))

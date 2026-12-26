@@ -3,13 +3,13 @@ Run: python3 -B -m unittest hass.tests.test_console_words
 
 Believable bugs caught: a link for somebody else, into a group, or for an edited message; a link while the console is off; the words taken away from
 Hass while it is off; a link in the transcript or in what the model gets; a link that signs the other owner in; a sign-out that stops working just
-when the console was switched off.
+when the console was switched off; a folder that makes Hass look at every file; a stranger's text kept in the outbox; one failed text that stops the others.
 """
 import json
 import os
 import sqlite3
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -223,9 +223,49 @@ class Words(ConversationTestCase):
     def test_switched_off_they_are_thrown_away(self):
         self.store.new_link(MIKE, self.now)
         console_words.drop(self.repo.state, MCHAT, FOR_MIKE)
-        with mock.patch.object(console_server, "settings", side_effect=console_server.Off("off")), self.assertLogs("hass.console", "WARNING"):
-            self.assertEqual(self.replies(), [])
+        self.switch(False)
+        with self.assertLogs("hass.console", "WARNING"):
+            console_words.collect(self.conv)
+        self.assertEqual(self.conv.outbox.unsent(), [])
         self.assertEqual((self.replies(), self.left()), ([], []))
+
+    def test_only_current_console_chats_can_reach_the_outbox(self):
+        self.store.new_link(GRAHAM, self.now)
+        self.switch(True, {"graham": GCHAT})   # Mike is still an owner in Hass's settings, but not of the console
+        for chat in (MCHAT, f"iMessage;-;{OTHER}", GCHAT):
+            console_words.drop(self.repo.state, chat, FOR_MIKE)
+        with mock.patch.object(console_words.LOG, "warning"):
+            console_words.collect(self.conv)   # do not flush: that could hide a wrongly queued text
+        self.assertEqual([row["chat"] for row in self.conv.outbox.unsent()], [GCHAT])
+        self.assertEqual(self.left(), [])
+        self.assertEqual(self.replies(), [FOR_MIKE])
+
+    def test_collect_only_looks_at_so_many_entries_even_if_none_is_a_text(self):
+        folder = console_store.path_for(self.repo.state).parent
+        folder.mkdir(mode=0o700)
+        for n in range(10_000):
+            (folder / f"other-{n}").touch()
+        scan, looked = os.scandir, []
+
+        @contextmanager
+        def count(path):
+            def counted(entries):
+                for entry in entries:
+                    looked.append(entry.name)
+                    yield entry
+            with scan(path) as entries:
+                yield counted(entries)
+
+        with mock.patch.object(os, "scandir", side_effect=count):
+            console_words.collect(self.conv)
+        self.assertEqual(len(looked), console_words.MOST)
+        self.assertEqual(self.conv.outbox.unsent(), [])
+
+    def test_when_collect_cannot_start_ordinary_replies_go_on(self):
+        self.conv.outbox.add(MCHAT, "An ordinary reply.")
+        with mock.patch.object(os, "scandir", side_effect=PermissionError("canary")), self.assertLogs("hass.console", "ERROR") as log:
+            self.assertEqual(self.replies(), ["An ordinary reply."])
+        self.assertEqual(log.output, ["ERROR:hass.console:texts were not collected: PermissionError"])
 
     def two(self):
         """The console on, and a text for each of the two."""
@@ -248,8 +288,9 @@ class Words(ConversationTestCase):
                     self.assertEqual((self.replies(), len(done)), (rest, 1))
             with self.subTest("in the outbox", name=name):
                 self.two()
-                with mock.patch.object(self.out, "send", side_effect=OSError("canary")):
-                    self.assertRaises(OSError, self.replies)
+                with mock.patch.object(self.out, "send", side_effect=OSError("canary")), self.assertLogs("hass.console", "ERROR"):
+                    self.assertEqual(self.replies(), [])
+                self.assertEqual([row["text"] for row in self.conv.outbox.unsent()], [FOR_MIKE, FOR_GRAHAM])
                 self.assertEqual(self.left(), [])
                 console_server.shut(self.repo.state, name)
                 self.assertEqual((self.replies(), self.replies()), (rest, []))
@@ -319,6 +360,7 @@ class Words(ConversationTestCase):
                 self.turn(True)
                 self.store.new_link(OTHER, self.now)
                 console_words.drop(self.repo.state, MCHAT, FOR_MIKE)
+                console_words.collect(self.conv)   # the next settings check is inside hand_over
                 order, real, send, here = [], console_server.settings, self.out.send, threading.current_thread()
 
                 def off():
@@ -358,6 +400,32 @@ class Words(ConversationTestCase):
             first = self.replies()
         self.assertEqual((len(first), FOR_MIKE in first, len(self.left())), (1, False, 1))   # it can't be taken away, so it isn't sent
         self.assertEqual((self.replies(), self.replies()), ([FOR_MIKE], []))
+
+    def test_a_console_send_failure_leaves_it_pending_and_does_not_stop_a_reply(self):
+        self.store.new_link(MIKE, self.now)
+        console_words.drop(self.repo.state, MCHAT, CODE, until=self.now + timedelta(minutes=5))
+        console_words.collect(self.conv)
+        self.conv.outbox.add(MCHAT, "An ordinary reply.")
+        send = self.out.send
+
+        def cannot_send_code(chat, words, attachments):
+            if words == CODE:
+                raise OSError(words)
+            return send(chat, words, attachments)
+
+        with mock.patch.object(self.out, "send", side_effect=cannot_send_code), self.assertLogs("hass.console", "ERROR") as log:
+            self.assertEqual(self.replies(), ["An ordinary reply."])
+        self.assertEqual(log.output, ["ERROR:hass.console:a console text was not sent: OSError"])
+        self.assertEqual([row["text"] for row in self.conv.outbox.unsent()], [CODE])
+        self.assertEqual((self.replies(), self.replies()), ([CODE], []))
+
+    def test_an_ordinary_send_failure_still_stops_the_replies_behind_it(self):
+        for words in ("First reply.", "Second reply."):
+            self.conv.outbox.add(MCHAT, words)
+        with mock.patch.object(self.out, "send", side_effect=OSError("canary")) as send, self.assertRaises(OSError):
+            self.replies()
+        send.assert_called_once()
+        self.assertEqual(self.replies(), ["First reply.", "Second reply."])
 
     def test_a_damaged_sign_in_file_stops_neither_the_others_nor_off(self):
         """The console can do what it likes to its own folder. A text of its own that waits is thrown away then; Hass's go on, and it can be switched off."""
@@ -440,9 +508,9 @@ class Words(ConversationTestCase):
             self.now += timedelta(minutes=61)
             for _ in range(most):
                 console_words.drop(self.repo.state, MCHAT, FOR_MIKE)
-            with mock.patch.object(self.out, "send", side_effect=OSError("canary")):
-                for _ in range(most + 1):
-                    self.assertRaises(OSError, self.replies)   # and what didn't go doesn't count
+            with mock.patch.object(self.out, "send", side_effect=OSError("canary")) as send, self.assertLogs("hass.console", "ERROR"):
+                self.assertEqual(self.replies(), [])   # what didn't go doesn't count
+            self.assertEqual(send.call_count, len(self.conv.outbox.unsent()))
         console_words.drop(self.repo.state, GCHAT, FOR_GRAHAM)
         self.conv.outbox.add(MCHAT, "An ordinary reply.")
         with self.assertLogs("hass.console", "WARNING") as log:

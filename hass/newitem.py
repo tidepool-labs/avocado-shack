@@ -36,7 +36,18 @@ GENERIC_SERVING = ("Taste a little first, then decide how to use the rest.", "Ke
 AVAILABILITY_WORDS = {"no": r"\b(sold out|out of stock|none left|all gone)\b", "limited": r"\b(limited|only (?:a )?few|last (?:few|couple)|just a few)\b",
                       "yes": r"\b(got in|just got|got some|we have|have|in stock|arrived|new in|available|came in)\b"}
 PRICE_RE = re.compile(r"\$\s?\d+(?:\.\d{1,2})?|\b\d+(?:\.\d{1,2})?\s?(?:dollars|bucks)\b", re.I)
-SIZE_RE = re.compile(r"\b\d+(?:\.\d+)?\s?(?:fl\.?\s?oz|oz|ounces?|lbs?|pounds?|kg|g|ml|l|pints?|quarts?|gallons?|ct|count|pack)\b", re.I)
+_SIZE_UNIT = r"(?:fl\.?\s?oz|oz|ounces?|lbs?|pounds?|kg|g|ml|l|pints?|quarts?|gallons?|ct|count|pack)"
+_SIZE_NUMBER = r"\d+(?:[.,]\d+)?"  # candidates can include invalid decimal fractions, but must pass _SIZE_AMOUNT
+_FRACTION_SLASH = r"[/\u2044]"
+_VULGAR_FRACTION = r"[\u00bc-\u00be\u2150-\u215e]"
+# Consume slash chains as one candidate, even if malformed. Otherwise a rejected fraction can yield its denominator.
+_SIZE_CANDIDATE = re.compile(
+    rf"(?P<amount>(?<![\w./\u2044])(?:"
+    rf"(?:{_SIZE_NUMBER}\s+)?[+-]?{_SIZE_NUMBER}(?:\s*{_FRACTION_SLASH}(?:\s*[+-]?{_SIZE_NUMBER})?)+"
+    rf"|[+-]?(?:{_SIZE_NUMBER}\s*)?{_VULGAR_FRACTION}|{_SIZE_NUMBER})"
+    rf"|(?:{_FRACTION_SLASH}\s*)+[+-]?{_SIZE_NUMBER})\s*{_SIZE_UNIT}\b", re.I)
+_SIZE_AMOUNT = re.compile(
+    rf"(?:\d+(?:\.\d+)?|(?:\d+\s+)?0*[1-9]\d*\s*{_FRACTION_SLASH}\s*0*[1-9]\d*|(?:\d+\s*)?{_VULGAR_FRACTION})")
 USE_RE = re.compile(r"\b(?:good|great|nice|lovely|perfect|tasty|delicious|yummy)\s+(on|with|in|for)\s+([a-z][a-z ]{2,28}?)\s*(?=[.,;!]|\band\b|$)", re.I)
 NEW_MAKER_RE = re.compile(r"\b(?:from|by|made by|out of)\s+(?P<name>[A-Z][\w’'&.-]*(?:\s+(?:&\s+|and\s+)?[A-Z][\w’'&.-]*){0,3})"
                           r"(?:\s*(?:,|—|-|\bin\b|\bout of\b|\bup in\b|\bnear\b|\bbased in\b)\s*(?P<place>[A-Z][A-Za-z’']*(?: [A-Z][A-Za-z’']*){0,2}(?:,\s*[A-Z][A-Za-z’']*(?: [A-Z][A-Za-z’']*)?)?))?")
@@ -54,6 +65,15 @@ EXTRACT_PROMPT = (
 
 
 # ---------------------------------------------------------------- reading the message
+def size_matches(text: str):
+    """Complete typed sizes, with original spans and spelling for private notes and name cleanup."""
+    start = 0
+    for price in PRICE_RE.finditer(text):  # a price followed by a fraction is not a mixed fraction
+        yield from (m for m in _SIZE_CANDIDATE.finditer(text, start, price.start()) if _SIZE_AMOUNT.fullmatch(m["amount"]))
+        start = price.end()
+    yield from (m for m in _SIZE_CANDIDATE.finditer(text, start) if _SIZE_AMOUNT.fullmatch(m["amount"]))
+
+
 def _fold(text) -> str:
     return claims.fold(text)
 
@@ -103,7 +123,7 @@ def extract_facts(message: str, content) -> dict:
         kinds = [w for w in re.findall(r"[\w’'-]+", head) if _fold(w) in index]
     facts["kind"] = _fold(kinds[-1]) if kinds else None
     if (m := PRICE_RE.search(text)): facts["price"] = m.group(0)
-    if (m := SIZE_RE.search(text)): facts["size"] = m.group(0)
+    if (m := next(size_matches(message), None)): facts["size"] = m.group(0)
     facts["container"] = next((c for c in CONTAINERS if _has(text, c)), None)
     facts["availability"] = _availability_evidence(_fold(text))
     if (m := USE_RE.search(text)): facts["use"] = f"{m.group(1).lower()} {m.group(2).strip().lower()}"
@@ -307,8 +327,14 @@ def ground(facts: dict, message: str, content) -> tuple:
             ok = _story_ok(value, kept.get("maker"), message)
         elif key == "maker":  # the maker must be WHO he says makes it, not just a capitalised word somewhere in the message
             ok = _asserted(value, low) and not _unaffirmed_terms(value, low) and _maker_supported(value, message, content)
-        elif key == "place":  # the place must be where he says THAT maker is, not any place he mentioned
+        elif key == "place":  # the place must be where he says THAT maker is, not just any place he mentioned
             ok = _asserted(value, low) and not _unaffirmed_terms(value, low) and _place_supported(value, kept.get("maker"), message, content)
+        elif key == "size":
+            # Keep the owner's spelling; NFKD folding would split a vulgar fraction (e.g. 1½) into adjacent digits.
+            size = " ".join(value.casefold().split())
+            match = next((m[0] for m in size_matches(message) if " ".join(m[0].casefold().split()) == size), None)
+            ok = match is not None
+            kept[key] = match
         else:
             ok = _fold(value) in low
             if ok and key == "use": ok = _asserted(value, low) and not _unaffirmed_terms(value, low)

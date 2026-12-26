@@ -204,6 +204,31 @@ class SyncTests(CliCase):
         self.assertEqual(path.parent.stat().st_ino, folder_inode)
         self.assertTrue(path.exists())
 
+    def test_no_copy_is_left_when_the_console_is_switched_off_during_a_sync(self):
+        """An older sync saw "on". Then somebody switches off and a second sync runs from its start to its end, at each place where the first one can be: before there is a
+        folder, before the lock, and while it holds the lock and copies."""
+        path = cache.console_path(self.state)
+        for owner, name in ((console_copy, "prepare"), (console_copy.fcntl, "flock"), (console_copy, "_publish")):
+            with self.subTest(name):
+                self.set_console({"on": True})
+                if name != "prepare":   # else there is no folder yet
+                    self.assertEqual(self.run_cli("sync", transport=ReplayTransport(good()))[0], 0)
+                    self.assertTrue(path.exists())
+                real, seen = getattr(owner, name), []
+
+                def first(*args):
+                    if not seen:
+                        seen.append(None)
+                        self.set_console({"on": False})
+                        seen[0] = self.run_cli("sync", transport=ReplayTransport(good()))[:2]
+                    return real(*args)
+                with mock.patch.object(owner, name, side_effect=first):
+                    code, out, _ = self.run_cli("sync", transport=ReplayTransport(good()))
+                self.assertEqual((code, out["result"], out.get("copy")), (0, "ok", None))
+                self.assertEqual((seen[0][0], seen[0][1].get("copy")), (0, "failed" if name == "_publish" else None))   # it can't get the lock then, and says so
+                self.assertFalse(path.exists())
+                self.assertEqual(list(path.parent.iterdir()), [])
+
     def test_console_reads_meta_items_and_history_in_one_transaction(self):
         self.set_console({"on": True})
         self.run_cli("sync", transport=ReplayTransport(good()))
@@ -212,7 +237,7 @@ class SyncTests(CliCase):
         def replace_while_reading(db, meta):
             self.assertTrue(db.in_transaction)
             cache.write_items(self.state, [], T0 + timedelta(hours=1), ident())
-            console_copy.refresh(self.state, on=True, wrote=True)
+            console_copy.refresh(self.state, wrote=True)
             return read_items(db, meta)
 
         with mock.patch.object(cache, "_snapshot", side_effect=replace_while_reading):
@@ -277,7 +302,7 @@ class SyncTests(CliCase):
         with contextlib.closing(sqlite3.connect(cache.path_for(self.state))) as live:
             live.execute("BEGIN EXCLUSIVE")
             with self.assertRaisesRegex(sqlite3.OperationalError, "busy"):
-                console_copy.refresh(self.state, on=True, wrote=True)
+                console_copy.refresh(self.state, wrote=True)
         self.assertEqual(path.stat().st_ino, old_inode)
         self.assertEqual(list(path.parent.iterdir()), [path])
 

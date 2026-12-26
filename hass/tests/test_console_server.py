@@ -48,7 +48,7 @@ class Case(unittest.TestCase):
         with closing(sqlite3.connect(self.state / "conversation.sqlite3")) as db:
             db.executescript(conversation.SCHEMA)
         self.set(BLOCK)
-        console_copy.refresh(self.state, on=True, wrote=True)
+        console_copy.refresh(self.state, wrote=True)
 
     def set(self, block, **more):
         settings = {"ownerSenders": ["mike@shop.example"], "ownerChats": [MIKE], "approvalTtlSeconds": 900,

@@ -50,9 +50,11 @@ def _publish(state, path):
             temp.unlink(missing_ok=True)
 
 
-def refresh(state, *, on, wrote):
+def refresh(state, *, wrote):
+    """A new copy after the live cache was written (`wrote`), or none while the console is off. `off` doesn't wait for a sync that is under way, and two syncs can overlap:
+    so the settings count as they are under the lock, and once more after the new copy is there. Whoever comes last sees the switch and takes the copy away."""
     path = cache.console_path(state)
-    if on:
+    if enabled(state):
         if not wrote:
             return
         prepare(state)
@@ -62,9 +64,11 @@ def refresh(state, *, on, wrote):
     folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if on:
-            _publish(state, path)
-        else:
-            path.unlink(missing_ok=True)
+        try:
+            if wrote and enabled(state):
+                _publish(state, path)
+        finally:
+            if not enabled(state):
+                path.unlink(missing_ok=True)
     finally:
         os.close(folder)

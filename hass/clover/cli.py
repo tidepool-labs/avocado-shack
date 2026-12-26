@@ -176,7 +176,7 @@ def sync(args, transport=None, sleep=time.sleep, monotonic=time.monotonic, clock
     finally:
         try:
             from hass.clover import console_copy   # lazy: it brings the whole conversation with it, and a fault there must not stop the sync either
-            console_copy.refresh(state, on=console_copy.enabled(state), wrote=wrote)
+            console_copy.refresh(state, wrote=wrote)
         except Exception:   # the disposable copy never changes the result of the live sync
             out["copy"] = "failed"
 

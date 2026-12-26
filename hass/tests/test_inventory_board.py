@@ -50,6 +50,24 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(self.one(look="unchecked", link="T2", items=till(T2={}))[0][0], "wait")
         self.assertEqual(self.one(look="old", link="T2", items=till(T2={}))[0][0], "wait")
 
+    def test_duplicate_barcodes_on_both_rows_and_the_page(self):
+        upc = "036000291452"
+        ean = "0" + upc
+        products = [P("p-001"), P("p-002")]
+        links = {"p-001": {"cloverId": "T1"}, "p-002": {"cloverId": "T2"}}
+        live = {p["id"]: p for p in products}
+        warning = board.CLASSES["barcode-twice"]
+        for left, right, duplicate in (
+            (upc, ean, True), (ean, upc, True), (upc, upc, True), ("9", "9", True),
+            (upc, "012345678905", False), ("9", "009", False), ("", "", False),
+            ("036000291453", "0036000291453", False), ("0" * 12, "0" * 13, False),
+        ):
+            with self.subTest(left=left, right=right):
+                items = till(T1={"code": left}, T2={"code": right})
+                table = board.rows({"products": products}, links, {}, items, live, lambda _: "floating", {}, lambda _: True)
+                self.assertEqual([row[3] for row in table], [["barcode-twice"] if duplicate else []] * 2)
+                self.assertEqual(board.page(table, {}, T, T).count(warning), 3 if duplicate else 0)
+
     def test_a_reason_counts_but_a_missing_one_is_a_fault(self):
         self.assertEqual(self.one()[1], ["no-reason"])
         self.assertEqual(self.one(note={"why": "not-on-till"}), (["ok", "ok", "ok", "ok", "wait"], []))

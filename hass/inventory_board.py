@@ -30,7 +30,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PIL import Image
 
-from hass.clover import cache, reports
+from hass.clover import cache, mapper, reports
 
 PAGE = (247, 242, 231)   # the website's page colour, --gallery-paper
 STAGES = ("Photo", "Listing", "Linked", "Live", "Till")
@@ -140,9 +140,15 @@ def intake(work, now):
     return [*out, (status, totals)]
 
 
+def _barcode_key(code):
+    """Match valid UPC/EAN aliases, but compare opaque and invalid codes literally."""
+    valid = mapper.barcode(code)
+    return valid if valid.strip("0") else code  # all-zero codes are not usable barcodes
+
+
 def rows(content, links, notes, till, live, photo, known, same):
     """One row per active product: (id, name, [(state, words)] per stage, [fault classes])."""
-    codes = Counter(i.code for i in till.values() if i.code)
+    codes = Counter(_barcode_key(i.code) for i in till.values() if i.code)
     out = []
     for p in sorted((p for p in content["products"] if p.get("status") == "active"), key=lambda p: p["id"]):
         pid, faults, stage = p["id"], list(known.get(p["id"], [])), []
@@ -180,7 +186,7 @@ def rows(content, links, notes, till, live, photo, known, same):
             faults.append("till-hidden")
         else:
             stage.append((OK, "on the till, " + ("with barcode" if item.code else "no barcode")))
-            if item.code and codes[item.code] > 1:
+            if item.code and codes[_barcode_key(item.code)] > 1:
                 faults.append("barcode-twice")
         out.append((pid, p["name"], stage, faults))
     return out

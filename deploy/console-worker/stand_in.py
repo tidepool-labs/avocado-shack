@@ -289,7 +289,7 @@ def table(log, manifest, sent, rates):
 
 
 def alone(port):
-    """Whether only one socket listens on this port. The door (hass/console_server.py hold) has it too, but doesn't listen, so it isn't in the kernel's list."""
+    """Whether only one socket listens on this port. The door (STAND-IN.md) has it too, but doesn't listen, so it isn't in the kernel's list."""
     rows = [line.split() for line in Path("/proc/self/net/tcp").read_text(encoding="ascii").splitlines()[1:]]
     return sum(row[1].endswith(f":{port:04X}") and row[3] == "0A" for row in rows) == 1
 

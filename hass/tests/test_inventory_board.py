@@ -126,6 +126,59 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(self.one(note={"why": "shared", "cloverId": "T1"}, items=till(T1={}))[0][4], "ok")
         self.assertEqual(self.one(note={"why": "ask", "cloverId": "T1"}, items=till(T1={}))[0][2:], ["wait", "ok", "wait"])   # a guess is not a till state
 
+    def test_only_usable_claims_and_current_reasons_count_on_the_page(self):
+        products = [P("p-001", "Pear’s Jam & <Co>"), P("p-002", "Fig jam")]
+        live = {p["id"]: p for p in products}
+        items = till(FIXMATCH={}, FIXHIDDEN={"hidden": True}, FIXNEAR={}, FIXNEIGHBOR={})
+        for cid, name in (("FIXMATCH", " ＰＥＡＲ'S   JAM & <CO> "), ("FIXHIDDEN", "Hidden jam"),
+                          ("FIXNEAR", "Plum jam plus"), ("FIXNEIGHBOR", "Fig jam")):
+            items[cid].name = name
+        absence = {"why": "not-on-till"}
+        share = {"why": "shared", "cloverId": "FIXMATCH"}
+        no_link = object()
+        unknown = (board.WAIT, "unknown until linked")
+        cases = [
+            (no_link, absence, "Pear’s Jam & <Co>", board.BAD, unknown, "absence-expired"),
+            (no_link, absence, "Hidden jam", board.BAD, unknown, "absence-expired"),
+            (no_link, absence, "Plum jam", board.OK, (board.WAIT, "not on the till"), None),
+            (no_link, share, "Plum jam", board.OK, (board.OK, "on the till, no barcode"), None),
+            (no_link, {**share, "cloverId": "FIXGONE"}, "Plum jam", board.BAD, (board.BAD, "till item is gone"), "till-gone"),
+            (no_link, {**share, "cloverId": "FIXHIDDEN"}, "Plum jam", board.BAD, (board.BAD, "hidden on the till"), "till-hidden"),
+            (no_link, {"why": "shared"}, "Plum jam", board.BAD, unknown, "share-incomplete"),
+            (no_link, {**share, "cloverId": []}, "Plum jam", board.BAD, unknown, "share-incomplete"),
+            (no_link, {**share, "why": "ask"}, "Plum jam", board.WAIT, unknown, None),
+            ({"cloverId": "FIXMATCH"}, absence, "Pear’s Jam & <Co>", board.OK, (board.OK, "on the till, no barcode"), None),
+            ({"sku": "FIXSKU"}, None, "Pear’s Jam & <Co>", board.BAD, unknown, "link-incomplete"),
+            ("FIXMATCH", share, "Plum jam", board.BAD, unknown, "link-incomplete"),
+            ({"cloverId": None}, absence, "Pear’s Jam & <Co>", board.BAD, unknown, "link-incomplete"),
+            ({"cloverId": " "}, share, "Plum jam", board.BAD, unknown, "link-incomplete"),
+            (None, share, "Plum jam", board.BAD, unknown, "link-incomplete"),
+        ]
+        for direct, reason, name, linked, till_stage, fault in cases:
+            with self.subTest(direct=direct, reason=reason, name=name):
+                products[0]["name"] = name
+                links = {"p-002": {"cloverId": "FIXNEIGHBOR"}}
+                if direct is not no_link:
+                    links["p-001"] = direct
+                inputs = ({"products": products}, links, {"p-001": reason}, items, live)
+                before = deepcopy(inputs)
+                table = board.rows(*inputs, lambda _: "floating", {}, lambda _: True)
+                self.assertEqual(table[0][2][2][0], linked)
+                self.assertEqual(table[0][2][4], till_stage)
+                self.assertEqual(table[0][3], [fault] if fault else [])
+                self.assertEqual([state for state, _ in table[1][2]], [board.OK] * 5)
+                self.assertEqual(table[1][3], [])
+                text = board.page(table, {}, T, T)
+                self.assertIn(f"<th>Linked</th><td>{2 if linked == board.OK else 1} of 2</td>", text)
+                self.assertEqual("<p>Nothing.</p>" in text, fault is None)
+                if fault:
+                    self.assertIn(f"Wrong: {board.CLASSES[fault]}", text)
+                if name == "Pear’s Jam & <Co>":
+                    self.assertIn("Pear’s Jam &amp; &lt;Co&gt;", text)
+                self.assertIn('content="noindex"', text)
+                self.assertNotIn("FIX", text)
+                self.assertEqual(inputs, before)
+
     def test_the_photo_intake_shows_how_far_it_is_and_when_it_stands(self):
         with tempfile.TemporaryDirectory() as d:
             work = Path(d)

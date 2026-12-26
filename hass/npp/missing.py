@@ -78,15 +78,25 @@ def _owner_maker(texts, item):
     # Brian's, not "Brian"); among the same form the latest clause wins.
     found = {}
     for text in texts:
-        for clause in re.split(r"[;\n,]", text):
+        parts = re.split(r"([;\n,])", text)
+        follows_maker = False
+        for at in range(0, len(parts), 2):
+            clause = parts[at]
+            if follows_maker and parts[at - 1] == "," and re.match(r"\s*or\b", clause, re.I):
+                # A comma can introduce another candidate, not a new assertion
+                # even when the continuation repeats "made by".
+                found["made_by"] = None
+                continue
             form, match = "made_by", re.search(r"\bmade by\s+(.+?)\s*$", clause, re.I)
+            follows_maker = match is not None
             if not match and item:
                 form = "possessive"
                 match = re.fullmatch(r"\s*(?:(?:add|new)\s+)?(.+?)['’]s\s+" + re.escape(item) + r"\s*[.!]?\s*", clause, re.I)
             if match:
                 value = match[1].strip().rstrip(".!")
-                found[form] = (None if re.search(r"\b(?:maybe|perhaps|probably|not|never|rather than|instead|but)\b|\?", value, re.I)
-                               else label_reader.identity_text("brand", value))
+                uncertain = (re.search(r"\b(?:maybe|perhaps|probably|not|never|rather than|instead|but)\b|\?", value, re.I)
+                             or (follows_maker and re.search(r"\b(?:or|possibly)\b", value, re.I)))
+                found[form] = None if uncertain else label_reader.identity_text("brand", value)
     name = found["made_by"] if "made_by" in found else found.get("possessive")
     lines = "\n".join(claims.fold(line) for text in texts for line in text.splitlines())
     return name if name and live_policy._owner_said(name, lines) else None

@@ -132,6 +132,34 @@ class MissingTests(unittest.TestCase):
         self.assertEqual(contradiction.note, "maker left off: label says Hillside Kitchen")
         self.assertTrue(contradiction.ready)
 
+    def test_uncertain_maker_is_omitted_until_a_clear_choice(self):
+        jam = dict(EXAMPLES[1], brand_on_label=None)
+        price = OwnerPrice("8.00", "item")
+        makers = {key: {"name": name} for key, name in
+                  (("ash", "Ash"), ("fir", "Fir"), ("pair", "Ash & Fir"))}
+        for words in (("made by Ash or Fir",), ("made by either Ash or Fir",),
+                      ("made by Ash, or Fir",), ("made by Ash, or made by Fir",),
+                      ("made by Ash possibly",), ("made by Ash", "made by either Ash or Fir")):
+            with self.subTest(words=words):
+                result = self.rules.decide(jam, price=price, makers=makers, owner_texts=words)
+                self.assertEqual((result.maker.phrase, result.maker.key, result.maker.record), (None, None, None))
+                self.assertFalse(result.maker.research_allowed)
+                self.assertTrue(result.ready)
+
+        for words, key in ((("made by Ash or Fir", "made by Fir"), "fir"),
+                           (("made by Ash, or Fir, made by Fir",), "fir"),
+                           (("made by Ash & Fir",), "pair"),
+                           (("made by Ash, keep or replace the picture",), "ash")):
+            with self.subTest(words=words):
+                result = self.rules.decide(jam, price=price, makers=makers, owner_texts=words)
+                self.assertEqual((result.maker.state, result.maker.key), ("known", key))
+                self.assertFalse(result.maker.research_allowed)
+                self.assertTrue(result.ready)
+
+        orchid = self.rules.decide(jam, price=price, makers=makers, owner_texts=("made by Orchid Farm",))
+        self.assertEqual(orchid.maker.phrase, "Orchid Farm")
+        self.assertTrue(orchid.maker.research_allowed)
+
     def test_made_by_outranks_a_possessive_read_of_the_same_maker(self):
         # Golden cases 4/5 (live recording): "made by Brian's, Brian's sourdough bread" was read as the possessive
         # "Brian" (near, so a needless "Is that the Brian's already on the website?") instead of the typed "Brian's".

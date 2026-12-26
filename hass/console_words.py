@@ -184,6 +184,19 @@ def last(db, rows):
     return sorted(rows, key=lambda row: is_checked(db, row["id"]))
 
 
+def room(adapter, chat):
+    """Whether a text of the console's may go to this chat now: only when an ordinary reply of Hass's still finds room behind it. Else it waits until the Mac has what is there."""
+    spare = getattr(adapter, "spare", None)
+    return spare is None or spare(chat)
+
+
+def _drop_old_links(db, chat):
+    """A new link ends every earlier one of his, so a text with one that still waits is worth nothing. The caller has the transaction."""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='console_text'").fetchone():
+        db.execute("PRAGMA secure_delete=ON")
+        db.execute("DELETE FROM outbox WHERE chat=? AND sent_at IS NULL AND instr(text, '/admin/link#') AND id IN (SELECT outbox_id FROM console_text WHERE until<>'')", (chat,))
+
+
 def is_checked(db, row_id):
     """Whether this outbox row goes through hand_over."""
     return _found(db, row_id) is not None
@@ -306,6 +319,7 @@ def take(conv, msg):
             link = f"{site}{console_server.MOUNT}/link#{console_store.Store(conv.sdir, still).new_link(msg.chat, now)}"
             text, done = f"Here is your way into the console. It works once, for ten minutes. It is only for you, so please don't pass it on.\n{link}", "console-link"
             until = store.ends(now, console_store.LINK_MINUTES * 60)
+            _drop_old_links(conv.db, msg.chat)
     except console_store.TooMany:
         text, done = OFTEN, "console-often"
     except Exception:  # noqa: BLE001 - the store can't be used; its words are not for the owner

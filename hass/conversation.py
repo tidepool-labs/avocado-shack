@@ -328,7 +328,7 @@ class Outbox:
                     except Exception:  # noqa: BLE001  P1F: never fall back to an ordinary picture send; it stays unconfirmed
                         self._refuse_card(adapter, row)
                 elif console_words.is_checked(self.db, row["id"]):  # AGE-8149: only to who is one of the console's people right now
-                    if row["chat"] in stuck: continue
+                    if row["chat"] in stuck or not console_words.room(adapter, row["chat"]): continue
                     try:
                         went = console_words.hand_over(self, adapter, row, head + words)
                     except Exception as exc:   # it waits, and his others with it: each could take as long as this one

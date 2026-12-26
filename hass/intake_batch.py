@@ -176,9 +176,12 @@ def group(seen):
 
 
 SIZE = re.compile(r"(\d+(?:\.\d+)?|\.\d+)\s*-?\s*(fl\.?\s*oz|fluid ounces?|oz|ounces?|lbs?|pounds?|kg|g|grams?|ml|l|lit(?:er|re)s?)\b")
-PACK_UNIT = r"(?:packs?|pk|ct|count)"
-PACK_COUNT = re.compile(rf"([0-9]+)(?:[\s-]*{PACK_UNIT})?", re.I)
-NAMED_COUNT = re.compile(rf"(?<![\w.,/-])([0-9]+)(?:[\s-]*{PACK_UNIT}\b|\s*[x×]\s*(?={SIZE.pattern}))", re.I)
+COUNT_WORDS = dict(zip("one two three four five six seven eight nine ten eleven twelve".split(), map(str, range(1, 13))))
+COUNT_NUMBER = rf"(?:[0-9]+|(?:{'|'.join(COUNT_WORDS)})\b)"
+COUNT_UNIT = r"(?:packs?|pk|ct|count|bars?|pieces?|units?|items?)"
+COUNT_PHRASE = rf"(?:packs?\s+of\s+({COUNT_NUMBER})(?![.,/][0-9])|({COUNT_NUMBER})[\s-]*{COUNT_UNIT})"
+PACK_COUNT = re.compile(rf"(?:{COUNT_PHRASE}|({COUNT_NUMBER}))\.?", re.I)
+NAMED_COUNT = re.compile(rf"(?<![\w.,/+-])(?:{COUNT_PHRASE}\b|({COUNT_NUMBER})\s*[x×]\s*(?={SIZE.pattern}))", re.I)
 UNITS = {"fl": ("fluid", False, 1), "ml": ("fluid", True, 1), "l": ("fluid", True, 1000), "li": ("fluid", True, 1000), "oz": ("oz", False, 1), "ou": ("oz", False, 1),
          "lb": ("dry", False, 16), "po": ("dry", False, 16), "kg": ("dry", True, 1000), "g": ("dry", True, 1), "gr": ("dry", True, 1)}
 PLAIN = frozenset("net wt weight vol volume contents e jar bottle bag box can".split())   # what may stand beside a size and leave it clear
@@ -230,15 +233,28 @@ def same_size(label, name):
     return None if None in across else all(across)
 
 
+def count_number(match):
+    """The one count captured by the matched form, or empty if it said zero."""
+    text = next(value for value in match.groups() if value is not None).lower()
+    return COUNT_WORDS.get(text, text.lstrip("0"))
+
+
 def named_counts(text):
     """Count marks such as '6 pack' or '6 x 6 oz', never a bare number or a weight."""
-    return {m[1].lstrip("0") for m in NAMED_COUNT.finditer(text or "")} - {""}
+    return {count_number(m) for m in NAMED_COUNT.finditer(text or "")} - {""}
 
 
 def pack_question(labels, till_name):
     """Check the reader's separate count against all views and an otherwise matching till name."""
-    counts = {m[1].lstrip("0") for lab in labels if isinstance(raw := lab.get("count"), str)
-              and (m := PACK_COUNT.fullmatch(raw.strip()))} - {""}
+    counts = set()
+    for lab in labels:
+        raw = lab.get("count")
+        if raw is None or isinstance(raw, str) and not raw.strip():
+            continue
+        match = PACK_COUNT.fullmatch(raw.strip()) if isinstance(raw, str) else None
+        if not match or not (count := count_number(match)):
+            return "the pack count is not clear; check how many are sold together"
+        counts.add(count)
     if not counts:
         return None  # leave the existing inline-size checks alone when no separate count was read
     for lab in labels:

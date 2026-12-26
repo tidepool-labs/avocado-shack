@@ -188,7 +188,13 @@ class IntakeTests(unittest.TestCase):
             ([{**front, "size": "6 x 6 oz"}], "ask", "size can't be compared"),
             ([{**front, "count": "6"}], "ask", "6 to a pack"),
             ([{**front, **six}], "ask", "6 to a pack"),
+            ([{**front, "count": "Pack of 6"}], "ask", "6 to a pack"),
+            ([{**front, "count": "six pack"}], "ask", "6 to a pack"),
+            ([{**front, "count": "6 bars"}], "ask", "6 to a pack"),
+            ([{**front, "count": "6 ct."}], "ask", "6 to a pack"),
+            ([{**front, "count": "1 box of 6 bars"}], "ask", "pack count is not clear"),
             ([front, six], "ask", "6 to a pack"),
+            ([front, {"count": "Pack of 6"}], "ask", "6 to a pack"),
             ([{**front, "count": "1"}, six], "ask", "disagree on how many"),
             ([{**front, "count": "6"}, {"count": "12"}], "ask", "disagree on how many"),
         )
@@ -209,6 +215,12 @@ class IntakeTests(unittest.TestCase):
     def test_a_pack_count_needs_an_explicit_till_count(self):
         for name, count, has_till, expected in (("Milk Chocolate 6", "6", True, "ask"),
                                                 ("Milk Chocolate 6 Pack", "6", True, "linked"),
+                                                ("Milk Chocolate Pack of 6", "six pack", True, "linked"),
+                                                ("Milk Chocolate Six Pack", "6 bars", True, "linked"),
+                                                ("Milk Chocolate 6 ct.", "Pack of 6", True, "linked"),
+                                                ("Milk Chocolate Pack of Six", "6 ct.", True, "linked"),
+                                                ("Milk Chocolate Pack of 12", "six pack", True, "ask"),
+                                                ("Milk Chocolate Pack of 6", "1", True, "ask"),
                                                 ("Milk Chocolate 12 Pack", "6", True, "ask"),
                                                 ("Milk Chocolate 6 x 6 oz", "6", True, "linked"),
                                                 ("Milk Chocolate", "6 pack", False, "ask")):

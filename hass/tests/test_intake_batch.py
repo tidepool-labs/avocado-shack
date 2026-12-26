@@ -333,6 +333,45 @@ class IntakeTests(unittest.TestCase):
         row = self.one([], FRONT, site=[{"id": "p-4", "name": "Boysenberry Preserves", "brand": "Linn's"}])
         self.assertEqual((row["on_site"], row["draft"]), ("p-4", None))
 
+    def test_a_website_name_cannot_overrule_the_till_or_break_a_tie(self):
+        looks = [{"photo": "jar.jpg", "sha": "jar", "codes": [JAM], "label": FRONT}]
+        till = [TILL[0], T("large", "Linns Boysenberry Preserves 16 Oz", UNKNOWN)]
+        first = {"id": "a", "name": "Boysenberry Preserves", "displayBrand": "Linn's"}
+        second = {"id": "b", "name": FRONT["name"], "brand": FRONT["brand"]}
+        cases = (
+            ([first], {"a": "large"}, None),
+            ([first], {"a": "missing"}, None),
+            ([first, second], {}, None),
+            ([first, second], {"a": "large"}, None),
+            ([first, second], {"a": "T1", "b": "T1"}, None),
+            ([first, second], {"a": "large", "b": "T1"}, "b"),
+            ([first], {}, "a"),
+        )
+        for site, targets, expected in cases:
+            for order in (1, -1):
+                with self.subTest(targets=targets, order=order, names=len(site)):
+                    links = {pid: {"cloverId": targets[pid]} for pid in list(targets)[::order]}
+                    report = intake.run(looks, till[::order], site[::order], links)
+                    row, = report["products"]
+                    self.assertEqual(row["till"], [{"id": "T1", "name": TILL[0].name}])
+                    self.assertEqual((row["on_site"], row["draft"]), (expected, None))
+                    self.assertEqual(row["verdict"], "linked" if expected else "ask")
+                    page = intake.page(report, looks, datetime(2026, 12, 26))
+                    self.assertEqual("Already on the website" in page, bool(expected))
+                    if not expected:
+                        self.assertIn("website", row["why"])
+                        self.assertIn("<h2>Questions: 1</h2>", page)
+                        self.assertIn("Till: " + TILL[0].name, page)
+                        self.assertNotIn("Draft:", page)
+
+    def test_a_stored_website_link_does_not_confirm_an_unverified_pack(self):
+        site = [{"id": "a", "brand": FRONT["brand"], "name": FRONT["name"]}]
+        row = self.one([JAM], {**FRONT, "count": "6 pack"}, site=site, links={"a": {"cloverId": "T1"}})
+        self.assertEqual((row["verdict"], row["on_site"], row["draft"]), ("ask", None, None))
+        self.assertIn("6 to a pack", row["why"])
+        self.assertIn("website", row["why"])
+        self.assertEqual(row["till"][0]["id"], "T1")
+
     def test_a_product_that_may_be_listed_under_a_longer_name_is_asked_not_drafted(self):
         site = [{"id": "p-1", "name": "True Boysenberry Preserves Jar", "brand": "Linn's"}, {"id": "p-2", "name": "Blueberry Preserves", "brand": "Linn's"}]
         row = self.one([JAM], FRONT, site=site)

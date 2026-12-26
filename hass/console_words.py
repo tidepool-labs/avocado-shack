@@ -33,7 +33,7 @@ BROKEN = "I couldn't do that for the console right now. Please try again in a fe
 
 LOG = logging.getLogger("hass.console")
 MOST, LONGEST = 100, 600   # texts that wait, characters in one
-AN_HOUR = 20               # of all console texts to one person: as many are taken in, and as many handed over. He gets at most 5 links and 5 codes, and a few that say what changed
+AN_HOUR = 20               # of all console texts to one person: as many are taken in, as many wait, and as many are handed over. He gets at most 5 links and 5 codes, and a few that say what changed
 
 
 # from the console's server to Hass: a file for each text, in the console's own folder. So that server never opens the file with everybody's chats.
@@ -61,10 +61,11 @@ def _ours(words, until, now):
 
 
 def _enough(db, chat, now):
-    """Whether as many as he may get were taken in for this person within the hour. So the outbox can't fill up while nothing goes out."""
+    """Whether as many as he may get were taken in for this person within the hour, or still wait, however old. So the outbox can't fill up while nothing goes out.
+    What waits has no other end: that his password is locked or a passkey is new he should also hear after a day without the Mac."""
     since = (now - timedelta(hours=1)).isoformat()
     return (db.execute("SELECT 1 FROM sqlite_master WHERE name='console_text'").fetchone() is not None and db.execute(
-        "SELECT count(*) FROM console_text JOIN outbox ON id=outbox_id WHERE chat=? AND created_at>?", (chat, since)).fetchone()[0] >= AN_HOUR)
+        "SELECT count(*) FROM console_text JOIN outbox ON id=outbox_id WHERE chat=? AND (created_at>? OR sent_at IS NULL)", (chat, since)).fetchone()[0] >= AN_HOUR)
 
 
 def _dropped(path, now):
@@ -178,6 +179,11 @@ def _until(db, row_id):
     return datetime.fromisoformat(found[0]) if found and found[0] else None
 
 
+def last(db, rows):
+    """These outbox rows with the console's behind Hass's other replies, else in their order."""
+    return sorted(rows, key=lambda row: is_checked(db, row["id"]))
+
+
 def is_checked(db, row_id):
     """Whether this outbox row goes through hand_over."""
     return _found(db, row_id) is not None
@@ -202,13 +208,13 @@ def _note(db, chat, now):
 
 
 def hand_over(box, adapter, row, words):
-    """Sends a text of the console's, if its reader is one of the console's people at this moment; whether it went. `off` and `out` change that only alone
+    """Sends a text of the console's, if its reader is one of the console's people at this moment; whether it went, or None when it has to wait. `off` and `out` change that only alone
     with the sign-in file, and it is held here from the look at the settings until the text is handed over. So when they are done, no text goes out any more.
     Nobody of the console's, or he got too many within the hour: the text is taken away. The file is in use right now: the text waits for the next time."""
     from hass import console_server   # lazy: it imports this module
     with console_store.Store(box.console_state).unchanged() as free:
         if free is None:
-            return False
+            return None
         try:
             people = console_server.settings(box.console_state)[2].values() if free else ()
         except console_server.Off:

@@ -9,7 +9,7 @@ import json
 import os
 import sqlite3
 import threading
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -419,6 +419,27 @@ class Words(ConversationTestCase):
         self.assertEqual([row["text"] for row in self.conv.outbox.unsent()], [CODE])
         self.assertEqual((self.replies(), self.replies()), ([CODE], []))
 
+    def test_what_cannot_go_to_one_person_does_not_keep_the_other_waiting(self):
+        self.two()
+        send = self.out.send
+
+        def not_to_mike(chat, words, attachments):
+            if chat == MCHAT:
+                raise OSError("canary")
+            return send(chat, words, attachments)
+        with mock.patch.object(self.out, "send", side_effect=not_to_mike), self.assertLogs("hass.console", "ERROR"):
+            self.assertEqual(self.replies(), [FOR_GRAHAM])
+        self.assertEqual(self.replies(), [FOR_MIKE])
+
+    def test_a_busy_sign_in_file_is_waited_for_once_a_round(self):
+        self.two()
+        console_words.drop(self.repo.state, MCHAT, FOR_MIKE)
+        self.conv.outbox.add(MCHAT, "An ordinary reply.")
+        with mock.patch.object(console_store.Store, "unchanged", return_value=nullcontext(None)) as asked:   # as when its time is up
+            self.assertEqual(self.replies(), ["An ordinary reply."])
+        asked.assert_called_once()
+        self.assertEqual(self.replies(), [FOR_MIKE, FOR_GRAHAM, FOR_MIKE])
+
     def test_an_ordinary_send_failure_still_stops_the_replies_behind_it(self):
         for words in ("First reply.", "Second reply."):
             self.conv.outbox.add(MCHAT, words)
@@ -501,21 +522,20 @@ class Words(ConversationTestCase):
                     self.assertEqual((db.execute("SELECT count(*) FROM passkeys").fetchone()[0], self.aside()), (1, 0))
 
     def test_the_hour_counts_what_was_handed_over(self):
-        """Texts that waited longer than an hour, because sending didn't work, don't go out together with an hour's worth of new ones."""
+        """While sending doesn't work no more than an hour's worth waits, and when it works again they don't go out together with as many new ones."""
         self.store.new_link(MIKE, self.now)
         most = console_words.AN_HOUR
         for _ in range(3):   # three hours in which nothing goes
             self.now += timedelta(minutes=61)
             for _ in range(most):
                 console_words.drop(self.repo.state, MCHAT, FOR_MIKE)
-            with mock.patch.object(self.out, "send", side_effect=OSError("canary")) as send, self.assertLogs("hass.console", "ERROR"):
+            with mock.patch.object(self.out, "send", side_effect=OSError("canary")) as send, self.assertLogs("hass.console", "WARNING"):
                 self.assertEqual(self.replies(), [])   # what didn't go doesn't count
-            self.assertEqual(send.call_count, len(self.conv.outbox.unsent()))
+            self.assertEqual((send.call_count, len(self.conv.outbox.unsent())), (1, most))   # one try a round for him, however many wait
         console_words.drop(self.repo.state, GCHAT, FOR_GRAHAM)
         self.conv.outbox.add(MCHAT, "An ordinary reply.")
-        with self.assertLogs("hass.console", "WARNING") as log:
-            said = self.replies()
-        self.assertEqual((sum(FOR_MIKE in one for one in said), said[-2:], len(log.output)), (most, ["An ordinary reply.", FOR_GRAHAM], 2 * most))
+        said = self.replies()
+        self.assertEqual((said[0], sum(FOR_MIKE in one for one in said), said[-1]), ("An ordinary reply.", most, FOR_GRAHAM))
         for minutes, goes in ((59, 0), (2, 1)):
             self.now += timedelta(minutes=minutes)
             console_words.drop(self.repo.state, MCHAT, FOR_MIKE)

@@ -59,6 +59,14 @@ def _without_standalone_size(text, size):
     return re.sub(rf"(?:\A\s*|(?<=[.!?;])\s+){literal}{end}", "", text, flags=re.I).strip()
 
 
+def _without_package_size(text, size):
+    # The photo reader also names the size while describing the pack ("comes in
+    # a tall 2 oz bottle"). Only that sentence: directions keep their amounts.
+    literal = re.escape(size.rstrip("."))
+    pack = r"(?:container|bottle|jar|bag|box|can|tube|pouch|tin|package|packet)\b"
+    return re.sub(rf"(\bcomes in an? (?:[^\W\d]+(?:, | |-))*){literal}\.? (?={pack})", r"\1", text, flags=re.I)
+
+
 def fill(slots, texts):
     """Fill only absent facts. Never invent a maker location or create a maker profile."""
     out = dict(slots)
@@ -82,6 +90,7 @@ def fill(slots, texts):
         parts = [prior, details.get("description") or (out.get("name", "") if not prior else "")]
         got["description_default"] = not bool(prior or details.get("description"))
         if size := details.get("size"):
+            if details.get("description"): parts[1] = _without_package_size(parts[1], size)
             parts = [_without_standalone_size(p, size) for p in parts]
         parts += [details[k] for k in ("size", "count", "colour", "finish", "materials") if details.get(k)]
         label_features = details.get("features", []) + details.get("printed_claims", []) + details.get("warnings", [])

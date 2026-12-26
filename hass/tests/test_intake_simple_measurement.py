@@ -60,6 +60,16 @@ class IntakeMeasurements(unittest.TestCase):
                 self.assertEqual(card.casefold().count(size.casefold()), 1)
                 self.assertIn("Description: " + voice.quote("Pear drink."), card)
 
+    def test_photo_package_sentence_does_not_repeat_the_size(self):
+        slots = simple.fill(draft(label="Glue comes in a tall, rectangular 2 oz container."), [])
+        self.assertEqual(proposed(slots), "Glue comes in a tall, rectangular container. 2 oz.")
+        for label in ("It comes in a 12 oz bottle.", "It comes in a 1 1/2 oz jar.",
+                      "Pour into a 2 oz bottle."):
+            with self.subTest(label=label):
+                self.assertEqual(proposed(simple.fill(draft(label=label), [])), label + " 2 oz.")
+        typed = "It comes in a 2 oz bottle."
+        self.assertEqual(proposed(simple.fill(draft(owner=typed), [])), typed + " 2 oz.")
+
     def test_budget_keeps_whole_instruction_and_leaves_off_overflow(self):
         limit = TEXT_LIMITS["product"]["description"]
         instruction = "Mix into 12 oz water."

@@ -47,6 +47,7 @@ import signal
 import socket
 import sqlite3
 import sys
+import sysconfig
 import threading
 import time
 from contextlib import closing, contextmanager
@@ -55,6 +56,10 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
+from zoneinfo import TZPATH
+
+import cryptography
+from cryptography.hazmat.backends import default_backend
 
 if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -65,7 +70,7 @@ from hass.owner_dashboard import DashboardConfig, signin, views  # noqa: E402
 
 LOG = logging.getLogger("hass.console")
 MOUNT = "/admin"
-ROOT, SYSTEM = Path(__file__).resolve().parents[1], ("/usr", "/lib", "/lib64", "/etc/ld.so.cache", "/dev/null", "/dev/urandom")
+ROOT, SYSTEM = Path(__file__).resolve().parents[1], ("/dev/urandom", "/etc/localtime")
 MAX_FORM, MAX_FIELDS, VISITORS, SECONDS = 32 * 1024, 12, 8, 20
 TRIES_AT_ONCE, TRIES, TRIES_IN, ANSWER = 3, 30, 300, 1.0   # ANSWER: many times what a check takes (0.07 seconds)
 FORM = "application/x-www-form-urlencoded"
@@ -339,6 +344,28 @@ class Server(ThreadingHTTPServer):
         LOG.warning("request failed: %s", sys.exc_info()[0].__name__)
 
 
+def _runtime_reads():
+    """Only the parts of this Python install we use, not its prefixes or import search path."""
+    default_backend()   # passkey validation can load the OpenSSL backend and its provider on first use
+    stdlib = Path(sysconfig.get_path("stdlib"))
+    files = [p for p in stdlib.iterdir() if p.name in sys.stdlib_module_names or p.suffix == ".py" and p.stem in sys.stdlib_module_names]
+    files.append(stdlib / "lib-dynload")   # DESTSHARED can still name the build prefix in a relocated Python
+    if dynload := sysconfig.get_config_var("DESTSHARED"):
+        files.append(Path(dynload))
+    files.extend(Path(p) for p in SYSTEM)
+    files.extend(Path(p) / "America/Los_Angeles" for p in TZPATH)
+    files.append(Path(cryptography.__file__).parent)
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            parts = line.rstrip("\n").split(maxsplit=5)
+            if len(parts) == 6 and "x" in parts[1] and parts[5].startswith("/") and not parts[5].endswith(" (deleted)"):
+                path = Path(parts[5])
+                if path.suffix == ".so" or ".so." in path.name:
+                    files.append(path)
+    # System packages can live behind distro aliases such as /lib. shut_in still opens each resolved path with no links.
+    return sorted({p.resolve() for p in files if p.exists()}) + [ROOT / "hass"]   # the pages' templates, CSS and scripts are here too
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="hass/console_server.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=("serve", "check", "off", "out"))
@@ -374,10 +401,14 @@ def main(argv=None):
             if not sys.flags.isolated:   # python3 -I: else a file in this user's own folders could be taken for one of Python's
                 raise confine.Unconfined(0, "not isolated")
             own.mkdir(mode=0o700, exist_ok=True)
-            os.environ["SQLITE_TMPDIR"] = str(own)   # the only place it can write, for a big sort
-            system = {os.path.realpath(p) for p in (*SYSTEM, sys.prefix, sys.base_prefix, *sys.path, ROOT)}
-            confine.shut_in([p for p in (*system, *reads) if os.path.exists(p)], [own])
-        except OSError as exc:   # better no console than one that could read the till's keys
+            os.environ["SQLITE_TMPDIR"] = str(own)
+            # SQLite can remember the starter's temp directory from its first open. Set its own choice before any visitor threads.
+            with closing(sqlite3.connect(":memory:")) as db:
+                db.execute("PRAGMA temp_store_directory = '" + str(own).replace("'", "''") + "'")
+            system = _runtime_reads()
+            confine.close_extra(server.fileno())
+            confine.shut_in([*system, *(p for p in reads if p.exists())], [own])
+        except (OSError, sqlite3.Error) as exc:   # better no console than one that could read the till's keys
             server.server_close()
             print(json.dumps({"result": "unconfined", "why": type(exc).__name__}))
             return 2

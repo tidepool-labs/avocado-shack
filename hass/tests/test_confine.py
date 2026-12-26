@@ -2,34 +2,48 @@
 Run: python3 -B -m unittest hass.tests.test_confine
 
 Believable bugs caught: a console that can read the till's keys, send something out, or have a program started by the service manager; a rule that holds for one thread only; a server that goes on
-when the kernel can't shut it in; one that is shut in so well that it can't sign anybody in.
+when the kernel can't shut it in; one that inherits a file, can change its metadata, get a descriptor from a Unix stream, or start a process;
+one that is shut in so well that it can't sign anybody in.
 """
+import array
 import json
 import os
+import re
+import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import textwrap
 import time
 import unittest
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as StillWaiting
+from contextlib import ExitStack, closing, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import urlencode
 import http.client
 
 from hass import confine, console_server, console_store
+from hass.owner_dashboard import signin, views
 from hass.tests.owner_dashboard_fixtures import IDENTITY
 from hass.tests import test_console_server as fixture
 
 ROOT = Path(__file__).resolve().parents[2]
-ISOLATED = mock.patch.object(sys, "flags", mock.Mock(isolated=1))
+ISOLATED = mock.patch.object(sys, "flags", SimpleNamespace(**{n: getattr(sys.flags, n) for n in dir(sys.flags) if not n.startswith("_")} | {"isolated": 1}))
 
 
 def free_port():
     with closing(socket.create_server(("127.0.0.1", 0))) as one:
         return one.getsockname()[1]
+
+
+def script(path, source):
+    path.write_text(f"import sys\nsys.path.insert(0, {str(ROOT)!r})\n" + textwrap.dedent(source))
+    return str(path)
 
 
 class ShutIn(unittest.TestCase):
@@ -46,12 +60,11 @@ class ShutIn(unittest.TestCase):
             self.addCleanup(outside.close)
             outside.bind(str(base / "manager"))   # like the one of the service manager
             outside.listen()
-            system = [path for path in {os.path.realpath(p) for p in (*console_server.SYSTEM, sys.prefix, sys.base_prefix)} if Path(path).exists()]   # else a refusal can be about a file of Python's own
             child = textwrap.dedent(f"""
-                import ctypes, json, os, signal, socket, subprocess, sys, threading
-                sys.path.insert(0, {str(ROOT)!r})
+                import ctypes, json, os, socket, subprocess, threading, time
                 from hass import confine
                 base, seen = {str(base)!r}, {{}}
+                parent = os.getppid()
                 def tried(what, do):
                     try: do()
                     except PermissionError: seen[threading.current_thread().name + " " + what] = "no"
@@ -79,7 +92,7 @@ class ShutIn(unittest.TestCase):
                     tried("NOT open one for UDP", lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).close())
                     tried("NOT send by an old one", lambda: loose.sendto(b"x", ("127.0.0.1", 9)))
                     tried("NOT send by an old one, the long way", lambda: loose.sendmsg([b"x"], [], 0, ("127.0.0.1", 9)))
-                    tried("NOT signal", lambda: os.kill(os.getppid(), 0))
+                    tried("NOT signal", lambda: os.kill(parent, 0))
                     tried("NOT run", lambda: subprocess.run(["/bin/true"]))
                     libc = ctypes.CDLL(None, use_errno=True)
                     ring = libc.syscall(425, 1, ctypes.create_string_buffer(120))
@@ -91,13 +104,15 @@ class ShutIn(unittest.TestCase):
                 door, loose = socket.create_server(("127.0.0.1", 0)), socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 visitors = [socket.create_connection(door.getsockname(), 5) for _ in range(2)]
                 before = threading.Thread(target=reach, name="before"); before.start(); before.join()
-                confine.shut_in({system!r} + [base + "/code"], [base + "/mine"])
+                deadline = time.monotonic() + 5
+                while len(os.listdir('/proc/self/task')) != 1 and time.monotonic() < deadline: time.sleep(0.01)
+                confine.shut_in([base + "/code"], [base + "/mine"])
                 all_of_it()
                 late = threading.Thread(target=all_of_it, name="late"); late.start(); late.join()
                 assert [one.recv(9) for one in visitors] == [b"hello"] * 2
                 print(json.dumps(seen))
             """)
-            ran = subprocess.run([sys.executable, "-B", "-"], input=child, capture_output=True, text=True, timeout=60)
+            ran = subprocess.run([sys.executable, "-B", script(base / "child.py", child)], capture_output=True, text=True, timeout=60)
             self.assertEqual(ran.returncode, 0, ran.stderr[-2000:])
             seen = json.loads(ran.stdout)
             self.assertEqual([seen.pop(f"{who} ring") for who in ("MainThread", "late")], [38, 38])   # "no such call"
@@ -108,6 +123,83 @@ class ShutIn(unittest.TestCase):
             self.assertEqual({what for what, got in seen.items() if (got == "no") != ("NOT" in what)}, set(), seen)
             self.assertEqual((base / "keys" / "file").read_text(), "canary")
 
+    def test_calls_left_out_of_the_old_filter(self):
+        with TemporaryDirectory() as made:
+            path = Path(made) / "outside"
+            path.write_text("canary")
+            child = f"""
+                import ctypes, errno, fcntl, mmap, os, socket, struct, threading
+                from hass import confine
+
+                libc = ctypes.CDLL(None, use_errno=True)
+                libc.syscall.restype = ctypes.c_long
+                path = {str(path)!r}
+                q = str(os.getpid()).encode() + b'-hass-confine'
+                uid, gid = os.getuid(), os.getgid()
+                a, b = socket.socketpair()
+                a.setblocking(False)
+                fields = struct.pack('i', b.fileno())
+
+                def call(n, *args):
+                    got = libc.syscall(n, *args)
+                    if got < 0: raise OSError(ctypes.get_errno(), 'syscall ' + str(n))
+                    return got
+
+                def child(n, *args):
+                    pid = call(n, *args)
+                    if not pid: os._exit(0)
+                    try: os.waitpid(pid, 0x40000000)
+                    except PermissionError: raise AssertionError('a process started') from None
+
+                def recv_rights():
+                    _, rights, _, _ = a.recvmsg(1, socket.CMSG_SPACE(len(fields)))
+                    [(level, kind, data)] = rights
+                    assert (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS)
+                    os.close(struct.unpack('i', data)[0])
+
+                def exec_map():
+                    mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_EXEC).close()
+
+                def protect():
+                    with mmap.mmap(-1, 4096) as page:
+                        at = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(page)))
+                        call(10, at, ctypes.c_size_t(4096), mmap.PROT_READ | mmap.PROT_EXEC)
+
+                def ipc(create, remove, *args):
+                    ident = call(create, *args)
+                    call(remove, ident, 0, 0, 0)   # command 0 is IPC_RMID
+
+                def mq():
+                    os.close(call(240, q, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, 0))
+                    call(241, q)
+
+                def probe(refused):
+                    for label, act in (
+                        ('mode', lambda: os.chmod(path, 0o600)), ('owner', lambda: os.chown(path, uid, gid)),
+                        ('times', lambda: os.utime(path, (123, 123))), ('attribute', lambda: os.setxattr(path, 'user.canary', b'x')),
+                        ('shared memory', lambda: ipc(29, 31, 0, 4096, 0o600)), ('semaphore', lambda: ipc(64, 66, 0, 1, 0o600)),
+                        ('message', lambda: ipc(68, 71, 0, 0o600)), ('queue', mq), ('fork', lambda: child(57)),
+                        ('clone without THREAD', lambda: child(56, ctypes.c_ulong(0), 0, 0, 0, 0)),
+                        ('sendmsg', lambda: b.sendmsg([b'x'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fields)])), ('recvmsg', recv_rights),
+                        ('fcntl', lambda: os.close(fcntl.fcntl(a, fcntl.F_DUPFD, 0))), ('ioctl', lambda: fcntl.ioctl(a, 0x541b, bytes(4))),
+                        ('prctl', lambda: call(157, 3, 0, 0, 0, 0)), ('mmap executable', exec_map), ('mprotect executable', protect),
+                    ):
+                        try: act()
+                        except OSError as exc:
+                            assert refused and exc.errno == errno.EPERM, (label, refused, exc)
+                        else:
+                            assert not refused, label
+
+                probe(False)
+                confine.shut_in([], [])
+                probe(True)
+                # A thread assertion must fail this process, not just print a warning.
+                threading.excepthook = lambda _: os._exit(1)
+                late = threading.Thread(target=probe, args=(True,)); late.start(); late.join()
+            """
+            ran = subprocess.run([sys.executable, "-B", script(Path(made) / "child.py", child)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+
     def test_a_kernel_that_cannot(self):
         with mock.patch.object(confine, "_call", return_value=confine.VERSION - 1), self.assertRaises(confine.Unconfined):
             confine.shut_in([], [])
@@ -115,6 +207,11 @@ class ShutIn(unittest.TestCase):
             confine.shut_in([], [])
         with mock.patch("platform.machine", return_value="aarch64"), self.assertRaises(confine.Unconfined):   # there the numbers mean other calls
             confine.shut_in([], [])
+        fake = mock.mock_open(read_data="00400000\n")   # the kernel would give read mappings execute rights
+        with mock.patch.object(confine, "_call", side_effect=[confine.VERSION, AssertionError("got past the check")]), mock.patch("builtins.open", fake), \
+                self.assertRaisesRegex(confine.Unconfined, "reads would also be executable"):
+            confine.shut_in([], [])
+        fake.assert_called_once_with("/proc/self/personality")
 
     def test_a_thread_or_a_link_and_it_refuses(self):
         """In a process of its own: were it not to refuse, this one would be shut in."""
@@ -125,9 +222,9 @@ class ShutIn(unittest.TestCase):
             (base / "link").symlink_to(base / "real")
             links = [str(base / "link" / part) for part in ("", "in", "in/file")]   # as the last part, and as a folder on the way
             for read, write, wait in [([p], [], 0) for p in links] + [([], [p], 0) for p in links] + [([], [], 5)]:
-                child = (f"import sys, threading, time; sys.path.insert(0, {str(ROOT)!r})\nfrom hass import confine\nthreading.Thread(target=time.sleep, args=({wait},), daemon=True).start()\n"
+                child = (f"import threading, time\nfrom hass import confine\nthreading.Thread(target=time.sleep, args=({wait},), daemon=True).start()\n"
                          f"time.sleep(0.5)\ntry: confine.shut_in({read!r}, {write!r})\nexcept confine.Unconfined as exc: print(exc)")
-                ran = subprocess.run([sys.executable, "-B", "-"], input=child, capture_output=True, text=True, timeout=60)
+                ran = subprocess.run([sys.executable, "-B", script(base / "child.py", child)], capture_output=True, text=True, timeout=60)
                 self.assertIn("a link" if read or write else "a thread", ran.stdout, ran.stderr[-500:])
 
 
@@ -142,52 +239,261 @@ class TheRealServer(fixture.Case):
         self.addCleanup(path.unlink)
         return str(path)
 
-    def test_it_signs_in_shows_the_till_and_texts_from_inside(self):
-        port = free_port()
-        start = self.state.parent / "start.py"   # -I leaves PYTHONPATH out, as it should; CI has the libraries there, so the test adds them itself
-        start.write_text("import os, runpy, sys\nsys.path += [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p]\n"
-                         f"runpy.run_path({str(ROOT / 'hass' / 'console_server.py')!r}, run_name='__main__')\n")
-        self.addCleanup(start.unlink)
-        command = [sys.executable, "-I", "-B", str(start), "serve", "--host", self.host_json(port)]
-        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
+    @contextmanager
+    def running(self, port, *, before="", stderr=subprocess.PIPE, pass_fds=()):
+        # -I leaves PYTHONPATH out. CI's library path is added explicitly, without making it a read rule.
+        source = "import os\nsys.path += [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p]\n"
+        source += textwrap.dedent(before) + "\nfrom hass import console_server\nsys.exit(console_server.main())\n"
+        start = script(self.state.parent / "start.py", source)
+        with subprocess.Popen([sys.executable, "-I", "-B", start, "serve", "--host", self.host_json(port)], stdout=subprocess.PIPE, stderr=stderr, text=True, pass_fds=pass_fds) as run:
             try:
-                def ask(method, path, headers=(), **form):
-                    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=20)) as conn:
-                        conn.request(method, path, urlencode(form) or None, {"Host": fixture.HOST, **(fixture.FORM if form else {}), **dict(headers)})
-                        got = conn.getresponse()
-                        return got.status, got.msg, got.read()
-                deadline = time.monotonic() + 60
-                while run.poll() is None and time.monotonic() < deadline:
-                    try:
-                        self.assertEqual(ask("GET", "/admin/sign-in")[0], 200)
-                        break
-                    except ConnectionError:
-                        time.sleep(0.1)
-                self.assertIsNone(run.poll())
+                yield run
+            finally:
+                run.kill()
+
+    @staticmethod
+    def ask(port, method, path, headers=(), **form):
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=20)) as conn:
+            conn.request(method, path, urlencode(form) or None, {"Host": fixture.HOST, **(fixture.FORM if form else {}), **dict(headers)})
+            got = conn.getresponse()
+            return got.status, got.msg, got.read()
+
+    def ready(self, run, port):
+        deadline = time.monotonic() + 15
+        while run.poll() is None and time.monotonic() < deadline:
+            try:
+                self.assertEqual(self.ask(port, "GET", "/admin/sign-in")[0], 200)
                 status = Path(f"/proc/{run.pid}/status").read_text()
                 self.assertIn("NoNewPrivs:\t1", status)
                 self.assertIn("Seccomp:\t2", status)
-                link = console_store.Store(self.state).new_link(fixture.MIKE, fixture.conversation.datetime.now(fixture.conversation.timezone.utc))
-                cookies = fixture.OverTheSocket.cookies(ask("POST", "/admin/sign-in", t=link))
-                for path in ("/admin/", "/admin/inventory", "/admin/sells", "/admin/account"):
-                    self.assertEqual(ask("GET", path, cookies)[0], 200, path)
-                self.assertEqual(ask("POST", "/admin/new-password", cookies, password=fixture.PASSWORD)[0], 303)
-                [text] = (self.state / "console").glob("text-*.json")
-                self.assertIn("just changed", text.read_text())
-                self.assertIsNone(run.poll())
-                # The settings become a new file, as `out` and `off` make it. It can't read that one: it refuses, ends, and a new start reads it.
-                new = self.state / "config.new"
-                new.write_bytes((self.state / "config.json").read_bytes())
-                os.replace(new, self.state / "config.json")
-                out, errors = run.communicate(timeout=30)
-                self.assertEqual((run.returncode, json.loads(out)), (3, {"result": "replaced"}))
-            finally:
-                run.kill()
-        self.assertNotIn("Error", errors)
+                return
+            except ConnectionError:
+                time.sleep(0.05)
+        if run.poll() is None:
+            run.kill()
+        self.fail(run.communicate(timeout=10))
+
+    def test_it_signs_in_shows_the_till_and_texts_from_inside(self):
+        port = free_port()
+        with self.running(port) as run:
+            self.ready(run, port)
+            now = datetime.now(timezone.utc)
+            link = console_store.Store(self.state).new_link(fixture.MIKE, now)
+            ask = lambda method, path, headers=(), **form: self.ask(port, method, "/admin" + path, headers, **form)
+            cookies = fixture.OverTheSocket.cookies
+            invited = ask("POST", "/sign-in", t=link)
+            self.assertEqual((invited[0], invited[1]["Location"]), (303, "account"))
+            session = cookies(invited)
+            home = ask("GET", "/", session)
+            self.assertEqual(home[0], 200)
+            self.assertIn(b"last good read", home[2])
+            stock = ask("GET", "/inventory", session)
+            self.assertEqual(stock[0], 200)
+            self.assertIn(b"Fixture Zero", stock[2])
+            for path in ("/sells", "/account"):
+                self.assertEqual(ask("GET", path, session)[0], 200, path)
+            saved = ask("POST", "/new-password", session, password=fixture.PASSWORD)
+            self.assertEqual((saved[0], saved[1]["Location"]), (303, "account"))
+            paid = ask("POST", "/password", name="Mike", password=fixture.PASSWORD)
+            self.assertEqual((paid[0], paid[1]["Location"]), (303, "code"))
+            texts = [json.loads(p.read_text()) for p in (self.state / "console").glob("text-*.json")]
+            self.assertIn(signin.PASSWORD_TEXT, [text["words"] for text in texts])
+            [code] = [m[1] for text in texts if (m := re.search(r"Your code .* is ([0-9]{6})\.", text["words"])) and text["chat"] == fixture.MIKE]
+            signed = ask("POST", "/code", cookies(paid), code=code)
+            self.assertEqual((signed[0], signed[1]["Location"]), (303, "./"))
+            session = cookies(signed)
+            phone = fixture.Phone()
+
+            def challenge(page):
+                found = re.search(rb'data-challenge="([^"]+)"', page[2])
+                assert found is not None
+                return signin._unb64(found[1].decode())
+
+            add = phone.make(challenge(ask("GET", "/account", session)))
+            enroll = ask("POST", "/new-passkey", session, **dict(zip(("client", "data"), map(signin._b64, add))))
+            self.assertEqual((enroll[0], enroll[1]["Location"]), (303, "account"))
+            answer = phone.answer(challenge(ask("GET", "/sign-in")))
+            passed = ask("POST", "/passkey", session, **dict(zip(("id", "client", "data", "signature"), map(signin._b64, answer))))
+            self.assertEqual((passed[0], passed[1]["Location"]), (303, "./"))
+            self.assertEqual(ask("GET", "/inventory", cookies(passed))[0], 200)
+
+            with ThreadPoolExecutor(max_workers=1) as pool, closing(sqlite3.connect(console_store.path_for(self.state))) as db:
+                db.execute("BEGIN EXCLUSIVE")
+                waiting = pool.submit(ask, "GET", "/account", session)
+                try:
+                    with self.assertRaises(StillWaiting):
+                        waiting.result(timeout=0.25)
+                finally:
+                    db.rollback()
+                self.assertEqual(waiting.result(timeout=10)[0], 200)
+
+            with ExitStack() as crowd:
+                held = []
+                for _ in range(console_server.VISITORS):
+                    one = crowd.enter_context(socket.create_connection(("127.0.0.1", port), 5))
+                    one.sendall(b"GET /admin/sign-in HTTP/1.0\r\n")   # waiting for the rest of the headers
+                    held.append(one)
+                deadline = time.monotonic() + 10
+                tasks = Path(f"/proc/{run.pid}/task")
+                while len(list(tasks.iterdir())) < 1 + 2 * console_server.VISITORS and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertGreaterEqual(len(list(tasks.iterdir())), 1 + 2 * console_server.VISITORS)
+                with self.assertRaises(ConnectionError):
+                    ask("GET", "/sign-in")
+                for one in held:
+                    one.sendall(f"Host: {fixture.HOST}\r\n\r\n".encode())
+                for one in held:
+                    with closing(http.client.HTTPResponse(one)) as response:
+                        response.begin()
+                        self.assertEqual(response.status, 200)
+                        response.read()
+            self.ready(run, port)
+
+            new = self.state / "config.new"
+            new.write_text("{}")
+            os.replace(new, self.state / "config.json")
+            out, errors = run.communicate(timeout=30)
+            self.assertEqual((run.returncode, json.loads(out)), (3, {"result": "replaced"}))
+            self.assertNotIn("Error", errors)
+
+    def test_it_closes_inherited_files_and_reads_only_its_parts_of_the_release_and_system(self):
+        port, canary = free_port(), self.state.parent / "inherited"
+        canary.write_text("canary")
+        paths = ("/usr/bin/true", str(ROOT / "docs" / "hass" / "LIMITS.md"), str(canary))
+        with canary.open() as fh:
+            source = f"""
+                import errno, resource
+                import cryptography, sysconfig
+                from pathlib import Path
+                from zoneinfo import TZPATH
+                from hass import console_server
+                fd = {fh.fileno()}
+                os.dup2(fd, 120)
+                os.dup2(fd, 3)
+                soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+                resource.setrlimit(resource.RLIMIT_NOFILE, (min(64, soft), hard))
+                sys.path.append({str(canary.parent)!r})
+                paths = {paths!r}
+                local = [Path(os.__file__), Path(cryptography.__file__), Path(console_server.__file__)]
+                extensions = Path(sysconfig.get_path('stdlib')) / 'lib-dynload'
+                extensions = extensions if extensions.is_dir() else sysconfig.get_config_var('DESTSHARED')
+                local += [Path(p) / 'America/Los_Angeles' for p in TZPATH if (Path(p) / 'America/Los_Angeles').is_file()]
+                with open('/proc/self/maps') as maps:
+                    [libc] = {{Path(line.split(maxsplit=5)[-1].strip()) for line in maps if '/libc.so.' in line}}
+                local.append(libc)
+                for path in paths:
+                    with open(path, 'rb') as check: assert check.read(1)
+                serve = console_server.Server.serve_forever
+                def check(self):
+                    for path in local:
+                        with open(path, 'rb') as check: assert check.read(1)
+                    if extensions and os.path.isdir(extensions): assert os.listdir(extensions)
+                    for fd in (3, 120):
+                        try: os.fstat(fd)
+                        except OSError as exc: assert exc.errno == errno.EBADF
+                        else: raise AssertionError('inherited fd ' + str(fd))
+                    for path in paths:
+                        try: open(path, 'rb').close()
+                        except PermissionError: pass
+                        else: raise AssertionError(path)
+                    return serve(self)
+                console_server.Server.serve_forever = check
+            """
+            with self.running(port, before=source, pass_fds=(fh.fileno(),)) as run:
+                self.ready(run, port)
+
+    def test_sqlite_can_spill_to_disk_and_handle_full(self):
+        port = free_port()
+        path = self.state / "console" / "sort.sqlite3"
+        path.parent.mkdir(mode=0o700)
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE lots(n, body)")
+            db.executemany("INSERT INTO lots VALUES (?, zeroblob(1024))", ((n,) for n in range(12000)))
+            db.commit()
+        path.chmod(0o640)   # SQLite may try to give a new journal this mode despite the umask
+        source = f"""
+            import sqlite3
+            from contextlib import closing
+            from hass import console_server
+            os.umask(0o077)
+            serve = console_server.Server.serve_forever
+            def check(self):
+                with closing(sqlite3.connect({str(path)!r})) as db:
+                    db.execute('PRAGMA temp_store=FILE')
+                    db.execute('PRAGMA cache_size=64')
+                    with closing(db.execute('SELECT n, body FROM lots ORDER BY n DESC')) as rows:
+                        assert next(rows) == (11999, bytes(1024))
+                        assert sum(len(body) for _, body in rows) == 11999 * 1024
+                    db.execute('UPDATE lots SET n=-1 WHERE n=0')
+                    db.commit()
+                    pages = db.execute('PRAGMA page_count').fetchone()[0]
+                    db.execute(f'PRAGMA max_page_count={{pages}}')
+                    try: db.execute('INSERT INTO lots VALUES (0, zeroblob(1000000))')
+                    except sqlite3.OperationalError as exc: assert exc.sqlite_errorcode == sqlite3.SQLITE_FULL
+                    else: raise AssertionError('not full')
+                    assert db.execute('SELECT count(*) FROM lots').fetchone() == (12000,)
+                return serve(self)
+            console_server.Server.serve_forever = check
+        """
+        with self.running(port, before=source) as run:
+            self.ready(run, port)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("SELECT min(n) FROM lots").fetchone(), (-1,))
+
+    def test_sigterm_and_the_journal_stream(self):
+        port = free_port()
+        source = """
+            import errno, fcntl, socket
+            from hass import console_server
+            stream = socket.socket(fileno=2)
+            serve = console_server.Server.serve_forever
+            def check(self):
+                try:
+                    for transfer in (lambda: stream.recvmsg(1, 32), lambda: stream.sendmsg([b'x'])):
+                        try: transfer()
+                        except PermissionError as exc: assert exc.errno == errno.EPERM
+                        else: raise AssertionError('journal ancillary data')
+                    assert os.read(2, 1) == b'j'
+                    try: fcntl.fcntl(self.fileno() + 1, fcntl.F_GETFD)
+                    except OSError as exc: assert exc.errno == errno.EBADF
+                    else: raise AssertionError('journal received a descriptor')
+                finally:
+                    stream.detach()
+                return serve(self)
+            console_server.Server.serve_forever = check
+        """
+        with ExitStack() as both, open(os.devnull, "rb") as canary:
+            peer, stderr = [both.enter_context(p) for p in socket.socketpair()]
+            peer.settimeout(10)
+            peer.sendmsg([b"j"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [canary.fileno()]))])
+            with self.running(port, before=source, stderr=stderr.fileno()) as run:
+                stderr.close()
+                try:
+                    self.ready(run, port)
+                except AssertionError as exc:
+                    self.fail((exc, peer.recv(4096)))
+                broken = console_store.path_for(self.state)
+                broken.write_bytes(b"not sqlite")
+                broken.chmod(0o600)
+                got = self.ask(port, "POST", "/admin/password", name="Mike", password="not in the log")
+                self.assertEqual((got[0], got[2]), (500, views.FAILED.body))
+                run.send_signal(signal.SIGTERM)
+                out, _ = run.communicate(timeout=10)
+                self.assertEqual((run.returncode, json.loads(out)), (0, {"result": "ok", "people": 2}))
+                log = bytearray()
+                while True:
+                    part, rights, _, _ = peer.recvmsg(4096, 32)
+                    self.assertEqual(rights, [])
+                    if not part:
+                        break
+                    log.extend(part)
+                self.assertIn(b"hass.console GET /sign-in 200 shown", log)
+                self.assertIn(b"hass.console POST /password 500 error", log)
+                self.assertNotIn(b"not in the log", log)
 
     def test_what_it_may_touch(self):
         """The settings and the till data to read, its own folder to write. Not the folder they are in, where the chats and the prepared changes are."""
-        with mock.patch.object(confine, "shut_in", side_effect=confine.Unconfined(0, "x")) as asked, mock.patch("builtins.print"), mock.patch.dict(os.environ), ISOLATED:
+        with mock.patch.object(confine, "shut_in", side_effect=confine.Unconfined(0, "x")) as asked, mock.patch.object(confine, "close_extra"), mock.patch("builtins.print"), mock.patch.dict(os.environ), ISOLATED:
             console_server.main(["serve", "--host", self.host_json(free_port())])
         (read, write), state = asked.call_args[0], self.state.resolve()
         self.assertEqual([Path(p).resolve() for p in write], [state / "console"])
@@ -198,7 +504,7 @@ class TheRealServer(fixture.Case):
         self.assertFalse({"/etc", "/", str(Path.home())} & set(map(str, read)))
 
     def test_it_does_not_start_when_it_cannot_shut_itself_in(self):
-        with mock.patch.object(confine, "shut_in", side_effect=confine.Unconfined(0, "x")), mock.patch.object(console_server, "Server") as server, mock.patch("builtins.print") as out, ISOLATED:
+        with mock.patch.object(confine, "shut_in", side_effect=confine.Unconfined(0, "x")), mock.patch.object(confine, "close_extra"), mock.patch.object(console_server, "Server") as server, mock.patch("builtins.print") as out, mock.patch.dict(os.environ), ISOLATED:
             self.assertEqual(console_server.main(["serve", "--host", self.host_json(free_port())]), 2)
         self.assertEqual(json.loads(out.call_args[0][0]), {"result": "unconfined", "why": "Unconfined"})
         self.assertEqual((server.return_value.serve_forever.called, server.return_value.server_close.called), (False, True))

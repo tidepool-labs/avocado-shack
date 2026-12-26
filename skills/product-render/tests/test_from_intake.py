@@ -54,6 +54,9 @@ class FromIntake(unittest.TestCase):
                 item["draft"]["photo_sha256"] = {n: render.sha((self.inbox / n).read_bytes()) for n in item["photos"]
                                                 if Path(n).name == n and (self.inbox / n).is_file()}
         (self.dir / "report.json").write_text(json.dumps({"products": list(products), "unusable": []}))
+        return self.run_report()
+
+    def run_report(self):
         (self.dir / "model").write_bytes(b"m")
         args = ["--report", self.dir / "report.json", "--inbox", self.inbox, "--out", self.out, "--page", self.dir / "p.html", "--model", self.dir / "model"]
         with mock.patch.object(render, "render", self.render), mock.patch("builtins.print"):
@@ -159,6 +162,82 @@ class FromIntake(unittest.TestCase):
         self.assertEqual(self.run_all(jam, honey)[0], 0)
         self.assertEqual(self.asked[-2:], ["good b", "good a"])
         self.assertEqual(foreign.read_text(), "{")
+
+    def test_a_new_report_withdraws_old_cards_before_the_first_picture_and_counts_remaining(self):
+        self.photos(a="good a", b="good b", c="good c")
+        a, b, c = product("a.jpg", name="Marmalade"), product("b.jpg", name="Honey"), product("c.jpg", name="Chutney")
+        self.run_all(a, b, c)
+        page = self.dir / "p.html"
+        a.update(draft=None, verdict="ask")
+        before = self.out / (fi.name_of(b) + ".webp")
+        stamp = before.stat().st_mtime_ns
+        original = fi.picture
+        snapshots = []
+
+        def stop(product, *args):
+            snapshots.append(page.read_text())
+            if len(snapshots) == 2:
+                raise KeyboardInterrupt
+            return original(product, *args)
+
+        with mock.patch.object(fi, "picture", stop), self.assertRaises(KeyboardInterrupt):
+            self.run_all(a, b, c)
+        self.assertEqual(len(snapshots), 2)
+        self.assertTrue(all("Marmalade" not in s for s in snapshots))
+        self.assertIn("2 remaining", snapshots[0])
+        self.assertIn("1 remaining", snapshots[1])
+        self.assertIn("Honey", snapshots[1])
+        self.assertNotIn("Chutney", snapshots[1])
+        code, final, made = self.run_report()
+        self.assertEqual((code, len(made), final.count("<article>")), (0, 2, 2))
+        self.assertNotIn("Marmalade", final)
+        self.assertNotIn("remaining", final)
+        self.assertEqual(before.stat().st_mtime_ns, stamp)
+        self.assertEqual(self.asked, ["good a", "good b", "good c"])
+
+    def test_each_successful_picture_is_encoded_for_the_page_once_per_pass(self):
+        self.photos(a="good a", b="good b", c="good c", d="held d")
+        with mock.patch.object(fi, "thumb", wraps=fi.thumb) as encode:
+            code, page, made = self.run_all(*(product(n + ".jpg") for n in "adbc"))
+        self.assertEqual((code, len(made), encode.call_count), (1, 3, 3))
+        self.assertEqual(page.count("<article>"), 4)
+        self.assertIn("d.jpg: too small", page)
+        self.assertIn("4 drafts, 3 with a picture", page)
+
+    def test_invalid_reports_hide_old_cards_and_keep_pictures_for_recovery(self):
+        self.photos(a="good a")
+        self.run_all(product("a.jpg", name="Marmalade"))
+        report = self.dir / "report.json"
+        source = report.read_bytes()
+        saved = {p.name: p.read_bytes() for p in self.out.iterdir()}
+        twice = json.loads(source)["products"] * 2
+        for damaged in (None, '{"products":[', '{}', '{"products":{}}', '{"products":[null]}',
+                        '{"products":[{"verdict":"linked","draft":{"photo":"a.jpg"}}]}',
+                        json.dumps({"products": twice}), '{"products":[{"verdict":"linked","draft":null}]}'):
+            with self.subTest(report=damaged):
+                if damaged is None:
+                    report.unlink()
+                else:
+                    report.write_text(damaged)
+                code, page, _ = self.run_report()
+                self.assertEqual(code, 2)
+                self.assertIn("intake report", page)
+                self.assertNotIn("Marmalade", page)
+                self.assertEqual({p.name: p.read_bytes() for p in self.out.iterdir()}, saved)
+        report.write_bytes(source)
+        self.assertEqual(self.run_report()[0], 0)
+        self.assertEqual(self.asked, ["good a"])
+
+    def test_invalid_photo_name_cannot_interrupt_refresh_or_remove_the_previous_good_picture(self):
+        self.photos(a="good a")
+        self.run_all(product("a.jpg", name="Marmalade"))
+        before = {p.name: p.read_bytes() for p in self.out.iterdir()}
+        report = self.dir / "report.json"
+        report.write_text(json.dumps({"products": [product("bad\0name.jpg")], "unusable": []}))
+        code, page, _ = self.run_report()
+        self.assertEqual(code, 2)
+        self.assertIn("intake report", page)
+        self.assertEqual({p.name: p.read_bytes() for p in self.out.iterdir()}, before)
 
     def test_a_file_name_says_the_maker_once_and_stays_the_same(self):
         one = product("a.jpg", name="Gorilla Wood Glue")

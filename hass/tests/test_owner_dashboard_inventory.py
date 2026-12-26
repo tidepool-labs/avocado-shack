@@ -309,14 +309,18 @@ class SellsAndItemPages(unittest.TestCase):
 
     def test_what_went_out_most_first_and_nothing_just_missing(self):
         with till_state(*self.pulls()) as state:
-            for key, over in (("today", "2 of 12 h"), ("all", "2 of 2 h")):   # 90 minutes, rounded, since midnight or the first read
+            for key, over in (("today", "1h 30m of 12h 5m (partial)"), ("all", "1h 30m of 1h 35m (partial)")):
                 with self.subTest(period=key):
                     body = get(state, "/sells", (("period", key),)).body.decode()
                     rows = [[text(c) for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", r)] for r in re.findall(r"<tr><td.*?</tr>", body)]
                     self.assertEqual(rows, [["1", "Jam & <b>co</b>", "6", over], ["2", "Ham", "2.25 lb", over]])
                     self.assertIn(f"<summary>No drop seen: 1</summary><ul><li>Tea: counted over {over}</li></ul>", body)
                     self.assertIn("<summary>Not counted: 2</summary><ul><li>Gift card: the till keeps no count</li>"
-                                  "<li>New cheese: the item was edited on the till in this period</li></ul>", body)
+                                  "<li>New cheese: earlier item details could not be verified</li></ul>", body)
+                    self.assertIn("Counted from 2026-12-02 10:30 PST to 2026-12-02 12:00 PST.", body)
+                    self.assertIn("2026-12-02 12:00 PST to 2026-12-02 12:05 PST", body)
+                    self.assertIn("<strong>2.25 lb</strong>", body)
+                    self.assertNotIn("<strong>8.25", body)
                     self.assertIn("includes stock edits; not sales", body)
                     self.assertNotIn("<b>", body)
             self.assertIs(get(state, "/sells", (("sort", "count"),)), views.BAD_REQUEST)
@@ -334,7 +338,7 @@ class SellsAndItemPages(unittest.TestCase):
         with till_state((NOW - timedelta(minutes=20), tea), (NOW, tea)) as state:
             body = get(state, "/sells").body.decode()
         self.assertIn("No count went down in the hours that could be counted.", body)
-        self.assertIn("<li>Tea: counted over under 1 of 12 h</li>", body)
+        self.assertIn("<li>Tea: counted over 20m of 12h 5m (partial)</li>", body)
 
     def test_no_reads_or_old_counts_say_so(self):
         with till_state(*self.pulls()) as state:
@@ -349,10 +353,11 @@ class SellsAndItemPages(unittest.TestCase):
                 r"<dt>(.*?)</dt><dd>(.*?)</dd>", get(state, "/item", (("key", key), ("period", "week"))).body.decode()))
             self.assertEqual(facts("FX-JAM"), {
                 "Price": "$12.50", "Count": "5 Low", "On the till": "Shown", "SKU": "J-1", "Barcode": "000000000017", "Category": "Pantry",
-                "Last edited on the till": "2026-11-02 12:00 Pacific", "Went out, today": "6 counted over 2 of 12 h", "Went out, this week": "6 counted over 2 of 60 h",
-                "Went out, this month": "6 counted over 2 of 36 h"})
+                "Last edited on the till": "2026-11-02 12:00 PST", "Went out, today": "6 counted over 1h 30m of 12h 5m (partial)",
+                "Went out, this week": "6 counted over 1h 30m of 60h 5m (partial)", "Went out, this month": "6 counted over 1h 30m of 36h 5m (partial)"})
             ham, new = facts("FX-HAM"), facts("FX-NEW")
-            self.assertEqual((ham["Price"], ham["Count"], ham["SKU"], ham["Went out, today"]), ("$19.99 / lb", "-3.25 lb Out", "none", "2.25 lb counted over 2 of 12 h"))
+            self.assertEqual((ham["Price"], ham["Count"], ham["SKU"], ham["Went out, today"]),
+                             ("$19.99 / lb", "-3.25 lb Out", "none", "2.25 lb counted over 1h 30m of 12h 5m (partial)"))
             self.assertEqual(new["Went out, today"], "not counted")
             self.assertIn("A count below zero is not the shelf count", get(state, "/item", (("key", "FX-HAM"),)).body.decode())
             self.assertNotIn("below zero", get(state, "/item", (("key", "FX-JAM"),)).body.decode())
@@ -360,6 +365,20 @@ class SellsAndItemPages(unittest.TestCase):
             for query in ((), (("key", ""),), (("key", "NOPE"),), (("key", "Ham"),), (("key", "FX-JAM"), ("key", "FX-HAM")), (("key", "x" * 81),)):
                 with self.subTest(query=query):
                     self.assertIs(get(state, "/item", query), views.BAD_REQUEST)
+
+    def test_shared_intervals_and_item_periods_exclude_missing_counts(self):
+        # A drops by six, but only the last drop of four overlaps B's counted interval.
+        pulls = [(NOW - timedelta(hours=3 - n),
+                  [item("A", "First", a, unit_name="each", modified=self.OLD),
+                   item("B", "Second", b, unit_name="each", modified=self.OLD)])
+                 for n, (a, b) in enumerate((("10", "3"), ("8", None), ("9", "2"), ("5", "1")))]
+        with till_state(*pulls) as state:
+            stock = get(state, "/sells").body.decode()
+            one = get(state, "/item", (("key", "B"), ("period", "all"))).body.decode()
+        self.assertIn("<strong>5 each</strong> · Counted from 2026-12-02 11:00 PST to 2026-12-02 12:00 PST", stock)
+        self.assertIn("<strong>Second</strong> · 1 pair. Counted from 2026-12-02 11:00 PST", stock)
+        self.assertIn("<strong>All time</strong> · Counted from 2026-12-02 11:00 PST", one)
+        self.assertIn("Gaps from 2026-12-02 09:00 PST to 2026-12-02 11:00 PST", one)
 
     def test_every_link_on_the_pages_leads_to_a_page(self):
         with till_state(*self.pulls()) as state:

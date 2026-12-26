@@ -379,7 +379,7 @@ class OwnerGate(unittest.TestCase):
             till = SpyTill(views.TillSource(state, IDENTITY))
             page = ask(till=till)
             self.assertEqual((page.status, page.outcome, till.reads), (200, "shown", 1))
-            self.assertIn(b"Till snapshot (current): last good read 2026-12-02 12:00 Pacific.", page.body)
+            self.assertIn(b"Till snapshot (current): last good read 2026-12-02 12:00 PST.", page.body)
             self.assertIn(b"<h2>Sales</h2><p>Not available: no qualified sales source.", page.body)
             head = ask("HEAD", till=till)
             self.assertEqual((head.status, head.body), (200, b""))

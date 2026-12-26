@@ -7,8 +7,8 @@ its metadata (place, phone) first; only that copy is scanned here and read by Ha
 host.json). Each reading is kept in ``reads/`` by picture, so a stopped run goes on where it was and a photo is never read twice.
 
 Made for hundreds of photos without anybody watching: ``progress.json`` in the work folder says how far it is; a file that is still being
-copied waits; after five failed readings in a row it stops asking. Exit 0: every photo was looked at. Exit 75: some still wait, run it
-again later (a service with a restart does that). The page is written both times.
+copied waits; after five failed readings in a row it stops asking. Exit 0: every photo was looked at. Exit 75: some still wait or a run
+is busy. Try later. A complete or partial report has a matching digest in progress.json. Other visible files are listed without being read.
 
 Rules, in this order:
   1. Photos belong together when they show the same barcode, or the same maker, name and size, all three read. Nothing else joins them: a
@@ -41,6 +41,7 @@ import unicodedata
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote_from_bytes
 from zoneinfo import ZoneInfo
 
 if __package__ in (None, ""):
@@ -475,12 +476,39 @@ def look_all(photos, reads, reader, categories, keep, tell, scanner=scan):
     return looks
 
 
-def photos_in(inbox):
-    """[(path, name)] in the order a person sees them (IMG_2 before IMG_10). Links and hidden files are left alone."""
+def photos_in(inbox, *, skipped=None):
+    """Natural photo order (IMG_2 before IMG_10). List other visible files separately, without opening them."""
     inbox = Path(inbox)
-    found = [p for p in inbox.rglob("*") if p.suffix.lower() in PICTURES and not p.is_symlink() and p.is_file()
-             and not any(part.startswith(".") for part in p.relative_to(inbox).parts)]
-    return [(p, str(p.relative_to(inbox))) for p in sorted(found, key=lambda p: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", str(p))])]
+    if inbox.is_symlink() or not inbox.is_dir():
+        raise SystemExit("the photo folder is missing or not a directory")
+
+    def fail(error):
+        raise error  # An unreadable folder is not a successful empty batch.
+
+    found = []
+    for folder, dirs, files in os.walk(inbox, onerror=fail):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(folder) / d).is_symlink()]
+        for name in files:
+            p = Path(folder) / name
+            if name.startswith(".") or p.is_symlink() or not p.is_file():
+                continue
+            relative = str(p.relative_to(inbox))
+            try:
+                relative.encode("utf-8")
+            except UnicodeEncodeError:
+                # Never hand a changed path to the renderer. The ./ prefix separates a display-only, escaped
+                # name from a real relative name such as IMG_%E9.jpg. A parent directory can need renaming too.
+                if skipped is not None:
+                    display = "./" + quote_from_bytes(os.fsencode(relative))
+                    skipped.append({"photo": display, "why": "the file or folder name is not UTF-8; rename it and try again (bytes shown as %XX)"})
+                continue
+            if p.suffix.lower() in PICTURES:
+                found.append(p)
+            elif skipped is not None:
+                skipped.append({"photo": relative, "why": "unsupported file type; export photos as JPEG, PNG, WebP or HEIC/HEIF"})
+    if skipped is not None:
+        skipped.sort(key=lambda row: row["photo"])
+    return [(p, str(p.relative_to(inbox))) for p in sorted(found, key=lambda p: [int(t) if t.isdecimal() else t.lower() for t in re.split(r"(\d+)", str(p))])]
 
 
 CSS = ("body{font:16px/1.45 system-ui;margin:1rem auto;max-width:60rem;padding:0 1rem;background:#f7f2e7;color:#222}article{background:#fff;border-radius:8px;"
@@ -510,7 +538,7 @@ def page(out, looks, now):
     for say, title in TITLES:
         rows = [r for r in out["products"] if r["verdict"] == say]
         parts.append(f"<h2>{title}: {len(rows)}</h2>" + "".join(map(card, rows)))
-    parts.append(f"<h2>Photos not used: {len(out['unusable'])}</h2><ul>" + "".join(f"<li>{esc(u['photo'])}: {esc(u['why'])}</li>" for u in out["unusable"]) + "</ul>")
+    parts.append(f"<h2>Files not used: {len(out['unusable'])}</h2><ul>" + "".join(f"<li>{esc(u['photo'])}: {esc(u['why'])}</li>" for u in out["unusable"]) + "</ul>")
     return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">'
             f"<title>Avocado Shack photo intake</title><style>{CSS}</style><h1>Photo intake</h1><p>Made {now:%B %-d, %Y, %-I:%M %p}. Nothing here is on the website or the till.</p>"
             + "".join(parts) + "</html>\n")
@@ -526,7 +554,8 @@ def only_run(work, page):
             try:
                 fcntl.flock(held[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise SystemExit("another intake run is using this folder or page; wait for it") from None
+                print("another intake run is using this folder or page; wait for it", file=sys.stderr)
+                raise SystemExit(75) from None
         yield
     finally:
         for fd in held:
@@ -543,38 +572,46 @@ def write(path, text):
 
 
 def main(argv=None):
-    from hass import editor, host
-    from hass.clover import cache, cli, reports
-    from hass.content_model import CATEGORIES
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ("--host", "--inbox", "--work", "--page"):
         ap.add_argument(name, required=True)
     args = ap.parse_args(argv)
-    open_heic()
-    clover, state = cli._setup(args.host)
-    snapshot, _ = cache.read(state, cache.identity_of(clover))
-    if snapshot is None:
-        raise SystemExit("no till cache")
-    content, links = reports.read_inputs(state, editor._load(str(state))[2])
     work = Path(args.work)
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     with only_run(work, args.page):
+        photos, skipped = [], []
+
+        def tell(done, waiting, state="reading", **result):
+            write(work / "progress.json", json.dumps({"photos": len(photos), "other_files": len(skipped), "done": done - waiting, "waiting": waiting, "state": state,
+                                                      "at": datetime.now(ZoneInfo("America/Los_Angeles")).isoformat(timespec="seconds"), **result}))
+        # The picture step also runs after errors. Withdraw the previous completion before any source can fail.
+        tell(0, 0)
+        write(args.page, '<!doctype html><meta charset="utf-8"><meta name="robots" content="noindex"><h1>Photo intake</h1>'
+              '<p>The current intake is incomplete. Wait for it to finish. If it stopped, check the photo folder and till snapshot before trying again.</p>')
+        photos = photos_in(args.inbox, skipped=skipped)
+        tell(0, 0)
+        from hass import editor, host
+        from hass.clover import cache, cli, reports
+        from hass.content_model import CATEGORIES
+        open_heic()
+        clover, state = cli._setup(args.host)
+        snapshot, _ = cache.read(state, cache.identity_of(clover))
+        if snapshot is None:
+            raise SystemExit("no till cache")
+        content, links = reports.read_inputs(state, editor._load(str(state))[2])
         reads = kept_reads(work)
         reader = host.labels_of(host.load_host(args.host)["interpreter"], OneProductReader)
-        photos = photos_in(args.inbox)
-
-        def tell(done, waiting, state="reading"):
-            write(work / "progress.json", json.dumps({"photos": len(photos), "done": done - waiting, "waiting": waiting, "state": state,
-                                                      "at": datetime.now(ZoneInfo("America/Los_Angeles")).isoformat(timespec="seconds")}))
-        tell(0, 0)
         looks = look_all(photos, reads, reader, CATEGORIES, lambda sha: write(work / "reads" / f"{sha}.json", json.dumps(reads[sha])), tell)
         out = run(looks, snapshot.items, [p for p in content["products"] if p.get("status") == "active"], links,
                   [m["name"] for m in content.get("makers", {}).values() if isinstance(m, dict) and m.get("name")])
-        write(work / "report.json", json.dumps(out, indent=1, ensure_ascii=False))
+        out["unusable"].extend(skipped)
+        report = json.dumps(out, indent=1, ensure_ascii=False)
+        write(work / "report.json", report)
         write(args.page, page(out, looks, datetime.now(ZoneInfo("America/Los_Angeles"))))
         waiting = sum("waits" in x for x in looks)
-        tell(len(looks), waiting, "waiting" if waiting else "finished")
-    print(json.dumps({"photos": len(looks), "waiting": waiting, "not used": len(out["unusable"]) - waiting, **{say: sum(r["verdict"] == say for r in out["products"]) for say, _ in TITLES}}))
+        tell(len(looks), waiting, "waiting" if waiting else "finished", report_sha256=hashlib.sha256(report.encode()).hexdigest())
+    print(json.dumps({"photos": len(looks), "other files": len(skipped), "waiting": waiting, "not used": len(out["unusable"]) - waiting - len(skipped),
+                      **{say: sum(r["verdict"] == say for r in out["products"]) for say, _ in TITLES}}))
     return 75 if waiting else 0
 
 

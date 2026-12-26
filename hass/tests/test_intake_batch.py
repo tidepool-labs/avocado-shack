@@ -1,6 +1,8 @@
 """Bulk intake: photos to products to a till verdict, never guessed. Fixtures only: no model, scanner, network or till.
 Run: python3 -m unittest discover -s hass/tests -p 'test_intake_batch.py' -v
 """
+import hashlib
+import io
 import json
 import os
 import tempfile
@@ -448,14 +450,88 @@ class LookTests(unittest.TestCase):
         self.assertEqual(self.look(other, intake.kept_reads(self.dir), reader)["label"], FRONT)
         self.assertEqual(len(reader.seen), 1)
 
+    def test_mixed_drop_reports_every_visible_file_and_stops_an_old_report_after_failure(self):
+        import hass
+        from hass import clover
+
+        inbox, work, page = self.dir / "drop", self.dir / "work", self.dir / "intake.html"
+        inbox.mkdir()
+        (work / "reads").mkdir(parents=True)
+        (inbox / "1.jpg").write_bytes(b"one")
+        (inbox / "bad.jpg").write_bytes(b"")
+        (inbox / "more").mkdir()
+        (inbox / ".skip").mkdir()
+        for name in ("more/extra<1>.DNG", "clip.mov", "info", ".skip/1.jpg", "._sidecar", "IMG_%E9.mov", "café.mov"):
+            (inbox / name).write_bytes(b"private")
+        # A non-UTF-8 movie, a photo and a folder holding a photo must not block the valid neighbour.
+        (inbox / os.fsdecode(b"IMG_\xe9.mov")).write_bytes(b"private")
+        (inbox / os.fsdecode(b"IMG_\xe9.jpg")).write_bytes(b"private")
+        folder = inbox / os.fsdecode(b"day\xff")
+        folder.mkdir()
+        (folder / "2.jpg").write_bytes(b"private")
+        (inbox / "link.jpg").symlink_to(inbox / "1.jpg")
+        key = hashlib.sha256(b"one").hexdigest()
+        saved = work / "reads" / (key + ".json")
+        saved.write_text(json.dumps({"codes": [JAM], "label": FRONT}))
+        before = saved.stat().st_mtime_ns
+        reader = Reader(FRONT)
+        cache = Item(identity_of=lambda client: None, read=mock.Mock(return_value=(Item(items=TILL), None)))
+        host = Item(load_host=lambda path: {"interpreter": {}}, labels_of=lambda cfg, cls: reader)
+        argv = ["--host", "fixture", "--inbox", str(inbox), "--work", str(work), "--page", str(page)]
+        read = intake.look
+        opened = []
+
+        def photo(file, *args):
+            opened.append(file.name)
+            return read(file, *args)
+
+        with mock.patch.multiple(hass, create=True, editor=Item(_load=lambda path: (None, None, {})), host=host), \
+                mock.patch.multiple(clover, create=True, cli=Item(_setup=lambda path: (None, None)), cache=cache,
+                                    reports=Item(read_inputs=lambda *args: ({"products": []}, {}))), \
+                mock.patch.object(intake, "look", photo), mock.patch("builtins.print"):
+            self.assertEqual(intake.main(argv), 0)
+            report = (work / "report.json").read_bytes()
+            out = json.loads(report)
+            self.assertEqual(opened, ["1.jpg", "bad.jpg"])
+            self.assertEqual(out["products"][0]["photos"], ["1.jpg"])
+            invalid = ["./IMG_%E9.mov", "./IMG_%E9.jpg", "./day%FF/2.jpg"]
+            self.assertCountEqual([u["photo"] for u in out["unusable"]], ["bad.jpg", "more/extra<1>.DNG", "clip.mov", "info", "IMG_%E9.mov", "café.mov", *invalid])
+            self.assertCountEqual([u["photo"] for u in out["unusable"] if "UTF-8" in u["why"]], invalid)
+            self.assertIn("café.mov", page.read_text())
+            self.assertIn("./day%FF/2.jpg", page.read_text())
+            self.assertTrue(all(u["why"] for u in out["unusable"]))
+            self.assertIn("extra&lt;1&gt;.DNG", page.read_text())
+            self.assertNotIn("private", page.read_text())
+            progress = work / "progress.json"
+            info = json.loads(progress.read_text())
+            self.assertEqual((info["photos"], info["done"], info["state"]), (2, 2, "finished"))
+            self.assertEqual(info["report_sha256"], hashlib.sha256(report).hexdigest())
+            cache.read.return_value = (None, None)
+            with self.assertRaisesRegex(SystemExit, "no till cache"):
+                intake.main(argv)
+            self.assertNotIn("<article>", page.read_text())
+            self.assertIn("incomplete", page.read_text())
+            self.assertNotIn("report_sha256", json.loads(progress.read_text()))
+            self.assertEqual((work / "report.json").read_bytes(), report)
+            cache.read.return_value = (Item(items=TILL), None)
+            with self.assertRaisesRegex(SystemExit, "photo folder is missing"):
+                intake.main([str(inbox / "absent") if arg == str(inbox) else arg for arg in argv])
+            self.assertNotIn("report_sha256", json.loads(progress.read_text()))
+            self.assertEqual(intake.main(argv), 0)
+            self.assertEqual((work / "report.json").read_bytes(), report)
+            self.assertEqual(saved.stat().st_mtime_ns, before)
+            self.assertEqual(reader.seen, [])
+
     def test_one_run_at_a_time_for_a_work_folder_and_for_a_page(self):
         page = self.dir / "intake.html"
         for name in ("a", "b"):
             (self.dir / name).mkdir()
         with intake.only_run(self.dir / "a", page):
             for work, out in ((self.dir / "a", self.dir / "other.html"), (self.dir / "b", page)):
-                with self.assertRaisesRegex(SystemExit, "another intake run"), intake.only_run(work, out):
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as errors, self.assertRaises(SystemExit) as stopped, intake.only_run(work, out):
                     self.fail("a second run got in")
+                self.assertIn("another intake run", errors.getvalue())
+                self.assertEqual(stopped.exception.code, 75)
         with intake.only_run(self.dir / "a", page):   # free again
             pass
 

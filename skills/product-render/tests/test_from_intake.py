@@ -1,8 +1,10 @@
 """Pictures for a photo drop: the first good photo of a product wins, a product without one is listed with the reason, nothing is made twice.
 
 No model file needed: the renderer is replaced. Needs the picture packages, like test_product_render.py."""
+import fcntl
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -103,6 +105,70 @@ class FromIntake(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.out.glob("*.json")), sorted([f"{fi.name_of(renamed)}.json", "other.json"]))
         _, page, made = self.run_all()
         self.assertEqual((made, "0 drafts" in page), ([], True))
+
+    def test_report_after_interrupted_intake_is_not_a_current_draft(self):
+        self.photos(a="good a")
+        self.run_all(product("a.jpg", name="Marmalade"))
+        progress = self.dir / "progress.json"
+        report = self.dir / "report.json"
+        original = report.read_bytes()
+        written = {p.name: p.stat().st_mtime_ns for p in self.out.iterdir()}
+        complete = {"state": "finished", "report_sha256": render.sha(original)}
+        for bad in ('{', '[]', '{"state":"reading"}', '{"state":"finished"}',
+                    json.dumps({**complete, "state": "reading"}), json.dumps({**complete, "report_sha256": "different"})):
+            with self.subTest(progress=bad):
+                progress.write_text(bad)
+                code, page, _ = self.run_report()
+                self.assertEqual(code, 2)
+                self.assertNotIn("Marmalade", page)
+                self.assertIn("intake report", page)
+        for state in ("waiting", "finished"):
+            progress.write_text(json.dumps({**complete, "state": state}))
+            code, page, _ = self.run_report()
+            self.assertEqual(code, 0)
+            self.assertIn("Marmalade", page)
+        # A different, even valid, report is not covered by the earlier completion.
+        report.write_text('{"products":[]}')
+        self.assertEqual(self.run_report()[0], 2)
+        self.assertEqual({p.name: p.stat().st_mtime_ns for p in self.out.iterdir()}, written)
+        self.assertEqual(self.asked, ["good a"])
+
+    def test_busy_intake_does_not_publish_or_withdraw_an_old_report(self):
+        self.photos(a="good a")
+        self.run_all(product("a.jpg", name="Marmalade"))
+        page = self.dir / "p.html"
+        before = page.stat().st_mtime_ns
+        with (self.dir / "run.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.run_report()[0], 75)
+            self.assertEqual(before, page.stat().st_mtime_ns)
+        # An intake work folder missing its progress is not a standalone export.
+        self.assertEqual(self.run_report()[0], 2)
+        self.assertNotIn("Marmalade", page.read_text())
+        self.assertEqual(len(list(self.out.glob("*.webp"))), 1)
+
+    def test_a_failed_intake_lock_open_cannot_validate_an_old_digest(self):
+        self.photos(a="good a")
+        self.run_all(product("a.jpg", name="Marmalade"))
+        progress = {"state": "finished", "report_sha256": render.sha((self.dir / "report.json").read_bytes())}
+        (self.dir / "progress.json").write_text(json.dumps(progress))
+        lock = self.dir / "run.lock"
+        lock.touch()
+        real_open = os.open
+
+        def readonly(path, flags, *args, **kw):
+            if Path(path) == lock and flags & os.O_RDWR:
+                raise PermissionError("read only")
+            return real_open(path, flags, *args, **kw)
+
+        self.asked.clear()
+        with mock.patch.object(fi, "picture", side_effect=AssertionError("used the previous report")):
+            with mock.patch.object(os, "open", readonly):
+                self.assertEqual(self.run_report()[0], 2)
+            lock.unlink()
+            lock.symlink_to(self.dir / "report.json")
+            self.assertEqual(self.run_report()[0], 2)
+        self.assertEqual(len(list(self.out.glob("*.webp"))), 1)
 
     def test_one_run_at_a_time_for_a_folder_and_for_a_page(self):
         self.photos(a="good a")

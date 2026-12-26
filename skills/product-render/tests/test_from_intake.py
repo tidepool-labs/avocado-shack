@@ -72,6 +72,50 @@ class FromIntake(unittest.TestCase):
         self.assertIn("Picture from b.jpg", page)
         self.assertIn("a.jpg: too small", page)
 
+    def test_a_failed_label_never_falls_through_to_the_code_panel(self):
+        self.photos(a="good barcode", b="held label", c="good label", d="good neighbour")
+        jam = product("a.jpg", "b.jpg", "c.jpg", first="b.jpg")
+        jam["draft"].update(picture_photos=["b.jpg", "c.jpg"], check_front=False)
+        neighbour = product("d.jpg", name="Honey")
+        neighbour["draft"].update(picture_photos=["d.jpg"], check_front=True)
+        code, page, made = self.run_all(jam, neighbour)
+        self.assertEqual((code, len(made), self.asked), (0, 2, ["held label", "good label", "good neighbour"]))
+        self.assertIn("Picture from c.jpg", page)
+        self.assertEqual(page.count("Check that the picture shows the front"), 1)
+        jam["draft"]["photo_sha256"] = {"a.jpg": render.sha(b"good barcode"), "b.jpg": render.sha(b"held label"), "c.jpg": render.sha(b"good label")}
+        self.photos(c="replacement product")
+        self.asked.clear()
+        code, page, made = self.run_all(jam, neighbour)
+        self.assertEqual((code, len(made), self.asked), (1, 1, ["held label"]))
+        self.assertIn("c.jpg: the photo changed", page)
+        jam["draft"].pop("photo_sha256")
+        self.photos(c="bad label")
+        self.asked.clear()
+        code, page, made = self.run_all(jam, neighbour)
+        self.assertEqual((code, len(made), self.asked), (1, 1, ["held label", "bad label"]))
+        for text in ("No picture yet", "b.jpg: too small", "c.jpg: the goods are cut off", "a.jpg: for identification only"):
+            self.assertIn(text, page)
+
+    def test_reordering_the_same_pair_keeps_the_picture(self):
+        self.photos(a="good barcode", b="good label")
+        jam = product("a.jpg", "b.jpg", first="b.jpg")
+        jam["draft"].update(picture_photos=["b.jpg"], check_front=False)
+        made = self.run_all(jam)[2]
+        jam["photos"].reverse()
+        self.assertEqual(self.run_all(jam)[2], made)
+        self.assertEqual(self.asked, ["good label"])
+
+    def test_a_broken_list_of_picture_views_does_not_replace_saved_work(self):
+        self.photos(a="good old", b="good label", c="good other")
+        saved = self.run_all(product("a.jpg"))[2]
+        jam = product("b.jpg", "c.jpg")
+        for views in ([], None, "b.jpg", ["c.jpg", "b.jpg"], ["b.jpg", "a.jpg"], ["b.jpg", "b.jpg"], ["b.jpg", {}]):
+            with self.subTest(views=views):
+                jam["draft"].update(picture_photos=views, check_front=False)
+                code, page, made = self.run_all(jam)
+                self.assertEqual((code, made, page.count("<article>")), (2, saved, 0))
+        self.assertEqual(self.asked, ["good old"])
+
     def test_a_product_without_a_good_photo_is_listed_with_every_reason(self):
         self.photos(a="held a", b="bad b", c="good c")
         code, page, made = self.run_all(product("a.jpg", "b.jpg"), product("c.jpg", name="Honey"))

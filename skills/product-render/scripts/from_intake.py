@@ -3,7 +3,7 @@
     python3 -B skills/product-render/scripts/from_intake.py --report WORK/report.json --inbox PHOTOS --out DIR --page pictures.html
 
 ``report.json`` comes from hass/intake_batch.py. Only a product with a draft gets a picture: one that is on the website already, or is still a
-question, waits. The front photo comes first, then the others. A product none of whose photos is good enough is listed with the reason for
+question, waits. Try only the label views the intake selected. A product none of whose photos is good enough is listed with the reason for
 each one, so somebody can take a better photo. Nothing is published, linked or changed: the output is a private folder and a private page.
 
 A picture made earlier is kept as long as the photo, the style and the checks are the same, so a second run only does what is new. The folder
@@ -98,17 +98,22 @@ def clear_old(out, names):
 
 
 def name_of(product):
-    """A file name that stays the same for one product: its words, and a few letters from its first photo."""
+    """Use the chosen view so reversing a pair keeps the picture. Older exports used the first file."""
     maker, name, size = (str(product["draft"].get(k) or "").strip().lower() for k in ("maker", "name", "size"))
     words = re.sub(r"[^a-z0-9]+", "-", " ".join(w for w in ("" if name.startswith(maker) else maker, name, size) if w)).strip("-")[:60].strip("-")
-    return f"{words or 'product'}-{hashlib.sha256(product['photos'][0].encode()).hexdigest()[:6]}"
+    photo = product["draft"]["photo"] if "picture_photos" in product["draft"] else product["photos"][0]
+    return f"{words or 'product'}-{hashlib.sha256(photo.encode()).hexdigest()[:6]}"
 
 
 def picture(product, inbox, out, st, model, cache):
     """{"name", "photo", "tried": {photo: why}}; "photo" is None when no photo of this product meets the standard."""
     name, tried = name_of(product), {}
-    first = product["draft"]["photo"]
-    for photo in [first, *(p for p in product["photos"] if p != first)]:
+    draft = product["draft"]
+    first = draft["photo"]
+    views = draft.get("picture_photos")
+    if views is None:  # standalone reports made before intake selected the alternatives
+        views = [first, *(p for p in product["photos"] if p != first)]
+    for photo in views:
         try:
             path = (Path(inbox) / photo).resolve()
             if not path.is_relative_to(Path(inbox).resolve()) or not path.is_file():
@@ -143,6 +148,9 @@ def picture(product, inbox, out, st, model, cache):
         write(webp_at, webp)
         write(note_at, (json.dumps({"photo": photo, "result": "pass", "rules": st["rules"], **note}, indent=1, sort_keys=True) + "\n").encode())
         return {"name": name, "photo": photo, "tried": tried, "busy": note.get("background") == "busy"}
+    for photo in product["photos"]:
+        if photo not in views:
+            tried[photo] = "for identification only. A clear photo of the front is needed"
     for old in (out / f"{name}.json", out / f"{name}.webp"):
         old.unlink(missing_ok=True)      # made from a photo that is gone or no longer good enough
     return {"name": name, "photo": None, "tried": tried}
@@ -165,6 +173,8 @@ def card(product, d, out, st):
     todo = [] if draft.get("maker_known") else ["The maker is new: read about them before the listing goes on."]
     if draft.get("check"):
         todo.append(f"Check these claims on the label: {', '.join(draft['check'])}.")
+    if draft.get("check_front"):
+        todo.append("Check that the picture shows the front. Every complete label view includes a barcode.")
     if d.get("busy"):
         todo.append("Cut out of a busy photo: look whether a part of the pack is missing.")
     why = [f"{p}: {w}" for p, w in d["tried"].items()]
@@ -208,6 +218,12 @@ def read_drafts(path):
                 or any(not isinstance(draft.get(field), (str, type(None))) for field in ("maker", "size"))
                 or not isinstance(draft.get("check", []), list) or not all(isinstance(c, str) for c in draft.get("check", []))):
             raise ValueError("incomplete draft")
+        if "picture_photos" in draft or "check_front" in draft:
+            views = draft.get("picture_photos")
+            if (not isinstance(views, list) or not views or views[0] != draft["photo"]
+                    or not all(p in photos for p in views) or len(set(views)) != len(views)
+                    or not isinstance(draft.get("check_front"), bool)):
+                raise ValueError("invalid list of picture views")
         drafts.append(row)
     if len({name_of(p) for p in drafts}) != len(drafts):
         raise ValueError("duplicate picture name")

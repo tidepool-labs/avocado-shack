@@ -113,6 +113,34 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(row["draft"]["photo_sha256"], {n: n for n in views})
         self.assertIsNotNone(self.one([UNKNOWN], {"name": "Guava", "brand": "Acme", "size": "8 oz"})["draft"])
 
+    def test_a_complete_label_beats_the_code_panel_even_when_the_panel_arrives_first(self):
+        for panel in (([JAM], {**FRONT, "category": "Jam"}), ([], {**FRONT, "barcode": JAM})):
+            views = [("a.jpg", panel), ("z.jpg", ([], FRONT)), ("b.jpg", ([JAM], {}))]
+            for order in (views, views[::-1]):
+                with self.subTest(order=order):
+                    row, = self.run_(dict(order))["products"]
+                    self.assertEqual((row["verdict"], row["till"][0]["id"]), ("linked", "T1"))
+                    draft = row["draft"]
+                    self.assertEqual(draft["photo"], "z.jpg")
+                    self.assertEqual(draft["picture_photos"], ["z.jpg"])
+                    self.assertFalse(draft["check_front"])
+                    self.assertEqual(draft["photo_sha256"], {n: n for n, _ in views})
+
+    def test_only_equally_complete_views_are_alternatives_and_a_code_needs_a_front_check(self):
+        photos = {"b.jpg": ([JAM], FRONT), "a.jpg": ([JAM], {"brand": FRONT["brand"]})}
+        row, = self.run_(photos)["products"]
+        self.assertEqual(row["draft"]["picture_photos"], ["b.jpg"])
+        self.assertTrue(row["draft"]["check_front"])
+        single = self.one([JAM], FRONT)
+        self.assertTrue(single["draft"]["check_front"])
+        self.assertIn("Check that the picture shows the front", intake.page({"products": [single], "unusable": []}, [], datetime(2026, 12, 26)))
+        photos.update({"z.jpg": ([], FRONT), "y.jpg": ([], FRONT)})
+        a, = self.run_(photos)["products"]
+        b, = self.run_(dict(reversed(list(photos.items()))))["products"]
+        self.assertEqual(a["draft"]["picture_photos"], b["draft"]["picture_photos"])
+        self.assertEqual(set(a["draft"]["picture_photos"]), {"y.jpg", "z.jpg"})
+        self.assertEqual(a["draft"]["photo"], b["draft"]["photo"])
+
     def test_a_lone_barcode_photo_is_never_joined_to_its_neighbour(self):
         out = self.run_({"1.jpg": ([], FRONT), "2.jpg": ([JAM], {})})
         self.assertEqual([r["verdict"] for r in out["products"]], ["ask", "ask"])

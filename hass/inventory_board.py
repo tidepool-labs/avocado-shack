@@ -77,24 +77,67 @@ def live_catalog(site):
     return {r["id"]: r for r in rows}
 
 
+def intake_totals(raw, at):
+    """The current writer stamps progress after writing the complete report. Older reports have no stamp or other-file count."""
+    legacy = "report_sha256" not in at and "other_files" not in at
+    if not legacy and at.get("report_sha256") != hashlib.sha256(raw).hexdigest():
+        raise ValueError("different report")
+    report = json.loads(raw.decode("utf-8"))
+    products, unused = report["products"], report["unusable"]
+    if not isinstance(products, list) or not isinstance(unused, list):
+        raise ValueError("invalid lists")
+    said = Counter(p["verdict"] for p in products)
+    if set(said) - {"linked", "ask", "not on the till"}:
+        raise ValueError("unknown verdict")
+    if not legacy:
+        if any(not isinstance(p["photos"], list) or not p["photos"] for p in products):
+            raise ValueError("missing photos")
+        if any(not isinstance(row["why"], str) or not row["why"].strip() for row in products + unused):
+            raise ValueError("missing reason")
+        names = [n for p in products for n in p["photos"]] + [u["photo"] for u in unused]
+        if (any(not isinstance(n, str) or not n for n in names) or len(set(names)) != len(names)
+                or len(names) != at["photos"] + at["other_files"] or len(unused) < at["waiting"] + at["other_files"]):
+            raise ValueError("incomplete photo accounting")
+    label = "last report:" if legacy else "current report."
+    text = (f"{len(products)} product{'s' if len(products) != 1 else ''} in the {label} {said['linked']} found on the till, "
+            f"{said['ask']} question{'s' if said['ask'] != 1 else ''}, {said['not on the till']} not on the till yet")
+    if legacy:
+        return text + ". Older format, freshness not verified."
+    other = at["other_files"]
+    skipped = len(unused) - at["waiting"] - other
+    return text + f". {skipped} photo{'s' if skipped != 1 else ''} not used, {other} other file{'s' if other != 1 else ''}."
+
+
 def intake(work, now):
-    """[(state, words)] about the new photos, or [] when there is no run. A run that says "reading" but has not moved for half an hour stands."""
+    """Show progress while reading. Never combine one run's counters with another run's products."""
+    progress, report = Path(work) / "progress.json", Path(work) / "report.json"
     try:
-        at = json.loads((Path(work) / "progress.json").read_text("utf-8"))
-        photos, done, waiting, seen = int(at["photos"]), int(at["done"]), int(at["waiting"]), datetime.fromisoformat(at["at"])
+        before = progress.read_bytes()
+        at = json.loads(before.decode("utf-8"))
+        photos, done, waiting, state = at["photos"], at["done"], at["waiting"], at["state"]
+        seen = datetime.fromisoformat(at["at"])
+        if (seen.tzinfo is None or state not in ("reading", "waiting", "finished")
+                or any(type(n) is not int or n < 0 for n in (photos, done, waiting, at.get("other_files", 0)))
+                or done + waiting > photos
+                or state != "reading" and (done + waiting != photos or bool(waiting) != (state == "waiting"))):
+            raise ValueError("invalid progress")
     except FileNotFoundError:
-        return []
-    except (OSError, ValueError, KeyError, TypeError):
+        return [(BAD, "The photo report has no progress record")] if report.exists() else []
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return [(BAD, "The progress file of the photo intake is not readable")]
-    out = [(OK if done == photos else WAIT, f"{done} of {photos} photos looked at" + (f", {waiting} waiting for the next run" if waiting else ""))]
-    if at.get("state") != "finished" and now - seen > timedelta(minutes=30):
+    status = OK if state == "finished" else WAIT
+    out = [(status, f"{done} of {photos} photos looked at" + (f", {waiting} waiting for the next run" if waiting else ""))]
+    if state != "finished" and now - seen > timedelta(minutes=30):
         out.append((BAD, "It has not moved for more than half an hour"))
+    if state == "reading":
+        return out
     try:
-        said = Counter(p["verdict"] for p in json.loads((Path(work) / "report.json").read_text("utf-8"))["products"])
-        out.append((OK, f"{sum(said.values())} products in the last report: {said['linked']} found on the till, {said['ask']} questions, {said['not on the till']} not on the till yet"))
-    except (OSError, ValueError, KeyError, TypeError):
-        pass   # no report before the first run ends
-    return out
+        totals = intake_totals(report.read_bytes(), at)
+        if progress.read_bytes() != before:
+            return [(WAIT, "The photo intake changed while the board was reading it. Check the next update.")]
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return [(BAD, "The current photo report is missing, damaged or out of date. Check the intake before using its results.")]
+    return [*out, (status, totals)]
 
 
 def rows(content, links, notes, till, live, photo, known, same):

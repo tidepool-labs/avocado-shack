@@ -421,12 +421,12 @@ class Words(ConversationTestCase):
         self.store.new_link(MIKE, self.now)
         most = console_words.AN_HOUR
         for _ in range(3):   # three hours in which nothing goes
+            self.now += timedelta(minutes=61)
             for _ in range(most):
                 console_words.drop(self.repo.state, MCHAT, FOR_MIKE)
             with mock.patch.object(self.out, "send", side_effect=OSError("canary")):
-                for _ in range(3):
+                for _ in range(most + 1):
                     self.assertRaises(OSError, self.replies)   # and what didn't go doesn't count
-            self.now += timedelta(minutes=61)
         console_words.drop(self.repo.state, GCHAT, FOR_GRAHAM)
         self.conv.outbox.add(MCHAT, "An ordinary reply.")
         with self.assertLogs("hass.console", "WARNING") as log:

@@ -278,6 +278,43 @@ class FromIntake(unittest.TestCase):
         self.assertEqual(self.asked[-2:], ["good b", "good a"])
         self.assertEqual(foreign.read_text(), "{")
 
+    def test_saved_picture_needs_a_known_background_to_skip_checks(self):
+        self.photos(a="good busy a", b="good b")
+        jam, honey = product("a.jpg", name="Jam"), product("b.jpg", name="Honey")
+        code, page, made = self.run_all(jam, honey)
+        self.assertEqual((code, len(made), self.asked), (0, 2, ["good busy a", "good b"]))
+        _, busy_card, plain_card = page.split("<article>")
+        warning = "look whether a part of the pack is missing"
+        self.assertIn(warning, busy_card)
+        self.assertNotIn(warning, plain_card)
+
+        saved = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.out.iterdir()}
+        self.asked.clear()
+        self.assertEqual(self.run_report(), (0, page, made))
+        self.assertEqual(self.asked, [])
+        self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.out.iterdir()}, saved)
+
+        note = self.out / f"{fi.name_of(jam)}.json"
+        original = json.loads(saved[note][0])
+        missing = {k: v for k, v in original.items() if k != "background"}
+        for damaged in (missing, *({**original, "background": value} for value in (None, "unknown", ["busy"]))):
+            with self.subTest(background=damaged.get("background", "missing")):
+                note.write_text(json.dumps(damaged))
+                self.asked.clear()
+                self.assertEqual(self.run_report(), (0, page, made))
+                self.assertEqual(self.asked, ["good busy a"])
+                self.assertEqual(note.read_bytes(), saved[note][0])
+
+        note.write_text(json.dumps(missing))
+        with mock.patch.object(self, "render", side_effect=render.Held("too small")) as held:
+            code, page, made = self.run_report()
+        self.assertEqual((code, made, held.call_count), (1, [f"{fi.name_of(honey)}.webp"], 1))
+        self.assertFalse(note.exists())
+        self.assertIn("a.jpg: too small", page)
+        self.assertIn("No picture yet", page)
+        self.assertIn("Picture from b.jpg", page)
+        self.assertIn("2 drafts, 1 with a picture", page)
+
     def test_a_new_report_withdraws_old_cards_before_the_first_picture_and_counts_remaining(self):
         self.photos(a="good a", b="good b", c="good c")
         a, b, c = product("a.jpg", name="Marmalade"), product("b.jpg", name="Honey"), product("c.jpg", name="Chutney")

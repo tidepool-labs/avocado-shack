@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import tempfile
+from collections import Counter
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -43,6 +44,8 @@ def till_vs_site(snapshot, content, links, notes=None):
         raise ValueError("report inputs")
     site = {p["id"]: p for p in products if p.get("status") == "active"}
     till = {i.id: i for i in snapshot.items}
+    target_uses = Counter(link["cloverId"] for pid, link in links.items()
+                          if pid in site and isinstance(link, dict) and isinstance(link.get("cloverId"), str))
     sections = {k: [] for k in ("Till items without a site link", "Site items without a till link", "Different names",
                                "Broken links", "Stock word disagreements")}
     joined_site, joined_till = set(), set()
@@ -51,15 +54,26 @@ def till_vs_site(snapshot, content, links, notes=None):
             sections["Broken links"].append(f"{pid}: missing till id")
             continue
         cid = link["cloverId"]
-        if pid not in site or cid not in till:
-            sections["Broken links"].append(f"{pid} / {cid}: site item is absent or not active" if pid not in site else
-                                             f"{pid} / {cid}: till item is absent")
+        if pid not in site:
+            sections["Broken links"].append(f"{pid} / {cid}: site item is absent or not active")
             continue
-        p, i = site[pid], till[cid]
+        collision = target_uses[cid] > 1
+        reasons = ["multiple active site links point to this till item"] if collision else []
+        i = till.get(cid)
+        if i is None:
+            reasons.append("till item is absent")
+        elif link.get("sku") and link["sku"] != i.sku:
+            reasons.append("saved SKU differs from the till")
+        if reasons:
+            sections["Broken links"].append(f"{pid} / {cid}: {'; '.join(reasons)}")
+        if i is None:
+            continue
+        # Existing endpoints are not missing links, but a collision is not a comparison pair.
         joined_site.add(pid)
         joined_till.add(cid)
-        if link.get("sku") and link["sku"] != i.sku:
-            sections["Broken links"].append(f"{pid} / {cid}: saved SKU differs from the till")
+        if collision:
+            continue
+        p = site[pid]
         if norm_name(p["name"]) != norm_name(i.name):
             sections["Different names"].append(f"{p['name']} / {i.name} ({pid} / {cid})")
         word = p.get("available")

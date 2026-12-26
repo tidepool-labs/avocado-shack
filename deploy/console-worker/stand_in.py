@@ -263,7 +263,7 @@ def marks_file(file):
         elif "sent" in row and row["sent"] not in sent:
             sent[row["sent"]] = row["when"]
         elif "got" in row and row["got"] in sent and row["request"] == len(got[row["got"]]) + 1:
-            got[row["got"]].append(row["status"])
+            got[row["got"]].append((row["status"], row["when"]))
         else:
             raise ValueError("bad or duplicate marks row")
     return manifest, sent, got
@@ -291,7 +291,8 @@ def table(data, manifest, sent, got):
     windows, seen, strangers = data
     results = {}
     for n, want in sorted(manifest["tries"].items(), key=lambda pair: int(pair[0])):
-        r, at, statuses = want.get("round", 0), sent.get(n), got[n]
+        r, at, statuses = want.get("round", 0), sent.get(n), [status for status, _ in got[n]]
+        last = None if at is None else max([at, *(when for _, when in got[n])])   # two requests, or a slow one: until the last answer
         visits, count = seen[r, n], want["count"]
         total, needed = len(visits), 2 if n == "61" else 1
         allowed = [count] if isinstance(count, int) else sorted(set(count[s] for s in want["status"]))
@@ -302,15 +303,15 @@ def table(data, manifest, sent, got):
             wrong.add("status")
         if total > max(allowed):
             wrong.add("count")
-        if at is not None and any(not at <= when <= at + WINDOW for _, when, _ in visits):
+        if at is not None and any(not at <= when <= last + WINDOW for _, when, _ in visits):
             wrong.add("time")
         start, ended = windows.get(r, (None, None))
-        quiet = at is not None and ended is not None and start <= at - WINDOW and at + WINDOW <= ended
+        quiet = at is not None and ended is not None and start <= at - WINDOW and last + WINDOW <= ended
         if len(statuses) != needed or at is None:
             result = "unclear"
         elif wrong:
             result = "wrong: " + ", ".join(sorted(wrong))
-        elif not quiet or any(abs(at - t) <= WINDOW for t in strangers[r]):
+        elif not quiet or any(at - WINDOW <= t <= last + WINDOW for t in strangers[r]):
             result = "unclear"
         else:
             result = "right" if total in allowed else "wrong: count"
@@ -408,7 +409,7 @@ def main():
                 if (n not in sent or manifest["tries"][n].get("round", 0) != r
                         or not STATUS.fullmatch(status) or len(got[n]) >= (2 if n == "61" else 1)):
                     cli.error("--got needs a sent try and one status per request")
-                record(file, dict(got=n, status=status, request=len(got[n]) + 1))
+                record(file, dict(got=n, status=status, request=len(got[n]) + 1, when=time()))
             elif args.log is not None:
                 with open_log(args.log, "a+" if r else "w+") as log:
                     fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)

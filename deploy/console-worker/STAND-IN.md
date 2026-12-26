@@ -1,6 +1,6 @@
 # Part 1, points 3 to 8: the console port with nothing real on it
 
-After points 1 and 2 of CONSOLE-GO-LIVE.md. The door (`hass-console-door`) holds the port, and the console is stopped. Never send a real cookie or form. Stop and take off the routes if a check fails.
+After points 1 and 2 of CONSOLE-GO-LIVE.md. Both doors (`hass-console-door@a` and `hass-console-door@b`) hold the port, and the console is stopped. Never send a real cookie or form. Take off the routes first if a check fails.
 ```sh
 stand() { python3 -B -I deploy/console-worker/stand_in.py "$@"; }
 marks=/private/new-marks.jsonl; log=/private/new-witness.jsonl # choose new paths in a private directory
@@ -16,7 +16,7 @@ show() ( ids=$1; shift; : >"$out/head"; : >"$out/body"; status=$(curl -q -sS -D 
 get() ( n=$1; shift; m=$(sent "$n") && show "$n" -b "probe=$m" "$@"; )
 u=https://theavocadoman.com; t='Content-Type: application/x-www-form-urlencoded'
 ```
-Stamp immediately before sending. Don't retry or follow redirects. Run tries at least two minutes from either end of listening. Keep both files and the displayed answers private. After the witness ends and all clients finish, run `stand --read "$log" --marks "$marks"`. A `000` is not a successful check. Any unmarked arrival within two minutes can be a lost mark, even when the expected copies arrived.
+Stamp immediately before sending. Don't retry or follow redirects. Run tries at least two minutes from either end of listening. Keep both files and the displayed answers private. After the witness ends and all clients finish, run `stand --read "$log" --marks "$marks"`. A `000` is not a successful check. Any unmarked arrival from two minutes before a try to two minutes after its last noted answer can be a lost mark, even when the expected copies arrived.
 For `unclear` rows only, run `stand --again NUMBER... --read "$log" --marks "$marks"`, start the witness again with the same `--log` and `--marks`, and send only those tries with the commands below. Always repeat 71 and 72 together. The table uses each try's newest round.
 The framing check reports extra bytes the witness saw before answering, not bytes that might have come later.
 

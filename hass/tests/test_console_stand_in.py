@@ -539,6 +539,21 @@ class StandIn(unittest.TestCase):
                     "44 | 0 | 1 | wrong: count", "45 | 0 | 0 | right", "51 | 0 | 0 | right", "73 | 0 | 0 | right"):
             self.assertIn(row, table)
 
+    def test_the_quiet_minutes_count_from_the_last_answer_of_a_try(self):
+        """61 is two requests under one stamp. A stranger near the second one, or a witness that ended too soon after it, was "right" before."""
+        run = json.loads(self.marks.read_text().splitlines()[0])["run"]
+        manifest = self.lines(self.marks)[0]
+        checks = {key: True for key in ("method", "path", "form", "host", "cookie")}
+        self.write_rows(self.marks, [manifest, {"sent": "61", "when": 1000}, {"got": "61", "status": "200", "request": 1, "when": 1001},
+                                     {"got": "61", "status": "200", "request": 2, "when": 1101}])
+        for stranger, end, result in ((None, 1221, "right"), (None, 1200, "unclear"), (1150, 1300, "unclear"), (1221, 1300, "unclear"), (1222, 1300, "right"),
+                                      (1050, 1300, "unclear"), (880, 1300, "unclear"), (879, 1300, "right")):
+            with self.subTest(stranger=stranger, end=end):
+                self.write_rows(self.log, [{"run": run, "round": 0, "start": 800}, *({"when": when, "tries": {"61": checks}, "framing": []} for when in (1000, 1100)),
+                                           *([] if stranger is None else [{"when": stranger, "visit": True}]), {"end": end}])
+                self.log.chmod(0o600)
+                self.assertIn(f"61 | 2 | 2 | {result}\n", self.cli("--read", self.log).stdout)
+
     def test_pair_needs_both_outcomes_and_the_same_arrival(self):
         self.start("0.04")
         m, f = self.sent(71), self.sent(72)

@@ -16,7 +16,7 @@ show() ( ids=$1; shift; : >"$out/head"; : >"$out/body"; status=$(curl -q -sS -D 
 get() ( n=$1; shift; m=$(sent "$n") && show "$n" -b "probe=$m" "$@"; )
 u=https://theavocadoman.com; t='Content-Type: application/x-www-form-urlencoded'
 ```
-Stamp immediately before sending. Don't retry or follow redirects. Run tries at least two minutes from either end of listening. Keep both files and the displayed answers private. After the witness ends and all clients finish, run `stand --read "$log" --marks "$marks"`. A `000` (no whole answer seen) is unclear, never right. Any unmarked arrival from two minutes before a try to two minutes after its last noted answer can be a lost mark, even when the expected copies arrived.
+Stamp immediately before sending. Don't retry or follow redirects. Run tries at least two minutes from either end of listening. Keep both files and the displayed answers private. Two minutes after the last try both routes come off, while the witness still listens; look from outside that they are gone. Then let it end by itself. Only after that can the table say yes: run `stand --read "$log" --marks "$marks"`. A `000` (no whole answer seen) is unclear, never right. Any unmarked arrival from two minutes before a try to two minutes after its last noted answer can be a lost mark, even when the expected copies arrived.
 For `unclear` rows only, run `stand --again NUMBER... --read "$log" --marks "$marks"`, start the witness again with the same `--log` and `--marks`, and send only those tries with the commands below. Always repeat 71 and 72 together, and 801 to 821 together, also when one of them is wrong; what was wrong stays in the table, and then only a new run with new files can be all right. The table uses each try's newest round.
 The framing check reports extra bytes the witness saw before answering, not bytes that might have come later.
 
@@ -28,7 +28,7 @@ get 38 http://theavocadoman.com/admin/; get 39 https://www.theavocadoman.com/adm
 get 301 "https://$workers_dev_host/admin/"; get 302 "https://$preview_host/admin/"
 get 303 -X PUT "$u/admin/"; get 304 --path-as-is "$u/%61dmin/"
 ```
-Use the actual workers.dev and preview hostnames. 31 and 32: once (`/admin` gives 404). Check the first three in the loop still reach the shop. The others never reach the port (PUT gives 405), except 304 can arrive once as `/admin/`.
+Use the actual workers.dev and preview hostnames. When nobody answers for 39, 301 or 302 at all (`000`), look in the account that the name is off, then `stand --again` for it, `sent 301` and, by hand, `got 301 none`. 31 and 32: once (`/admin` gives 404). Check the first three in the loop still reach the shop. The others never reach the port (PUT gives 405), except 304 can arrive once as `/admin/`.
 ### 4. What can be a form
 ```sh
 get 41 --http1.1 -H "$t" -H "$t" --data 'a=b' "$u/admin/sign-in"
@@ -37,7 +37,7 @@ printf 'a=%033000d' 0 | get 43 -H "$t" --data-binary @- "$u/admin/sign-in"
 ```
 41 to 43: never. For exact framing use TLS over HTTP/1.1; send one harmless POST per connection, never a follow-on request:
 ```sh
-raw() { timeout 40 openssl s_client -quiet -brief -alpn http/1.1 -connect theavocadoman.com:443 -servername theavocadoman.com -verify_hostname theavocadoman.com -verify_return_error; }
+raw() { timeout "${1:-40}" openssl s_client -quiet -brief -alpn http/1.1 -connect theavocadoman.com:443 -servername theavocadoman.com -verify_hostname theavocadoman.com -verify_return_error; }
 rawgot() ( raw >"$out/body" 2>"$out/tls" || :; read -r proto status rest <"$out/body" || :; status=${status%"$(printf '\r')"}
   case "$proto:$status" in HTTP/1.[01]:[1-5][0-9][0-9]) grep -qx "$(printf '\r')" "$out/body" || status=000;; *) status=000;; esac
   cat "$out/tls" >&2; cat "$out/body"; got "$1" "$status"; )
@@ -49,10 +49,13 @@ m=$(sent 46) && { head4 "$m"; printf 'Content-Length: 13\r\nTransfer-Encoding: c
 44 to 46: absent, or once as a clean form `a=b`. On 45 the Worker gives up after 25 seconds and answers 400. An answer whose headers are not all there is noted as 000.
 ### 5. Cut off, then no answer
 ```sh
+cut() ( rc=0; raw 5 >"$out/body" 2>"$out/tls" || rc=$?; cat "$out/tls" >&2; status=000
+  if [ "$rc" = 124 ] && [ ! -s "$out/body" ] && grep -qx 'Verification: OK' "$out/tls"; then status=cut; fi; got "$1" "$status"; )
 m=$(sent 51) && { head4 "$m"; printf 'Content-Length: 30\r\n\r\na='; } | rawgot 51
+m=$(sent 53) && { head4 "$m"; printf 'Content-Length: 30\r\n\r\na='; } | cut 53
 m=$(sent 52) && show 52 -H "$t" --data "probe=$m" "$u/admin/code"
 ```
-51: never, and like 45 it gets its 400 after 25 seconds. 408 is right too. 52: exactly once, full form; visitor gets 503, not a stand-in page.
+51: never, and like 45 it gets its 400 after 25 seconds. 408 is right too. 53: never; here we hang up after 5 seconds (`cut`); that such a form does reach the Worker is what 51 shows. 52: exactly once, full form; visitor gets 503, not a stand-in page.
 ### 6. What went there and came back
 ```sh
 m=$(sent 61) && { show 61 -b "probe=$m" "$u/admin/" && show 61 -b "probe=$m" "$u/admin/"; }
@@ -72,4 +75,4 @@ form() ( n=$1; shift; m=$(sent "$n") && show "$n" -H "$t" --data "probe=$m" "$@"
 for i in $(seq 801 820); do printf 'Try %s\n' "$i"; form "$i"; done
 form 821 --interface "${second_iface:?choose an interface with a different public address}"
 ```
-Do 801 to 820 within a minute after a quiet minute. Keep `cf-ray` by try. Locations count separately and the limit is approximate: the last forms at the same location should get 429 (zero arrivals); 303 expects one. 821 must get 303 and arrive once. Without a single 429 the table calls all of them wrong. Check the 429s are the late forms, as well as the table's `All right` line.
+Do 801 to 820 within a minute after a quiet minute; when it took longer, or 801 is refused already, the table calls all of them unclear. Keep `cf-ray` by try. Locations count separately and the limit is approximate: the last forms at the same location should get 429 (zero arrivals); 303 expects one. 821 must get 303 and arrive once. Without a single 429 the table calls all of them wrong. Check the 429s are the late forms, as well as the table's `All right` line.

@@ -6,11 +6,8 @@
   "workers_dev": false,
   // Turning workers.dev off does not turn these off, and they are public.
   "preview_urls": false,
-  // Two exact ones. "/admin*" would also take /administrator from the shop's pages.
-  "routes": [
-    { "pattern": "https://theavocadoman.com/admin", "zone_name": "theavocadoman.com" },
-    { "pattern": "https://theavocadoman.com/admin/*", "zone_name": "theavocadoman.com" }
-  ],
+  // No "routes" here, on purpose: to deploy must not open the way. Graham adds two in the dashboard, when the plan says so, and takes them off there:
+  // https://theavocadoman.com/admin and https://theavocadoman.com/admin/* ("/admin*" would also take /administrator from the shop's pages).
   "vars": { "SITE": "https://theavocadoman.com" },
   "vpc_services": [{ "binding": "CONSOLE", "service_id": "GRAHAM-PUTS-THE-ID-HERE" }],
   // For one visitor in a minute, at one Cloudflare location: pages, and forms among them. An owner who signs in needs about five.

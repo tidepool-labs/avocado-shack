@@ -33,7 +33,7 @@ BROKEN = "I couldn't do that for the console right now. Please try again in a fe
 
 LOG = logging.getLogger("hass.console")
 MOST, LONGEST = 100, 600   # texts that wait, characters in one
-AN_HOUR = 20               # of all console texts to one person. He gets at most 5 links and 5 codes, and a few that say what changed
+AN_HOUR = 20               # of all console texts to one person: as many are taken in, and as many handed over. He gets at most 5 links and 5 codes, and a few that say what changed
 
 
 # from the console's server to Hass: a file for each text, in the console's own folder. So that server never opens the file with everybody's chats.
@@ -61,7 +61,7 @@ def _ours(words, until, now):
 
 
 def _enough(db, chat, now):
-    """Whether this person got as many as he may within the hour."""
+    """Whether as many as he may get were taken in for this person within the hour. So the outbox can't fill up while nothing goes out."""
     since = (now - timedelta(hours=1)).isoformat()
     return (db.execute("SELECT 1 FROM sqlite_master WHERE name='console_text'").fetchone() is not None and db.execute(
         "SELECT count(*) FROM console_text JOIN outbox ON id=outbox_id WHERE chat=? AND created_at>?", (chat, since)).fetchone()[0] >= AN_HOUR)
@@ -169,10 +169,28 @@ def is_checked(db, row_id):
     return _found(db, row_id) is not None
 
 
+def _note(db, chat, now):
+    """Notes that a text goes to this person now, in one step with the count, before it goes: so it also holds for two that send at once, and for one that
+    breaks off and sends again. The note's number, or None when he got AN_HOUR within the hour, however long the texts had waited."""
+    at = int(now.timestamp())
+    db.execute("CREATE TABLE IF NOT EXISTS console_handed(id INTEGER PRIMARY KEY, chat TEXT NOT NULL, at INTEGER NOT NULL)")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.execute("DELETE FROM console_handed WHERE at<?", (at - 3600,))
+        note = None
+        if db.execute("SELECT count(*) FROM console_handed WHERE chat=?", (chat,)).fetchone()[0] < AN_HOUR:
+            note = db.execute("INSERT INTO console_handed(chat, at) VALUES(?,?)", (chat, at)).lastrowid
+        db.execute("COMMIT")
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+    return note
+
+
 def hand_over(box, adapter, row, words):
     """Sends a text of the console's, if its reader is one of the console's people at this moment; whether it went. `off` and `out` change that only alone
     with the sign-in file, and it is held here from the look at the settings until the text is handed over. So when they are done, no text goes out any more.
-    Nobody of the console's: the text is taken away. The file is in use right now: the text waits for the next time."""
+    Nobody of the console's, or he got too many within the hour: the text is taken away. The file is in use right now: the text waits for the next time."""
     from hass import console_server   # lazy: it imports this module
     with console_store.Store(box.console_state).unchanged() as free:
         if free is None:
@@ -181,8 +199,12 @@ def hand_over(box, adapter, row, words):
             people = console_server.settings(box.console_state)[2].values() if free else ()
         except console_server.Off:
             people = ()
-        if row["chat"] in people:
-            adapter.send(row["chat"], words, [])
+        if row["chat"] in people and (note := _note(box.db, row["chat"], box._now())) is not None:
+            try:
+                adapter.send(row["chat"], words, [])
+            except Exception:   # it didn't go, so it doesn't count
+                box.db.execute("DELETE FROM console_handed WHERE id=?", (note,))
+                raise
             return True
     LOG.warning("a text was thrown away")
     box.db.execute("PRAGMA secure_delete=ON")

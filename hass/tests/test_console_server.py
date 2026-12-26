@@ -569,7 +569,9 @@ class CommandLine(Case):
             raise OSError("killed")
 
         def no_commit(state):
-            answers = iter([5, sqlite3.OperationalError("disk")])   # the wait for the file; right before COMMIT
+            full = sqlite3.OperationalError("disk")
+            full.sqlite_errorcode = sqlite3.SQLITE_FULL
+            answers = iter([5, full])   # the wait for the file; right before COMMIT
 
             def wait():
                 got = next(answers)

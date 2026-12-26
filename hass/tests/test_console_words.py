@@ -363,7 +363,8 @@ class Words(ConversationTestCase):
         """The console can do what it likes to its own folder. A text of its own that waits is thrown away then; Hass's go on, and it can be switched off."""
         path = console_store.path_for(self.repo.state)
         for why, spoil in (("not a database", lambda: path.write_bytes(b"canary" * 999)), ("open to others", lambda: path.parent.chmod(0o755)),
-                           ("a link", lambda: (path.unlink(), path.symlink_to("elsewhere")))):
+                           ("a link", lambda: (path.unlink(), path.symlink_to("elsewhere"))), ("not to be read", lambda: path.chmod(0)),
+                           ("a folder nobody may enter", lambda: path.parent.chmod(0))):
             for name in (None, "mike"):
                 with self.subTest(why, name=name):
                     self.two()
@@ -378,7 +379,75 @@ class Words(ConversationTestCase):
                     else:
                         self.assertEqual(set(console_server.settings(self.repo.state)[2]), {"graham"})
                     self.assertEqual(self.left(), [])
+                    for aside in path.parent.parent.glob("console-damaged-*"):
+                        aside.chmod(0o700)   # so the test can clear up
                     self.now += timedelta(hours=2)
+
+    def aside(self):
+        return len(list(Path(self.repo.state).glob("console-damaged-*")))
+
+    def test_off_with_a_file_that_can_be_read_but_has_other_tables(self):
+        path = console_store.path_for(self.repo.state)
+        for n, name in enumerate((None, "mike"), 1):
+            with self.subTest(name=name):
+                self.two()
+                path.unlink()
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute("CREATE TABLE sessions(other)")
+                path.chmod(0o600)
+                console_server.shut(self.repo.state, name)
+                self.assertEqual(self.aside(), n)
+                if name is None:
+                    self.assertRaises(console_server.Off, console_server.settings, self.repo.state)
+                else:
+                    self.assertEqual(set(console_server.settings(self.repo.state)[2]), {"graham"})
+
+    def test_a_file_that_is_only_busy_is_not_set_aside(self):
+        """Else everybody's passkey would be gone because of one slow visitor, or a full disk."""
+        self.two()
+        with closing(sqlite3.connect(console_store.path_for(self.repo.state), isolation_level=None)) as busy, mock.patch.object(console_store.Store, "__init__", autospec=True) as init:
+            real = console_store.path_for(self.repo.state)
+            init.side_effect = lambda it, *_: it.__dict__.update(_path=real, _wait=lambda: 0, _people=None)
+            busy.execute("BEGIN IMMEDIATE")
+            self.assertRaisesRegex(sqlite3.OperationalError, "locked", console_server.shut, self.repo.state)
+        full = sqlite3.OperationalError("full")
+        full.sqlite_errorcode = sqlite3.SQLITE_FULL
+        with mock.patch.object(console_store.Store, "shut", side_effect=full):
+            self.assertRaises(sqlite3.OperationalError, console_server.shut, self.repo.state)
+        self.assertEqual((self.aside(), len(console_server.settings(self.repo.state)[2])), (0, 2))
+
+    def test_the_hour_counts_what_was_handed_over(self):
+        """Texts that waited longer than an hour, because sending didn't work, don't go out together with an hour's worth of new ones."""
+        self.store.new_link(MIKE, self.now)
+        most = console_words.AN_HOUR
+        for _ in range(3):   # three hours in which nothing goes
+            for _ in range(most):
+                console_words.drop(self.repo.state, MCHAT, FOR_MIKE)
+            with mock.patch.object(self.out, "send", side_effect=OSError("canary")):
+                for _ in range(3):
+                    self.assertRaises(OSError, self.replies)   # and what didn't go doesn't count
+            self.now += timedelta(minutes=61)
+        console_words.drop(self.repo.state, GCHAT, FOR_GRAHAM)
+        self.conv.outbox.add(MCHAT, "An ordinary reply.")
+        with self.assertLogs("hass.console", "WARNING") as log:
+            said = self.replies()
+        self.assertEqual((sum(FOR_MIKE in one for one in said), said[-2:], len(log.output)), (most, ["An ordinary reply.", FOR_GRAHAM], 2 * most))
+        for minutes, goes in ((59, 0), (2, 1)):
+            self.now += timedelta(minutes=minutes)
+            console_words.drop(self.repo.state, MCHAT, FOR_MIKE)
+            self.assertEqual(len(self.replies()), goes, minutes)
+
+    def test_two_that_send_at_once_and_one_that_breaks_off_share_the_hour(self):
+        self.store.new_link(MIKE, self.now)
+        console_words.drop(self.repo.state, MCHAT, FOR_MIKE)
+        with mock.patch.object(self.out, "send", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.replies()   # it may have gone: this one counts
+        with closing(sqlite3.connect(self.repo.state / "conversation.sqlite3", isolation_level=None)) as other:
+            got = [console_words._note(db, MCHAT, self.now) is not None for _ in range(console_words.AN_HOUR) for db in (self.conv.db, other)]
+            self.assertEqual(sum(got), console_words.AN_HOUR - 1)
+            self.assertIsNotNone(console_words._note(other, GCHAT, self.now))
+        with self.assertLogs("hass.console", "WARNING"):
+            self.assertEqual(self.replies(), [])
 
     def test_a_flood_ends(self):
         self.store.new_link(MIKE, self.now)

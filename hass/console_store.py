@@ -55,6 +55,11 @@ def _hash(secret):
     return hashlib.sha256(secret.encode("ascii")).hexdigest()
 
 
+def passes(exc):
+    """Whether this error of SQLite's says nothing against the file: somebody is using it, or there is no room just now. Any other one stays."""
+    return getattr(exc, "sqlite_errorcode", 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_FULL, sqlite3.SQLITE_NOMEM)
+
+
 def _safe(path):
     """True when the store is there and private, False when there is none."""
     for part, kind in ((path.parent, stat.S_ISDIR), (path, stat.S_ISREG)):
@@ -173,16 +178,19 @@ class Store:
         if not there:
             yield False
             return
-        with closing(sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=0, isolation_level=None)) as db:
+        db = None
+        try:
             try:
+                db = sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=0, isolation_level=None)
                 db.execute("BEGIN")
                 db.execute("SELECT count(*) FROM sqlite_master").fetchone()   # reading is what holds it, until it is closed
                 free = True
-            except sqlite3.OperationalError:
-                free = None
-            except sqlite3.DatabaseError:   # damaged. It must not stop Hass's other replies
-                free = False
+            except sqlite3.Error as exc:   # damaged, or not to be opened: it must not stop Hass's other replies
+                free = None if passes(exc) else False
             yield free
+        finally:
+            if db:
+                db.close()
 
     def sign_out(self, who):
         """Every phone and every open link of this owner ends now, and no device of his is remembered: a passkey then needs a code again.

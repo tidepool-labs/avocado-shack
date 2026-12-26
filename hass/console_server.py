@@ -122,10 +122,10 @@ def shut(state, name=None):
     store = console_store.Store(state)
     try:
         return store.shut(change, chat)
-    except sqlite3.OperationalError:   # somebody is using it: do it again
-        raise
-    except (console_store.StoreUnsafe, sqlite3.DatabaseError):   # the file can't be used. This has to work without it
-        store.set_aside()
+    except (console_store.StoreUnsafe, PermissionError, sqlite3.Error) as exc:
+        if console_store.passes(exc):   # somebody is using it: do it again
+            raise
+        store.set_aside()   # the file can't be used. This has to work without it
         return store.shut(change, chat)
 
 

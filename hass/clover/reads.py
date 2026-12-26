@@ -11,6 +11,7 @@ answer says so and quotes the last count labelled as old; a snapshot over 24 hou
 """
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import InvalidOperation, localcontext
 from zoneinfo import ZoneInfo
 
 from hass.clover.mapper import format_quantity, norm_name, suggest
@@ -21,6 +22,7 @@ RECHECK = timedelta(minutes=5)   # a question about ONE item reads that item aga
 TOO_OLD = timedelta(hours=24)
 SKEW = timedelta(minutes=5)    # a stamp this far ahead of `now` is ordinary clock skew; further ahead is not quoted
 LIST_LIMIT = 15
+COUNT_TEXT_LIMIT = 80  # per number, including sign and exponent; never expand a huge exponent in a chat reply
 
 
 @dataclass(frozen=True)
@@ -60,8 +62,32 @@ def _as_is(text):
     return text
 
 
+def _count_text(value):
+    """Keep ordinary three-place display; use bounded exact text rather than rounding a nonzero count to zero."""
+    if value.is_zero():
+        return "0"
+    if -4 <= value.adjusted() < COUNT_TEXT_LIMIT - 2:
+        try:
+            with localcontext():
+                rounded = format_quantity(value)
+        except InvalidOperation:
+            pass
+        else:
+            if rounded not in ("0", "-0", "NaN") and len(rounded) <= COUNT_TEXT_LIMIT:
+                return rounded
+    sign, digits, exponent = value.as_tuple()
+    if len(digits) > COUNT_TEXT_LIMIT:
+        return None
+    plain_length = sign + (len(digits) + exponent if exponent >= 0 else max(len(digits) + 1, 2 - exponent))
+    shown = format(value, "f" if plain_length <= COUNT_TEXT_LIMIT else "E")
+    return shown if len(shown) <= COUNT_TEXT_LIMIT else None
+
+
 def _count(item):
-    return "the till keeps no count" if item.stock is None else f"{format_quantity(item.stock)} in the till"
+    if item.stock is None:
+        return "the till keeps no count"
+    shown = _count_text(item.stock)
+    return f"{shown} in the till" if shown is not None else "the till count is too long to show"
 
 
 def _wrap(state, label, body):
@@ -140,8 +166,8 @@ def _in_stock(i, show, sold_out=False):
     if i.stock <= 0:
         return f"{'Yes' if sold_out else 'No'}, {show(i.name)} is sold out in the till."
     if sold_out:
-        return f"No, {show(i.name)} is not sold out: {format_quantity(i.stock)} in the till."
-    return f"Yes, {show(i.name)}: {format_quantity(i.stock)} in the till."
+        return f"No, {show(i.name)} is not sold out: {_count(i)}."
+    return f"Yes, {show(i.name)}: {_count(i)}."
 
 
 def in_stock(query, snapshot, now, reachable=True, show=_as_is, sold_out=False):
@@ -176,7 +202,8 @@ def low_stock(snapshot, now, threshold, reachable=True, show=_as_is):
     if out:
         parts.append("Sold out: " + ", ".join(show(i.name) for i in out) + ".")
     if more:
-        parts.append(f"Low ({threshold} or fewer): " + ", ".join(f"{show(i.name)} {format_quantity(i.stock)}" for i in more) + ".")
+        counts = (f"{show(i.name)} {_count_text(i.stock) or '(count too long to show)'}" for i in more)
+        parts.append(f"Low ({threshold} or fewer): " + ", ".join(counts) + ".")
     omitted = len(low) - len(out) - len(more)
     if omitted:
         parts.append(f"And {omitted} more.")

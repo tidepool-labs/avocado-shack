@@ -93,7 +93,12 @@ class StandIn(unittest.TestCase):
                          for name, ending, age in ((signin.COOKIE, "console", SESSION_DAYS * 86_400), (signin.DEVICE, "device", signin.DEVICE_SECONDS),
                                                    (signin.WAITING, "code", signin.CODE_SECONDS))])
         csp = dict(signin.HEADERS[None])["Content-Security-Policy"]
-        self.assertIn(f"Content-Security-Policy: {csp}\r\n".encode("ascii"), home)
+        def shape(policy):   # the fingerprint changes with every style of the dashboard; the way through Cloudflare doesn't depend on it
+            return re.sub(r"'sha256-[A-Za-z0-9+/]{43}='", "'sha256-'", policy)
+        sent = re.search(rb"^Content-Security-Policy: (.*)\r$", home, re.M)
+        assert sent is not None
+        self.assertEqual(shape(sent[1].decode("ascii")), shape(csp))
+        self.assertIn("'sha256-'", shape(csp))
         body = b"probe=standin-%30%30%30%30%30%30%30%30%30%30%30%30%30%30%30%32"
         response = self.ask(post(b"/admin/sign-in", body, headers=(b"oRiGiN:\t https://theavocadoman.com ", b"X-Extra: never-kept")))
         self.assertIn(b"HTTP/1.1 303 See Other\r\n", response)

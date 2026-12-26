@@ -30,6 +30,22 @@ class LowModifierQuery(unittest.TestCase):
                          "Which one do you mean: Low Fat Milk (Shack) or Milk (Shack)?")
         self.assertEqual(plain(c, "how many eggs do we have"), NO_COUNTS + "eggs: limited")
 
+    def test_product_after_the_count_phrase_uses_the_same_no_count_reply(self):
+        c = rep.content([*MILK_SHELF, rep.prod("Pear Jam", "yes")])
+        for text, expected, guard_reason in (
+            ("How many do we have of the eggs?", "eggs: limited", "other"),
+            ("How much is left of the pear jam?", "Pear Jam: available", "price"),
+            ("How much do we have left of low fat milk?", "Low Fat Milk: limited", "other"),
+        ):
+            with self.subTest(text):
+                self.assertEqual(plain(c, text), NO_COUNTS + expected)
+                reply, reason = reports.site_guard({}, [text], rep.site_ctx(c))
+                self.assertEqual(reason, guard_reason)  # 'how much is' retains site price precedence
+                if reason == "other":
+                    self.assertEqual(rep.PLAIN(reply), NO_COUNTS + expected)
+        for text in ("how many do we have of them", "how many do we have left of all items"):
+            self.assertEqual(rep.said(c, text), rep.engine(c))
+
     def test_low_modifier_at_start_and_inside_product_names(self):
         c = rep.content(MILK_SHELF)
         self.assertEqual(reports.count_query("how much low sodium broth is left"), "low sodium broth")
@@ -105,7 +121,8 @@ class LowModifierDispatch(rep.ShelfCase):
                     p["name"] = "Low Fat Milk"
         self.edit("products.json", rename)
         self.baseline = rep.snapshot_of(self)
-        for text in ("how much low fat milk is left", "how many of the low fat milk do we have"):
+        for text in ("how much low fat milk is left", "how many of the low fat milk do we have",
+                     "How much do we have left of low fat milk?"):
             with self.subTest(text):
                 status, [reply] = self.ask(text)
                 self.assertEqual((status, reply), ("answer", NO_COUNTS + "Low Fat Milk: limited"))

@@ -45,8 +45,10 @@ _DELIVERY = re.compile(
     r"|\b(?:text|message) (?:me|us)\b"
     r"|\b(?:every|each|per) (?:single )?(?:morning|day|night|evening|afternoon|week|" + _WEEKDAYS + r")\b"
     r"|\b(?:automatic|automatically|on (?:its|your) own|by itself|without (?:me )?ask(?:ing)?|unprompted|proactive(?:ly)?)\b")
-# 'how many eggs do we have', 'how much honey is left', 'number of eggs', 'stock of eggs'
-_COUNT = re.compile(r"\b(?:how (?:many|much)|(?:number|count|quantity|amount|stock) of)\b(?P<rest>.*)$")
+# In a count question the name can also follow a stock phrase: 'how many do we have of the eggs'.
+_COUNT = re.compile(
+    r"\b(?:how (?:many|much)(?: (?:do (?:we|you|i) have(?: left)?|(?:is|are) left) of)?"
+    r"|(?:number|count|quantity|amount|stock) of)\b(?P<rest>.*)$")
 _COUNT_STOP = frozenset((
     "do does did have has had are is was were we i you there left remain remaining in on at can could would will should got still "
     "available now today right currently stock sold out low running more".split()))

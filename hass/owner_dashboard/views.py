@@ -514,7 +514,8 @@ def _item_page(grant, params, sources, now):
                                          detail=_detail(view), below=below, label=escape(movement.LABEL),
                                          reads=('<details><summary>Which till reads counted?</summary><ul>'
                                                 + "".join(intervals) + "</ul></details>") if intervals else "")
-    return _page(item.name, body)
+    # The browser displays the tab title before the console can recheck this page on arrival.
+    return _page("Item details", body)
 
 
 # path -> (handler, accepted parameter names). Every handler takes the Grant first and calls access.require on it.

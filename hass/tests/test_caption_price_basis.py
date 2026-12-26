@@ -68,15 +68,31 @@ class CaptionPriceBasis(unittest.TestCase):
     def test_unparsed_purchase_basis_does_not_conflict_with_clear_sale(self):
         for purchase, price in (("my cost is $20 a case", "5"), ("they cost me $20 a case", "5"),
                                 ("we pay $20 a case", "5"), ("got 3 cases for $20 a case", "5"),
-                                ("got them for $12 a dozen", "2"), ("got them for $20 per pound", "5")):
+                                ("got them for $12 a dozen", "2"), ("got them for $20 per pound", "5"),
+                                ("my cost: $20 a case", "5"), ("we're paying $20 a case", "5"),
+                                ("they were $20 a case from the farm", "5"), ("quoted $20 a case", "5"),
+                                ("we paid about $20 a case", "5"), ("our cost is about $20 a case", "5")):
             caption = f"Add pear syrup; {purchase}; sell ${price} each"
             with self.subTest(purchase=purchase):
                 remainder, facts = intake.caption_answers(caption, require_consistent=True)
                 self.assertEqual(facts, {"price": f"{price}.00", "sold_by": "item"})
                 self.assertEqual(intake.without_unresolved_finance(remainder), "Add pear syrup")
                 listing = {"intake": {"price": f"{price}.00", "sold_by": "item"}}
-                self.assertIsNone(route.check_listing(listing, caption, latest=caption))
+                expected = (route.PRICE_CHECK, True) if "about" in purchase else None
+                self.assertEqual(route.check_listing(listing, caption, latest=caption), expected)
                 self.assertEqual(route._typed_listing_numbers(caption.replace(" each", " per kg"), {}), {})
+
+    def test_contextual_rate_cannot_supply_a_sale_price(self):
+        caption = "Add pear syrup; they were $20 a case from the farm"
+        numbers = {"price_cents": 2000, "cost_cents": None, "quantity": None}
+        self.assertNotIn("price", intake.caption_answers(caption, numbers)[1])
+        self.assertEqual(intake.caption_answers(caption, require_consistent=True), (caption, None))
+        self.assertEqual(route._typed_listing_numbers(caption, {}), {})
+        for rate in ("$9 per crate retail", "sell $9 per kg", "$9 per dozen"):
+            for sales in ((rate, "sell $5 each"), ("sell $5 each", rate)):
+                with self.subTest(sales=sales):
+                    mixed = "; ".join(("Add pear syrup", *sales))
+                    self.assertEqual(intake.caption_answers(mixed, require_consistent=True), (mixed, None))
 
     def test_supported_basis_can_precede_ordinary_words(self):
         for phrase in ("per pound please", "a pound today", "/lb this morning"):

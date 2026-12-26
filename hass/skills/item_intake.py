@@ -154,6 +154,7 @@ _UNPARSED_PURCHASE = re.compile(
     r"^(?:(?:I|we)\s+)?(?:got|bought|purchased)\s+"
     r"(?:them|these|it|\d+(?:\s+[a-z]+){0,3})\s+(?:at|for))\s*:?\s*$", re.I,
 )
+_SELLING_WORD = re.compile(r"\b(?:sell(?:ing)?|sale\s+price|retail)\b", re.I)
 _BASIS_WORDS = r"lbs?|pounds?|each|items?|baskets?"
 _BARE_BASIS_WORDS = "|".join(UNIT_WORDS) + r"|kilos?|kilograms?|liters?|litres?"
 _BASIS_TAIL_CUE = re.compile(
@@ -209,6 +210,7 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
     if not photo:
         caption = re.sub(r"(?<=\w)\s+(?:comma|period)\s+(?=" + _SELL + r"|they\b)", "; ", caption, flags=re.I)
     public, answers, conflicts = [], {}, set()
+    contextual_rate = labeled_sale = False
     model = commerce_answers(extracted)
     for _, _, part in caption_spans(caption):
         text = re.sub(r"^(?:I['’]?ll\s+(?=sell\b)|(?:I\s+)?(?:will\s+)?(?:just\s+(?=bought\b))?)",
@@ -225,10 +227,8 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
         if (explicit and not (purchase or cost or qty)
                 and (money or retail or not explicit["amount"][0].isdigit())
                 and not _INLINE_COST.search(priced[:explicit.start()])):
-            if (not (money or retail) and _UNPARSED_PURCHASE.search(priced[:explicit.start()])
-                    and not re.search(r"\b(?:sell|selling|price|retail)\b", priced[explicit.start():], re.I)):
-                public.append(part.strip())  # keep the unresolved cost for the existing privacy screen
-                continue
+            lead = priced[:explicit.start()].strip()
+            sale_statement = money or retail or _SELLING_WORD.search(priced)
             suffix = explicit["basis"]
             stated = re.match(basis + r"+\b|\s+(?:apiece|a\s+piece|per\s+(?:unit|piece))\b", suffix, re.I)
             tail = suffix[stated.end():] if stated else suffix
@@ -237,11 +237,17 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
             # amount or finance cue must not be trimmed into an apparent answer.
             if (not stated or len(units) > 1 or not re.fullmatch(r"(?:\s+[a-z]+)*", tail, re.I)
                     or _BASIS_TAIL_CUE.search(tail) or unresolved_finance(tail)):
-                # Force the existing refusal and don't let a numbers-only reader
-                # restore this amount. A complete sale-only clause isn't public copy.
-                conflicts.update(("price", "sold_by", "price_unit"))
+                # A named sale or a standalone quote conflicts; a contextual
+                # rate could instead describe a purchase. Never use its amount.
+                if sale_statement or not lead:
+                    conflicts.update(("price", "sold_by", "price_unit"))
+                else:
+                    contextual_rate = True
                 if not ((money or retail) and _parse_money(priced) is not None):
                     public.append(part.strip())
+                continue
+            if not sale_statement and _UNPARSED_PURCHASE.search(lead):
+                public.append(part.strip())  # don't let the generic price tail reclassify an unresolved cost
                 continue
             if tail and (money or retail):
                 priced = priced[:explicit.start("basis") + stated.end()]
@@ -262,7 +268,10 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
             got.update(qty=int(match["count"]), qty_unit=UNIT_WORDS[match["unit"].lower()])
         elif money or retail:
             value = _parse_money(priced)
-            if value is not None: got["cost" if cost else "price"] = value
+            if value is not None:
+                got["cost" if cost else "price"] = value
+                if not cost:
+                    labeled_sale = True
         remaining = part.strip()
         if not photo and not got and not (purchase or qty or money or retail):
             # Retain the owner words before a finance tail, without accepting a
@@ -323,6 +332,9 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
             if key in answers and answers[key] != value: conflicts.add(key)
             answers[key] = value
 
+    if contextual_rate and not labeled_sale:
+        # Unresolved context alone cannot establish a sale, even with a reader amount.
+        conflicts.update(("price", "sold_by", "price_unit"))
     if require_consistent and conflicts:
         return caption, None
     out = {k: v for k, v in {**answers, **model}.items() if k not in conflicts}

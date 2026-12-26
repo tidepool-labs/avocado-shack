@@ -78,7 +78,8 @@ def main(argv=None):
             expected = json.loads(original)
             expected["settings"].update(dict.fromkeys(SWITCHES, True))
             expected_json = json.dumps(expected, sort_keys=True)
-            replace(config, ".switch.tmp", expected_json.encode() + b"\n")
+            candidate = expected_json.encode() + b"\n"
+            replace(config, ".switch.tmp", candidate)
             if config.read_bytes() == original:
                 return fail(step, "replace did not change the config")
             print("PASS edit")
@@ -97,7 +98,20 @@ def main(argv=None):
             print("PASS readback")
 
             step = "rollback"
-            replace(config, ".rollback.tmp", backup.read_bytes())
+            saved = backup.read_bytes()
+            # Check immediately before staging a restore in this private fixture.
+            try:
+                mode = config.lstat().st_mode
+                unchanged = (
+                    stat.S_ISREG(mode)
+                    and stat.S_IMODE(mode) == PRIVATE_MODE
+                    and config.read_bytes() == candidate
+                )
+            except FileNotFoundError:
+                unchanged = False
+            if not unchanged:
+                return fail(step, "config drifted; restore refused")
+            replace(config, ".rollback.tmp", saved)
             if config.read_bytes() != original:
                 return fail(step, "restored bytes do not match the original")
             if not private(config):

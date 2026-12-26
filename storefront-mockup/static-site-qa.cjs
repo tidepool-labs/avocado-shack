@@ -80,6 +80,22 @@ server.listen(0,'127.0.0.1',async()=>{
   assert.ok(await control.locator(COMMERCE_SELECTORS).count()>0);assert.match(archived,COMMERCE_TEXT);await control.close();
   assert.equal(fs.existsSync(path.join(root,'archive')),false);
 
+  // AGE-914: scripts-off visitors see the whole public catalog, not just the first batch or a placeholder.
+  const catalogJs=fs.readFileSync(path.join(root,'catalog-products.js'),'utf8');
+  const catalogIds=JSON.parse(catalogJs.split('\n')[0].slice('const catalog='.length,-1)).map(p=>p.id);
+  for(const width of [390,1440]){
+   const noJs=await browser.newPage({javaScriptEnabled:false,viewport:{width,height:844}});
+   await noJs.goto(base+'/#market');
+   const cards=noJs.locator('#catalog-grid article[itemtype="https://schema.org/Product"]');
+   assert.deepEqual(await cards.evaluateAll(nodes=>nodes.map(n=>n.dataset.productId)),catalogIds);
+   assert.ok(await cards.first().locator('h3[itemprop="name"]').isVisible());
+   const photo=cards.first().locator('img[itemprop="image"]');
+   assert.ok(await photo.isVisible());
+   assert.ok(await photo.getAttribute('alt'));
+   assert.equal(await noJs.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+   await noJs.close();
+  }
+
   // AVO-SHOP-CLEAN-1: the shop opens on packaged goods (?view=all is every item); the three catalog notices are gone.
   await page.goto(base+'/?view=all');await page.locator('#catalog-grid article').first().waitFor();
   assert.equal((await page.locator('#catalog-count').textContent()).split(' · ')[0],'170 selections');

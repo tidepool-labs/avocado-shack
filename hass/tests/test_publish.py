@@ -9,6 +9,7 @@ Run: python3 -B -m unittest hass.tests.test_publish -v
 
 import contextlib
 import datetime
+from dataclasses import replace
 import errno
 import hashlib
 import io
@@ -83,6 +84,37 @@ class PublishedSite(unittest.TestCase):
                 self.assertTrue((SITE_DIR / rel).is_file(), "fixture: the private file exists in the working folder")
                 self.assertFalse((self.out / rel).exists())
         self.assertFalse((self.out / "archive").exists())
+
+    def test_public_cards_are_in_initial_html(self):
+        page = self.text["index.html"]
+        ids = re.findall(r'<article data-product-id="([^"]+)"[^>]+itemtype="https://schema.org/Product"', page)
+        self.assertEqual(ids, [p["id"] for p in self.content.active_products()])
+        self.assertNotIn("The product list needs JavaScript", page)
+
+    def test_compact_cards_use_public_shelves_and_keep_package_holds(self):
+        page = (b'<body class="catalog-only counter-home"><div id="gallery-empty"></div>'
+                b'<div class="products" id="catalog-grid"></div>'
+                b'<noscript><p class="micro">Enable JavaScript. <a href="#visit">Visit</a>.</p></noscript>')
+        template = (sitegen.TEMPLATE_DIR / sitegen.CATALOG_CARD).read_text(encoding="utf-8")
+        product = dict(status="active", name='A <B> & "C" {{D}}', description="Tasty", category="pantry",
+                       brand="Producer not identified", image="assets/products/photo-product-002.webp",
+                       sellingPrice="900.01", available="yes", available_on="2026-12-25", cost="899.99", stock=456)
+        holds = [dict(product, id=f"photo-product-{n:03}") for n in (8, 9, 10, 12, 30)]
+        content = replace(self.content, products=[dict(product, id="edited", supplier="Morro Bay"),
+                          dict(product, id="no-origin"), dict(product, id="removed", status="hidden"),
+                          dict(product, id="produce", category="fruit"),
+                          dict(product, id="photo-product-018", category="vegetables"), *holds])
+        result, script = sitegen._public_catalog(page, template, content)
+        self.assertEqual(re.findall(br'data-product-id="([^"]+)"', result), [b"photo-product-018", b"edited", b"no-origin"])
+        records, _ = json.JSONDecoder().raw_decode(script.decode().removeprefix("const catalog="))
+        self.assertEqual([row["id"] for row in records], ["edited", "no-origin", "photo-product-018"])
+        self.assertIn(b'A &lt;B&gt; &amp; &quot;C&quot; &#123;&#123;D&#125;&#125;', result)
+        self.assertIn(b'<p class="origin-label">From Morro Bay</p>', result)
+        self.assertEqual(result.count(b'class="origin-label"'), 1)
+        self.assertIn(b'id="gallery-empty" hidden', result)
+        self.assertIn(b'itemprop="image"', result)
+        self.assertNotIn(b'Enable JavaScript', result)
+        self.assertNotRegex(result + script, br'900\.01|899\.99|"(?:stock|cost|availabilityState|availabilityCheckedOn|offers)"')
 
     def test_no_commerce_surface_in_any_published_file(self):
         # Positive control: the same patterns find the archived commerce page in the working folder.

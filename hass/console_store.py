@@ -13,6 +13,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -164,8 +165,12 @@ class Store:
     @contextmanager
     def unchanged(self):
         """While this is open nothing in the file changes, so nobody is switched off or taken out either: shut() waits. Yields True;
-        False when there is no file yet; None when somebody is changing it right now: come back later."""
-        if not _safe(self._path):
+        False when there is no file yet or it can't be used at all; None when somebody is changing it right now: come back later."""
+        try:
+            there = _safe(self._path)
+        except (StoreUnsafe, OSError):
+            there = False
+        if not there:
             yield False
             return
         with closing(sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=0, isolation_level=None)) as db:
@@ -175,6 +180,8 @@ class Store:
                 free = True
             except sqlite3.OperationalError:
                 free = None
+            except sqlite3.DatabaseError:   # damaged. It must not stop Hass's other replies
+                free = False
             yield free
 
     def sign_out(self, who):
@@ -190,6 +197,10 @@ class Store:
         self._turn(db, who)
         db.execute("DELETE FROM devices WHERE who=?", (who,))
         return db.execute("DELETE FROM sessions WHERE who=?", (who,)).rowcount
+
+    def set_aside(self):
+        """The whole folder gets another name, unread. Then nobody is signed in and no password, passkey or waiting text counts any more."""
+        os.rename(self._path.parent, self._path.parent.with_name(f"{DIRNAME}-damaged-{time.time_ns()}"))
 
     def shut(self, new_settings, who=None):
         """Signs `who` out as above, or everybody (None), and puts new settings in place. `new_settings()` checks them, or raises, and returns the call that

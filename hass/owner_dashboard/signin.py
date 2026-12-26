@@ -29,6 +29,11 @@ from . import OFF, access, periods, views
 
 COOKIE, DEVICE, WAITING = "__Host-console", "__Host-device", "__Host-code"
 DEVICE_SECONDS, CODE_SECONDS = 365 * 86_400, 300
+# All it ever texts an owner. Hass sends nothing else for it (console_words.collect), so a new text also needs a new version of Hass.
+CODE_TEXT = "Your code for the Avocado Shack console is {}. It works for 5 minutes. If you are not signing in right now, somebody else tried: don't give it to anyone."
+LOCKED_TEXT = "Somebody typed a wrong password or code for your Avocado Shack console too often, so your password is locked for a while. Face ID and the devices you are signed in on still work. Was it you? Text me: console. You get a new link."
+PASSKEY_TEXT = "Face ID or a fingerprint was just set up for your Avocado Shack console. If that wasn't you, text me: sign out everywhere."
+PASSWORD_TEXT = "The password of your Avocado Shack console was just changed. If that wasn't you, text me: sign out everywhere."
 _MAX = 6000   # no field of ours is this long: a passkey's answer is the longest
 PASSKEY, LINK = ((Path(__file__).resolve().parent / "static" / name).read_text(encoding="utf-8") for name in ("passkey.js", "link.js"))
 
@@ -146,8 +151,7 @@ def _signed_in(visit, got, where):
 
 def _send_code(visit):
     """The `send` the store calls with a new code while nobody else can make one."""
-    return lambda who, code: visit.text(who, f"Your code for the Avocado Shack console is {code}. It works for 5 minutes. If you are not signing in right now, "
-                                             "somebody else tried: don't give it to anyone.", until=visit.store.ends(visit.now, CODE_SECONDS))
+    return lambda who, code: visit.text(who, CODE_TEXT.format(code), until=visit.store.ends(visit.now, CODE_SECONDS))
 
 
 def _ask_code(got):
@@ -161,8 +165,7 @@ def not_checked():
 
 
 def _locked(visit, who):
-    visit.text(who, "Somebody typed a wrong password or code for your Avocado Shack console too often, so your password is locked for a while. Face ID and the devices you are signed in on still work. "
-                    "Was it you? Text me: console. You get a new link.")
+    visit.text(who, LOCKED_TEXT)
 
 
 def _passkey_form(action, challenge, label, **more):
@@ -253,7 +256,7 @@ def _account(visit, note=""):
 def _new_passkey(visit):
     if not visit.store.add(visit.session, *map(_unb64, visit.fields("client", "data")), visit.now):
         return _account(visit, "That didn't work. Please try once more.")
-    visit.text(visit.who, "Face ID or a fingerprint was just set up for your Avocado Shack console. If that wasn't you, text me: sign out everywhere.")
+    visit.text(visit.who, PASSKEY_TEXT)
     return _go("account")
 
 
@@ -270,7 +273,7 @@ def _new_password(visit):
         return _account(visit, WEAK.get(str(weak), WEAK["common"]))
     if not saved:
         return FIRST
-    visit.text(visit.who, "The password of your Avocado Shack console was just changed. If that wasn't you, text me: sign out everywhere.")
+    visit.text(visit.who, PASSWORD_TEXT)
     return _go("account", _set(DEVICE, visit.store.remember(visit.session, visit.now), DEVICE_SECONDS))
 
 

@@ -87,8 +87,10 @@ settings of `<state>/config.json`:
 - A person's chat must be one Hass already knows (`ownerChat`, `ownerChats`, `gChat`), so a code can't be texted anywhere else.
 - The block is read again for every request: `"on": false`, or a person taken out, works at once. The port needs a restart.
 - `python3 -B hass/console_server.py off --host host.json` switches it off, `out --name mike` takes one person out. Use these, not an editor: they change the settings while they are
-  alone with the sign-in file, so no sign-in slips in between, and they end every session, link, code and remembered device of those concerned. That comes first; when one says "failed", do it again. Passwords and passkeys stay for later.
-- The server leaves each text as a small file in `<state>/console`. Hass collects them before he sends (`console_words.collect`), at most 600 characters each. Whether its reader is one of the console's
+  alone with the sign-in file, so no sign-in slips in between, and they end every session, link, code and remembered device of those concerned. That comes first; when one says "failed", do it again; when it goes on, something holds the file: stop the server first.
+  A damaged sign-in file is set aside (`console-damaged-…`, in no backup): then everybody is signed out and begins with a new link. Passwords and passkeys stay for later.
+- The server leaves each text as a small file in `<state>/console`. Hass collects them before he sends (`console_words.collect`). He takes only the four texts the console has (`signin.py`), word for word, a code only
+  with six digits and an end within five minutes, and at most 20 an hour for one person; anything else is thrown away. A sign-in file that is damaged holds up none of his other replies. Whether its reader is one of the console's
   people is decided when a text is handed to the relay (`hand_over`), alone with the sign-in file: `off` and `out` wait for a text that is just going out, and when they are done none follows. What the relay has by then is on its way.
   They are not in the transcript. A crash in between can lose one, never repeat it: he asks again.
 - A text with a link or a code has an end (`console_text` in the conversation file). When it ran out before the worker could send it, he gets a sentence that says so instead. Once sent, the

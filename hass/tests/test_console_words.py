@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from hass import console_passkeys, console_server, console_store, console_words, conversation, relay, transcript, voice
+from hass import console_passkeys, console_server, console_settings, console_store, console_words, conversation, relay, transcript, voice
 from hass.owner_dashboard import signin
 from hass.tests.test_conversation import ConversationTestCase, GROUP
 
@@ -362,7 +362,7 @@ class Words(ConversationTestCase):
                 self.store.new_link(OTHER, self.now)
                 console_words.drop(self.repo.state, MCHAT, FOR_MIKE)
                 console_words.collect(self.conv)   # the next settings check is inside hand_over
-                order, real, send, here = [], console_server.settings, self.out.send, threading.current_thread()
+                order, real, send, here = [], console_settings.settings, self.out.send, threading.current_thread()
 
                 def off():
                     console_server.shut(self.repo.state, name)   # noqa: B023
@@ -379,7 +379,7 @@ class Words(ConversationTestCase):
                 def sends(*args):
                     order.append("sent")   # noqa: B023
                     return send(*args)   # noqa: B023
-                with mock.patch.object(console_server, "settings", settings), mock.patch.object(self.out, "send", sends):
+                with mock.patch.object(console_settings, "settings", settings), mock.patch.object(self.out, "send", sends):
                     self.assertEqual(self.replies(), [FOR_MIKE])
                     other.join()
                 self.assertEqual(order, ["sent", "off"])

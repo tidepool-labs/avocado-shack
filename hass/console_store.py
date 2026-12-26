@@ -18,7 +18,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 DIRNAME, FILENAME = "console", "signin.sqlite3"
 LINK_MINUTES, SESSION_DAYS = 10, 30
@@ -38,6 +38,14 @@ CREATE TABLE IF NOT EXISTS devices(hash TEXT PRIMARY KEY, who TEXT NOT NULL, mad
 CREATE TABLE IF NOT EXISTS seal(one INTEGER PRIMARY KEY CHECK(one=1), key BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS spent(hash TEXT PRIMARY KEY, at INTEGER NOT NULL);
 """
+
+
+def host_of(origin):
+    """The host name in the website's own address, like https://shop.example; ValueError when it is anything else."""
+    parts = urlsplit(origin)
+    if parts.scheme != "https" or not parts.hostname or origin != f"https://{parts.netloc}" or parts.username is not None:
+        raise ValueError("origin")
+    return parts.hostname
 
 
 class StoreUnsafe(Exception):

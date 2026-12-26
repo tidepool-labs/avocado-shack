@@ -19,14 +19,14 @@ import sqlite3
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from contextlib import closing
 from datetime import datetime, timezone
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.hashes import SHA256
 
 from hass.console_credentials import Credentials, Try
-from hass.console_store import PHONES, SECRET, _hash, _safe
+from hass.console_store import PHONES, SECRET, _hash, _safe, host_of
 
 CHALLENGE_MINUTES = 5
 PASSKEYS = 10          # per owner
@@ -53,10 +53,7 @@ class Passkeys(Credentials):
 
     def __init__(self, state, origin, wait=None, people=None):
         super().__init__(state, wait, people)
-        parts = urlsplit(origin)
-        if parts.scheme != "https" or not parts.hostname or origin != f"https://{parts.netloc}" or parts.username is not None:
-            raise ValueError("origin")
-        self.origin, self.site = origin, parts.hostname
+        self.origin, self.site = origin, host_of(origin)
 
     def __repr__(self):
         return "Passkeys()"

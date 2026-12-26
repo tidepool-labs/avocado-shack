@@ -632,7 +632,7 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as pee
         self.assertEqual(got, [("44", "000"), ("45", "000"), ("46", "000"), ("51", "400")])
 
     def test_a_form_we_cut_off_and_a_name_nobody_answers_for(self):
-        """`cut` only when our two bytes went out and nothing came back until we hung up. `none` only for the names that are switched off."""
+        """`cut` only when our two bytes went out and not one byte came back until we hung up. `none` only for the names that are switched off."""
         blocks = re.findall(r"```sh\n(.*?)```", GUIDE.read_text(), re.S)
         cut = blocks[5].splitlines()[:2]
         self.assertTrue(cut[0].startswith("cut() ( rc=0; saw=$(curl -q -sS --http1.1 -m 5 "))
@@ -662,18 +662,21 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as pee
         nobody.bind(("127.0.0.1", 0))
         script.write_text("\n".join([
             'marks=$1', blocks[0].splitlines()[0], blocks[1], t, *(line.replace("curl -q", "curl -q --noproxy '*'").replace("-m 5", "-m 1") for line in cut),
-            'for n in 53 41 42 43 301 303; do sent $n; done',
+            'for n in 53 41 42 43 44 45 46 301 303; do sent $n; done',
             origin(b"", False), "cut 53 mark",
             origin(b"", True), "cut 41 mark",
             f"u=http://127.0.0.1:{nobody.getsockname()[1]}", "cut 42 mark",
             origin(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 9\r\n\r\n", False), "cut 43 mark",
+            origin(b"HTTP/1.1 4", False), "cut 44 mark",
+            origin(b"H", False), "cut 45 mark",
+            origin(b"HTTP/1.1 400 Bad Request\r\nConte", False), "cut 46 mark",
             "got 301 none; got 303 none",
         ]))
         subprocess.run(["sh", "-e", str(script), str(self.marks)], cwd=ROOT, capture_output=True, check=True, timeout=20)
         self.assertTrue(heard[0].startswith(b"POST /admin/sign-in HTTP/1.1\r\n") and b"Content-Length: 30\r\n" in heard[0] and heard[0].endswith(b"\r\n\r\na="), heard[0])
         rows = self.lines(self.marks)
         self.assertEqual([(row["got"], row["status"]) for row in rows if "got" in row],
-                         [("53", "cut"), ("41", "000"), ("42", "000"), ("43", "000"), ("301", "none"), ("303", "none")])
+                         [("53", "cut"), ("41", "000"), ("42", "000"), ("43", "000"), ("44", "000"), ("45", "000"), ("46", "000"), ("301", "none"), ("303", "none")])
         self.write_rows(self.log, [{"run": rows[0]["run"], "round": 0, "start": 0}, {"end": rows[-1]["when"] + 500}])
         self.log.chmod(0o600)
         table = self.cli("--read", self.log).stdout

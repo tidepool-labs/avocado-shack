@@ -49,13 +49,13 @@ m=$(sent 46) && { head4 "$m"; printf 'Content-Length: 13\r\nTransfer-Encoding: c
 44 to 46: absent, or once as a clean form `a=b`. On 45 the Worker gives up after 25 seconds and answers 400. An answer whose headers are not all there is noted as 000.
 ### 5. Cut off, then no answer
 ```sh
-cut() ( rc=0; saw=$(curl -q -sS --http1.1 -m 5 -o "$out/body" -w '%{http_code} %{size_upload}' -H "$t" -H 'Content-Length: 30' -b "probe=$2" --data 'a=' "$u/admin/sign-in") || rc=$?
-  echo "curl $rc, answer and bytes sent: $saw"; if [ "$rc $saw" = '28 000 2' ]; then status=cut; else status=000; fi; got "$1" "$status"; )
+cut() ( rc=0; saw=$(curl -q -sS --http1.1 -m 5 -o "$out/body" -w '%{http_code} %{size_upload} %{time_starttransfer}' -H "$t" -H 'Content-Length: 30' -b "probe=$2" --data 'a=' "$u/admin/sign-in") || rc=$?
+  echo "curl $rc, answer, bytes sent, first byte back after: $saw"; if [ "$rc $saw" = '28 000 2 0.000000' ]; then status=cut; else status=000; fi; got "$1" "$status"; )
 m=$(sent 51) && { head4 "$m"; printf 'Content-Length: 30\r\n\r\na='; } | rawgot 51
 m=$(sent 53) && cut 53 "$m"
 m=$(sent 52) && show 52 -H "$t" --data "probe=$m" "$u/admin/code"
 ```
-51: never, and like 45 it gets its 400 after 25 seconds. 408 is right too. 53: never; here curl sends 2 of 30 bytes, says so, and hangs up after 5 seconds (`cut`). 52: exactly once, full form; visitor gets 503, not a stand-in page.
+51: never, and like 45 it gets its 400 after 25 seconds. 408 is right too. 53: never; here curl sends 2 of 30 bytes, says so, and hangs up after 5 seconds; `cut` only when not one byte came back (the last number is 0.000000). 52: exactly once, full form; visitor gets 503, not a stand-in page.
 ### 6. What went there and came back
 ```sh
 m=$(sent 61) && { show 61 -b "probe=$m" "$u/admin/" && show 61 -b "probe=$m" "$u/admin/"; }

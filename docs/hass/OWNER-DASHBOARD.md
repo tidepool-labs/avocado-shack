@@ -148,11 +148,12 @@ of invented records. For a later, separately admitted source the gate:
 - counts only inside the source's proven coverage (partial coverage is a labelled subtotal), puts a refund at the
   Pacific moment it happened, counts distinct orders, and keeps units per recorded unit, never added across units.
 
-## Sales figures (T014)
+## Sales figures (T014, T016)
 
-`hass/owner_dashboard/sales.py`, not yet on a page (T016). It only combines what the gate lets through, so today every
-figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate's reason. Proof: V04 in
-`hass/tests/test_owner_dashboard_sales_figures.py`, against a hand-worked reference of invented records.
+The overview and **Sales** (`/sells?view=sales`) use the same reconciled figures from `sales.py`.
+The site already allows the stock page to take a query. Its default stays **Stock decreases**.
+The private server currently supplies only the till snapshot, so Sales explains what is missing.
+See `test_owner_dashboard_sales_figures.py` and `test_owner_dashboard_sales_page.py` for hand-calculated examples.
 
 - Net item sales = merchandise − discounts − refunds; average sale = net item sales / completed orders (exact, rounded
   only on the page; unavailable at zero orders); net units = units sold − units returned, per recorded unit. A combined
@@ -163,11 +164,13 @@ figure, ranking, chart bucket and hour/weekday slot is unavailable with the gate
 - Rankings by item or recorded category use net item sales over the covered part, ties by key. A refund ranks under its
   item, else under the item of the original line it names; a line linked to no item stays in the total and is reported
   as unattributed, never ranked. Chart buckets follow the period's grain; hour of day and weekday use the Pacific
-  occurrence time.
+  occurrence time. A covered hour with zero sales, a gap, a partial subtotal and an hour outside the
+  requested period are distinct. A repeated Pacific hour has two chart rows. The hour-of-day total
+  shows partial coverage when either occurrence is missing.
 
 ## Stock movement and runway (T012, T015)
 
-`hass/owner_dashboard/movement.py`, not yet on a page (T016). Proof: V03–V04 in
+`hass/owner_dashboard/movement.py` supplies the stock and item pages. Proof: V03–V04 in
 `hass/tests/test_owner_dashboard_movement.py`, against hand-written expected values for invented reads and sales.
 
 - **Observed stock decreases — includes stock edits; not sales.** Read only from the till cache's own per-read counts

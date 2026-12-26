@@ -384,6 +384,44 @@ class LookTests(unittest.TestCase):
         self.assertEqual(len(reader.seen), 1)
         self.assertEqual(saved.read_text(), '{"partial":')
 
+    def test_malformed_saved_claims_never_abort_the_private_page(self):
+        a, b = self.photo("a.jpg"), self.photo("b.jpg")
+        Image.new("RGB", (60, 40), "blue").save(b)
+        reader = Reader(FRONT)
+        for claims in ([None], "one", {"one": True}):
+            with self.subTest(claims=claims):
+                reads = {intake.hashlib.sha256(a.read_bytes()).hexdigest(): {"codes": [JAM], "label": {**FRONT, "printed_claims": claims}}}
+                looks = [self.look(p, reads, reader) for p in (a, b)]
+                report = intake.run(looks, TILL, [], {})
+                page = intake.page(report, looks, datetime.now())
+                self.assertIn("saved reading", page)
+                self.assertEqual([p["photos"] for p in report["products"]], [["b.jpg"]])
+                self.assertTrue(report["products"][0]["draft"])
+        self.assertEqual(len(reader.seen), 3)
+
+    def test_bad_legacy_store_preserves_per_photo_reads_and_holds_unknowns_without_reasking(self):
+        known, other = self.photo("known.jpg"), self.photo("other.jpg")
+        Image.new("RGB", (60, 40), "blue").save(other)
+        key = intake.hashlib.sha256(known.read_bytes()).hexdigest()
+        (self.dir / "reads").mkdir()
+        saved = self.dir / "reads" / f"{key}.json"
+        record = json.dumps({"codes": [JAM], "label": FRONT})
+        saved.write_text(record)
+        reader = Reader(FRONT)
+        legacy = self.dir / "reads.json"
+        for damaged in ('{"unfinished":', '[]'):
+            with self.subTest(damaged=damaged):
+                legacy.write_text(damaged)
+                reads = intake.kept_reads(self.dir)
+                self.assertIn("earlier", self.look(other, reads, reader)["why"])
+                self.assertEqual(self.look(known, reads, reader)["label"], FRONT)
+                self.assertEqual(legacy.read_text(), damaged)
+                self.assertEqual(saved.read_text(), record)
+                self.assertEqual(reader.seen, [])
+        legacy.write_text("{}")
+        self.assertEqual(self.look(other, intake.kept_reads(self.dir), reader)["label"], FRONT)
+        self.assertEqual(len(reader.seen), 1)
+
     def test_one_run_at_a_time_for_a_work_folder_and_for_a_page(self):
         page = self.dir / "intake.html"
         for name in ("a", "b"):

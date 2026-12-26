@@ -349,18 +349,28 @@ def scan(im):
     return sorted(out)
 
 
+class SavedReads(dict):
+    """A damaged older index leaves it unknown which photos have already been read."""
+    old_unreadable = False
+
+
 def kept_reads(work):
     """{sha: reading}. An earlier version kept all of them in one reads.json: what is in there is taken over once and never asked again."""
     kept = Path(work) / "reads"
     kept.mkdir(mode=0o700, exist_ok=True)
+    reads = SavedReads()
     try:
         old = json.loads((Path(work) / "reads.json").read_text("utf-8"))
+        if not isinstance(old, dict):
+            raise ValueError("expected stored readings")
     except FileNotFoundError:
+        old = {}
+    except (OSError, ValueError):
+        reads.old_unreadable = True
         old = {}
     for sha, one in old.items():
         if not (kept / f"{sha}.json").exists():
             write(kept / f"{sha}.json", json.dumps(one))
-    reads = {}
     for p in kept.glob("*.json"):
         try:
             reads[p.stem] = json.loads(p.read_text("utf-8"))
@@ -386,6 +396,8 @@ def look(path, name, reads, reader, categories, scanner=scan):
         return {"photo": name, "why": "the file is gone or cannot be read; copy it again"}
     sha = hashlib.sha256(data).hexdigest()
     if sha not in reads:
+        if isinstance(reads, SavedReads) and reads.old_unreadable:
+            return {"photo": name, "why": "the earlier readings cannot be opened; restore that file before asking for this photo again"}
         if reader is None:
             return {"photo": name, "why": "not read yet; the reader was not answering, the next run goes on", "waits": "reader"}
         try:
@@ -400,7 +412,9 @@ def look(path, name, reads, reader, categories, scanner=scan):
     if (not isinstance(saved, dict) or not isinstance(saved.get("label"), dict) or not isinstance(saved.get("codes"), list)
             or not all(isinstance(c, str) for c in saved["codes"])
             or any(not isinstance(saved["label"].get(k), (str, type(None))) for k in ("name", "brand", "size", "barcode"))
-            or (saved.get("face") and not re.fullmatch("[a-f0-9]{64}", str(saved["face"])))):
+            or not isinstance(saved["label"].get("printed_claims", []), list)
+            or not all(isinstance(claim, str) for claim in saved["label"].get("printed_claims", []))
+            or (saved.get("face") and (not isinstance(saved["face"], str) or not re.fullmatch("[a-f0-9]{64}", saved["face"])))):
         return {"photo": name, "why": "the saved reading is damaged; check this photo's record before trying again"}
     return {**saved, "photo": name, "sha": sha}
 

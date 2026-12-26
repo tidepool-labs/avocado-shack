@@ -35,6 +35,7 @@ from pathlib import Path
 if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hass import console_words, corrlog, editor, media as photos  # noqa: E402
+from hass.clover.cache import CONSOLE_DIRNAME  # noqa: E402
 from hass.conversation import CONTROL, _iso  # noqa: E402
 from hass.content_model import REPO_ROOT  # noqa: E402
 from hass.editor import UnsafeState  # noqa: E402
@@ -204,6 +205,7 @@ def _scan(sdir: Path):
         elif entry.is_dir(follow_symlinks=False) and entry.name == corrlog.FOLDER:
             continue  # The private log is not backed up; never traverse its contents.
         elif entry.is_dir(follow_symlinks=False) and (entry.name == CONSOLE_DIR or entry.name.startswith(CONSOLE_DIR + "-damaged-")): continue  # nor who is signed in: an owner asks for a new link
+        elif entry.is_dir(follow_symlinks=False) and entry.name == CONSOLE_DIRNAME: continue  # the next enabled till sync makes a new copy
         elif entry.is_dir(follow_symlinks=False) and entry.name in DIRS + ("journal", "clover"):
             for sub in sorted(os.scandir(entry.path), key=lambda e: e.name):
                 rel = f"{entry.name}/{sub.name}"

@@ -15,8 +15,8 @@ Editing the file by hand also counts from the next look on, but it ends nothing 
 
 It listens on 127.0.0.1 only. `hold` keeps the port when the server is down, without listening. The website is plain files and can't check a sign-in, so one day the path /admin alone is passed on to here; that is
 Graham's own step. What a visitor sees is decided by hass/owner_dashboard/signin.py; this file carries requests to it and texts to the outbox.
-It can't write to the till: it opens the saved till data read only, and has no key. Before it listens, `serve` shuts itself in (hass/confine.py): it can
-read the system, this code, Hass's settings and the saved till data; write only in <state>/console; answer on its one port, open no other connection of any
+It can't write to the till: it reads a separate copy, not Hass's cache, and has no key. Before it listens, `serve` shuts itself in (hass/confine.py): it can
+read the system, this code, Hass's settings and <state>/console-till; write only in <state>/console; answer on its one port, open no other connection of any
 kind and run no program. So it could not read a key file or anybody's chat if somebody made it try. Its texts are files in that folder; Hass collects and sends them (console_words.collect).
 Where the kernel can't do that, it doesn't start.
 
@@ -68,7 +68,7 @@ from cryptography.hazmat.backends import default_backend
 if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hass import confine, console_passkeys, console_store, console_words, conversation, editor, host  # noqa: E402
-from hass.clover import cache  # noqa: E402
+from hass.clover import cache, console_copy  # noqa: E402
 from hass.clover.config import from_settings  # noqa: E402
 from hass.owner_dashboard import DashboardConfig, signin, views  # noqa: E402
 
@@ -283,7 +283,7 @@ class Console:
 
     def __init__(self, state, identity, tell, clock=lambda: datetime.now(timezone.utc)):
         self.state, self.tell, self.clock = Path(state), tell, clock
-        self.sources, self._forms, self._passwords = {"till": views.TillSource(self.state, identity)}, threading.Lock(), threading.Lock()
+        self.identity, self._forms, self._passwords = identity, threading.Lock(), threading.Lock()
         self._at_once, self._tries, self._counting = threading.BoundedSemaphore(TRIES_AT_ONCE), collections.deque(), threading.Lock()
 
     def _may_try(self):
@@ -335,8 +335,9 @@ class Console:
 
         def page():
             left()
+            sources = {"till": views.ConsoleTillSource(self.state, self.identity, history=path in ("/item", "/sells"))}
             got = signin.front(views.Request(method, path, query, headers), form, now=self.clock(), config=config,
-                               store=console_passkeys.Passkeys(self.state, site, left, config.owners), sources=self.sources, people=people, tell=tell)
+                                store=console_passkeys.Passkeys(self.state, site, left, config.owners), sources=sources, people=people, tell=tell)
             left()   # signin makes a page of every error, also of these two
             return got
         try:
@@ -620,11 +621,16 @@ def main(argv=None):
     except (OSError, sqlite3.Error) as exc:
         print(json.dumps({"result": "failed", "why": type(exc).__name__}))
         return 1
+    state = Path(cfg["state"])
+    identity = cache.identity_of(from_settings(cfg["clover"]))
+    if args.cmd == "check":
+        pull = cache.read_console(state, identity)
+        print(json.dumps({"result": "ok", "people": len(people), "copy": "ok" if pull and pull[0] is not None else "none"}))
+        return 0
     if args.cmd == "serve":
         logging.basicConfig(level=logging.INFO, format="%(name)s %(message)s")
-        state = Path(cfg["state"])
-        own, reads = console_store.path_for(state).parent, _made((state / "config.json", cache.path_for(state)))
-        console = Console(state, cache.identity_of(from_settings(cfg["clover"])), partial(console_words.drop, state))
+        own, reads = console_store.path_for(state).parent, _made((state / "config.json",))
+        console = Console(state, identity, partial(console_words.drop, state))
         try:
             if not sys.flags.isolated:   # python3 -I: else a file in this user's own folders could be taken for one of Python's
                 raise confine.Unconfined(0, "not isolated")
@@ -637,6 +643,10 @@ def main(argv=None):
             return 2
         try:
             own.mkdir(mode=0o700, exist_ok=True)
+            try:
+                till = [console_copy.prepare(state)]
+            except (OSError, cache.CacheUnsafe):
+                till = []   # an unusable copy must not stop the sign-in pages
             os.environ["SQLITE_TMPDIR"] = str(own)
             # SQLite can remember the starter's temp directory from its first open. Set its own choice before any visitor threads.
             with closing(sqlite3.connect(":memory:")) as db:
@@ -644,7 +654,7 @@ def main(argv=None):
             system = _runtime_reads()
             confine.close_extra(server.fileno())
             server.open_peer_table()
-            confine.shut_in([*system, *(p for p in reads if p.exists())], [own])
+            confine.shut_in([*system, *till, *(p for p in reads if p.exists())], [own])
         except (OSError, sqlite3.Error) as exc:   # better no console than one that could read the till's keys
             server.server_close()
             print(json.dumps({"result": "unconfined", "why": type(exc).__name__}))

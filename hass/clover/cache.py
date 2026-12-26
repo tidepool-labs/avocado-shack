@@ -29,6 +29,7 @@ from hass.clover.mapper import CloverItem
 from hass.clover.reads import Snapshot
 
 DIRNAME, FILENAME = "clover", "cache.sqlite3"
+CONSOLE_DIRNAME = "console-till"
 SCHEMA_VERSION = "clover-cache-1"
 REFUSED = "identity"
 BACKOFF_MINUTES, BACKOFF_MAX_MINUTES = 15, 240
@@ -76,6 +77,10 @@ def _refusal(meta, identity):
 
 def path_for(state):
     return Path(state) / DIRNAME / FILENAME
+
+
+def console_path(state):
+    return Path(state) / CONSOLE_DIRNAME / FILENAME
 
 
 def _iso(moment):
@@ -130,9 +135,9 @@ def _open_write(state):
     return db
 
 
-def _open_read(state):
+def _open_read(state, *, console=False, timeout=5):
     """A read-only connection, or None when there is no cache yet. Raises CacheUnsafe for a cache that is not private."""
-    path = path_for(state)
+    path = console_path(state) if console else path_for(state)
     if not _private_dir(path.parent, create=False):
         return None
     try:
@@ -141,7 +146,9 @@ def _open_read(state):
         return None
     if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
         raise CacheUnsafe("file")
-    return sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=5, isolation_level=None)
+    # The console copy is replaced, never edited. An open reader keeps its own inode and needs no sidecar or lock.
+    immutable = "&immutable=1" if console else ""
+    return sqlite3.connect(f"file:{quote(str(path))}?mode=ro{immutable}", uri=True, timeout=timeout, isolation_level=None)
 
 
 def _meta(db):
@@ -235,6 +242,10 @@ def facts(state, identity):
         return None
     with closing(conn) as db:
         meta = _meta(db)
+    return _facts(meta, identity)
+
+
+def _facts(meta, identity):
     if _refusal(meta, identity):
         return {"refused": REFUSED, "environment": meta.get("environment") or None, "merchantId": meta.get("merchantId") or None}
     return {"asOf": meta.get("asOf") or None, "lastAttempt": meta.get("lastAttempt") or None, "lastResult": meta.get("lastResult") or None,
@@ -270,14 +281,18 @@ def read(state, identity):
         meta = _meta(db)
         if _refusal(meta, identity):
             return None, True
-        reachable = meta.get("lastResult", "ok") == "ok"
-        as_of = _parse_iso(meta.get("asOf"))
-        if as_of is None:
-            return None, reachable
         try:
-            items = tuple(_item(r) for r in db.execute(f"SELECT {', '.join(COLUMNS)} FROM items ORDER BY name, id"))
+            return _snapshot(db, meta)
         except (sqlite3.Error, ValueError, ArithmeticError, TypeError):   # TypeError: valid JSON that is not a list (null, number, bool)
             return None, False
+
+
+def _snapshot(db, meta):
+    reachable = meta.get("lastResult", "ok") == "ok"
+    as_of = _parse_iso(meta.get("asOf"))
+    if as_of is None:
+        return None, reachable
+    items = tuple(_item(r) for r in db.execute(f"SELECT {', '.join(COLUMNS)} FROM items ORDER BY name, id"))
     return Snapshot(items, as_of), reachable
 
 
@@ -289,15 +304,36 @@ def history(state, identity):
         return []
     if conn is None:
         return []
-    out = {}
     with closing(conn) as db:
         if _refusal(_meta(db), identity):
             return []
         try:
-            for taken, iid, stock in db.execute("SELECT taken, id, stock FROM snapshots ORDER BY taken"):
-                counts = out.setdefault(taken, {})
-                if iid != READ_MARK:
-                    counts[iid] = Decimal(stock)
+            return _history(db)
         except (sqlite3.Error, ArithmeticError):
             return []
+
+
+def _history(db):
+    out = {}
+    for taken, iid, stock in db.execute("SELECT taken, id, stock FROM snapshots ORDER BY taken"):
+        counts = out.setdefault(taken, {})
+        if iid != READ_MARK:
+            counts[iid] = Decimal(stock)
     return [(_parse_iso(t), out[t]) for t in out if _parse_iso(t)]
+
+
+def read_console(state, identity, *, history=False):
+    """(snapshot, reachable, facts, history) from one transaction on the console copy, or None if unavailable."""
+    try:
+        conn = _open_read(state, console=True)
+        if conn is None:
+            return None
+        with closing(conn) as db:
+            db.execute("BEGIN")
+            meta = _meta(db)
+            if _refusal(meta, identity):
+                return None
+            snapshot, reachable = _snapshot(db, meta)
+            return snapshot, reachable, _facts(meta, identity), _history(db) if history and snapshot is not None else []
+    except (CacheUnsafe, OSError, sqlite3.Error, ValueError, ArithmeticError, TypeError):
+        return None

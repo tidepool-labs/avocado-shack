@@ -161,6 +161,27 @@ FAILURES = ((cl.CloverAuthError, "refused-key"), (cl.RateLimited, "rate-limited"
 
 def sync(args, transport=None, sleep=time.sleep, monotonic=time.monotonic, clock=_now):
     clover, state = _setup(args.host)
+    out, wrote = {}, False
+
+    def committed():
+        nonlocal wrote
+        wrote = True
+
+    try:
+        out, code = _sync_live(args, clover, state, transport, sleep, monotonic, clock, committed)
+        return out, code
+    except Stop as stop:
+        out = stop.out
+        raise
+    finally:
+        try:
+            from hass.clover import console_copy   # lazy: it brings the whole conversation with it, and a fault there must not stop the sync either
+            console_copy.refresh(state, wrote=wrote)
+        except Exception:   # the disposable copy never changes the result of the live sync
+            out["copy"] = "failed"
+
+
+def _sync_live(args, clover, state, transport, sleep, monotonic, clock, committed):
     identity = cache.identity_of(clover)
     now = clock()
     try:
@@ -170,12 +191,13 @@ def sync(args, transport=None, sleep=time.sleep, monotonic=time.monotonic, clock
     if before is not None and before.get("refused"):
         before = None          # another till's (or an unidentified) backoff is never obeyed; this till's first pull replaces it
     nxt = cache._parse_iso((before or {}).get("nextAttempt"))
-    if not args.force and nxt is not None and now < nxt:
+    if not args.force and before is not None and nxt is not None and now < nxt:
         return {"result": "skipped", "reason": "backoff", "nextAttempt": before["nextAttempt"], "failures": before["failures"]}, 0
     try:
         token = _token(clover)
     except Stop as stop:
         stop.out["failures"] = cache.record_failure(state, "token", now, identity=identity)
+        committed()
         raise
     client = _client(clover, token, transport, sleep, monotonic)
     start = monotonic()
@@ -184,9 +206,11 @@ def sync(args, transport=None, sleep=time.sleep, monotonic=time.monotonic, clock
     except cl.CloverError as exc:
         word = next(w for kind, w in FAILURES if isinstance(exc, kind))
         failures = cache.record_failure(state, word, clock(), getattr(exc, "retry_after", None), identity=identity)
+        committed()
         return {"result": word, "status": _status_class(exc), "failures": failures}, 1
     done = clock()
     cache.write_items(state, rows, done, identity)
+    committed()
     return {"result": "ok", "items": len(rows), "counted": sum(1 for r in rows if r["stock"] is not None), "skipped": skipped,
             "categoriesUnknown": unknown,   # a list never fills in a category there: an answer without the whole list is no proof of "none"
             "asOf": cache._iso(done), "elapsedMs": int(round((monotonic() - start) * 1000))}, 0

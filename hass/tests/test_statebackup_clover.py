@@ -1,9 +1,11 @@
 """HASS-BACKUP-CLOVER-1: the state backup carries `clover/cache.sqlite3`; any other entry in clover/ is refused."""
 
-import contextlib, os, sqlite3  # noqa: E401
+import contextlib, json, os, sqlite3  # noqa: E401
 from pathlib import Path
 
-from hass import statebackup
+from hass import editor, statebackup
+from hass.clover import cache
+from hass.tests.owner_dashboard_fixtures import NOW, item
 from hass.tests.test_statebackup import BackupTestCase
 
 REL = statebackup.CLOVER
@@ -59,3 +61,31 @@ class CloverBackupTests(BackupTestCase):
         self.assertFalse([rel for rel in self.files(backup) if rel.startswith("clover")])
         self.assertFalse((backup / "clover").exists())
         self.assertEqual(statebackup.verify(str(backup))["result"], "ok")
+
+
+class ConsoleCopyBackupTests(BackupTestCase):
+    def test_copy_and_in_flight_temporary_file_are_not_backed_up_or_restored(self):
+        """Believable bug caught: a derived copy makes the nightly scan refuse, leaks into a backup, or is restored."""
+        state = self.repo.state
+        config = json.loads((state / "config.json").read_text())
+        config["settings"]["console"] = {"on": True}
+        editor._write_json(state / "config.json", config)
+        identity = cache.Identity("sandbox", "TESTTILL")
+        cache.write_items(state, [item("A1", "Synthetic item")], NOW, identity)
+        path = cache.console_path(state)
+        path.parent.mkdir(mode=0o700)
+        path.write_bytes(b"not the live cache")
+        (path.parent / ".cache-pending").write_bytes(b"in flight")
+        made = statebackup.create(state, self.bk, nightly=True)
+        self.assertEqual(made["result"], "ok", made)
+        backup = Path(made["backup"])
+        self.assertIn(REL, json.loads((backup / statebackup.MANIFEST).read_text())["files"])
+        self.assertFalse((backup / path.parent.name).exists())
+        for operation in (statebackup.restore, statebackup.drill):
+            new = self.tmp / (operation.__name__ + "-state")
+            out = operation(backup, new, self.drill_wt)
+            self.assertEqual(out["result"], "ok", out)
+            self.assertFalse(cache.console_path(new).parent.exists())
+            self.assertIs(json.loads((new / "config.json").read_text())["settings"]["console"]["on"], False)
+            self.assertEqual(cache.read(new, identity), cache.read(state, identity))
+        self.assertTrue(path.exists())

@@ -71,10 +71,78 @@ class BoardTests(unittest.TestCase):
             got = board.intake(work, T)
             self.assertEqual([s for s, _ in got], ["ok", "ok"])
             self.assertIn("3 products in the last report: 1 found on the till, 2 questions, 0 not", got[1][1])
+            self.assertIn("freshness not verified", got[1][1])
             self.assertIn("300 of 300 photos", board.page([], {}, T, T, got))
             self.assertNotIn("New photos", board.page([], {}, T, T))
             (work / "progress.json").write_text("{")
             self.assertEqual(board.intake(work, T)[0][0], "bad")
+
+    def test_new_photos_are_current_even_if_a_run_stops_or_the_report_changes(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            progress, report = work / "progress.json", work / "report.json"
+            ready = {"state": "finished", "photos": 3, "done": 3, "waiting": 0, "other_files": 1, "at": T.isoformat()}
+            rows = {"products": [{"verdict": "ask", "photos": ["PRIVATE front", "PRIVATE back"], "why": "PRIVATE question"}],
+                    "unusable": [{"photo": "PRIVATE file", "why": "other"}, {"photo": "PRIVATE unread", "why": "damaged"}]}
+            raw = json.dumps(rows).encode()
+            digest = hashlib.sha256(raw).hexdigest()
+            report.write_bytes(raw)
+
+            def check(**kw):
+                progress.write_text(json.dumps({**ready, **kw}))
+                got = board.intake(work, T)
+                self.assertNotIn("PRIVATE", board.page([], {}, T, T, got))
+                return [s for s, _ in got], " ".join(t for _, t in got)
+
+            for n in (0, 3):
+                states, words = check(state="reading", photos=n, done=n)
+                self.assertEqual(states, ["wait"])
+                self.assertNotIn("questions", words)
+            states, words = check(report_sha256=digest, state="waiting", done=2, waiting=1)
+            self.assertEqual(states, ["wait", "wait"])
+            self.assertIn("1 waiting", words)
+            self.assertIn("1 other file", words)
+            self.assertIn("1 question,", words)
+            for problem in ({}, {"report_sha256": None}, {"report_sha256": "0" * 64}, {"done": 4},
+                            {"at": T.replace(tzinfo=None).isoformat(), "state": "reading"}, {"waiting": 1},
+                            {"state": "unknown"}, {"photos": True}, {"other_files": -1}):
+                with self.subTest(problem=problem):
+                    states, words = check(**problem)
+                    self.assertIn("bad", states)
+                    self.assertNotIn("ok", states)
+                    self.assertNotIn("questions", words)
+            for broken in (raw + b" ", b"{", raw.replace(b"ask", b"other"), raw.replace(b"PRIVATE back", b"PRIVATE front"),
+                           raw.replace(b"PRIVATE question", b"  ")):
+                report.write_bytes(broken)
+                states, words = check(report_sha256=digest if broken.startswith(raw) else hashlib.sha256(broken).hexdigest())
+                self.assertIn("bad", states)
+                self.assertNotIn("questions", words)
+            report.write_bytes(raw)
+            states, words = check(report_sha256=digest)
+            self.assertEqual(states, ["ok", "ok"])
+            self.assertIn("1 photo not used", words)
+            self.assertIn("1 other file", words)
+            self.assertIn("1 question,", words)
+
+    def test_missing_report_or_a_new_run_during_the_board_read_never_looks_complete(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            progress, report = work / "progress.json", work / "report.json"
+            raw = b'{"products": [], "unusable": []}'
+            progress.write_text(json.dumps({"state": "finished", "photos": 0, "done": 0, "waiting": 0, "at": T.isoformat(),
+                                            "other_files": 0, "report_sha256": hashlib.sha256(raw).hexdigest()}))
+            self.assertIn("bad", [s for s, _ in board.intake(work, T)])
+            report.write_bytes(raw)
+            read = Path.read_bytes
+
+            def racing(path):
+                data = read(path)
+                if path == report:
+                    progress.write_text(json.dumps({"state": "reading", "photos": 0, "done": 0, "waiting": 0, "at": T.isoformat()}))
+                return data
+
+            with mock.patch.object(Path, "read_bytes", racing):
+                self.assertEqual([s for s, _ in board.intake(work, T)], ["wait"])
 
     def test_page_escapes_names_shows_missing_fixes_and_never_a_price_or_count(self):
         table = board.rows({"products": [P("p-001", "<b>Jam & Co</b>")]}, {"p-001": {"cloverId": "T1"}}, {}, till(T1={}), {}, lambda _: "old", {}, lambda _: True)

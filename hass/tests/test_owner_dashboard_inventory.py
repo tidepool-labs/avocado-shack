@@ -347,6 +347,14 @@ class SellsAndItemPages(unittest.TestCase):
             self.assertNotIn("<table", get(state, "/sells").body.decode())
             self.assertIs(get(state, "/item", (("key", "FX-JAM"),)), views.BAD_REQUEST)
 
+    def test_item_name_stays_inside_the_private_page_and_out_of_tab_history(self):
+        with till_state(*self.pulls()) as state:
+            page = get(state, "/item", (("key", "FX-JAM"),)).body.decode()
+        head, body = page.split("<main>")
+        self.assertIn("<title>Item details</title>", head)
+        self.assertNotIn("Jam", head)
+        self.assertIn("<h1>Jam &amp; &lt;b&gt;co&lt;/b&gt;</h1>", body)
+
     def test_one_item_in_full(self):
         with till_state(*self.pulls()) as state:
             facts = lambda key: dict((text(a), text(b)) for a, b in re.findall(  # noqa: E731

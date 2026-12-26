@@ -327,7 +327,11 @@ class Outbox:
                     except Exception:  # noqa: BLE001  P1F: never fall back to an ordinary picture send; it stays unconfirmed
                         self._refuse_card(adapter, row)
                 elif console_words.is_checked(self.db, row["id"]):  # AGE-8149: only to who is one of the console's people right now
-                    if not console_words.hand_over(self, adapter, row, head + words): continue
+                    try:
+                        if not console_words.hand_over(self, adapter, row, head + words): continue
+                    except Exception as exc:   # it waits, but Hass's other replies go on
+                        console_words.LOG.error("a console text was not sent: %s", type(exc).__name__)
+                        continue
                 elif self.job_dispatch is None:
                     adapter.send(row["chat"], head + words, json.loads(row["attachments"]))
                 elif not self.job_dispatch(adapter, row, head + words):

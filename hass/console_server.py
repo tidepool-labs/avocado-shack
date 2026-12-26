@@ -9,6 +9,7 @@ settings every page is the same fixed refusal.
 can be kept between the last look at the settings and the change, and both end every session, link, code and remembered device of those concerned.
 That comes first. "failed" means: they may be signed out, but the settings may be the old ones; do it again. When it goes on failing, something holds the
 sign-in file: stop the server, then do it again. A sign-in file that is damaged is set aside: then everybody is signed out and begins with a new link.
+Use `off --fresh` after a suspected break-in: it switches off first, sets the whole console folder aside without opening it, then checks the port.
 Editing the file by hand also counts from the next look on, but it ends nothing and has no such lock: use the commands.
 
 It listens on 127.0.0.1 only. The website is plain files and can't check a sign-in, so one day the path /admin alone is passed on to here; that is
@@ -132,6 +133,43 @@ def shut(state, name=None):
             raise
         store.set_aside()   # the file can't be used. This has to work without it
         return store.shut(change, chat)
+
+
+def _taken(port):
+    """Whether a process here still listens on the console's port or has a visitor on it. From the kernel's own list: trying to bind it would also fail for a
+    minute after a clean stop, because of connections that are over (06, TIME_WAIT)."""
+    with open("/proc/net/tcp", encoding="ascii") as fh:
+        rows = [line.split() for line in fh][1:]
+    return any(row[1].endswith(f":{port:04X}") and row[3] != "06" for row in rows)
+
+
+def shut_fresh(state):
+    """Off, for when somebody may have been inside: without the sign-in file, which he could have changed or could be holding. The settings, then the whole
+    folder, then a look at the port. Returns the step that is left, or None."""
+    try:
+        data = conversation._config_bytes(state)
+        if data is None:
+            return "settings"
+        doc = json.loads(data.decode("utf-8"))
+        block = doc["settings"].get("console")
+        if isinstance(block, dict) and block.get("on") is not False:
+            block["on"] = False
+            editor._write_json(Path(state) / "config.json", doc)
+    except (conversation.ConfigError, OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError):
+        return "settings"
+    try:
+        console_store.Store(state).set_aside()
+    except FileNotFoundError:   # already gone
+        pass
+    except OSError:
+        return "folder"
+    port = block.get("port") if isinstance(block, dict) else None
+    if type(port) is not int or not 1024 <= port <= 65535:
+        return "port"
+    try:
+        return "port" if _taken(port) else None
+    except (OSError, ValueError, IndexError):   # can't be told: then it is not "ok"
+        return "port"
 
 
 def _made(paths):
@@ -371,11 +409,18 @@ def main(argv=None):
     ap.add_argument("cmd", choices=("serve", "check", "off", "out"))
     ap.add_argument("--name")
     ap.add_argument("--host", required=True)
+    ap.add_argument("--fresh", action="store_true")
     args = ap.parse_args(argv)
+    if args.fresh and args.cmd != "off":
+        ap.error("--fresh is only for off")
     try:
         cfg = host.load_host(args.host)
         if (args.cmd == "out") != bool(args.name):
             raise Off("name")
+        if args.fresh:
+            left = shut_fresh(cfg["state"])
+            print(json.dumps({"result": "failed", "why": left} if left else {"result": "ok"}))
+            return 1 if left else 0
         if args.cmd in ("off", "out"):
             print(json.dumps({"result": "ok", "signedOut": shut(cfg["state"], args.name)}))
             return 0
@@ -383,6 +428,9 @@ def main(argv=None):
             raise Off("clover")
         _, port, people = settings(cfg["state"])
     except host.HostConfigError as exc:
+        if args.fresh:
+            print(json.dumps({"result": "failed", "why": "settings"}))
+            return 1
         print(json.dumps({"result": "config", "fields": exc.fields}))
         return 2
     except Off as exc:

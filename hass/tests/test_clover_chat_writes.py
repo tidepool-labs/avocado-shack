@@ -471,6 +471,46 @@ class TillWriteChat(NoNetwork, ConversationTestCase):
             rows = db.execute("SELECT text, disposition FROM events WHERE direction='in' ORDER BY id").fetchall()
         self.assertEqual(rows, [("change price of Sunshine olive oil to 14.00", "till-draft"), (f"yes {code}", "till-approved")])
 
+    def test_a_bare_undo_names_the_till_change_and_never_takes_back_an_older_website_change(self):
+        """Bug (rehearsal of the first real changes): right after a till change `undo` said "There's nothing to undo", or offered to undo the website change before it."""
+        engine = self.desk.engine
+        engine.clock = lambda: self.now.timestamp()
+        self.assertEqual((self.say("undo"), self.replies()), ("no-target", ["There's nothing to undo."]))
+        first = self.draft("change price of Hass avocado to 2.00")[1]
+        self.assertEqual((self.say("undo"), self.replies()), ("no-target", ["There's nothing to undo."]))       # only a draft so far
+        self.yes(first)
+        till = f"Your last change on the till was Hass avocado. To put it back, say undo {first}."
+        self.assertEqual((self.say("undo"), self.replies()), ("undo-other", [till]))
+        self.assertEqual(self.journal()[-1]["code"], first)                                                       # nothing drafted
+        with engine.journal.locked() as db:                                                                     # another owner's change is not named
+            db.execute("UPDATE changes SET sender='other'")
+        self.assertEqual((self.say("undo"), self.replies()), ("no-target", ["There's nothing to undo."]))
+        with engine.journal.locked() as db:
+            db.execute("UPDATE changes SET sender=?", (OWNER,))
+
+        done = {"change_id": "chg-1", "commit": "c" * 40, "ops_json": "[]", "summary": "Lemons are back", "code": "abcd1234", "created_at": self.now.isoformat()}
+        with mock.patch.object(self.conv, "_drafts", side_effect=lambda where="", *a: [done] if where.startswith("change_id IS NOT NULL") else []), mock.patch.object(self.conv, "_visible_undo", return_value=True), \
+                mock.patch.object(conversation, "_is_undo", return_value=False), mock.patch.object(self.conv, "_has_revert", return_value=True):
+            done["state"] = "applied"
+            self.assertEqual(self.say("undo"), "undo-other")                                                      # the same day: both named, nothing chosen
+            self.assertEqual(self.replies(), [till + " The last change on the website was Lemons are back. To undo that one, say undo abcd1234."])
+            done["created_at"] = (self.now - timedelta(days=1)).isoformat()
+            self.assertEqual((self.say("undo"), self.replies()), ("undo-other", [till]))
+            done["created_at"] = (self.now + timedelta(days=1)).isoformat()                                       # a newer website change: as before
+            self.assertEqual(self.say("undo"), "no-target")
+            self.assertIn("bring the change back", self.replies()[0])                                              # the website's own answer, not the till's
+
+        self.assertEqual(self.say(f"undo {first}"), "till-undo")
+        self.yes(re.search(r"Reply yes ([0-9a-f]{8})", self.replies()[0])[1])
+        self.assertEqual((self.say("undo"), self.replies()), ("no-target", ["There's nothing to undo."]))       # put back, and an undo is not undone
+
+    def test_a_bare_undo_of_a_change_on_both_names_one_code(self):
+        self.link_eggs()
+        self.desk.engine.clock = lambda: self.now.timestamp()
+        code = self.draft("Eggs, dozen is sold out")[1]
+        self.yes(code)
+        self.assertEqual((self.say("undo"), self.replies()), ("undo-other", [f"Your last change on the till was Eggs, dozen. To put it back, say undo {code}."]))
+
     def test_sold_out_carries_the_site_word_under_one_yes_and_its_undo_restores_it(self):
         pid = self.link_eggs()
         before = self.site_word(pid)

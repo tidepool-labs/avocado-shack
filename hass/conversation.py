@@ -3172,6 +3172,15 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                     return "question"
         done = [r for r in self._drafts("change_id IS NOT NULL AND \"commit\" IS NOT NULL")  # AV0022-07: skip undos
                 if self._visible_undo(r) and (code is None and r["state"] in ("applied", "verified") and not _is_undo(r) or r["code"] == code)]
+        if code is None and self.till is not None and (last := self.till.last_change(self._asker, msg.chat)) is not None:
+            # The till keeps the day of a change, not its time: with a website change of the same day both are named and neither is drafted
+            newest = done[-1] if done else None
+            if newest and any(op in json.loads(newest["ops_json"]) for op in last[3]): newest = None  # the word that went with this till change: its undo puts both back  # noqa: E701
+            site = datetime.fromisoformat(newest["created_at"]).astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat() if newest else ""
+            if last[2] >= site:
+                self._reply(voice.till(f"Your last change on the till was {last[1]}. To put it back, say undo {last[0]}."
+                            + (f" The last change on the website was {q(newest['summary'])}. To undo that one, say undo {newest['code']}." if last[2] == site else "")), long_ok=True)
+                return "undo-other"
         # HASS-LIVE-PLAN-1: only the asking owner's own changes (by chat) can be taken back, with or without a code
         if not done:
             note = self._waiting_note(now)  # AV2007-02: nothing saved, but a change may still be waiting for its yes

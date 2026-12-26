@@ -219,6 +219,20 @@ class TillDesk:
             with self.engine.journal.locked() as db:
                 return (m[1], m[2]) if db.execute("SELECT 1 FROM changes WHERE code=? AND sender=? AND chat=?", (m[2], sender, chat)).fetchone() else None
 
+    def last_change(self, sender, chat):
+        """(code, what, Pacific day, its website ops) of this owner's newest saved till change that was not put back, or None. A bare `undo` names it."""
+        if self.engine is None:
+            return None
+        with self.engine.journal.locked() as db:
+            row = db.execute("SELECT code, draft, day FROM changes c WHERE status='applied' AND sender=? AND chat=? AND json_extract(draft,'$.undo_of') IS NULL"
+                             " AND NOT EXISTS(SELECT 1 FROM changes u WHERE u.status='applied' AND u.rowid > c.rowid"
+                             " AND json_extract(u.draft,'$.undo_of')=json_extract(c.draft,'$.change_id')) ORDER BY rowid DESC LIMIT 1", (sender, chat)).fetchone()
+        if row is None:
+            return None
+        entry = json.loads(row["draft"])
+        rows = entry.get("rows") or [{"name": entry["label"]}]
+        return row["code"], voice.quote(rows[0]["name"]) if len(rows) == 1 else entry["label"], row["day"], entry["site_ops"]
+
     def parse(self, text):
         """("low",), ("how_many", query), ("in_stock", query), ("sold_out", query), ("write",) or None (not a till message).
 

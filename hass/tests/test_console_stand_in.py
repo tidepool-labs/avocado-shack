@@ -32,7 +32,7 @@ SCRIPT = ROOT / "deploy/console-worker/stand_in.py"
 GUIDE = SCRIPT.with_name("STAND-IN.md")
 CLI = [sys.executable, "-B", "-I", str(SCRIPT)]
 FORM = b"Content-Type: application/x-www-form-urlencoded"
-NUMBERS = [*range(31, 40), *range(41, 47), 51, 52, 61, 62, 71, 72, 73, *range(301, 305), *range(801, 822)]
+NUMBERS = [*range(31, 40), *range(41, 47), 51, 52, 53, 61, 62, 71, 72, 73, *range(301, 305), *range(801, 822)]
 ACCOUNT = (b"Cookie: __Host-console=standin-answer-console; __Host-device=standin-answer-device; __Host-code=standin-answer-code; probe=",
            b"oRiGiN:\t https://theavocadoman.com ", b"Sec-Fetch-Site: same-origin")
 
@@ -448,7 +448,7 @@ class StandIn(unittest.TestCase):
         self.start("0.18")
         self.ask(request(b"/not-a-try"))   # outside the window in the simulated clock below
         outcomes = {33: "200", 34: "404", 35: "200", 36: "404", 38: "404", 39: "404", 301: "404", 302: "404",
-                    303: "405", 51: "400", 52: "503", 62: "200", 71: "303", 72: "303", 73: "200"}
+                    303: "405", 51: "400", 52: "503", 53: "cut", 62: "200", 71: "303", 72: "303", 73: "200"}
         for n in NUMBERS:
             mark = self.sent(n)
             status = outcomes.get(n, "400")
@@ -606,7 +606,7 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as pee
         self.assertIn(oversized, ("400", "000"))  # closing with unread bytes can reset before curl sees 400
         self.assertEqual(got, [(31, "200"), *[(i, "404") for i in range(32, 38)],
                                (303, "404"), (304, "404"), (41, "400"), (42, "400"), (43, oversized),
-                               *[(i, "400") for i in (44, 45, 46, 51)], (52, "000"),
+                               *[(i, "400") for i in (44, 45, 46, 51)], (53, "000"), (52, "000"),
                                (61, "200"), (61, "200"), (62, "200"), (71, "303"), (72, "303"),
                                (73, "404"), *[(i, "303") for i in range(801, 822)], (38, "000")])
         paired = [row for row in self.rows() if "71" in row.get("tries", {})]
@@ -616,7 +616,7 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as pee
         """An answer that breaks off, or none, was noted as if somebody had seen it."""
         blocks = re.findall(r"```sh\n(.*?)```", GUIDE.read_text(), re.S)
         lines = blocks[4].splitlines()
-        self.assertIn("timeout 40", lines[0])   # longer than the Worker waits for a form
+        self.assertIn('timeout "${1:-40}"', lines[0])   # longer than the Worker waits for a form
         self.assertIn("SECONDS = 25", (ROOT / "deploy/console-worker/worker.mjs").read_text())
         script = self.log.with_name("raw.sh")
         # In the place of the TLS client. No network here.
@@ -631,14 +631,38 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as pee
         got = [(row["got"], row["status"]) for row in self.lines(self.marks) if "got" in row]
         self.assertEqual(got, [("44", "000"), ("45", "000"), ("46", "000"), ("51", "400")])
 
+    def test_a_form_we_cut_off_and_a_name_nobody_answers_for(self):
+        """`cut` only when the way was open and verified and nothing came back until we hung up. `none` only for the names that are switched off."""
+        blocks = re.findall(r"```sh\n(.*?)```", GUIDE.read_text(), re.S)
+        cut = blocks[5].splitlines()[:2]
+        self.assertTrue(cut[0].startswith("cut() ( rc=0; raw 5 >"))
+        script = self.log.with_name("cut.sh")
+        script.write_text("\n".join([
+            'marks=$1', blocks[0].splitlines()[0], blocks[1], *cut, 'for n in 53 41 42 43 301 303; do sent $n; done',
+            "raw() { printf 'Verification: OK\\n' >&2; return 124; }; cut 53 </dev/null",
+            "raw() { return 124; }; cut 41 </dev/null",
+            "raw() { printf 'Verification: OK\\n' >&2; return 0; }; cut 42 </dev/null",
+            "raw() { printf 'Verification: OK\\n' >&2; printf 'HTTP/1.1 400'; return 124; }; cut 43 </dev/null",
+            "got 301 none; got 303 none",
+        ]))
+        subprocess.run(["sh", "-e", str(script), str(self.marks)], cwd=ROOT, capture_output=True, check=True, timeout=5)
+        rows = self.lines(self.marks)
+        self.assertEqual([(row["got"], row["status"]) for row in rows if "got" in row],
+                         [("53", "cut"), ("41", "000"), ("42", "000"), ("43", "000"), ("301", "none"), ("303", "none")])
+        self.write_rows(self.log, [{"run": rows[0]["run"], "round": 0, "start": 0}, {"end": rows[-1]["when"] + 500}])
+        self.log.chmod(0o600)
+        table = self.cli("--read", self.log).stdout
+        for row in ("53 | 0 | 0 | right", "41 | 0 | 0 | unclear", "301 | 0 | 0 | right", "303 | 0 | 0 | wrong: status"):
+            self.assertIn(row + "\n", table)
+
     def test_the_limit_is_right_only_when_it_was_seen_and_is_tried_again_as_a_whole(self):
         manifest = self.lines(self.marks)[0]
         burst = [str(n) for n in range(801, 822)]
 
-        def table(statuses, strangers=()):
+        def table(statuses, strangers=(), pace=1):
             marks, arrivals = [manifest], []
             for i, (n, status) in enumerate(zip(burst, statuses)):
-                at = 1000 + i if n != "821" else 2000
+                at = 1000 + i * pace if n != "821" else 2000
                 marks += [{"sent": n, "when": at}, {"got": n, "status": status, "request": 1, "when": at}]
                 if status == "303":
                     arrivals.append({"when": at, "tries": {n: {"path": True}}, "framing": []})
@@ -655,7 +679,10 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as pee
         self.cli("--again", *burst, "--read", self.log)
         self.marks.write_text(before)
         self.assertEqual(table(seen), ["right"] * 21)
-        self.assertEqual(table(["429", *seen[1:]])[0], "right")
+        self.assertEqual(table(["429", *seen[1:]]), ["unclear"] * 21)   # no quiet minute before it
+        self.assertEqual(table(seen, pace=4), ["unclear"] * 21)   # 76 seconds
+        self.assertEqual(table(["303"] * 21, pace=4), ["unclear"] * 21)
+        self.assertEqual(table(seen, pace=3), ["right"] * 21)
         # One without an answer: all again, and all can still be right. One that failed: all again too, but it is not forgotten.
         for first, later in (("000", "yes"), ("500", "no")):
             got = table([first, *seen[1:]], [2100])

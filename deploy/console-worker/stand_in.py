@@ -19,7 +19,7 @@ from urllib.parse import unquote_to_bytes
 
 HEAD_LIMIT, FORM_LIMIT, VISITORS, SECONDS, WINDOW, BACK = 16 * 1024, 32 * 1024, 8, 3, 120, 4
 FORM = b"application/x-www-form-urlencoded"
-STATUS = re.compile(r"[1-5][0-9]{2}|000")
+STATUS = re.compile(r"[1-5][0-9]{2}|000|cut|none")   # cut: we hung up on purpose. none: by hand, for a name that nobody answers for
 PAIR, BURST = {"71", "72"}, {str(n) for n in range(801, 822)}   # tries that only count together
 MARK = re.compile(rb"(?<![A-Za-z0-9])standin-[0-9a-f]{32}(?![A-Za-z0-9])")
 TOKEN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
@@ -52,8 +52,8 @@ def make_marks():
         add(n, count, status, path)
     for n, path in enumerate(("/administrator", "/", "/admin?x", "/admin/other", "/admin/sign-in?x"), 33):
         add(n, 0, "200 404" if n <= 35 else "404" if n == 36 else "400", path)
-    for n in (38, 39, 301, 302):
-        add(n, 0, "404", "/admin/")
+    for n in (38, 39, 301, 302):   # http is sent on to https by the shop's site, and curl doesn't follow
+        add(n, 0, "301 404" if n == 38 else "404 none", "/admin/")
     add(303, 0, "405", "/admin/", "PUT")
     add(304, {"404": 0, "200": 1}, "404 200", "/admin/")
     for n in range(41, 47):
@@ -61,6 +61,7 @@ def make_marks():
         add(n, 0 if n < 44 else {"400": 0, "303": 1, "408": 0}, status,
             "/admin/sign-in", "POST", b"a=" + b"0" * 33000 if n == 43 else b"a=b")
     add(51, 0, "400 408", "/admin/sign-in", "POST", b"a=")
+    add(53, 0, "cut", "/admin/sign-in", "POST", b"a=")
     add(52, 1, "503", "/admin/code", "POST", None, False)
     add(62, 1, "200", "/admin/account", extra={"origin": "https://theavocadoman.com", "sec-fetch-site": "same-origin",
                                         "cookie": "".join(value.split(";", 1)[0] + "; " for _, value in COOKIES)})
@@ -323,9 +324,15 @@ def table(data, manifest, sent, got):
         for n in PAIR:
             results[n] = (*results[n][:2], "unclear" if "unclear" in pair else "wrong: separate arrivals")
     burst = {results[n][2] for n in BURST}
-    if "right" in burst and ("unclear" in burst or burst == {"right"} and not any(got[n][0][0] == "429" for n in BURST)):
-        for n in BURST:   # a new round needs all of them again, within a minute
-            results[n] = (*results[n][:2], "wrong: no limit seen" if burst == {"right"} else "unclear" if results[n][2] == "right" else results[n][2])
+    if burst == {"right"}:   # a new round needs all of them again, after a quiet minute and within one
+        spoiled = got["801"][0][0] == "429" or got["820"][0][1] - sent["801"] > 60
+        limited = any(got[n][0][0] == "429" for n in BURST)
+        burst = {"unclear" if spoiled else "right" if limited else "wrong: no limit seen"}
+        for n in BURST:
+            results[n] = (*results[n][:2], *burst)
+    elif "unclear" in burst:
+        for n in BURST:
+            results[n] = (*results[n][:2], "unclear" if results[n][2] == "right" else results[n][2])
     print("Try | Arrived | Expected | Result", *(f"{n} | {a} | {e} | {s}" for n, (a, e, s) in results.items()), sep="\n")
     before = manifest.get("wrong", [])
     print(*(f"Before it was sent again: {n} | {what}" for n, what in before), sep="\n", end="\n" if before else "")

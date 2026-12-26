@@ -145,6 +145,7 @@ test("the settings shut the other doors, and nothing is logged", () => {
   const set = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ""));
   assert.deepEqual([set.workers_dev, set.preview_urls, set.observability.enabled, set.vars.SITE], [false, false, false, SITE]);
   assert.deepEqual(set.ratelimits.map((r) => [r.name, r.simple.limit, r.simple.period]), [["PAGES", 120, 60], ["FORMS", 15, 60]]);
-  assert.deepEqual(set.routes.map((r) => r.pattern), [SITE + "/admin", SITE + "/admin/*"]);
+  assert.ok(!("routes" in set) && !("route" in set) && !("env" in set));   // to deploy opens no way in
+  assert.ok(raw.includes(`${SITE}/admin and ${SITE}/admin/* (`));   // the two that Graham adds
   assert.doesNotMatch(readFileSync(new URL("./worker.mjs", import.meta.url), "utf8"), /console\.(log|error|warn|info)|waitUntil|caches\./);
 });

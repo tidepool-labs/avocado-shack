@@ -1,8 +1,8 @@
 """Request handling and pages for the owner dashboard (AGE-596, Spec Kit tasks T005 and T009; contract owner-view
 "Access and side effects", "Navigation and state" and "Inventory and stock movement").
 
-`handle()` is the dashboard's one entry point. It is not mounted anywhere: the dashboard ships switched off and no
-server, storefront or deploy unit calls it. Every request runs the same order:
+`handle()` receives dashboard requests from the console's sign-in handler. The dashboard ships switched off.
+Every request runs the same order:
   1. the owner gate (access.authorize) - before anything is read; a denial is one fixed response whatever the reason,
      method or path, so it tells a caller nothing;
   2. method: GET and HEAD only (the dashboard has no change operations); others get a fixed 405;
@@ -34,13 +34,13 @@ from hass.clover import cache
 from hass.clover.mapper import format_money, norm_name
 
 from . import OFF
-from . import access, display, inventory, movement, periods
+from . import access, display, inventory, movement, periods, sales_views
 
 _HERE = Path(__file__).resolve().parent
 CSS = (_HERE / "static" / "dashboard.css").read_text(encoding="utf-8")
 STYLE_HASH = "'sha256-" + b64encode(sha256(CSS.encode("utf-8")).digest()).decode("ascii") + "'"
 _TEMPLATES = {name: Template((_HERE / "templates" / f"{name}.html").read_text(encoding="utf-8"))
-              for name in ("overview", "inventory", "sells", "item")}
+              for name in ("overview", "inventory", "sells", "item", "sales")}
 
 PRIVATE_HEADERS = (
     ("Cache-Control", "no-store, private, max-age=0"),
@@ -178,13 +178,12 @@ _COUNT_GAP = {"no-count": "no count", "unreadable": "unreadable", "not-quoted": 
 _SHOWN = {"visible": "Shown", "hidden": "Hidden", "unavailable": "Unavailable"}
 _SORT = {"label": "Name", "count": "Count", "category": "Category"}
 _ORDER = {"asc": "Ascending", "desc": "Descending"}
-_PANELS = (("Sales", "Not available: no qualified sales source. The till cache holds no orders, payments or refunds, "
-                     "and a drop in stock is not a sale."),
-           ("Margin", "Not available: it needs qualified sales and dated purchase costs."),
+_PANELS = (("Margin", "Not available: it needs qualified sales and dated purchase costs."),
            ("Website", "Not available yet."),
            ("Hass activity", "Not available yet."))
 _ALERT_ROWS = 10           # per alert list on the overview; the inventory page lists every row
 _PAGES = (("/", "Overview", "./"), ("/inventory", "Inventory", "inventory"), ("/sells", "Stock decreases", "sells"))
+_REPORTS = {"sales": "Sales"}
 _BELOW_ZERO = ("A count below zero is not the shelf count: each sale takes one off, and the starting count was never typed in. "
                "\"Out\" says nothing about the shelf there.")
 _UNIVERSAL_NOTE = "Hidden and unavailable items never raise an alert; they stay in the full list."
@@ -220,9 +219,7 @@ def _detail(view):
     return ""
 
 
-def _number(amount):
-    text = format(amount.normalize(), "f")
-    return "0" if text == "-0" else text
+_number = display.number
 
 
 def _count(item):
@@ -253,8 +250,10 @@ def _range(key, now):
 def _nav(path, key, now, keep=()):
     """{pages, periods}: the page links and the persistent period selector (`keep`: this page's other parameters,
     carried along when the period changes)."""
-    pages = "".join(f'<li><a href="{_href(href, [("period", key)])}"{_PAGE_CURRENT if route == path else ""}>'
-                    f"{label}</a></li>" for route, label, href in _PAGES) + '<li><a href="account">How you sign in</a></li>'   # signin.py
+    links = [(route, label, _href(href, [("period", key)])) for route, label, href in _PAGES]
+    links.extend((name, label, _href("sells", [("period", key), ("view", name)])) for name, label in _REPORTS.items())
+    pages = "".join(f'<li><a href="{href}"{_PAGE_CURRENT if route == path else ""}>{label}</a></li>'
+                    for route, label, href in links) + '<li><a href="account">How you sign in</a></li>'
     choices = "".join(f'<li><a href="{_href("", [("period", k)] + list(keep))}"{_PERIOD_CURRENT if k == key else ""}>'
                       f"{escape(_LABEL[k])}</a></li>" for k in periods.KEYS)
     return {"pages": f'<nav aria-label="Dashboard pages"><ul>{pages}</ul></nav>',
@@ -304,7 +303,8 @@ def _overview(grant, params, sources, now):
     (never an empty number)."""
     access.require(grant)
     key = _period(params)
-    panels = "\n".join(f'<section class="card"><h2>{escape(name)}</h2><p>{escape(why)}</p></section>'
+    panels = sales_views.summary(grant, sources, key, now)
+    panels += "\n".join(f'<section class="card"><h2>{escape(name)}</h2><p>{escape(why)}</p></section>'
                        for name, why in _PANELS)
     body = _TEMPLATES["overview"].substitute(_nav("/", key, now), inventory=_inventory_card(_snapshot(sources, now), key),
                                              panels=panels)
@@ -452,6 +452,14 @@ def _sells(grant, params, sources, now):
     """What left the till's counts in the period, most first. The proxy keeps its own label: it includes count edits and is never a sale."""
     access.require(grant)
     key = _period(params)
+    if "view" in params:
+        name = params["view"]
+        if name not in _REPORTS:
+            raise _BadParameter("unknown report")
+        view = _snapshot(sources, now)
+        report = sales_views.render(grant, sources, view, key, now)
+        return _page(_REPORTS[name], _TEMPLATES[name].substitute(
+            _nav(name, key, now, [("view", name)]), report=report, status=escape(_status(view))))
     view = _snapshot(sources, now)
     moves = None if view is None or view.state != "shown" else sources["till"].moves(view, now, key)[0]
     if moves is None or moves.state != "shown":
@@ -508,7 +516,7 @@ def _item_page(grant, params, sources, now):
 ROUTES = {
     "/": (_overview, frozenset({"period"})),
     "/inventory": (_inventory_list, _INVENTORY_PARAMS),
-    "/sells": (_sells, frozenset({"period"})),
+    "/sells": (_sells, frozenset({"period", "view"})),
     "/item": (_item_page, frozenset({"period", "key"})),
 }
 

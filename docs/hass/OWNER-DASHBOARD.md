@@ -1,56 +1,71 @@
 # Hass owner dashboard
 
-A private, read-only owner view of the shop's till inventory, and later of sales, margin, website and Hass activity where
-a source qualifies. Built from the Spec Kit feature `hass-owner-dashboard` (spec, plan, tasks, data model, owner-view
-contract and validation guide) under build issue AGE-596. Code: `hass/owner_dashboard/`. Boundary tests:
-`hass/tests/test_owner_dashboard_access.py`. Test data: `hass/tests/owner_dashboard_fixtures.py` (synthetic only).
+Once the console is enabled, Graham and Mike can check the latest till counts, find an item
+and see which counts have fallen since earlier reads. The console uses a separate copy of the
+till snapshot and its history. A stock decrease can include a count edit. The dashboard never
+triggers a sync.
 
-## State: switched off
+Sales, slow movers, costs and margin require additional verified sources. Without them, the
+pages explain what is missing and leave those figures unavailable.
 
-Hass has no owner sign-in today, so the dashboard ships **switched off**: no route, no served page, no enrolled owner.
-The default `hass.owner_dashboard.OFF` opens nothing; only an explicit `enabled=True` with at least one enrolled owner
-switches it on, and nothing wires that yet. Enrolling an owner, choosing the sign-in and any phone access are later owner
-decisions, each separate from this build. Nothing here is on the public site or in the site publish set, and the
-boundary test fails any PR that makes the storefront, the site generator, the publish path or a deploy unit name it.
+The implementation lives in `hass/owner_dashboard/` under AGE-596 and the `hass-owner-dashboard`
+Spec Kit plan. Tests use invented records from `hass/tests/owner_dashboard_fixtures.py`.
+
+## Switched off by default
+
+The console server handles the website subpage at `/admin/`. The storefront build excludes it.
+`hass.owner_dashboard.OFF` opens nothing. The console needs a separately approved host setup,
+a private route and a verified session for an enrolled owner. Installation, access and
+personal enrollment are separate from the code tests here.
 
 ## Boundary rules
 
-- Read only to Clover, the website and Hass records: dashboard modules import only the reviewed read modules in
-  `ALLOWED_HASS_IMPORTS` (the private till cache, opened with sqlite `mode=ro`, and pure helpers), never the writers
-  of those modules (`HASS_WRITERS`, checked against each module's source) or their private names, and no outbound
-  transport. They never call the till, the sync, a report writer, the publisher or a release step.
-- Missing or unqualified data is shown as unavailable, never as zero. Exact sales, refunds and costed margin stay
-  unavailable until a source is qualified (tasks T010 and T017); none is today.
-- No customer, payment, staff or private cost values in this repository, its fixtures or its logs.
+- The dashboard uses a read-only till adapter and pure helpers. The import checks in
+  `test_owner_dashboard_access.py` restrict the modules in `ALLOWED_HASS_IMPORTS` and
+  check each module for writers. The shop data views cannot call a writer, refresh the till,
+  publish or send a notification.
+- Missing data stays unavailable. A zero requires a verified read for the period.
+- Keep real customer, payment, staff and private cost values out of this repository,
+  test fixtures and logs.
 
 ## Access (T003, T005)
 
-`hass/owner_dashboard/views.handle()` is the one entry point; nothing mounts it yet. Every request meets the owner gate
-(`hass/owner_dashboard/access.py`) first, before any source is read:
+The console calls `signin.front()` for the mounted pages. The data pages then go through
+`views.handle()` and `access.authorize()` before any shop reader runs.
 
-- Only the configured sign-in says who is asking. Hass has none, so the default `NO_SIGN_IN` denies everyone. Request
-  headers (`X-Forwarded-User`, `Remote-User`, `Authorization`, cookies), client addresses and URL secrets are never
-  an identity, and a sign-in that hands back a plain string or dict instead of a verified `Session` is refused.
-- A request passes only for an enrolled, unrevoked owner with a live session, checked again on every request, so a
-  revocation (`DashboardConfig.revoked`) or an expiry ends access mid-session. Principals never appear in a page, a
-  repr or a log; the only thing to log is the categorical outcome.
-- Every denial is the same fixed 403 whatever the reason, method or path. After the gate: GET and HEAD only (405),
-  registered routes only (404), declared parameters only, each once and valid (400). No response echoes the request.
-  A HEAD answer has GET's status and headers and never a body, denials and errors included.
-- Every response is `no-store, private`, `noindex`, `no-referrer` (the sign-in pages: `same-origin`, see below), framing refused, and a content policy that allows
-  no third-party script, font, frame or form target. A failing read is shown as a fixed "not available" page.
-- View handlers are private and demand a `Grant`, which only the gate can make.
+- The host maps only `mike` and `graham` to distinct principals. The store must verify a current session.
+  The default verifier, a missing owner or a revoked enrollment cannot grant access. User-supplied
+  names, forwarded headers and client addresses cannot supply a verified session.
+  Each data page also requires the grant returned by the access check.
+- With the switch off the handler returns a fixed 403. With it on, a signed-out GET or HEAD
+  for a data page redirects to sign-in with an empty body. Signing out, expiry or a different
+  principal while the page is being prepared discards the result.
+- Shop pages accept only GET and HEAD on registered paths with valid parameters.
+  HEAD has no body. Denials and errors keep the same private, no-store restrictions as the data pages.
+  The host logs the method, known path and outcome without the query or the response body.
+  Invalid parameters return 400, unknown paths return 404 and unsupported methods return 405
+  at the data handler after authorization. A failed read returns a fixed unavailable page.
+- The shop and account pages start hidden. A script listens for sign-out, then checks the session
+  deadline with a same-origin HEAD on the existing account path. A refusal, changed deadline or
+  missed sign-out keeps the page closed. The check opens no data source and creates no challenge.
+- Expiry or sign-out clears the private page. Hiding a shop tab also clears it. Returning requires a
+  fresh GET. The item name stays inside the private view, outside the browser tab title.
+- The content policy limits scripts and styles to the page's approved hashes. The pages request no
+  external assets, refuse framing and opt out of indexing. The shop pages use `no-referrer`.
+  The form pages use `same-origin` for the origin check. The sign-in and shop styles have separate
+  hashes. See `test_owner_dashboard_access.py` and `test_owner_dashboard_entry.py`.
 
 ## Sign-in (AGE-8149, built, off)
 
-`hass/owner_dashboard/signin.py` is the sign-in for the gate above, and `hass/console_store.py` keeps its links and sessions. Nothing
-mounts them, and no owner is enrolled. Turning it on, and making the console reachable, is Graham's decision.
+`hass/owner_dashboard/signin.py` uses the console's existing sign-in store. Graham decides
+when to make the subpage reachable. Each owner sets up a passkey on their own device. Passwords are off
+by default and appear only when the host explicitly enables them.
 
 - The pages: `/link` (what the link opens: one button), `/sign-in` (Face ID or fingerprint), `/code` (the six digits), `/account` (his passkeys and sign out everywhere). The two password forms appear only when passwords are on.
   All links in them are relative, so the console can live under a path of the website; the server must send `/admin` on to `/admin/`.
 - A visitor who gives a wrong name or password gets the same pages as with a right one. The host hands over `tell`, which texts one owner and must only queue the text.
-  An owner is texted his code, a lock, a new passkey and a new password.
-- Two scripts, `static/link.js` and `static/passkey.js`, in the page and allowed by their hash. They fill in the form and talk to nobody.
+  Hass can send a sign-in code or a notice of a lock, a passkey setup or a password change.
+- The console uses local scripts for its sign-in forms and `static/private-page.js` for expiry and sign-out.
 - A form is taken only when the browser says it comes from exactly the console's own address (`Origin`); one that says nothing, or `null`, is refused. Under `no-referrer` a browser
   says `null` with our own forms too, so the pages with forms are `same-origin`. This does not stop a script on a page of the shop: that is the same address (Graham chose a subpage).
 - The secret of a link stands behind the `#`. A browser never sends that part, so it is in no log on the way. The page takes it out of the address bar and sends it only in the form.
@@ -114,30 +129,40 @@ settings of `<state>/config.json`:
 - Each sync that updates Hass's till cache replaces the private console copy (0700 folder, 0600 file), including when it records a failed pull. The server sees the new copy without a restart. If the console is off, sync removes the copy and leaves the folder alone.
   Backup `create` skips `<state>/console-till` entirely; `restore` and the drill leave it absent and the console off. When rolling back to a version that does not know this folder, remove `<state>/console-till` before the nightly backup runs.
 
-## Pages (T009)
+## Reading the dashboard
 
-Two pages, both behind the gate and both read only. Proof: V02 page journey in
-`hass/tests/test_owner_dashboard_inventory.py` (`InventoryPages`), V01 additions in the access test.
+All the paths below are relative to the console mount. The period selector changes the measured
+ranges and keeps the selected report or item. Inventory always shows the latest usable snapshot.
+Each request gets a fresh `ConsoleTillSource`. The `/item` and `/sells` paths ask for history.
+A single read provides the snapshot and history for that request. The console has no access
+to the live cache.
 
-- **Overview** (`/`): page links, the persistent period selector with its exact Pacific range and comparison basis,
-  and the inventory card marked **Current snapshot**: the last good read and its age, tallies, out then low alerts
-  (visible, available items only; hidden and unavailable never alert), the no-count group kept apart, and links into
-  the list. Sales, Margin, Website and Hass activity each say why they are not available; none shows an empty number.
-- **Inventory** (`/inventory`): every item of the snapshot, 50 rows a page with Previous/Next links that keep the
-  search, filters and sort. Search by name, SKU or barcode; filter by category, count status and till visibility;
-  sort by name, count (unknown counts last) or category. Statuses are words (Out, Low, In stock, No count, Count
-  unreadable, Count withheld); a missing count is never 0. Bad or out-of-range values are a fixed 400.
-- The period selector is carried between pages but never changes the inventory. Expired (over 24 h) or unknown-age
-  counts are withheld on both pages; another till's cache shows nothing at all.
+- **Overview** (`/`) gives the selected Pacific range, comparison basis and the time and
+  freshness of the last good till read. **Current snapshot** lists out-of-stock, low and
+  missing counts separately. Only visible, available items raise alerts. Sales and margin
+  share a single sales read.
+- **Inventory** (`/inventory`) lists 50 items per page and keeps the search, filters and sort
+  when moving between pages. Search by name, SKU or barcode. Filter by category, count status
+  or till visibility. Sort by name, category or count with unknown counts last. Status labels
+  distinguish out, low, in stock, missing, unreadable and withheld counts.
+- Counts older than 24 hours or of unknown age are withheld across the dashboard.
+  A copy from another till supplies no figures.
 - **Stock decreases** (`/sells`) shows drops between comparable till reads, including count edits. It separates items with no
   observed drop from items without usable readings. Expand **Which till reads counted?** for each item's Pacific intervals
   and gaps. Each named unit has a subtotal only across intervals shared by its counted rows. Unnamed units stay separate.
-- **One item** (`/item?key=`): price, count, SKU, barcode, category, visibility, last edit, and what went out today, this week and
-  this month. An unknown item is the fixed 400. A count below zero is explained: no starting count was ever typed in.
-- On a phone the item list shows name, count, status and price; the other columns are on the item's page.
-- Pages are `templates/overview.html` and `templates/inventory.html` filled with escaped text. The one stylesheet,
-  `static/dashboard.css`, is inlined and allowed by its SHA-256 hash in the content policy (no `unsafe-inline`), so a
-  page loads nothing from anywhere else. The only form is the inventory search: GET, to the same page.
+- **One item** (`/item?key=…`) shows the price, count, SKU, barcode, category, visibility,
+  last edit and observed drops for today, this week and this month. The phone list keeps
+  the name, count, status and price visible. Open the item for the other fields. An unknown
+  item, an invalid filter or an out-of-range page returns 400.
+- **Sales** (`/sells?view=sales`) shows net item sales, hourly, daily or monthly amounts,
+  comparisons, item and category totals and sales patterns by hour and weekday. The compact
+  chart distinguishes signed amounts, zero and gaps. Its table gives the exact amounts and dates.
+- **Cost and margin** (`/sells?view=margin`) gives the sales and cost sources, covered dates,
+  priced line count, excluded revenue, gross profit and weighted margin. The table lists
+  omitted amounts by reason. [Historical costs](OWNER-DASHBOARD-COSTS.md) explains eligibility.
+  The page withholds the shop comparison when either period has gaps. It labels the cost
+  update separately so fresh sales cannot make an older ledger look current.
+- Website and Hass activity show why they are unavailable. No analytics or activity reader is connected.
 
 ## Sales gate (T010, T011, T013)
 
@@ -158,8 +183,8 @@ of invented records. For a later, separately admitted source the gate:
 ## Sales figures (T014, T016)
 
 The overview and **Sales** (`/sells?view=sales`) use the same reconciled figures from `sales.py`.
-The site already allows the stock page to take a query. Its default stays **Stock decreases**.
-The private server currently supplies only the till snapshot, so Sales explains what is missing.
+The default at `/sells` stays **Stock decreases**.
+The console has the private inventory copy. Sales explains why it still needs a qualified source.
 See `test_owner_dashboard_sales_figures.py` and `test_owner_dashboard_sales_page.py` for hand-calculated examples.
 
 - Net item sales = merchandise − discounts − refunds; average sale = net item sales / completed orders (exact, rounded
@@ -208,12 +233,12 @@ See `test_owner_dashboard_sales_figures.py` and `test_owner_dashboard_sales_page
 
 | Source | Decision | Owning task |
 | --- | --- | --- |
-| Till inventory | Use the existing private, same-till cache snapshot with its freshness rules (fresh to 75 min, no counts after 24 h). A missing count is not zero. Never trigger a sync. | T008 |
+| Till inventory | Read the console copy for the configured till. Counts are fresh for 75 minutes and withheld after 24 hours. Never trigger a sync. | T008 |
 | Stock movement | Observed count decreases only, labelled as including stock edits, never as sales. | T015 |
 | Sales, refunds, orders | Unavailable: the cache holds no orders, payments or refunds. Needs a separately qualified read-only source. | T010 |
 | Purchase costs, margin | Unavailable without effective-dated costs, item links and qualified sales. A current note never fills history. | T017 |
-| Website catalog | Explicit-link local comparison; "live" only from an existing served-revision receipt. No page-view source. | T021–T022 |
-| Hass activity | Allowlisted categories, statuses and times only; never raw operation text or messages. | T021, T023 |
+| Website catalog | Unavailable. No verified served revision or page-view source is connected. | T021–T022 |
+| Hass activity | Unavailable. No qualified activity reader is connected. | T021, T023 |
 
 ## Progress
 
@@ -226,11 +251,54 @@ See `test_owner_dashboard_sales_figures.py` and `test_owner_dashboard_sales_page
 | 3b Inventory (MVP) | T009 overview, inventory page and styles (`views.py`, `templates/`, `static/dashboard.css`; V02 page journey and V07 warm loads in `hass/tests/test_owner_dashboard_inventory.py`) | merged (#753) |
 | 4a Sales gate | T010 sales source receipt (`OWNER-DASHBOARD-SALES.md`: none qualifies), T011 V04 cases and T013 gated normalization and reconciliation with the connector off (`sales_source.py`; `hass/tests/test_owner_dashboard_sales.py`) | merged (#754) |
 | 4b Stock movement | T012 V03–V04 movement and runway cases, T015 observed stock decreases and gated runway (`movement.py`; `hass/tests/test_owner_dashboard_movement.py`) | merged (#755) |
-| 4c Sales figures | T014 net sales, orders, average, units, comparisons, item/category rankings, chart buckets and hour/weekday views (`sales.py`; V04 in `hass/tests/test_owner_dashboard_sales_figures.py`) | this change |
-| 4d–6 Sales page, margin, website/activity | T016 sales and stock-decrease panels (with slow movers), T017–T024 | T016 next; the rest conditional on qualified sources |
-| 7 Acceptance | T025–T026 | last |
+| 4c Sales figures | T014 calculations and comparisons | merged (#756) |
+| 4d Private pages | T016 stock decreases, sales, slow movers and estimates | merged (#909, #914, #919) |
+| 5 Cost and margin | T017–T020 qualified costs and private display | merged (#927, #929) |
+| 6 Website and activity | T021–T024 additional readers | unavailable |
+| 7 Acceptance | T025 private entry, phone presentation and UI checks | merged (#913, #920, #923, #931, #934) |
 
-## Undo
+## What the checks establish (T026)
 
-Each phase is one squash-merged PR: revert it. The dashboard holds no state of its own and changes no other data, so a
-revert leaves the till, the site and Hass records untouched.
+The dashboard code changes passed required CI and independent review at their submitted heads.
+The issue records those results, the attended installation order and what still needs an owner.
+
+All 202 dashboard cases passed on the merged code through #934. The full Hass run
+had 12,455 passes and 11 skips for host or dependency requirements. Four initially
+failing browser cases passed on targeted retries with a shorter scratch path or the
+pinned headless browser. The other unit groups and the three site checks also passed.
+After the console changes through #936, all 54 sign-in and access checks passed.
+The default account page offered passkey setup. Testing stopped before enrollment.
+
+- In the **access and privacy checks**, a local Chromium session on the switched-off console
+  gave the same 403 for four data paths, two report choices and ten account or sign-in paths.
+  Direct signed-out GET and HEAD requests to each of those 16 choices
+  kept private data out of the response body and headers. With synthetic owners, sign-out,
+  Back, restoring a hidden page and expiry hid private values.
+  The two fixture owners could see the example shop. The generated public files contained
+  none of the inventory, sales or cost markers and no dashboard route. All 135 renderings in
+  the page tests ran without a live cache. The loopback server left the fixture copy unchanged.
+- The **stock check** counted four units over one hour when invented reads fell from nine to five.
+  A missing interval stayed visible. Independently calculated sales and cost fixtures checked
+  the covered subtotal, signed omissions and a weighted ratio. A stale cost update stayed
+  labelled separately from a newer sales update on both pages. The disconnected sources
+  displayed no sales, cost or margin value.
+- On **phone and desktop** at 390 and 1366 pixels, the keyboard search opened the expected item.
+  The switcher and labelled tables remained usable without color. In local headless Chromium
+  at 390 × 844 with 300 invented items, two reads and five periods, all 20 warm overview
+  switches took less than two seconds. The 95th percentile was 70 ms.
+- In the **rollback rehearsal**, an in-memory copy matched the merged files after applying
+  the changes in order. Reversing the patches restored the original files byte for byte.
+  This exercise left the runtime and host settings untouched.
+
+To repeat the offline dashboard checks from a clean checkout with the test dependencies installed, run
+
+```sh
+python3 -B -m unittest discover -s hass/tests -t . -p 'test_owner_dashboard*.py'
+```
+
+## Release and undo
+
+Keep the console off until the attended release and separate access decision. The operator
+uses the normal Hass installer, verifies the runtime and keeps the previous commit, host backup
+and receipt together. Use the receipt's undo command if the installed check fails. Keep
+private owner settings and shop records out of the repository and issue comments.

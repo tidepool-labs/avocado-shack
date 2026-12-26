@@ -81,7 +81,8 @@ class HowManyTests(unittest.TestCase):
 
 class CountReplyTests(unittest.TestCase):
     def test_positive_stock_never_says_zero(self):
-        for value, shown in (("0.0004", "0.0004"), ("0.0006", "0.001"), ("4e-300", "4E-300")):
+        for value, shown in (("0.0004", "0.0004"), ("0.0006", "0.001"), ("4e-300", "4E-300"),
+                             ("0." + "0" * 90 + "123" + "0" * 90, "1.23E-91")):
             with self.subTest(value=value):
                 stock = snap(extra=[item(id="X1", name="Saffron", stock=Decimal(value))])
                 self.assertEqual(reads.in_stock("saffron", stock, NOW), f"Yes, Saffron: {shown} in the till.")
@@ -91,7 +92,9 @@ class CountReplyTests(unittest.TestCase):
     def test_signed_zero_and_extremes_in_quantity_replies(self):
         for value, shown in (("-0", "0 in the till"), ("-0.0004", "-0.0004 in the till"),
                              ("1e64", "1" + "0" * 64 + " in the till"), ("1e1000000", "1E+1000000 in the till"),
-                             ("9" * 200, "the till count is too long to show")):
+                             ("1" + "0" * 100, "1E+100 in the till"),
+                             ("1" * 32 + "0" * 100, "1." + "1" * 31 + "E+131 in the till"),
+                             ("9" * 81 + "0" * 90, "the till count is too long to show")):
             with self.subTest(value=value):
                 stock = snap(extra=[item(id="X1", name="Saffron", stock=Decimal(value))])
                 self.assertEqual(reads.how_many("saffron", stock, NOW), f"Saffron: {shown}.")

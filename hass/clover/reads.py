@@ -11,7 +11,7 @@ answer says so and quotes the last count labelled as old; a snapshot over 24 hou
 """
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from decimal import InvalidOperation, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
 from zoneinfo import ZoneInfo
 
 from hass.clover.mapper import format_quantity, norm_name, suggest
@@ -76,9 +76,16 @@ def _count_text(value):
             if rounded not in ("0", "-0", "NaN") and len(rounded) <= COUNT_TEXT_LIMIT:
                 return rounded
     sign, digits, exponent = value.as_tuple()
-    if len(digits) > COUNT_TEXT_LIMIT:
+    end = len(digits)
+    # Drop only redundant zeroes; Decimal.normalize() can round to the current context.
+    while digits[end - 1] == 0:  # Zero itself was handled above.
+        end -= 1
+    if end > COUNT_TEXT_LIMIT:
         return None
-    plain_length = sign + (len(digits) + exponent if exponent >= 0 else max(len(digits) + 1, 2 - exponent))
+    if end < len(digits):
+        exponent += len(digits) - end
+        value = Decimal((sign, digits[:end], exponent))
+    plain_length = sign + (end + exponent if exponent >= 0 else max(end + 1, 2 - exponent))
     shown = format(value, "f" if plain_length <= COUNT_TEXT_LIMIT else "E")
     return shown if len(shown) <= COUNT_TEXT_LIMIT else None
 

@@ -2,7 +2,7 @@
 """AGE-8149: the small server behind /admin, the owners' console. Built, off: no unit starts it, and without a `console` block in Hass's own
 settings every page is the same fixed refusal.
 
-    python3 -B hass/console_server.py serve --host host.json      python3 -B hass/console_server.py check --host host.json
+    python3 -B -I hass/console_server.py serve --host host.json      python3 -B hass/console_server.py check --host host.json
     python3 -B hass/console_server.py off --host host.json        python3 -B hass/console_server.py out --name mike --host host.json
 
 `off` switches the console off, `out` takes one person out of it. Both change the settings while they are alone with the sign-in file, so no sign-in
@@ -13,8 +13,8 @@ Editing the file by hand also counts from the next look on, but it ends nothing 
 It listens on 127.0.0.1 only. The website is plain files and can't check a sign-in, so one day the path /admin alone is passed on to here; that is
 Graham's own step. What a visitor sees is decided by hass/owner_dashboard/signin.py; this file carries requests to it and texts to the outbox.
 It can't write to the till: it opens the saved till data read only, and has no key. Before it listens, `serve` shuts itself in (hass/confine.py): it can
-read the system, this code, Hass's settings and the saved till data; write only in <state>/console; listen on its one port and connect nowhere. So it could
-not read a key file or anybody's chat if somebody made it try. Its texts are files in that folder; Hass collects and sends them (console_words.collect).
+read the system, this code, Hass's settings and the saved till data; write only in <state>/console; answer on its one port, open no other connection of any
+kind and run no program. So it could not read a key file or anybody's chat if somebody made it try. Its texts are files in that folder; Hass collects and sends them (console_words.collect).
 Where the kernel can't do that, it doesn't start.
 
 `settings.console` in <state>/config.json: {"on": true, "site": "https://shop.example", "port": 8471, "people": {"mike": "<his chat>"}}. A person's
@@ -64,7 +64,7 @@ from hass.owner_dashboard import DashboardConfig, signin, views  # noqa: E402
 
 LOG = logging.getLogger("hass.console")
 MOUNT = "/admin"
-ROOT, SYSTEM = Path(__file__).resolve().parents[1], ("/usr", "/lib", "/lib64", "/etc", "/dev/null", "/dev/urandom")
+ROOT, SYSTEM = Path(__file__).resolve().parents[1], ("/usr", "/lib", "/lib64", "/etc/ld.so.cache", "/dev/null", "/dev/urandom")
 MAX_FORM, MAX_FIELDS, VISITORS, SECONDS = 32 * 1024, 12, 8, 20
 TRIES_AT_ONCE, TRIES, TRIES_IN, ANSWER = 3, 30, 300, 1.0   # ANSWER: many times what a check takes (0.07 seconds)
 FORM = "application/x-www-form-urlencoded"
@@ -360,14 +360,19 @@ def main(argv=None):
         logging.basicConfig(level=logging.INFO, format="%(name)s %(message)s")
         state = Path(cfg["state"])
         own, reads = console_store.path_for(state).parent, _made((state / "config.json", cache.path_for(state)))
+        console = Console(state, cache.identity_of(from_settings(cfg["clover"])), partial(console_words.drop, state))
+        server = Server(port, console, reads)   # opens its port; nobody is answered before serve_forever
         try:
+            if not sys.flags.isolated:   # python3 -I: else a file in this user's own folders could be taken for one of Python's
+                raise confine.Unconfined(0, "not isolated")
             own.mkdir(mode=0o700, exist_ok=True)
             os.environ["SQLITE_TMPDIR"] = str(own)   # the only place it can write, for a big sort
-            confine.shut_in([p for p in {*SYSTEM, sys.prefix, sys.base_prefix, *sys.path, str(ROOT), *reads} if p and Path(p).exists()], [own], port)
+            system = {os.path.realpath(p) for p in (*SYSTEM, sys.prefix, sys.base_prefix, *sys.path, ROOT)}
+            confine.shut_in([p for p in (*system, *reads) if os.path.exists(p)], [own])
         except OSError as exc:   # better no console than one that could read the till's keys
+            server.server_close()
             print(json.dumps({"result": "unconfined", "why": type(exc).__name__}))
             return 2
-        server = Server(port, Console(state, cache.identity_of(from_settings(cfg["clover"])), partial(console_words.drop, state)), reads)
         signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
         with server:
             server.serve_forever()

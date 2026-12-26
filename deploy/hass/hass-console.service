@@ -6,7 +6,7 @@ StartLimitBurst=20
 [Service]
 Type=simple
 WorkingDirectory=%h/.local/share/hass/runtime
-ExecStart=/usr/bin/python3 -B %h/.local/share/hass/runtime/hass/console_server.py serve --host %h/.local/state/hass/host/host.json
+ExecStart=/usr/bin/python3 -B -I %h/.local/share/hass/runtime/hass/console_server.py serve --host %h/.local/state/hass/host/host.json
 Restart=on-failure
 RestartSec=2
 # 3: the settings or the till data are a new file; it needs a new start to read it. That is why it may start often.

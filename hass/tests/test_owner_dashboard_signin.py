@@ -378,7 +378,11 @@ class Private(Case):
 
 class Backup(BackupTestCase):
     def test_the_nightly_backup_leaves_the_sign_ins_out_and_still_works(self):
-        console_store.Store(self.repo.state).new_link(MIKE, NOW)
+        store = console_store.Store(self.repo.state)
+        store.new_link(MIKE, NOW)
+        store.set_aside()   # as `off` does with a damaged one
+        store.new_link(MIKE, NOW)
+        self.assertEqual(len([p for p in self.repo.state.iterdir() if p.name.startswith("console")]), 2)
         backup = self.backup()
         self.assertEqual(statebackup.verify(str(backup))["result"], "ok")
         self.assertFalse(any("console" in rel for rel in self.files(backup)))

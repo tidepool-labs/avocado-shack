@@ -203,7 +203,7 @@ def _scan(sdir: Path):
         if entry.is_symlink(): bad.append(f"symlink: {entry.name}")
         elif entry.is_dir(follow_symlinks=False) and entry.name == corrlog.FOLDER:
             continue  # The private log is not backed up; never traverse its contents.
-        elif entry.is_dir(follow_symlinks=False) and entry.name == CONSOLE_DIR: continue  # nor who is signed in: an owner asks for a new link
+        elif entry.is_dir(follow_symlinks=False) and (entry.name == CONSOLE_DIR or entry.name.startswith(CONSOLE_DIR + "-damaged-")): continue  # nor who is signed in: an owner asks for a new link
         elif entry.is_dir(follow_symlinks=False) and entry.name in DIRS + ("journal", "clover"):
             for sub in sorted(os.scandir(entry.path), key=lambda e: e.name):
                 rel = f"{entry.name}/{sub.name}"

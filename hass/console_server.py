@@ -7,7 +7,8 @@ settings every page is the same fixed refusal.
 
 `off` switches the console off, `out` takes one person out of it. Both change the settings while they are alone with the sign-in file, so no sign-in
 can be kept between the last look at the settings and the change, and both end every session, link, code and remembered device of those concerned.
-That comes first. "failed" means: they may be signed out, but the settings may be the old ones; do it again.
+That comes first. "failed" means: they may be signed out, but the settings may be the old ones; do it again. When it goes on failing, something holds the
+sign-in file: stop the server, then do it again. A sign-in file that is damaged is set aside: then everybody is signed out and begins with a new link.
 Editing the file by hand also counts from the next look on, but it ends nothing and has no such lock: use the commands.
 
 It listens on 127.0.0.1 only. The website is plain files and can't check a sign-in, so one day the path /admin alone is passed on to here; that is
@@ -118,7 +119,14 @@ def shut(state, name=None):
         except (conversation.ConfigError, AttributeError, KeyError, TypeError, ValueError):
             raise Off("settings") from None
         return lambda: editor._write_json(path, doc)
-    return console_store.Store(state).shut(change, chat)
+    store = console_store.Store(state)
+    try:
+        return store.shut(change, chat)
+    except (console_store.StoreUnsafe, sqlite3.Error) as exc:   # of the sign-in file only. When the settings can't be written, that file is healthy and stays
+        if console_store.passes(exc):   # somebody is using it: do it again
+            raise
+        store.set_aside()   # the file can't be used. This has to work without it
+        return store.shut(change, chat)
 
 
 def _made(paths):

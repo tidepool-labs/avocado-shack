@@ -15,8 +15,9 @@ import sqlite3
 import stat
 import time
 from contextlib import closing
+from itertools import islice
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from hass import console_store
@@ -32,6 +33,7 @@ BROKEN = "I couldn't do that for the console right now. Please try again in a fe
 
 LOG = logging.getLogger("hass.console")
 MOST, LONGEST = 100, 600   # texts that wait, characters in one
+AN_HOUR = 20               # of all console texts to one person: as many are taken in, and as many handed over. He gets at most 5 links and 5 codes, and a few that say what changed
 
 
 # from the console's server to Hass: a file for each text, in the console's own folder. So that server never opens the file with everybody's chats.
@@ -48,7 +50,24 @@ def drop(state, chat, words, until=None):
     os.replace(folder / f"new-{name}", folder / f"text-{name}.json")   # Hass sees it whole or not at all
 
 
-def _dropped(path):
+def _ours(words, until, now):
+    """Whether this is, letter by letter, one of the texts the console has: the one with a code only with six digits and an end within its time, the others without
+    one. So whoever has taken the console over can't say anything of his own in Hass's name."""
+    from hass.owner_dashboard import signin   # lazy: nothing of the console is loaded while it is off
+    if until is None:
+        return words in (signin.LOCKED_TEXT, signin.PASSKEY_TEXT, signin.PASSWORD_TEXT)
+    code = re.fullmatch(re.escape(signin.CODE_TEXT).replace(r"\{\}", "[0-9]{6}"), words)
+    return bool(code) and until <= now + timedelta(seconds=signin.CODE_SECONDS)
+
+
+def _enough(db, chat, now):
+    """Whether as many as he may get were taken in for this person within the hour. So the outbox can't fill up while nothing goes out."""
+    since = (now - timedelta(hours=1)).isoformat()
+    return (db.execute("SELECT 1 FROM sqlite_master WHERE name='console_text'").fetchone() is not None and db.execute(
+        "SELECT count(*) FROM console_text JOIN outbox ON id=outbox_id WHERE chat=? AND created_at>?", (chat, since)).fetchone()[0] >= AN_HOUR)
+
+
+def _dropped(path, now):
     """What is in such a file, or None when it is not one of ours. The console could have been made to write anything there."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with open(fd, "rb") as fh:
@@ -59,7 +78,7 @@ def _dropped(path):
         got = json.loads(data.decode("utf-8"))
         chat, words, until = got["chat"], got["words"], got["until"]
         until = until and datetime.fromisoformat(until)
-        if isinstance(chat, str) and isinstance(words, str) and 0 < len(words) <= LONGEST and (until is None or until.tzinfo):
+        if isinstance(chat, str) and isinstance(words, str) and len(words) <= LONGEST and (until is None or until.tzinfo) and _ours(words, until, now):
             return chat, words, until
     except (ValueError, KeyError, TypeError, RecursionError):
         pass
@@ -70,18 +89,18 @@ def collect(conv):
     """Hass's side, before he sends: what waits there goes to the outbox. Whether it may go on from there is decided in hand_over. Never raises:
     his other texts go on. A file goes away before its text is kept for good, so a crash can lose one (its reader asks again) but never repeat it."""
     try:
-        waiting = sorted(console_store.path_for(conv.sdir).parent.glob("text-*.json"))[:MOST]
+        waiting = sorted(islice(console_store.path_for(conv.sdir).parent.glob("text-*.json"), MOST))
     except Exception as exc:  # noqa: BLE001
         return LOG.error("texts were not collected: %s", type(exc).__name__)
     for path in waiting:
         try:
             try:
-                got = _dropped(path)
+                got = _dropped(path, conv._now())
             except OSError:   # a link, or not to be opened
                 got = None
             conv.db.execute("BEGIN IMMEDIATE")
             try:
-                if got:
+                if got and not _enough(conv.db, got[0], conv._now()):
                     put(conv.db, got[0], got[1], conv._now(), got[2], checked=True)
                 else:
                     LOG.warning("a text was thrown away")
@@ -150,10 +169,28 @@ def is_checked(db, row_id):
     return _found(db, row_id) is not None
 
 
+def _note(db, chat, now):
+    """Notes that a text goes to this person now, in one step with the count, before it goes: so it also holds for two that send at once, and for one that
+    breaks off and sends again. The note's number, or None when he got AN_HOUR within the hour, however long the texts had waited."""
+    at = int(now.timestamp())
+    db.execute("CREATE TABLE IF NOT EXISTS console_handed(id INTEGER PRIMARY KEY, chat TEXT NOT NULL, at INTEGER NOT NULL)")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.execute("DELETE FROM console_handed WHERE at<?", (at - 3600,))
+        note = None
+        if db.execute("SELECT count(*) FROM console_handed WHERE chat=?", (chat,)).fetchone()[0] < AN_HOUR:
+            note = db.execute("INSERT INTO console_handed(chat, at) VALUES(?,?)", (chat, at)).lastrowid
+        db.execute("COMMIT")
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+    return note
+
+
 def hand_over(box, adapter, row, words):
     """Sends a text of the console's, if its reader is one of the console's people at this moment; whether it went. `off` and `out` change that only alone
     with the sign-in file, and it is held here from the look at the settings until the text is handed over. So when they are done, no text goes out any more.
-    Nobody of the console's: the text is taken away. The file is in use right now: the text waits for the next time."""
+    Nobody of the console's, or he got too many within the hour: the text is taken away. The file is in use right now: the text waits for the next time."""
     from hass import console_server   # lazy: it imports this module
     with console_store.Store(box.console_state).unchanged() as free:
         if free is None:
@@ -162,8 +199,12 @@ def hand_over(box, adapter, row, words):
             people = console_server.settings(box.console_state)[2].values() if free else ()
         except console_server.Off:
             people = ()
-        if row["chat"] in people:
-            adapter.send(row["chat"], words, [])
+        if row["chat"] in people and (note := _note(box.db, row["chat"], box._now())) is not None:
+            try:
+                adapter.send(row["chat"], words, [])
+            except Exception:   # it didn't go, so it doesn't count
+                box.db.execute("DELETE FROM console_handed WHERE id=?", (note,))
+                raise
             return True
     LOG.warning("a text was thrown away")
     box.db.execute("PRAGMA secure_delete=ON")

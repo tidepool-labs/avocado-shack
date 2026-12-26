@@ -13,6 +13,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,7 +40,7 @@ CREATE TABLE IF NOT EXISTS spent(hash TEXT PRIMARY KEY, at INTEGER NOT NULL);
 
 
 class StoreUnsafe(Exception):
-    """The folder or file is not private to this user, or not a plain file. The text is that word, never a path."""
+    """The folder or file is not private to this user, not a plain file, or closed to us too. The text is that word, never a path."""
 
 
 class TooMany(Exception):
@@ -54,6 +55,11 @@ def _hash(secret):
     return hashlib.sha256(secret.encode("ascii")).hexdigest()
 
 
+def passes(exc):
+    """Whether this error of SQLite's says nothing against the file: somebody is using it, or there is no room just now. Any other one stays."""
+    return getattr(exc, "sqlite_errorcode", 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_FULL, sqlite3.SQLITE_NOMEM)
+
+
 def _safe(path):
     """True when the store is there and private, False when there is none."""
     for part, kind in ((path.parent, stat.S_ISDIR), (path, stat.S_ISREG)):
@@ -61,6 +67,8 @@ def _safe(path):
             st = os.lstat(part)
         except FileNotFoundError:
             return False
+        except PermissionError:
+            raise StoreUnsafe("unsafe") from None
         if not kind(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
             raise StoreUnsafe("unsafe")
     return True
@@ -91,7 +99,10 @@ class Store:
         `after` runs when the change is kept for good, still alone with the file."""
         if not _safe(self._path):
             self._path.parent.mkdir(mode=0o700, exist_ok=True)
-            os.close(os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+            try:
+                os.close(os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+            except PermissionError:
+                raise StoreUnsafe("unsafe") from None
             if not _safe(self._path):
                 raise StoreUnsafe("unsafe")
         with closing(sqlite3.connect(self._path, isolation_level=None, timeout=min(10, self._wait()))) as db:
@@ -164,18 +175,27 @@ class Store:
     @contextmanager
     def unchanged(self):
         """While this is open nothing in the file changes, so nobody is switched off or taken out either: shut() waits. Yields True;
-        False when there is no file yet; None when somebody is changing it right now: come back later."""
-        if not _safe(self._path):
+        False when there is no file yet or it can't be used at all; None when somebody is changing it right now: come back later."""
+        try:
+            there = _safe(self._path)
+        except (StoreUnsafe, OSError):
+            there = False
+        if not there:
             yield False
             return
-        with closing(sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=0, isolation_level=None)) as db:
+        db = None
+        try:
             try:
+                db = sqlite3.connect(f"file:{quote(str(self._path))}?mode=ro", uri=True, timeout=0, isolation_level=None)
                 db.execute("BEGIN")
                 db.execute("SELECT count(*) FROM sqlite_master").fetchone()   # reading is what holds it, until it is closed
                 free = True
-            except sqlite3.OperationalError:
-                free = None
+            except sqlite3.Error as exc:   # damaged, or not to be opened: it must not stop Hass's other replies
+                free = None if passes(exc) else False
             yield free
+        finally:
+            if db:
+                db.close()
 
     def sign_out(self, who):
         """Every phone and every open link of this owner ends now, and no device of his is remembered: a passkey then needs a code again.
@@ -190,6 +210,10 @@ class Store:
         self._turn(db, who)
         db.execute("DELETE FROM devices WHERE who=?", (who,))
         return db.execute("DELETE FROM sessions WHERE who=?", (who,)).rowcount
+
+    def set_aside(self):
+        """The whole folder gets another name, unread. Then nobody is signed in and no password, passkey or waiting text counts any more."""
+        os.rename(self._path.parent, self._path.parent.with_name(f"{DIRNAME}-damaged-{time.time_ns()}"))
 
     def shut(self, new_settings, who=None):
         """Signs `who` out as above, or everybody (None), and puts new settings in place. `new_settings()` checks them, or raises, and returns the call that

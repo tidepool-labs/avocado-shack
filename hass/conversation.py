@@ -1558,9 +1558,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 till_approvals.finish(self, msg)
             return
         text, ops = (HELD_REPLY, ()) if not apply else self.till.approve(code, sender=self._asker, chat=msg.chat)
+        saved = apply and self.till.saved(code, self._asker, msg.chat) is not None
         with self._tx():
             self._reply(text, long_ok=True)
-            till_approvals.finish(self, msg)
+            till_approvals.finish(self, msg, saved, bool(ops))
         if not ops: return
         try:
             if self.till.site_moved(base, site): raise ValueError("site")  # changed while the till was written: keep the newer word
@@ -1571,15 +1572,16 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                 self.db.execute("INSERT INTO approvals(sender, chat, provider_id, change_id, draft_hash, base, expires_at, approved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                                 (msg.sender, msg.chat, msg.provider_id, row["change_id"], row["draft_hash"], row["base"], row["expires_at"], _iso(now)))
                 self._move(row, "approved")
+                till_approvals.site_bound(self, msg, row["change_id"])
                 self._audit("approved", row, approval="A1", approved_by=self._audit_role(msg.chat))
             res = self.editor.apply(row["change_id"], row["draft_hash"], **({"chat": msg.chat} if getattr(self.editor, "routes_chat", False) else {}))
             done = res.get("result") in ("applied", "already-applied")
             with self._tx():  # FIX-2: stale or any other result: the site is left as it is, never re-prepared
-                if done: self._outcome(self._row(row["row_id"]), res, now)
+                if done: self._outcome(self._row(row["row_id"]), res, now); till_approvals.site_closed(self, msg)  # noqa: E701,E702
                 else: self._audit("failed", row, "stale" if res.get("result") == "stale" else "failed"); self._move(row, "failed", reason=_reason(res))  # noqa: E701,E702
             if not done: raise ValueError("site")
         except Exception:  # noqa: BLE001 - the till part stands; the owner is told the website is not done
-            with self._tx(): self._reply(self.till.SITE_NOT_YET)
+            with self._tx(): self._reply(self.till.SITE_NOT_YET); till_approvals.site_closed(self, msg)  # noqa: E702
         self._verify_pending()
 
     def _is_owner(self, msg) -> bool:
@@ -3172,6 +3174,12 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                     return "question"
         done = [r for r in self._drafts("change_id IS NOT NULL AND \"commit\" IS NOT NULL")  # AV0022-07: skip undos
                 if self._visible_undo(r) and (code is None and r["state"] in ("applied", "verified") and not _is_undo(r) or r["code"] == code)]
+        if code is None and self.till is not None:
+            mine, covered = till_approvals.standing(self, self._asker, msg.chat)
+            done = [r for r in done if r["change_id"] not in covered]
+            if (text := self._till_undo(mine, done[-1] if done else None)) is not None:
+                self._reply(text, long_ok=True)
+                return "undo-other"
         # HASS-LIVE-PLAN-1: only the asking owner's own changes (by chat) can be taken back, with or without a code
         if not done:
             note = self._waiting_note(now)  # AV2007-02: nothing saved, but a change may still be waiting for its yes
@@ -3201,6 +3209,19 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         self._proposal_reply(row, out["draft"], (note + "\n\n" if note else "") +
                              (f"To undo {self._whose(target['chat'], False)}, I'd change it back:\n" if theirs else "To undo that, I'd change it back:\n"))
         return "proposed"
+
+    def _till_undo(self, mine, site):
+        """The answer to a bare `undo` when the newest change was on the till, or None. It only names what to say. ``mine``: his till changes that stand;
+        ``site``: the last website change that no till undo covers, perhaps the one that went with the last till change."""
+        approved = self.db.execute("SELECT MAX(id) FROM approvals WHERE change_id = ?", (site["change_id"],)).fetchone()[0] or 0 if site else 0
+        if not mine or mine[0][0] < approved and mine[0][4] != site["change_id"]: return None
+        _, code, what, can, _ = mine[0]
+        if can: return voice.till(f"Your last change on the till was {what}. To put it back, say undo {code}.")
+        text = f"Your last change on the till was {what}. I can't put that one back."
+        older = next((m for m in mine[1:] if m[3]), None)
+        if older and older[0] >= approved: text += f" The one before it that I can put back is {older[2]} on the till: say undo {older[1]}."
+        elif site: text += f" The last change on the website was {q(site['summary'])}. To undo that one, say undo {site['code']}."
+        return voice.till(text)
 
     # -- H17: status, pause changes, resume changes ----------------------------------------------------------------
     def _paused(self):

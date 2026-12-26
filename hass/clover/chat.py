@@ -219,6 +219,19 @@ class TillDesk:
             with self.engine.journal.locked() as db:
                 return (m[1], m[2]) if db.execute("SELECT 1 FROM changes WHERE code=? AND sender=? AND chat=?", (m[2], sender, chat)).fetchone() else None
 
+    def saved(self, code, sender, chat):
+        """(change id, the change it takes back or None, what, can it be put back?) of this owner's till change, or None when the till did not take it."""
+        if (made := batch.result(self.engine, code)) is not None:
+            done = [r for r, o in zip(made["rows"], made["outcome"]) if o["status"] == "done"]
+            what = voice.quote(done[0]["name"]) if len(done) == 1 else made["label"]
+            entry, can = made if done else None, bool(done) and f"undo {code}" in batch.report(made, code)
+        with self.engine.journal.locked() as db:
+            row = db.execute("SELECT result, status FROM changes WHERE code=? AND sender=? AND chat=?", (code, sender, chat)).fetchone()
+        if made is None:
+            entry = json.loads(row["result"]) if row and row["status"] == "applied" else None
+            what, can = (voice.quote(entry["label"]), d.undoable(entry)) if entry else ("", False)
+        return (entry["change_id"], entry["undo_of"], what, can) if row and entry else None
+
     def parse(self, text):
         """("low",), ("how_many", query), ("in_stock", query), ("sold_out", query), ("write",) or None (not a till message).
 

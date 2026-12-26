@@ -514,6 +514,13 @@ def build_delete_item(item, created, config, *, writes_today=0):
 
 
 # ---------------------------------------------------------------------------------------------------------- undo
+def undoable(entry):
+    """False for a journalled change that build_undo never takes back, whatever the till shows now."""
+    kind = entry["kind"]
+    return not (kind == "delete_item" or kind == "create_item" and entry["after"].get("hidden") is True
+                or kind == "set_stock" and entry["before"].get("stock") is None)
+
+
 def build_undo(entry, current, config, *, site_product=None):
     """The draft that restores the values before `entry` (a journalled Draft.to_dict(), plus `result_item_id` for a create).
     `current` is the till item read right now. Undo is exempt from the daily cap and from the big-change second yes, because it only

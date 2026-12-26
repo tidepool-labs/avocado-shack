@@ -53,6 +53,22 @@ def photo_details(got):
     return details
 
 
+def _without_standalone_size(text, size):
+    # The pack size is a separate entry, not a substring of an instruction.
+    # A period can also abbreviate a unit ("2 oz. water"); keep that prose.
+    literal = re.escape(size.rstrip("."))
+    end = rf"(?:[!?;](?=\s|\Z)|\.(?=\s+(?:(?-i:[A-Z])|{literal}(?=[.!?;]|\s*\Z))|\s*\Z)|(?=\s*\Z))"
+    return re.sub(rf"(?:\A\s*|(?<=[.!?;])\s+){literal}{end}", "", text, flags=re.I).strip()
+
+
+def _without_package_size(text, size):
+    # The photo reader also names the size while describing the pack ("comes in
+    # a tall 2 oz bottle"). Only that sentence: directions keep their amounts.
+    literal = re.escape(size.rstrip("."))
+    pack = r"(?:container|bottle|jar|bag|box|can|tube|pouch|tin|package|packet)\b"
+    return re.sub(rf"(\bcomes in an? (?:[^\W\d]+(?:, | |-))*){literal}\.? (?={pack})", r"\1", text, flags=re.I)
+
+
 def fill(slots, texts):
     """Fill only absent facts. Never invent a maker location or create a maker profile."""
     out = dict(slots)
@@ -75,8 +91,9 @@ def fill(slots, texts):
         prior = "" if got.get("description_default") else out.get("description", "")
         parts = [prior, details.get("description") or (out.get("name", "") if not prior else "")]
         got["description_default"] = not bool(prior or details.get("description"))
-        if details.get("size"):
-            parts = [re.sub(re.escape(details["size"]) + r"\.?", "", p, flags=re.I).strip() for p in parts]
+        if size := details.get("size"):
+            if details.get("description"): parts[1] = _without_package_size(parts[1], size)
+            parts = [_without_standalone_size(p, size) for p in parts]
         parts += [details[k] for k in ("size", "count", "colour", "finish", "materials") if details.get(k)]
         label_features = details.get("features", []) + details.get("printed_claims", []) + details.get("warnings", [])
         if label_features: parts.append(", ".join(p.rstrip(".") for p in dict.fromkeys(label_features)))
@@ -243,7 +260,7 @@ def preview(slots, code=None):
     details = photo_details(got)
     description = slots.get("description") or "Not read yet"
     size = details.get("size")
-    if size: description = re.sub(re.escape(size) + r"\.?", "", description, flags=re.I)
+    if size: description = _without_standalone_size(description, size)
     features = []
     for part in sorted((p for p in [*(details.get(k) for k in ("count", "colour", "finish", "materials")),
                                     *details.get("features", []), *details.get("printed_claims", []), *details.get("warnings", [])] if p),

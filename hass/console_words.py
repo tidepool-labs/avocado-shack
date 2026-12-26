@@ -1,6 +1,6 @@
 """AGE-8149: what an owner texts Hass about the console: `console` (a new sign-in link) and `sign out everywhere`. Built, off.
 
-Without the `console` block of hass/console_server.py these are words like any others. Only for the person himself: a new text of his own, from his own
+Without the `console` block of Hass's settings (hass/console_settings.py) these are words like any others. Only for the person himself: a new text of his own, from his own
 address in his own private chat, and only when that chat is one of the console's people. It reads and changes nothing in the shop, so it also works while
 changes are paused. `sign out everywhere` also works after the console was switched off, or for a person who was taken out: it only takes access away.
 
@@ -94,10 +94,10 @@ def collect(conv):
             waiting = sorted(entry.path for entry in islice(entries, MOST) if entry.name.startswith("text-") and entry.name.endswith(".json"))
         if not waiting:
             return
-        from hass import console_server   # lazy: it imports this module
+        from hass import console_settings   # lazy: it imports conversation, which imports this module
         try:
-            people = console_server.settings(conv.sdir)[2].values()
-        except console_server.Off:
+            people = console_settings.settings(conv.sdir)[2].values()
+        except console_settings.Off:
             people = ()
     except FileNotFoundError:   # no console folder
         return
@@ -254,13 +254,13 @@ def hand_over(box, adapter, row, words):
     with the sign-in file, and it is held here from the look at the settings until the text is handed over. So when they are done, no text goes out any more.
     Nobody of the console's, or he got too many within the hour: the text is taken away, also while the Mac is away. There is no room for it, or the file is
     in use right now: the text waits for the next time."""
-    from hass import console_server   # lazy: it imports this module
+    from hass import console_settings   # lazy: it imports conversation, which imports this module
     with console_store.Store(box.console_state).unchanged() as free:
         if free is None:
             return None
         try:
-            people = console_server.settings(box.console_state)[2].values() if free else ()
-        except console_server.Off:
+            people = console_settings.settings(box.console_state)[2].values() if free else ()
+        except console_settings.Off:
             people = ()
         if row["chat"] in people and not room(adapter, row["chat"]):
             return False
@@ -326,12 +326,12 @@ def take(conv, msg):
     word = " ".join((msg.text or "").split()).rstrip(".!").casefold()
     if word not in LINK + OUT or msg.from_me or msg.kind != "new" or msg.attachments > 0 or not _his(conv, msg):
         return None
-    from hass import console_server   # lazy: it imports this module
+    from hass import console_settings   # lazy: it imports conversation, which imports this module
     store = console_store.Store(conv.sdir)
     try:
-        site, _, people, _ = console_server.settings(conv.sdir)
+        site, _, people, _ = console_settings.settings(conv.sdir)
         on = msg.chat in people.values()
-    except console_server.Off:
+    except console_settings.Off:
         on = False
     now, until = conv._now(), None
     try:
@@ -344,11 +344,11 @@ def take(conv, msg):
             return None
         else:
             def still():   # also looked at right before the link is kept: switched off or taken out while we waited for the file, there is none
-                there = console_server.settings(conv.sdir)
+                there = console_settings.settings(conv.sdir)
                 if there[0] != site or msg.chat not in there[2].values():
-                    raise console_server.Off("changed")
+                    raise console_settings.Off("changed")
                 return 10
-            link = f"{site}{console_server.MOUNT}/link#{console_store.Store(conv.sdir, still).new_link(msg.chat, now)}"
+            link = f"{site}{console_settings.MOUNT}/link#{console_store.Store(conv.sdir, still).new_link(msg.chat, now)}"
             text, done = f"Here is your way into the console. It works once, for ten minutes. It is only for you, so please don't pass it on.\n{link}", "console-link"
             until = store.ends(now, console_store.LINK_MINUTES * 60)
             _drop_old_links(conv.db, msg.chat)

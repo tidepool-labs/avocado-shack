@@ -233,10 +233,11 @@ class ReadOnlyImports(unittest.TestCase):
 
 class NoPublicRoute(unittest.TestCase):
     def test_no_tracked_code_or_deploy_unit_outside_the_package_names_the_dashboard(self):
-        # AGE-8149: console_server.py is the one host of the pages, and console_words.py reads its settings when an owner texts `console`.
+        # AGE-8149: console_server.py is the one host of the pages, and console_words.py reads its settings (console_settings.py)
+        # when an owner texts `console`.
         # worker.mjs would pass /admin of the website on to it. It is a file only: nothing here deploys it, that is Graham's own step.
         # The console and door units are templates. The doors bind without listening, and nothing here installs the units.
-        server = ("hass/console_server.py", "hass/console_words.py", "deploy/console-worker/worker.mjs", "deploy/hass/hass-console.service", "deploy/hass/hass-console-door@.service")
+        server = ("hass/console_server.py", "hass/console_settings.py", "hass/console_words.py", "deploy/console-worker/worker.mjs", "deploy/hass/hass-console.service", "deploy/hass/hass-console-door@.service")
         tracked = subprocess.run(["git", "ls-files", "-z"], cwd=REPO_ROOT, capture_output=True, check=True).stdout
         offenders = []
         for rel in filter(None, tracked.decode("utf-8").split("\0")):

@@ -71,15 +71,14 @@ if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().pa
 from hass import confine, console_passkeys, console_store, console_words, conversation, editor, host  # noqa: E402
 from hass.clover import cache, console_copy  # noqa: E402
 from hass.clover.config import from_settings  # noqa: E402
+from hass.console_settings import MOUNT, Off, _port, settings  # noqa: E402
 from hass.owner_dashboard import DashboardConfig, signin, views  # noqa: E402
 
 LOG = logging.getLogger("hass.console")
-MOUNT = "/admin"
 ROOT, SYSTEM = Path(__file__).resolve().parents[1], ("/dev/urandom", "/etc/localtime")
 MAX_FORM, MAX_FIELDS, VISITORS, SECONDS = 32 * 1024, 12, 8, 20
 TRIES_AT_ONCE, TRIES, TRIES_IN, ANSWER = 3, 30, 300, 1.0   # ANSWER: many times what a check takes (0.07 seconds)
 FORM = "application/x-www-form-urlencoded"
-NAME = re.compile(r"[a-z][a-z'-]{0,19}")
 TCP_TABLE = "/proc/self/net/tcp"
 TCP_HEAD = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode".split()
 TCP_ROW = re.compile(r" *[0-9]+: +([0-9A-F]{8}:[0-9A-F]{4}) +([0-9A-F]{8}:[0-9A-F]{4}) +[0-9A-F]{2} +[0-9A-F]{8}:[0-9A-F]{8}"
@@ -90,18 +89,8 @@ NL_HEADER = struct.Struct("=IHHII")
 NL_REQUEST, NL_DUMP, NL_DUMP_INTR, NL_DONE = 1, 0x300, 0x10, 3
 
 
-class Off(Exception):
-    """The console is off, or its settings can't be used. The text is a field name, never a value."""
-
-
 class Door(OSError):
     """The port cannot be shared with its holder, or a server already has it."""
-
-
-def _port(port):
-    if type(port) is not int or not 1024 <= port <= 65535:
-        raise Off("port")
-    return port
 
 
 def _hold_port(state):
@@ -170,33 +159,6 @@ def _at_the_port(sock):
                     holder, server = holder or msg[1] == TCP_CLOSE, server or msg[1] == TCP_LISTEN
             if data:
                 raise Door("can't check holder")
-
-
-def settings(state):
-    """(site, port, {name: chat}, passwords) from the settings as they are now, or Off."""
-    try:
-        known = conversation.load_settings(state)
-        block = json.loads(conversation._config_bytes(state).decode("utf-8"))["settings"].get("console")
-    except (conversation.ConfigError, OSError, ValueError, KeyError, AttributeError):
-        raise Off("settings") from None
-    if not isinstance(block, dict) or block.get("on") is not True:
-        raise Off("off")
-    site, port, people = block.get("site"), block.get("port"), block.get("people")
-    if set(block) - {"passwords"} != {"on", "site", "port", "people"}:
-        raise Off("console")
-    passwords = block.get("passwords", False)
-    if type(passwords) is not bool:
-        raise Off("passwords")
-    try:
-        console_passkeys.Passkeys(state, site)
-    except (ValueError, TypeError, AttributeError):
-        raise Off("site") from None
-    _port(port)
-    chats = {known["ownerChat"], *known.get("ownerChats", ()), *((known["gChat"],) if "gChat" in known else ())}
-    if not isinstance(people, dict) or not people or not all(NAME.fullmatch(n) and isinstance(c, str) and c in chats and ";-;" in c for n, c in people.items()) \
-            or len(set(people.values())) != len(people):
-        raise Off("people")
-    return site, port, people, passwords
 
 
 def shut(state, name=None):

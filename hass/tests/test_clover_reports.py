@@ -10,7 +10,7 @@ from decimal import Decimal
 from unittest import mock
 
 from hass import conversation, voice
-from hass.clover import cache, chat, cli, reports
+from hass.clover import cache, chat, cli, pos, reports
 from hass.clover.reads import Snapshot
 from hass.tests.test_clover_chat import BLOCK, identity, seed
 from hass.tests.test_clover_cli import CliCase, T0
@@ -69,6 +69,50 @@ class ReportTests(CliCase):
         sold = {"products": [{"id": "oil", "name": "Sunshine olive oil", "status": "active", "available": "no"}]}
         self.assertIn("site no; till 11", reports.till_vs_site(self.snapshot, sold, {"oil": LINKS["oil"]})[
             "sections"]["Stock word disagreements"][0])
+
+    def test_active_direct_collision_is_counted_once_per_link(self):
+        assert self.snapshot is not None
+        item = replace(self.snapshot.items[0], id="JAR1", name="Cedar Honey", sku="CURRENT")
+        snapshot = Snapshot((item,), T0)
+        content = {"products": [{"id": pid, "name": item.name, "status": "active"} for pid in ("oak", "elm")]}
+        for sku in ("CURRENT", "STALE"):
+            with self.subTest(sku=sku):
+                links = {"oak": {"cloverId": item.id}, "elm": {"cloverId": item.id, "sku": sku}}
+                report = reports.till_vs_site(snapshot, content, links)
+                broken = report["sections"]["Broken links"]
+                self.assertEqual(len(broken), 2)
+                for row, pid in zip(broken, ("elm", "oak")):
+                    self.assertIn(f"{pid} / JAR1: multiple active site links", row)
+                self.assertEqual("saved SKU differs" in broken[0], sku == "STALE")
+                self.assertIn("## Broken links (2)", reports.render_md(report, T0))
+                headline = reports.headline(snapshot, content, links, T0)
+                self.assertIn("2 things to check", headline)
+                for private in ("Cedar Honey", "JAR1", "elm", "oak", "multiple active site links"):
+                    self.assertNotIn(private, headline)
+                self.assertIn("Website: 0 linked", pos.summary(snapshot, (), T0, content, links))
+
+    def test_collision_ignores_shared_notes_distinct_ids_and_inactive_rows(self):
+        assert self.snapshot is not None
+        item = replace(self.snapshot.items[0], id="JAR1", name="Cedar Honey")
+        snapshot = Snapshot((item,), T0)
+        oak = {"id": "oak", "name": item.name, "status": "active"}
+        elm = {**oak, "id": "elm"}
+        content = {"products": [oak, elm]}
+        direct = {"cloverId": item.id}
+        both = {"oak": direct, "elm": direct}
+        shared = reports.till_vs_site(snapshot, content, {"oak": direct}, {"elm": {**direct, "why": "shared"}})["sections"]
+        self.assertEqual(shared["Broken links"], [])
+        self.assertEqual(len(shared[reports.EXPLAINED]), 1)
+        distinct_snapshot = Snapshot((item, replace(item, id="JAR2")), T0)
+        distinct = {**both, "elm": {"cloverId": "JAR2"}}
+        self.assertIn("0 things to check", reports.headline(distinct_snapshot, content, distinct, T0))
+        inactive = reports.till_vs_site(snapshot, {"products": [oak, {**elm, "status": "held"}]}, both)["sections"]
+        self.assertEqual(inactive["Broken links"], ["elm / JAR1: site item is absent or not active"])
+        absent = reports.till_vs_site(Snapshot((), T0), content, both)["sections"]
+        self.assertEqual(len(absent["Broken links"]), 2)
+        for row in absent["Broken links"]:
+            self.assertIn("till item is absent", row)
+            self.assertIn("multiple active site links", row)
 
     def test_cli_writes_both_private_files_with_no_token_or_network_and_redacted_stdout(self):
         before = cache.path_for(self.state).read_bytes()

@@ -1,8 +1,12 @@
-"""The witness must count what reached its socket, not what a client library decided to send, and keep nothing about strangers."""
+"""Count what reached the actual socket and never keep the request itself."""
+from base64 import b64encode
 from contextlib import ExitStack
 from hashlib import sha256
+from http.server import HTTPServer
+from io import StringIO
 from importlib.util import module_from_spec, spec_from_file_location
 import json
+import os
 from pathlib import Path
 import re
 import select
@@ -11,30 +15,36 @@ import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Thread
 from time import monotonic
+from types import SimpleNamespace
 import unittest
 
+from hass.console_server import Handler, MAX_FORM
 from hass.console_store import SESSION_DAYS
-from hass.owner_dashboard import signin
+from hass.owner_dashboard import signin, views
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "deploy/console-worker/stand_in.py"
 CLI = [sys.executable, "-B", "-I", str(SCRIPT)]
 FORM = b"Content-Type: application/x-www-form-urlencoded"
-MARK = b"standin-0000000000000001"
-OTHER = b"standin-0000000000000002"
-MISSING = b"standin-0000000000000003"
-COOKIE = b"Cookie: test=" + MARK
+NUMBERS = [*range(31, 40), *range(41, 47), 51, 52, 61, 62, 71, 72, 73, *range(301, 305), *range(801, 822)]
+ACCOUNT = (b"Cookie: __Host-console=standin-answer-console; __Host-device=standin-answer-device; __Host-code=standin-answer-code; probe=",
+           b"oRiGiN:\t https://theavocadoman.com ", b"Sec-Fetch-Site: same-origin")
 
 
-def request(path=b"/admin/", method=b"GET", headers=(), body=b""):
-    return b"\r\n".join((method + b" " + path + b" HTTP/1.1", b"Host: theavocadoman.com", *headers, b"", body))
+def cookie(mark):
+    return b"Cookie: probe=" + mark
 
 
-def post(path, body, framing=None, headers=()):
+def request(path=b"/admin/", method=b"GET", headers=(), body=b"", host=b"theavocadoman.com"):
+    return b"\r\n".join((method + b" " + path + b" HTTP/1.1", b"Host: " + host, *headers, b"", body))
+
+
+def post(path, body, framing=None, headers=(), kind=(FORM,)):
     if framing is None:
-        framing = (b"Content-Length: " + str(len(body)).encode("ascii"),)
-    return request(path, b"POST", (FORM, *headers, *framing), body)
+        framing = (b"Content-Length: " + str(len(body)).encode(),)
+    return request(path, b"POST", (*kind, *headers, *framing), body)
 
 
 def reply(sock):
@@ -51,10 +61,29 @@ class StandIn(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory(prefix="stand-in-test-")
         self.addCleanup(tmp.cleanup)
-        self.log = Path(tmp.name).resolve() / "witness.jsonl"   # the stand-in takes no path with a link in it
+        self.log = Path(tmp.name).resolve() / "witness.jsonl"
+        self.marks = self.log.with_name("marks.jsonl")
+        self.cli("--make", self.marks, marks=False)
+        self.tries = self.lines(self.marks)[0]["tries"]
 
-    def start(self, minutes="0.15", *args):
-        self.child = subprocess.Popen([*CLI, "--port", "0", "--log", str(self.log), "--minutes", minutes, *args],
+    @staticmethod
+    def lines(path):
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def cli(self, *args, marks=True, check=True):
+        return subprocess.run([*CLI, *map(str, args), *(["--marks", str(self.marks)] if marks else [])],
+                              capture_output=True, text=True, check=check, timeout=3)
+
+    def mark(self, number):
+        return self.tries[str(number)]["mark"].encode()
+
+    def sent(self, number):
+        mark = self.cli("--sent", number).stdout.strip().encode()
+        self.assertEqual(mark, self.mark(number))
+        return mark
+
+    def start(self, minutes="0.15"):
+        self.child = subprocess.Popen([*CLI, "--port", "0", "--log", str(self.log), "--minutes", minutes, "--marks", str(self.marks)],
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.stop)
         out = self.child.stdout
@@ -80,11 +109,61 @@ class StandIn(unittest.TestCase):
             return reply(sock)
 
     def rows(self):
-        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        return [row for row in self.lines(self.log) if "when" in row]
+
+    def finish(self, timeout=3):
+        ended, err = self.child.communicate(timeout=timeout)
+        self.assertEqual((self.child.returncode, err), (0, ""))
+        return ended
+
+    def cover_window(self, far=False, coverage=True):
+        # Keep actual sent/received stamps; simulate two minutes of listening at each end.
+        rows = self.lines(self.log)
+        if coverage:
+            rows[0]["start"] -= 300
+            rows[-1]["end"] += 300
+        if far:
+            for row in rows:
+                if row.get("visit"):
+                    row["when"] -= 180
+        self.log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    def test_make_sent_and_private_files(self):
+        self.assertEqual(stat.S_IMODE(self.marks.stat().st_mode), 0o600)
+        self.assertEqual(sorted(map(int, self.tries)), NUMBERS)
+        other = self.marks.with_name("fresh")
+        self.cli("--make", other, marks=False)
+        a = {t["mark"] for t in self.tries.values()}
+        b = {t["mark"] for t in self.lines(other)[0]["tries"].values()}
+        self.assertEqual(len(a | b), 2 * len(NUMBERS))
+        self.assertTrue(all(re.fullmatch(r"standin-[0-9a-f]{32}", mark) for mark in a | b))
+        form = b"probe=" + self.mark(72)
+        self.assertEqual((self.tries["71"]["size"], self.tries["71"]["hash"]), (len(form), sha256(form).hexdigest()))
+        self.assertEqual(self.tries["61"]["count"], 2)
+        self.assertEqual(self.tries["801"]["count"], {"303": 1, "429": 0})
+        self.sent(31)
+        self.assertEqual(len(self.lines(self.marks)), 2)
+        self.assertIsInstance(self.lines(self.marks)[1]["when"], (float, int))
+        self.assertEqual(self.lines(self.marks)[1]["sent"], "31")
+        for args in (("--sent", 31), ("--sent", 999), ("--rate", 31, 303), ("--rate", 801, 303)):
+            self.assertNotEqual(self.cli(*args, check=False).returncode, 0)
+        link, linkdir, hard, readlink = [self.log.with_name(name) for name in ("link", "linkdir", "hard", "readlink")]
+        link.symlink_to(self.log.with_name("absent"))
+        linkdir.symlink_to(self.log.parent, target_is_directory=True)
+        readlink.symlink_to(self.marks)
+        os.link(other, hard)
+        for path in (self.marks, link, linkdir / "absent", hard):
+            self.assertNotEqual(self.cli("--make", path, marks=False, check=False).returncode, 0)
+        for path in (link, hard, readlink):
+            self.assertNotEqual(self.cli("--sent", 32, "--marks", path, marks=False, check=False).returncode, 0)
+        self.assertFalse(link.exists())
+        for args in (("--log", self.log, "--port", 0, "--minutes", 1), ("--read", other)):
+            self.assertEqual(self.cli(*args, marks=False, check=False).returncode, 2)
+        self.assertFalse(self.log.exists())
 
     def test_fixed_pages_and_clean_form(self):
         self.start()
-        home = self.ask(request(b"/admin/?probe=" + MARK))
+        home = self.ask(request(headers=(cookie(self.mark(31)),)))
         self.assertIn(b"HTTP/1.1 200 OK\r\n", home)
         self.assertIn(b"Cache-Control: no-store, private, max-age=0\r\n", home)
         self.assertIn(b"standin-answer-fixed", home)
@@ -93,68 +172,112 @@ class StandIn(unittest.TestCase):
                          for name, ending, age in ((signin.COOKIE, "console", SESSION_DAYS * 86_400), (signin.DEVICE, "device", signin.DEVICE_SECONDS),
                                                    (signin.WAITING, "code", signin.CODE_SECONDS))])
         csp = dict(signin.HEADERS[None])["Content-Security-Policy"]
-        def shape(policy):   # the fingerprint changes with every style of the dashboard; the way through Cloudflare doesn't depend on it
+        def shape(policy):   # the fingerprint changes with the dashboard style, not with the way through Cloudflare
             return re.sub(r"'sha256-[A-Za-z0-9+/]{43}='", "'sha256-'", policy)
         sent = re.search(rb"^Content-Security-Policy: (.*)\r$", home, re.M)
         assert sent is not None
         self.assertEqual(shape(sent[1].decode("ascii")), shape(csp))
         self.assertIn("'sha256-'", shape(csp))
-        body = b"probe=standin-%30%30%30%30%30%30%30%30%30%30%30%30%30%30%30%32"
-        response = self.ask(post(b"/admin/sign-in", body, headers=(b"oRiGiN:\t https://theavocadoman.com ", b"X-Extra: never-kept")))
+        style = re.search(rb"<style>([^<]+)</style>", home)
+        assert style is not None
+        self.assertIn(b"'sha256-" + b64encode(sha256(style[1]).digest()) + b"'", sent[1])
+
+        response = self.ask(post(b"/admin/sign-in", b"probe=" + self.mark(72), headers=(cookie(self.mark(71)),)))
         self.assertIn(b"HTTP/1.1 303 See Other\r\n", response)
         self.assertIn(b"Location: ./\r\n", response)
-        home_row, form = self.rows()
-        self.assertEqual((home_row["marks"], home_row["path"], home_row["wrong"]), ([MARK.decode()], "/admin/", []))
-        self.assertEqual((form["marks"], form["method"], form["path"], form["wrong"]), ([OTHER.decode()], "POST", "/admin/sign-in", []))
-        self.assertEqual((form["form_bytes"], form["form_sha256"]), (len(body), sha256(body).hexdigest()))
-        self.assertEqual(form["headers"], [["Host", " theavocadoman.com"], ["Content-Type", " application/x-www-form-urlencoded"],
-                         ["oRiGiN", "\t https://theavocadoman.com "], ["X-Extra"], ["Content-Length", f" {len(body)}"]])
-        back = b"Cookie: " + b"; ".join(cookie.split(b";", 1)[0] for cookie in cookies) + b"; probe=" + MARK
-        site = b"Sec-Fetch-Site: same-origin"
-        get = self.ask(request(b"/admin/account", headers=(back, site)))
-        self.assertEqual(get, self.ask(post(b"/admin/account", b"a=b", headers=(back, site))))
-        for row in self.rows()[-2:]:
-            self.assertIn(["Cookie", back[7:].decode()], row["headers"])
-            self.assertIn(["Sec-Fetch-Site", " same-origin"], row["headers"])
-        self.assertIn(b"404 Not Found", self.ask(request(b"/admin", headers=(COOKIE,))))
+        home_row, paired = self.rows()
+        self.assertEqual(set(home_row), {"when", "tries", "framing"})
+        basics = dict(method=True, path=True, form=True, host=True, cookie=True)
+        self.assertEqual(home_row["tries"], {"31": basics})
+        self.assertEqual(paired["tries"], {n: {**basics, "content-type": True} for n in ("71", "72")})
+        back = (ACCOUNT[0] + self.mark(62), *ACCOUNT[1:])
+        get = self.ask(request(b"/admin/account", headers=back))
+        self.assertEqual(self.rows()[-1]["tries"]["62"], {**basics, "origin": True, "sec-fetch-site": True})
+        self.assertEqual(get, self.ask(post(b"/admin/account", b"a=b", headers=back)))
+        self.assertIn(b"404 Not Found", self.ask(request(b"/admin", headers=(cookie(self.mark(32)),))))
 
-    def test_duplicate_lengths_and_length_with_transfer_encoding(self):
+    def test_form_rules_on_the_same_bytes_as_handler(self):
+        # Real Handler and HTTP parser; no settings, store or sign-in.
+        def form_only(method, target, headers, read, until):
+            try:
+                read()
+            except ValueError:
+                return views.BAD_REQUEST
+            return SimpleNamespace(status=200, headers=(), body=b"accepted", outcome="-")
+
+        origin = HTTPServer(("127.0.0.1", 0), Handler)
+        setattr(origin, "console", SimpleNamespace(answer=form_only))
+        thread = Thread(target=origin.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        self.addCleanup(origin.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(origin.shutdown)
         self.start()
-        body = b"probe=" + MARK
-        length = str(len(body)).encode()
-        self.ask(post(b"/admin/sign-in", body, (b"Content-Length: " + length, b"cONTENT-LENGTH:\t" + length)))
-        chunked = (b"%x\r\n" % len(body)) + body + b"\r\n0\r\n\r\n"
-        self.ask(post(b"/admin/sign-in", chunked, (b"Content-Length: " + length, b"Transfer-Encoding: chunked")))
-        self.ask(post(b"/admin/sign-in", chunked, (b"Transfer-Encoding: chunked",)))
-        first, mixed, clean = self.rows()
-        self.assertEqual(first["headers"][-2:], [["Content-Length", " " + length.decode()], ["cONTENT-LENGTH", "\t" + length.decode()]])
-        self.assertEqual(first["wrong"], ["duplicate content-length"])
-        self.assertEqual(mixed["wrong"], ["content-length with transfer-encoding"])
-        self.assertEqual(clean["wrong"], [])
-        for row in (first, mixed, clean):
-            self.assertEqual((row["marks"], row["form_bytes"], row["form_sha256"]), ([MARK.decode()], len(body), sha256(body).hexdigest()))
+        path, length, coding = b"/admin/sign-in", b"Content-Length: 3", b"Transfer-Encoding: chunked"
+        cases = (
+            (b"a=b", None, (FORM,), (), 200, None),
+            (b"a=b", (length, b"cONTENT-LENGTH:\t3"), (FORM,), (), 400, "content-length count"),
+            (b"3\r\na=b\r\n0\r\n\r\n", (coding,), (FORM,), (), 400, "transfer-encoding"),
+            (b"3\r\na=b\r\n0\r\n\r\n", (length, coding), (FORM,), (), 400, "transfer-encoding"),
+            (b"a=b", (b"Content-Length: 0000003",), (FORM,), (), 400, "bad content-length"),
+            (b"a=b", (b"Content-Length: 3 ",), (FORM,), (), 400, "bad content-length"),
+            (b"", (), (FORM,), (), 400, "content-length count"),
+            (b"a=b", (b"Content-Length: 4",), (FORM,), (), 400, "body cut off"),
+            (b"a=b", None, (), (), 400, "content-type"),
+            (b"a=b", None, (FORM, FORM), (), 400, "content-type"),
+            (b"a=b", None, (b"Content-Type: text/plain",), (), 400, "content-type"),
+            (b"a=b", None, (FORM + b"; charset=utf-8",), (), 200, "content-type"),  # Worker is stricter than Handler here
+            (b"a=b", None, (FORM,), (b"Content-Encoding: gzip",), 400, "content-encoding"),
+            (b"x" * MAX_FORM, None, (FORM,), (), 200, None),
+            (b"x" * (MAX_FORM + 1), None, (FORM,), (), 400, "body too large"),
+        )
+        for body, framing, kind, extra, status, fault in cases:
+            with self.subTest(fault=fault, framing=framing, kind=kind, size=len(body)):
+                raw = post(path, body, framing, (cookie(self.mark(44)), *extra), kind)
+                with socket.create_connection(("127.0.0.1", origin.server_port), timeout=4) as sock:
+                    sock.sendall(raw)
+                    sock.shutdown(socket.SHUT_WR)
+                    self.assertEqual(int(reply(sock).split(b" ")[1]), status)
+                self.assertIn(b"400 Bad Request" if fault else b"303 See Other", self.ask(raw, cut=True))
+                row = self.rows()[-1]
+                self.assertIn("44", row["tries"])
+                if fault:
+                    self.assertIn(fault, row["framing"])
+                else:
+                    self.assertEqual(row["framing"], [])
+        # A mark in the form only is still found across the refused chunks.
+        form = b"probe=" + self.mark(52)
+        chunks = b"".join(b"%x\r\n%s\r\n" % (len(part), part) for part in (form[:14], form[14:])) + b"0\r\n\r\n"
+        self.ask(post(b"/admin/code", chunks, (coding,)))
+        row = self.rows()[-1]
+        self.assertTrue(row["tries"]["52"]["form"])
+        self.assertIn("transfer-encoding", row["framing"])
+
+        encoded = b"probe=%73" + self.mark(52)[1:]
+        self.ask(post(b"/admin/code", encoded))
+        self.assertFalse(self.rows()[-1]["tries"]["52"]["form"])  # recognize the mark but compare the exact bytes
 
     def test_cut_form_and_deliberate_hangup(self):
         self.start()
-        body = b"probe=" + MARK
+        body = b"probe=" + self.mark(52)
         self.ask(post(b"/admin/code", body, (b"Content-Length: 500",)), cut=True)
         self.assertEqual(self.ask(post(b"/admin/code", body)), b"")
         cut, clean = self.rows()
-        self.assertEqual((cut["wrong"], clean["wrong"]), (["body cut off"], []))
+        self.assertEqual((cut["framing"], clean["framing"]), (["body cut off"], []))
         for row in (cut, clean):
-            self.assertEqual((row["marks"], row["form_bytes"], row["form_sha256"]), ([MARK.decode()], len(body), sha256(body).hexdigest()))
+            self.assertTrue(row["tries"]["52"]["form"])
 
     def test_two_requests_in_one_write(self):
         self.start()
-        self.ask(request(headers=(COOKIE,)) + request(b"/admin/?probe=" + OTHER))
+        self.ask(request(headers=(cookie(self.mark(31)),)) + request(headers=(cookie(self.mark(32)),)))
         row, = self.rows()
-        self.assertEqual((row["marks"], row["wrong"]), ([MARK.decode()], ["bytes after request"]))
+        self.assertEqual((set(row["tries"]), row["framing"]), ({"31"}, ["bytes after request"]))
 
     def test_slow_visitor_does_not_block_a_quick_one_and_times_out(self):
         self.start()
         with self.connect() as slow:
-            slow.sendall(post(b"/admin/code", b"", (b"Content-Length: 8",), (b"Origin: https://" + OTHER + b".example",)))
-            self.assertIn(b"200 OK", self.ask(request(headers=(COOKIE,))))
+            slow.sendall(post(b"/admin/code", b"", (b"Content-Length: 8",), (cookie(self.mark(52)),)))
+            self.assertIn(b"200 OK", self.ask(request(headers=(cookie(self.mark(31)),))))
             self.assertEqual(len(self.rows()), 1)
             begin = monotonic()
             with self.assertRaises(TimeoutError):
@@ -163,8 +286,8 @@ class StandIn(unittest.TestCase):
             slow.settimeout(3.5)
             self.assertEqual(reply(slow), b"")
             self.assertLess(monotonic() - begin, 3.7)
-        self.assertEqual(self.rows()[-1]["wrong"], ["time limit"])
-        self.assertEqual(self.rows()[-1]["marks"], [OTHER.decode()])
+        self.assertEqual(self.rows()[-1]["framing"], ["time limit"])
+        self.assertIn("52", self.rows()[-1]["tries"])
 
     def test_visitor_limit(self):
         self.start()
@@ -173,7 +296,7 @@ class StandIn(unittest.TestCase):
             for sock in slow:
                 sock.sendall(b"GET / HTTP/1.1\r\n")
             quick = close.enter_context(self.connect())
-            quick.sendall(request(headers=(COOKIE,)))
+            quick.sendall(request(headers=(cookie(self.mark(31)),)))
             quick.settimeout(0.2)
             with self.assertRaises(TimeoutError):
                 quick.recv(4096)
@@ -183,51 +306,115 @@ class StandIn(unittest.TestCase):
 
     def test_header_limit(self):
         self.start()
-        self.ask(request(headers=(COOKIE, b"X-Large: " + b"x" * (16 * 1024))))
+        self.ask(request(headers=(cookie(self.mark(31)), b"X-Large: " + b"x" * (16 * 1024))))
         row, = self.rows()
-        self.assertIn("headers too large", row["wrong"])
+        self.assertIn("headers too large", row["framing"])
 
-    def test_form_limit(self):
-        self.start()
-        body = b"probe=" + MARK + b"&x=" + b"x" * (32 * 1024)
-        self.ask(post(b"/admin/sign-in", body))
-        row, = self.rows()
-        self.assertEqual((row["wrong"], row["form_bytes"], row["form_sha256"]),
-                         (["body too large"], 32 * 1024, sha256(body[:32 * 1024]).hexdigest()))
+    def test_it_shares_the_port_with_the_door_and_with_nobody_else(self):
+        spec = spec_from_file_location("stand_in", SCRIPT)
+        assert spec is not None and spec.loader is not None
+        stand_in = module_from_spec(spec)
+        spec.loader.exec_module(stand_in)
+        with socket.socket() as door:
+            door.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            door.bind(("127.0.0.1", 0))
+            port = door.getsockname()[1]
+            manifest = stand_in.make_marks()
+            log = StringIO()
+            stand_in.serve(port, 0.001, log, manifest)   # beside the door
+            self.assertIn("end", log.getvalue())
+            with socket.socket() as console:
+                console.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                console.bind(("127.0.0.1", port))
+                console.listen()
+                with self.assertRaisesRegex(ValueError, "another server"):
+                    stand_in.serve(port, 0.001, StringIO(), manifest)
 
-    def test_stranger_is_only_a_visit(self):
-        self.start()
-        words = b"path-canary-1243", b"header-canary-4739", b"form-canary-9062"
-        raw = post(b"/admin/" + words[0], b"a=" + words[2], headers=(b"Origin: https://" + words[1] + b".example", b"X-Ignored: " + MARK))
-        response = self.ask(raw)
-        self.assertIn(b"404 Not Found", response)
-        self.assertIn(b"standin-answer-fixed", response)
-        row, = self.rows()
-        self.assertEqual(set(row), {"when", "visit"})
-        self.assertIs(row["visit"], True)
-        for word in words + (MARK,):
-            self.assertNotIn(word, self.log.read_bytes())
-            self.assertNotIn(word, response)
+    def test_retain_only_comparisons_or_a_visit(self):
+        self.start("0.025")
+        guessed = b"standin-" + b"f" * 32
+        words = b"path-canary-1243", b"header-canary-4739", b"cookie-canary-1579", b"form-canary-9062"
+        for mark in (guessed, self.sent(62)):
+            headers = (cookie(mark) + b"; c=" + words[2], b"Origin: " + words[1], b"Sec-Fetch-Site: cross-site", b"X-" + words[1] + b": x", FORM)
+            raw = request(b"/admin/" + words[0], b"POST", (*headers, b"Content-Length: 16"), words[3], host=b"wrong.example")
+            response = self.ask(raw)
+            self.assertIn(b"404 Not Found", response)
+            for word in (*words, mark):
+                self.assertNotIn(word, response)
+        stranger, marked = self.rows()
+        self.assertEqual(set(stranger), {"when", "visit"})
+        self.assertIs(stranger["visit"], True)
+        self.assertEqual(marked["tries"]["62"], dict.fromkeys(("method", "path", "form", "host", "cookie", "origin", "sec-fetch-site"), False))
+        for value in (*words, guessed, self.mark(62), sha256(words[3]).hexdigest().encode()):
+            self.assertNotIn(value, self.log.read_bytes())
+        table = self.finish()
+        self.assertIn("62 | 1 | 1 | wrong: cookie, form, host, method, origin, path, sec-fetch-site", table)
+        for word in (*words, guessed, self.mark(62)):
+            self.assertNotIn(word.decode(), table)
 
-    def test_end_and_table(self):
-        self.start("0.025", "--expect", MISSING.decode())
-        self.ask(request(headers=(COOKIE,)))
-        self.ask(request(b"/admin/?probe=" + MARK))
-        self.ask(post(b"/admin/sign-in", b"x", (b"Content-Length: 2",), (b"Cookie: test=" + OTHER,)), cut=True)
+    def test_end_and_lost_mark(self):
+        self.start("0.025")
+        mark = self.sent(31)
+        self.ask(request(headers=(cookie(mark),)))
+        self.ask(request(b"/admin/?changed", headers=(cookie(mark),)))
+        self.ask(request(b"/admin", headers=(cookie(self.mark(32)),)))
+        self.sent(32)
+        self.sent(33)
+        self.ask(request(b"/administrator"))  # reached the witness without its cookie
+        self.ask(post(b"/admin/sign-in", b"a=c", (b"Content-Length: 4",), (cookie(self.sent(44)),)), cut=True)
         with self.connect() as slow:
             slow.sendall(b"GET / HTTP/1.1\r\n")   # lifetime wins over a request's own clock
-            ended, err = self.child.communicate(timeout=2.7)
+            ended = self.finish()
             self.assertEqual(reply(slow), b"")
-        self.assertEqual((self.child.returncode, err), (0, ""))
-        self.assertIn(f'{MARK.decode()} | 2 | "/admin/" | 2 | clean', ended)
-        self.assertIn(f'{OTHER.decode()} | 1 (exactly once) | "/admin/sign-in" | 1 | body cut off', ended)
-        self.assertIn(f"{MISSING.decode()} | 0 (never) | - | 0 | -", ended)
-        self.assertIn("Unmarked visits: 1", ended)
-        read = subprocess.run([*CLI, "--read", str(self.log), "--expect", MISSING.decode()], capture_output=True, text=True, check=True, timeout=2)
-        self.assertEqual(read.stdout, ended)
+        self.assertIn("31 | 2 | 1 | wrong: count, path", ended)
+        self.assertIn("32 | 1 | 1 | wrong: time", ended)
+        self.assertIn("44 | 1 | 0 or 1 | wrong: body cut off, form", ended)
+        self.assertEqual(self.cli("--read", self.log).stdout, ended)
         self.assertEqual(stat.S_IMODE(self.log.stat().st_mode), 0o600)
         with self.assertRaises(ConnectionRefusedError):
             self.connect()
+        self.cover_window()
+        table = self.cli("--read", self.log).stdout
+        self.assertIn("33 | 0 | 0 | unclear, send it again", table)
+        self.assertIn("34 | 0 | 0 | unclear, send it again", table)  # never stamped
+        self.assertTrue(table.endswith("All right: no\n"))
+
+    def test_all_right_including_quiet_absences_and_observed_rates(self):
+        self.start("0.12")
+        self.ask(request(b"/not-a-try"))   # outside the window in the simulated clock below
+        for n in NUMBERS:
+            mark = self.sent(n)
+            if n in (31, 32, 61, 304):
+                for _ in range(2 if n == 61 else 1):
+                    self.ask(request(b"/admin" if n == 32 else b"/admin/", headers=(cookie(mark),)))
+            elif n == 62:
+                self.ask(request(b"/admin/account", headers=(ACCOUNT[0] + mark, *ACCOUNT[1:])))
+            elif n == 52:
+                self.ask(post(b"/admin/code", b"probe=" + mark))
+            elif n == 72:
+                self.ask(post(b"/admin/sign-in", b"probe=" + mark, headers=(cookie(self.mark(71)),)))
+            elif 801 <= n <= 821:
+                if n < 817 or n == 821:
+                    self.ask(post(b"/admin/sign-in", b"probe=" + mark))
+                if n < 820:
+                    self.cli("--rate", n, 303 if n < 817 else 429)
+        before = self.finish(9)
+        self.assertIn("820 | 0 | needs status | unclear, send it again", before)
+        self.cli("--rate", 820, 429)
+        self.cover_window(far=True, coverage=False)
+        self.assertIn("33 | 0 | 0 | unclear, send it again", self.cli("--read", self.log).stdout)
+        self.cover_window()
+        table = self.cli("--read", self.log).stdout
+        self.assertIn("33 | 0 | 0 | right", table)
+        self.assertIn("61 | 2 | 2 | right", table)
+        self.assertIn("801 | 1 | 1 | right", table)
+        self.assertIn("820 | 0 | 0 | right", table)
+        self.assertTrue(table.endswith("All right: yes\n"))
+        self.cli("--rate", 820, 303)
+        self.assertIn("820 | 0 | 1 | wrong: count", self.cli("--read", self.log).stdout)
+        other = self.log.with_name("other")
+        self.cli("--make", other, marks=False)
+        self.assertNotEqual(self.cli("--read", self.log, "--marks", other, marks=False, check=False).returncode, 0)
 
     def test_refuses_existing_and_linked_logs(self):
         self.log.write_text("keep me", encoding="utf-8")
@@ -235,15 +422,14 @@ class StandIn(unittest.TestCase):
         link.symlink_to(self.log.with_name("absent"))
         linkdir.symlink_to(self.log.parent, target_is_directory=True)
         for path in (self.log, link, linkdir / "absent"):
-            ran = subprocess.run([*CLI, "--port", "0", "--minutes", "0.01", "--log", str(path)], capture_output=True, timeout=3)
+            ran = self.cli("--port", 0, "--minutes", "0.01", "--log", path, check=False)
             self.assertNotEqual(ran.returncode, 0)
-            self.assertEqual(ran.stdout, b"")
-        self.assertEqual(self.log.read_text(encoding="utf-8"), "keep me")
-        self.assertFalse(link.exists())   # no target was created
+            self.assertEqual(ran.stdout, "")
+        self.assertEqual(self.log.read_text(), "keep me")
+        self.assertFalse(link.exists())
 
     def test_no_more_than_180_minutes(self):
-        ran = subprocess.run([*CLI, "--port", "0", "--minutes", "181", "--log", str(self.log)], capture_output=True, timeout=2)
-        self.assertEqual(ran.returncode, 2)
+        self.assertEqual(self.cli("--port", 0, "--minutes", 181, "--log", self.log, check=False).returncode, 2)
         self.assertFalse(self.log.exists())
 
     def test_script_uses_the_workers_names(self):
@@ -265,7 +451,7 @@ class StandIn(unittest.TestCase):
                 else:
                     self.assertIn(tail, named["SEND"] if method == b"POST" else look)
         self.assertIn("./", named["GO"])
-        self.assertEqual({n.decode() for n in stand_in.KEEP}, set(named["HANDED_ON"]) | {"content-type", "host", "content-encoding", "content-length", "transfer-encoding"})
+        self.assertEqual(set(self.tries["62"]["headers"]) - {"host"}, set(named["HANDED_ON"]))
         self.assertIn(f'const FORM = "{stand_in.FORM.decode()}"', source)
 
 

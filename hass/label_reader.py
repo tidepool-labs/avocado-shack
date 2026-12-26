@@ -35,15 +35,17 @@ def _claim_key(value) -> str:
     return " ".join(claims.skeleton(value).replace("-", " ").split())  # RF2210-11: lookalike letters read as Latin (key only); dashes and space runs of any width compare alike
 
 
-_TERMS = tuple(_claim_key(term) for term in claims.TERMS + claims.FARM_TERMS + claims.HEALTH_AWARD_TERMS)
+_TERMS = tuple(_claim_key(term) for term in claims.TERMS + claims.FARM_TERMS + claims.HEALTH_AWARD_TERMS + claims.VARIANT_TERMS)
 PLACEHOLDERS = frozenset({"null", "none", "nil", "n/a", "na", "unknown", "not printed", "not visible", "not shown",
                           "-", "--", "?", "no brand", "no name", "unbranded"})  # a "not printed" answer, not a value
-_UNIT = r"(?:fl\.?\s*oz|oz|lbs?|g|kg|mg|ml|l|ct|count|pack|pk)"
-AMOUNT_RE = re.compile(r"[$€£]?\s*\d+(?:[.,]\d+)?\s*" + _UNIT + r"?\.?",
+_MEASURE_UNIT = r"(?:fl\.?\s*oz|fluid ounces?|oz|ounces?|lbs?|pounds?|g|grams?|kg|mg|ml|l|lit(?:er|re)s?)"
+_UNIT = rf"(?:-?\s*{_MEASURE_UNIT}|ct|count|pack|pk)"  # a dash in a measure is valid; keep names such as 6-pack
+_NUMBER = r"(?:\d+(?:,\d{3})*(?:[.,]\d+)?|[.,]\d+)"
+AMOUNT_RE = re.compile(r"[$€£]?\s*" + _NUMBER + r"\s*" + _UNIT + r"?\.?",
                        re.IGNORECASE)  # a price or a size (amount + unit), not a name
 FRACTION_SIZE_RE = re.compile(r"(?:(?:\d+\s+)?\d+\s*[/\u2044]\s*\d+|(?:\d+\s*)?[\u00bc-\u00be\u2150-\u215e])\s*"
                               + _UNIT + r"\.?", re.IGNORECASE)  # RF1025-13: a whole-value fractional size ("1 1/2 oz", "1½ lb")
-MULTIPLIED_SIZE_RE = re.compile(r"\d+\s*[xX\u00d7]\s*\d+(?:[.,]\d+)?\s*" + _UNIT + r"\.?",
+MULTIPLIED_SIZE_RE = re.compile(r"\d+\s*[xX\u00d7]\s*" + _NUMBER + r"\s*" + _UNIT + r"\.?",
                                 re.IGNORECASE)  # RF1530-18: a whole-value multiplied size ("2 x 500 ml", "6 × 12 oz")
 
 
@@ -66,8 +68,7 @@ def _clean(field, value, categories):
     if any(bad in value for bad in FORBIDDEN_TEXT): return None  # the catalog refuses it (content_model._text); never offered
     if detail_text(value) is None: return None  # money text is not a photo-supplied name or brand either
     if len(value) > TEXT_LIMITS["product"][field]: return None
-    folded = _claim_key(value)
-    if any(term in folded for term in _TERMS): return None  # quarantine separately, never a normal identity field
+    if is_claim(value): return None  # quarantine separately, never a normal identity field
     if _norm(value) in PLACEHOLDERS: return None  # a whole-value placeholder only
     if field in ("name", "brand") and (not _has_letter(value) or AMOUNT_RE.fullmatch(value)
                                           or FRACTION_SIZE_RE.fullmatch(value) or MULTIPLIED_SIZE_RE.fullmatch(value)):
@@ -90,7 +91,8 @@ def detail_text(value, limit=400):
 
 
 def is_claim(value):
-    return any(term in _claim_key(value) for term in _TERMS)
+    folded = _claim_key(value)
+    return any(term in folded for term in _TERMS)
 
 
 def identity_text(field, value, *, title=False):
@@ -103,7 +105,7 @@ def identity_text(field, value, *, title=False):
     return text
 
 
-def keep(result, categories) -> dict:
+def keep(result, categories, *, saved=False) -> dict:
     """Allowlisted details only; a claim in a detail is quarantined, never published."""
     found = {field: _clean(field, result.get(field), categories) for field in FIELDS}
     if found["brand"] and found["name"] and _norm(found["brand"]) == _norm(found["name"]):
@@ -112,10 +114,12 @@ def keep(result, categories) -> dict:
     pending = list(dict.fromkeys(value for field in FIELDS if (value := detail_text(result.get(field))) and is_claim(value)))
     for field in DETAIL_FIELDS + LIST_FIELDS:
         raw = result.get(field)
-        values = raw[:24] if field in LIST_FIELDS and isinstance(raw, list) else [raw] if field in DETAIL_FIELDS else []
+        # A saved receipt already contains quarantined lines, including longer descriptions and more than one input list's limit.
+        evidence = saved and field == "printed_claims"
+        values = (raw if evidence else raw[:24]) if field in LIST_FIELDS and isinstance(raw, list) else [raw] if field in DETAIL_FIELDS else []
         kept = []
         for raw_value in values:
-            value = detail_text(raw_value, 600 if field == "description" else 400)
+            value = detail_text(raw_value, 600 if evidence or field == "description" else 400)
             if not value: continue
             if field == "barcode" and not re.fullmatch(r"[0-9]{8,14}", value): continue
             if field == "printed_claims" or is_claim(value):

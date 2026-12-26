@@ -9,7 +9,7 @@ each one, so somebody can take a better photo. Nothing is published, linked or c
 A picture made earlier is kept as long as the photo, the style and the checks are the same, so a second run only does what is new. The folder
 holds the drafts of this report and nothing older: the picture of a product that is gone, renamed or no draft any more is taken out first.
 One run at a time for a folder and for a page.
-Exit 0: every draft has a picture. Exit 1: some have none (the page says why). Exit 2: wrong use or a missing tool. Exit 75: another run is
+Exit 0: every draft has a picture. Exit 1: some have none (the page says why). Exit 2: unusable input or missing tool. Exit 75: another run is
 at work, try again later.
 """
 from __future__ import annotations
@@ -147,23 +147,52 @@ def thumb(data, page):
     return "data:image/jpeg;base64," + base64.b64encode(b.getvalue()).decode("ascii")
 
 
-def page_text(done, out, st):
-    esc, parts = html.escape, []
-    good = sum(d["photo"] is not None for _, d in done)
-    for product, d in done:
-        draft = product["draft"]
-        img = f'<img alt="" src="{thumb((out / (d["name"] + ".webp")).read_bytes(), st["page_rgb"])}">' if d["photo"] else ""
-        facts = [x for x in (draft.get("maker"), draft.get("size"), product["verdict"]) if x]
-        todo = ([] if draft.get("maker_known") else ["The maker is new: read about them before the listing goes on."]) + ([f"Check these claims on the label: {', '.join(draft['check'])}."] if draft.get("check") else [])
-        if d.get("busy"):
-            todo.append("Cut out of a busy photo: look whether a part of the pack is missing.")
-        why = [f"{p}: {w}" for p, w in d["tried"].items()]
-        parts.append(f"<article>{img}<h3>{esc(draft['name'])}</h3><p>{esc(' | '.join(facts))}</p>" + "".join(f"<p>{esc(t)}</p>" for t in todo)
-                     + (f"<p>Picture from {esc(d['photo'])}.</p>" if d["photo"] else "<p><b>No picture yet: a better photo is needed.</b></p>")
-                     + "".join(f"<p><small>{esc(w)}</small></p>" for w in why) + "</article>")
+def card(product, d, out, st):
+    """Encode a picture once, even when the page is saved after every draft."""
+    esc, draft = html.escape, product["draft"]
+    img = f'<img alt="" src="{thumb((out / (d["name"] + ".webp")).read_bytes(), st["page_rgb"])}">' if d["photo"] else ""
+    facts = [x for x in (draft.get("maker"), draft.get("size"), product["verdict"]) if x]
+    todo = [] if draft.get("maker_known") else ["The maker is new: read about them before the listing goes on."]
+    if draft.get("check"):
+        todo.append(f"Check these claims on the label: {', '.join(draft['check'])}.")
+    if d.get("busy"):
+        todo.append("Cut out of a busy photo: look whether a part of the pack is missing.")
+    why = [f"{p}: {w}" for p, w in d["tried"].items()]
+    return (f"<article>{img}<h3>{esc(draft['name'])}</h3><p>{esc(' | '.join(facts))}</p>" + "".join(f"<p>{esc(t)}</p>" for t in todo)
+            + (f"<p>Picture from {esc(d['photo'])}.</p>" if d["photo"] else "<p><b>No picture yet: a better photo is needed.</b></p>")
+            + "".join(f"<p><small>{esc(w)}</small></p>" for w in why) + "</article>")
+
+
+def page_text(parts, status, st):
     return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">'
             f"<title>Pictures for the new products</title><style>{CSS % st['page']}</style><h1>Pictures for the new products</h1>"
-            f"<p>{len(done)} drafts, {good} with a picture. Nothing here is on the website.</p>{''.join(parts)}</html>\n")
+            f"<p>{html.escape(status)} Nothing here is on the website.</p>{''.join(parts)}</html>\n")
+
+
+def read_drafts(path):
+    """Check the whole report before clear_old can withdraw any earlier output."""
+    report = json.loads(Path(path).read_text("utf-8"))
+    if not isinstance(report, dict) or not isinstance(report.get("products"), list):
+        raise ValueError("missing product list")
+    drafts = []
+    for row in report["products"]:
+        if not isinstance(row, dict) or row.get("verdict") not in ("ask", "linked", "not on the till") or "draft" not in row:
+            raise ValueError("incomplete product")
+        photos = row.get("photos")
+        if not isinstance(photos, list) or not photos or not all(isinstance(p, str) and p and "\0" not in p for p in photos):
+            raise ValueError("missing product photos")
+        draft = row["draft"]
+        if draft is None or row["verdict"] == "ask":
+            continue
+        if (not isinstance(draft, dict) or draft.get("photo") not in photos
+                or not isinstance(draft.get("name"), str) or not draft["name"].strip()
+                or any(not isinstance(draft.get(field), (str, type(None))) for field in ("maker", "size"))
+                or not isinstance(draft.get("check", []), list) or not all(isinstance(c, str) for c in draft.get("check", []))):
+            raise ValueError("incomplete draft")
+        drafts.append(row)
+    if len({name_of(p) for p in drafts}) != len(drafts):
+        raise ValueError("duplicate picture name")
+    return drafts
 
 
 def main(argv=None):
@@ -196,17 +225,29 @@ def main(argv=None):
 def make(args, out):
     st = render.load_style(args.style)
     st["rules"] = rules(args.style)
-    drafts = [p for p in json.loads(Path(args.report).read_text("utf-8"))["products"]
-              if p.get("draft") and p.get("verdict") in ("linked", "not on the till")]
+    try:
+        drafts = read_drafts(args.report)
+    except (OSError, ValueError):
+        write(args.page, page_text([], "Cannot read the intake report. Run photo intake again before reviewing pictures.", st).encode())
+        return 2
+    parts, good = [], 0
+
+    def refresh():
+        remaining = len(drafts) - len(parts)
+        status = f"{len(drafts)} drafts, {good} with a picture."
+        if remaining:
+            status += f" Work in progress, {remaining} remaining."
+        write(args.page, page_text(parts, status, st).encode())
+
+    refresh()  # An interruption before the first picture must not leave last time's drafts on the page.
     clear_old(out, {name_of(p) for p in drafts})
-    done = []
     for product in drafts:
-        done.append((product, picture(product, args.inbox, out, st, args.model, args.cache)))
-        print(f"{'pass' if done[-1][1]['photo'] else 'none'} {done[-1][1]['name']}", flush=True)
-        write(args.page, page_text(done, out, st).encode())
-    if not drafts:
-        write(args.page, page_text([], out, st).encode())
-    return 1 if any(d["photo"] is None for _, d in done) else 0
+        result = picture(product, args.inbox, out, st, args.model, args.cache)
+        good += result["photo"] is not None
+        parts.append(card(product, result, out, st))
+        refresh()
+        print(f"{'pass' if result['photo'] else 'none'} {result['name']}", flush=True)
+    return 1 if good < len(drafts) else 0
 
 
 if __name__ == "__main__":

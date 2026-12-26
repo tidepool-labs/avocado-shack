@@ -185,7 +185,7 @@ def last(db, rows):
 
 
 def room(adapter, chat):
-    """Whether a text of the console's may go to this chat now: only when an ordinary reply of Hass's still finds room behind it. Else it waits until the Mac has what is there."""
+    """Whether a text of the console's may go to this chat now. In Graham's one at a time waits for the Mac; the next one waits here."""
     spare = getattr(adapter, "spare", None)
     return spare is None or spare(chat)
 
@@ -223,7 +223,8 @@ def _note(db, chat, now):
 def hand_over(box, adapter, row, words):
     """Sends a text of the console's, if its reader is one of the console's people at this moment; whether it went, or None when it has to wait. `off` and `out` change that only alone
     with the sign-in file, and it is held here from the look at the settings until the text is handed over. So when they are done, no text goes out any more.
-    Nobody of the console's, or he got too many within the hour: the text is taken away. The file is in use right now: the text waits for the next time."""
+    Nobody of the console's, or he got too many within the hour: the text is taken away, also while the Mac is away. There is no room for it, or the file is
+    in use right now: the text waits for the next time."""
     from hass import console_server   # lazy: it imports this module
     with console_store.Store(box.console_state).unchanged() as free:
         if free is None:
@@ -232,9 +233,12 @@ def hand_over(box, adapter, row, words):
             people = console_server.settings(box.console_state)[2].values() if free else ()
         except console_server.Off:
             people = ()
+        if row["chat"] in people and not room(adapter, row["chat"]):
+            return False
         if row["chat"] in people and (note := _note(box.db, row["chat"], box._now())) is not None:
             try:
-                adapter.send(row["chat"], words, [])
+                aside = getattr(adapter, "send_aside", None)
+                aside(row["chat"], words) if aside else adapter.send(row["chat"], words, [])
             except Exception:   # it didn't go, so it doesn't count
                 box.db.execute("DELETE FROM console_handed WHERE id=?", (note,))
                 raise

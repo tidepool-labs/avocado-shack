@@ -225,10 +225,11 @@ class RelayStore:
         if state == 'confirmed' and not valid_receipt_guid(guid): state = 'unconfirmed'
         return dict(zip(('state', 'png_sha256', 'provider_guid', 'confirmed_at'), (state, digest, guid, stamp)))
 
-    def add(self, chat, text, pictures, now, shots=(), *, card=None) -> int:
-        """`shots`: PNG bytes (already checked) stored with the row, in one transaction."""
+    def add(self, chat, text, pictures, now, shots=(), *, card=None, aside=False) -> int:
+        """`shots`: PNG bytes (already checked) stored with the row, in one transaction. `aside`: a text of the console's (AGE-8149), see unacked."""
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            if aside: self.db.execute("CREATE TABLE IF NOT EXISTS aside(relay_id INTEGER PRIMARY KEY)")  # not there while the console was never used
             if card is not None:
                 row = self.db.execute("SELECT c.relay_id,r.chat,c.png_sha256 FROM card_receipt c JOIN relay r ON r.id=c.relay_id"
                                       " WHERE c.outbox_id=?", (card[0],)).fetchone()
@@ -238,6 +239,7 @@ class RelayStore:
                     return row[0]
             rid = self.db.execute("INSERT INTO relay(chat, text, pictures, created_at) VALUES (?, ?, ?, ?)",
                                   (chat, text, pictures, int(now))).lastrowid
+            if aside: self.db.execute("INSERT INTO aside VALUES (?)", (rid,))
             self.db.executemany("INSERT INTO picture VALUES (?, ?, ?, ?, ?)",
                                 [(rid, n, sha256(d).hexdigest(), len(d), d) for n, d in enumerate(shots)])
             if card is not None:
@@ -248,8 +250,11 @@ class RelayStore:
         self.db.execute("COMMIT")
         return rid
 
-    def unacked(self, chat) -> int:
-        return self.db.execute("SELECT COUNT(*) FROM relay WHERE chat = ? AND acked_at IS NULL", (chat,)).fetchone()[0]
+    def unacked(self, chat, aside=False) -> int:
+        """How many replies to this chat wait for the Mac. The console's texts are counted apart (`aside`), so none of them ever takes the place of a reply."""
+        if not self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'aside'").fetchone():
+            return 0 if aside else self.db.execute("SELECT COUNT(*) FROM relay WHERE chat = ? AND acked_at IS NULL", (chat,)).fetchone()[0]
+        return self.db.execute("SELECT COUNT(*) FROM relay WHERE chat = ? AND acked_at IS NULL AND (id IN (SELECT relay_id FROM aside)) = ?", (chat, aside)).fetchone()[0]
 
     def picture(self, rid, idx):
         """(sha256 hex, bytes) of a stored shot whose row is not yet acknowledged, else None."""
@@ -383,8 +388,14 @@ class RelaySender:
         return (self.owner_chat, *self.other_owner_chats)
 
     def spare(self, chat) -> bool:
-        """AGE-8149: whether one more text to this chat still leaves room for a reply. In G's chat no more than G_PENDING_MAX wait for the Mac, and the next one is refused."""
-        return self.g_chat is None or chat != self.g_chat or self.store.unacked(chat) < G_PENDING_MAX - 1
+        """AGE-8149: whether a text of the console's may go to this chat now. In G's chat one waits for the Mac at a time, beside his G_PENDING_MAX replies."""
+        return self.g_chat is None or chat != self.g_chat or self.store.unacked(chat, aside=True) == 0
+
+    def send_aside(self, chat, text):
+        """AGE-8149: a text of the console's. It never counts as one of the replies that wait."""
+        if (chat not in self.owner_chats and chat != self.g_chat) or not self.spare(chat) or len(text) > MAX_TEXT or bridge.SURROGATE_RE.search(text):
+            raise RelayRefused("reply refused")
+        return self.store.add(chat, text, 0, self.clock(), aside=True)
 
     def send(self, chat, text, attachments=()):
         """Stores the reply for the Mac to pull; returns the relay id (HASS-FAST-1: the stage log joins reply to message by it)."""

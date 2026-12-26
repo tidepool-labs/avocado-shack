@@ -89,7 +89,7 @@ class Margin:
     """Costed margin over one range. Unavailable: every number is None and `reason` says why."""
     state: str                      # shown | unavailable
     reason: "str | None"
-    coverage: coverage.SourceCoverage
+    sales_coverage: coverage.SourceCoverage   # only the sales source proves these intervals
     items: tuple = ()               # ItemMargin, highest profit first, ties by item
     revenue_cents: "int | None" = None
     cost: "Decimal | None" = None
@@ -100,6 +100,8 @@ class Margin:
     uncovered_cents: "int | None" = None
     gaps: tuple = ()                # Gap per reason, in reason order
     shop_margin: "Decimal | None" = None   # only when every counted line is costed
+    cost_as_of: "datetime | None" = None   # last verified cost update, independent of sales
+    cost_freshness: str = "unknown"
 
 
 def current_costs():
@@ -209,8 +211,8 @@ def margin(projection, book, window, now):
     if lines is None:
         return Margin("unavailable", why, cov)
     q = book.qualification
-    if (not q.source or q.as_of is None or utc(q.as_of) > utc(now)
-            or coverage.freshness(q.as_of, now, q.ceiling) == "unknown"):
+    cost_freshness = coverage.freshness(q.as_of, now, q.ceiling)
+    if not q.source or q.as_of is None or utc(q.as_of) > utc(now) or cost_freshness == "unknown":
         return Margin("unavailable", UNTRUSTED, cov)
     if not q.currency or q.currency != projection.qualification.currency:
         return Margin("unavailable", CURRENCY_DIFFERS, cov)
@@ -233,4 +235,5 @@ def margin(projection, book, window, now):
     omissions = tuple(Gap(reason, n, cents) for reason, (n, cents) in sorted(gaps.items()))
     return Margin("shown", None, cov, items, revenue, cost, profit, weighted, len(lines), sum(m.lines for m in items),
                   sum(g.revenue_cents for g in omissions), omissions,
-                  weighted if not omissions and cov.state == "measured" else None)
+                  weighted if not omissions and cov.state == "measured" else None,
+                  cost_as_of=utc(q.as_of), cost_freshness=cost_freshness)

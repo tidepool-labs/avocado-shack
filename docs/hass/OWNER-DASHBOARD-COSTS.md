@@ -26,6 +26,8 @@ A sale needs reconciled units and one verified, retained cost for its exact till
 and sold unit. Each cost must have `verified=true` and `forgotten=false` explicitly.
 The start is inclusive and the end is exclusive. An undated, ambiguous
 or unverified match leaves a gap. A cost never extends beyond its source's last update.
+Each result keeps the last successful cost update and its freshness separate from the
+sales coverage, even when the costs cover every line. Recent sales cannot refresh an older cost.
 
 Covered net item sales minus cost of goods gives gross profit. The weighted margin
 divides that profit by positive covered net item sales. Only display values are rounded.

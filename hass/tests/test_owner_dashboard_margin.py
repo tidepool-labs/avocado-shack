@@ -95,11 +95,22 @@ class Margin(unittest.TestCase):
         got = result(hour(16), book(qualification=replace(QUAL, as_of=z(2026, 12, 3, 16))))
         self.assertEqual(gaps(got), {margin.AFTER_STAMP: (2, 2250)})
 
+    def test_fresh_sales_cannot_make_older_costs_current(self):
+        earlier = NOW - timedelta(hours=1)
+        costs = book(qualification=replace(QUAL, as_of=earlier, ceiling=timedelta(seconds=1)))
+        for window, whole in ((hour(16), True), (THU_TO_NOON, False)):
+            with self.subTest(window=window):
+                got = result(window, costs)
+                self.assertEqual(got.state, "shown")
+                self.assertEqual(got.shop_margin is not None, whole)
+                self.assertEqual((got.cost_as_of, got.cost_freshness), (earlier, "stale"))
+                self.assertEqual((got.sales_coverage.as_of, got.sales_coverage.freshness), (NOW, "fresh"))
+
     def test_each_line_costed_does_not_fill_a_missing_interval(self):
         projection = qualified()
         short = replace(projection.qualification, spans=((z(2026, 12, 3, 16, 10), NOW),))
         got = result(hour(16), projection=replace(projection, qualification=short))
-        self.assertEqual(got.coverage.state, "partial")
+        self.assertEqual(got.sales_coverage.state, "partial")
         self.assertEqual((got.lines, got.costed), (2, 2))
         self.assertIsNotNone(got.margin)
         self.assertIsNone(got.shop_margin)

@@ -530,10 +530,14 @@ class BackgroundTests(unittest.TestCase):
 
     def test_failed_cleanups_are_immutable_and_a_retry_never_replaces_a_success(self):
         bare = Bare(self, photoOwnerCheck=True)
-        sha = bare.store(photo("jar-white-sheet"))
-        folder = photo_polish._folder(bare.media, sha)
-        failures = ("auth", "timeout", "no-hermes", "refused", "transport", "api")
-        for attempt, code in enumerate(failures):
+        data = photo("jar-white-sheet")
+
+        def original(quality):  # the same jar under a hash of its own
+            out = io.BytesIO()
+            Image.open(io.BytesIO(data)).save(out, "JPEG", quality=quality)
+            return bare.store(out.getvalue())
+
+        def fail(sha, attempt, code):
             stub = Stub(said={"ok": False, "code": code})
             thread = photo_polish.start(bare.media, sha, transport=stub, new_item=True)
             thread.join(5)
@@ -541,14 +545,31 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(photo_polish.latest(bare.media, sha), attempt)
             self.assertEqual(photo_polish.decision(bare.media, sha)["code"], code)
             self.assertFalse(photo_polish.decision(bare.media, sha)["verdict"])
-        before = {p: (p.stat().st_ino, p.read_bytes()) for p in folder.iterdir()}
-        edited = edit_of(photo("jar-white-sheet"))
+
+        def records():
+            return {p: (p.stat().st_ino, p.read_bytes()) for p in (bare.media / "polish").rglob("*") if p.is_file()}
+
+        failures = ("auth", "timeout", "no-hermes", "refused", "transport", "api")
+        for quality, code in enumerate(failures, 80):
+            with self.subTest(code=code):
+                sha = original(quality)
+                for attempt in range(3):
+                    fail(sha, attempt, code)
+                spent = Stub()
+                self.assertIsNone(photo_polish.start(bare.media, sha, transport=spent, new_item=True))
+                self.assertEqual(spent.calls, 0)
+        sha = bare.store(data)
+        fail(sha, 0, "auth")
+        before = records()
+        edited = edit_of(data)
         with mock.patch.object(photo_polish, "gate", return_value={"ok": False, "code": "text", "check_jpeg": edited}):
             thread = photo_polish.start(bare.media, sha, transport=Stub(edited), new_item=True)
             thread.join(5)
         self.assertEqual(photo_polish.to_check(bare.media, sha), edited)
         self.assertIsNone(photo_polish.to_check(bare.media, sha, attempt=0))
-        self.assertIsNone(photo_polish.start(bare.media, sha, transport=Stub(), new_item=True))
+        after = Stub()
+        self.assertIsNone(photo_polish.start(bare.media, sha, transport=after, new_item=True))
+        self.assertEqual(after.calls, 0)
         self.assertEqual(media.verify_store(bare.media)["result"], "ok")
         for p, ident in before.items():
             self.assertEqual((p.stat().st_ino, p.read_bytes()), ident)

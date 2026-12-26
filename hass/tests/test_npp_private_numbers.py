@@ -47,6 +47,27 @@ class Numbers(unittest.TestCase):
         self.assertEqual(pn.finance('3.50 per lb', answer_unit='each').selling_price, '3.50 per lb')
         self.assertIsNone(pn.finance('12 oz').selling_price)
 
+    def test_package_measurements_are_screened_but_not_stock(self):
+        for clause in ('12 oz', '454 g', '2 kg', '16 ounces', '0 oz', '12oz', '12 fl. oz',
+                       '750 mL', '1/2 lb', '1 gallon', 'have twelve ounces', 'stock 2 kg', '12 lb in stock'):
+            with self.subTest(clause=clause):
+                got = pn.finance(f'Jam; {clause}; cost $3; sell $8 each')
+                self.assertEqual((got.qty, got.cost, got.selling_price, got.public_words),
+                                 (None, '3.00', '8.00 each', 'Jam'))
+                self.assertTrue(all(n.amounts <= got.private for n in pn.values(clause)))
+
+    def test_measurements_do_not_conflict_with_separate_piece_counts(self):
+        local = dict(price_cents=None, cost_cents=None, quantity=454)
+        for clause, want in (('have 7 jars', 7), ('454 jars', 454), ('qty 0', 0), ('got two dozen', 24)):
+            for caption in (f'454 g; {clause}', f'{clause}; 454 g'):
+                with self.subTest(caption=caption):
+                    got = pn.finance(caption, local_answers=local)
+                    self.assertEqual((got.qty, got.has_qty, got.public_words), (want, True, ''))
+                    self.assertEqual(got.private, {454, want})
+        self.assertIsNone(pn.finance('454 g', local_answers=local).qty)
+        self.assertIsNone(pn.finance('454 g; have 7 jars', local_answers=dict(local, quantity=8)).qty)
+        self.assertIsNone(pn.finance('454 g; have 7 jars; have 8 jars').qty)
+
     def test_picture_exemption_needs_label_and_source_ocr_and_never_licenses_money(self):
         # A typed label size doesn't excuse another occurrence or a sticker.
         self.assertIsNone(pn.picture_problem('Jam 12 oz', 'Jam 12 oz', ['12 oz'], {12}))

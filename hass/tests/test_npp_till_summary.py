@@ -66,7 +66,9 @@ class CountAnswerTests(unittest.TestCase):
                 self.assertEqual((got.qty, got.has_qty, got.public_words, got.private), (0, True, "", frozenset()))
 
     def test_not_a_count(self):
-        for text in ("$12", "12.50", "12 dollars", "maybe 12", "about 12", "honey", "0.5", "0 or 12", "12 or 24", "call it jam"):
+        for text in ("$12", "12.50", "12 dollars", "maybe 12", "about 12", "honey", "0.5", "0 or 12", "12 or 24",
+                     "call it jam", "12 oz", "454 g", "2 kg", "16 ounces", "zero lb", "zero-lb", "0oz", "12 fl oz",
+                     "1 gallon", "750 mL", "12 lb in stock"):
             with self.subTest(text=text):
                 self.assertIsNone(private_numbers.count_answer(text))
 
@@ -176,6 +178,37 @@ class TillSummaryJourneyTests(npp_job.JobTests):
         self.work()
         self.assertEqual(self.transport.texts, [missing.COUNT])  # asked once: zero settles it
         self.assertIn("\nTill: Wildflower honey, $8.00 each, 0 in stock (", self.card_text())
+
+    def test_package_measurements_leave_stock_unknown_through_both_asks(self):
+        self.turn_on()
+        self.say("454 g; sell $8 each", photos=1)
+        self.work()
+        self.assertEqual(self.transport.texts, [missing.COUNT])
+        self.assertFalse(self.transport.cards)
+        for reply in ("16 ounces", "stock 750 mL"):
+            self.assertEqual(self.say(reply), "npp-working")
+            self.work()
+            self.assertEqual(self.transport.texts, [missing.COUNT, missing.COUNT])
+            if reply == "16 ounces":
+                self.assertFalse(self.transport.cards)
+        text = self.card_text()
+        self.assertIn("\nTill: Wildflower honey, $8.00 each, count not given", text)
+        self.assertNotIn(" in stock", text)
+        self.assert_unpublished()
+
+    def test_reply_with_measurement_and_explicit_piece_count_uses_only_pieces(self):
+        self.turn_on()
+        self.say("sell $8 each", photos=1)
+        self.work()
+        self.assertEqual(self.transport.texts, [missing.COUNT])
+        self.assertEqual(self.say(f"12 oz; {self.COUNT} jars"), "npp-working")
+        self.work()
+        self.assertEqual(self.transport.texts, [missing.COUNT])
+        self.assertIn(f"\nTill: Wildflower honey, $8.00 each, {self.COUNT} in stock", self.card_text())
+        texts = json.dumps([r[0] for r in self.conv.db.execute("SELECT texts_json FROM open_requests")])
+        self.assertNotIn(str(self.COUNT), texts)
+        self.assertNotIn("12 oz", texts)
+        self.assert_unpublished()
 
     def test_per_lb_basis_is_shown(self):
         self.turn_on()

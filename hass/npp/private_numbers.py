@@ -164,6 +164,13 @@ def _names_qty(part):
 
 
 _COUNT_TAIL = re.compile(r'\s+(?:in stock|of them|of these|on hand)$', re.I)
+_COUNT_PREFIX = re.compile(r'(?:got|have|qty|quantity|stock)\s*:?\s+(.+)', re.I)
+# The shared intake parser accepts units of measure for other callers; the NPP till count is unitless.
+_MEASURE_UNITS = frozenset({'lb', 'oz', 'kg', 'g', 'gallon'})  # canonical measured units from intake
+_PACKAGE_MEASURE = re.compile(
+    rf'(\d+(?:[.,/]\d+)*(?:\s+\d+/\d+)?|(?:{_WORD}[ -]+)?{_WORD}|half(?:\s+a)?|an?)\s*'
+    r'(?:fl\.?\s*oz|fluid\s+ounces?|lbs?|pounds?|oz|ounces?|mg|g|kg|(?:milli|kilo)?grams?|'
+    r'ml|cl|dl|l|(?:milli|centi|deci)?lit(?:er|re)s?|gallons?|gal|quarts?|qt|pints?|pt|cups?)', re.I)
 
 
 def count_answer(text):
@@ -173,9 +180,12 @@ def count_answer(text):
         return None
     core = _COUNT_TAIL.sub('', text.strip().rstrip('.!').strip())
     if '.' not in core and intake._parse_count(core) == 0:  # an explicit "0" / "zero (jars)": none in stock
+        leading = intake._lead(intake._clean(core).lower())
+        if leading is None or intake.UNIT_WORDS.get(leading[1]) in _MEASURE_UNITS:
+            return None  # the shared parser also allows zero in a unit of measure
         return Finance('', has_qty=True, qty=0)  # 0 is not a distinctive number to screen out of public text
     got = intake._parse_qty(core)
-    if not got or type(got[0]) is not int or not 0 < got[0] <= 100000:
+    if not got or got[1] in _MEASURE_UNITS or type(got[0]) is not int or not 0 < got[0] <= 100000:
         return None
     return Finance('', private=frozenset({got[0]}), has_qty=True, qty=got[0])
 
@@ -189,10 +199,11 @@ def finance(caption, *, answer_unit=None, local_answers=None):
     _, parsed = intake.caption_answers(caption)
     extra = intake.commerce_answers(local_answers)
     costs = {a['cost'] for a in (parsed, extra) if 'cost' in a}
-    counts = {a['qty'] for a in (parsed, extra) if 'qty' in a}
-    # Owner-typed evidence only: the reader's `extra` values guard against leaks (they join `private`) but never label.
     typed_costs = {parsed['cost']} if 'cost' in parsed else set()
-    typed_counts = {parsed['qty']} if 'qty' in parsed else set()
+    typed_counts, measured_counts, measure_tokens = set(), set(), set()
+    if 'qty' in parsed:
+        (measured_counts if parsed.get('qty_unit') in _MEASURE_UNITS else typed_counts).add(parsed['qty'])
+    reader_counts = {extra['qty']} if 'qty' in extra else set()
     prices, public_parts = [], []
     cost_said = qty_said = False  # a clause named the field, whether or not it could be read
     cost_unclear = qty_unclear = False  # a clause named the field but gave no one value for it
@@ -207,19 +218,30 @@ def finance(caption, *, answer_unit=None, local_answers=None):
             if (cost or explicit_unit) and (amount := intake._parse_money(words + ' dollars')):
                 atoms['cost' if cost else 'price'] = amount
                 remainder = ''
-        if quantity := re.fullmatch(r'(?:got|have|qty|quantity|stock)\s*:?\s+(.+)', part, re.I):
+        quantity = _COUNT_PREFIX.fullmatch(part)
+        if quantity:
             count = intake._parse_qty(quantity[1])
             if count and type(count[0]) is int and 0 <= count[0] <= 100000:
-                atoms['qty'], remainder = count[0], ''
+                atoms['qty'], atoms['qty_unit'] = count
+                remainder = ''
+        measured = 'qty' in atoms and atoms.get('qty_unit') in _MEASURE_UNITS
+        if measured:
+            measured_counts.add(atoms.pop('qty'))
+        if measure := _PACKAGE_MEASURE.fullmatch(_COUNT_TAIL.sub('', quantity[1] if quantity else part)):
+            measured, remainder = True, ''
+            numbers = values(measure[1])
+            amounts = {n for v in numbers for n in v.amounts}
+            measure_tokens.update(amounts)
+            if len(numbers) == 1 and len(amounts) == 1:
+                measured_counts.update(amounts)
         names_cost, names_qty = _names_cost(part), _names_qty(part)
         cost_said, qty_said = cost_said or names_cost or 'cost' in atoms, qty_said or names_qty or 'qty' in atoms
         cost_unclear = cost_unclear or (names_cost and 'cost' not in atoms)
-        qty_unclear = qty_unclear or (names_qty and 'qty' not in atoms)
+        qty_unclear = qty_unclear or (names_qty and 'qty' not in atoms and not measured)
         if 'cost' in atoms:
             costs.add(atoms['cost'])
             typed_costs.add(atoms['cost'])
         if 'qty' in atoms:
-            counts.add(atoms['qty'])
             typed_counts.add(atoms['qty'])
         priced = re.sub(r'\s+retail$', '', part, flags=re.I) if part.startswith('$') else part
         basis = _BASIS.search(priced)
@@ -233,14 +255,17 @@ def finance(caption, *, answer_unit=None, local_answers=None):
             if found := intake._parse_money(direct):
                 amount, remainder = found, ''
                 if 'qty' not in extra:
-                    counts.clear()  # the entire turn is a direct answer to the price question
-                    typed_counts.clear()
+                    typed_counts.clear()  # the entire turn is a direct answer to the price question
         if amount and unit in {'each', 'per lb'} and 'cost' not in atoms and not intake.unresolved_finance(remainder):
             prices.append((f'{amount} {unit}', (start, end)))
         if remainder:
             public_parts.append(remainder)
 
-    private = {n for cost in costs for n in (Decimal(cost), Decimal(cost) * 100)} | counts
+    # Reader and measurement numbers still screen public output. A reader repeating a typed measurement
+    # does not conflict with a separate piece count; other mismatches fail closed as before.
+    counts = typed_counts | (reader_counts - measured_counts)
+    private = ({n for cost in costs for n in (Decimal(cost), Decimal(cost) * 100)}
+               | typed_counts | reader_counts | measured_counts | measure_tokens)
     public = '; '.join(public_parts)
     unresolved = intake.unresolved_finance(public)
     if unresolved:

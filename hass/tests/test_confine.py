@@ -245,12 +245,14 @@ class TheRealServer(fixture.Case):
         self.addCleanup(path.unlink, missing_ok=True)
         return str(path)
 
+    def starter(self, name, before=""):
+        """A file that runs console_server.py's main. -I leaves PYTHONPATH out. CI's library path is added explicitly, without making it a read rule."""
+        source = "import os\nsys.path += [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p]\n"
+        return script(self.state.parent / name, source + textwrap.dedent(before) + "\nfrom hass import console_server\nsys.exit(console_server.main())\n")
+
     @contextmanager
     def running(self, port, *, before="", stderr=subprocess.PIPE, pass_fds=(), holder=True):
-        # -I leaves PYTHONPATH out. CI's library path is added explicitly, without making it a read rule.
-        source = "import os\nsys.path += [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p]\n"
-        source += textwrap.dedent(before) + "\nfrom hass import console_server\nsys.exit(console_server.main())\n"
-        start = script(self.state.parent / "start.py", source)
+        start = self.starter("start.py", before)
         with console_server._bound(port) if holder else nullcontext(), \
                 subprocess.Popen([sys.executable, "-I", "-B", start, "serve", "--host", self.host_json(port)], stdout=subprocess.PIPE, stderr=stderr, text=True, pass_fds=pass_fds) as run:
             try:
@@ -293,9 +295,8 @@ class TheRealServer(fixture.Case):
             run = subprocess.run(self.hold_command(self.host_json(port)), capture_output=True, text=True, timeout=10)
             self.assertEqual((run.returncode, json.loads(run.stdout)), (1, {"result": "door", "why": "port taken"}), run.stderr)
 
-    @staticmethod
-    def hold_command(host):
-        return [sys.executable, "-I", "-B", str(ROOT / "hass" / "console_server.py"), "hold", "--host", host]
+    def hold_command(self, host):
+        return [sys.executable, "-I", "-B", self.starter("door.py"), "hold", "--host", host]
 
     def test_holder_notifies_only_after_shutting_itself_in(self):
         order = mock.Mock()

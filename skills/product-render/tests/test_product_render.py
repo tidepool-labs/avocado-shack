@@ -116,6 +116,28 @@ class ProductRender(unittest.TestCase):
         Image.open(io.BytesIO(self.data)).save(b, "PNG", pnginfo=info)
         self.assertEqual(run(b.getvalue())[0], self.webp)
 
+    def test_phone_controls_on_a_renamed_screenshot_with_no_metadata(self):
+        for light in (True, False):
+            paper, ink = ("#d5e4ef", "#151515") if light else ("#171717", "white")
+            for omit in ("", "time", "battery", "swipe"):
+                with self.subTest(light=light, omit=omit):
+                    im = Image.new("RGB", (1170, 2532), paper)
+                    im.paste(Image.open(io.BytesIO(self.data)), (85, 766))
+                    draw = ImageDraw.Draw(im)
+                    if omit != "time":
+                        draw.text((100, 44), "9:30", fill=ink, font_size=38)
+                    if omit != "battery":
+                        draw.rounded_rectangle((992, 53, 1072, 82), radius=7, outline=ink, width=3)
+                    if omit != "swipe":
+                        draw.rounded_rectangle((388, 2486, 782, 2500), radius=7, fill=ink)
+                    b = io.BytesIO()
+                    im.resize((900, 1948)).save(b, "JPEG", quality=85)
+                    if omit:
+                        self.assertEqual(render.open_photo(b.getvalue()).size, (900, 1948))
+                    else:
+                        with self.assertRaisesRegex(render.Held, "screenshot"):
+                            render.open_photo(b.getvalue())
+
     def test_a_screenshot_name_holds_even_with_no_metadata_and_no_stale_output(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

@@ -42,6 +42,32 @@ def screenshot_name(photo):
     return re.fullmatch(r"screen[ _-]*(?:shot|capture)(?:[ ._-]*\(?[0-9].*)?", Path(photo).stem, re.I) is not None
 
 
+def phone_controls(im):
+    """A renamed, stripped capture can still show all three phone controls."""
+    w, h = im.size
+    if w < 400 or h < 1.8 * w:
+        return False
+
+    def marks(y):
+        # Compare the ends at a common width. Look for ink on plain strips
+        # on either a light or a dark screen, away from the product.
+        strip = im.crop((0, y, w, y + w // 10)).convert("L").resize((400, 40))
+        grey = np.asarray(strip, dtype=np.int16)
+        ink = np.abs(grey - np.median(grey)) > 90
+        if ink.mean() > .15:
+            return []
+        return cv2.connectedComponentsWithStats(ink.astype(np.uint8))[2][1:]
+
+    # Solid, centred swipe bar. It must coincide with both clock digits
+    # at top left and a battery-sized mark at top right.
+    if not any(80 <= width <= 176 and 3 <= height <= 9 and abs(x + width / 2 - 200) <= 6 and count >= .8 * width * height
+               for x, _, width, height, count in marks(h - w // 10)):
+        return False
+    top = marks(0)
+    digits = sum(8 <= x <= 106 and 2 <= width <= 14 and 7 <= height <= 18 for x, _, width, height, _ in top)
+    return digits >= 3 and any(310 <= x <= 373 and 18 <= width <= 38 and 6 <= height <= 18 for x, _, width, height, _ in top)
+
+
 def sha(data) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -60,7 +86,10 @@ def open_photo(data):
     for maker in (im.info.get("Software"), im.getexif().get(305)):
         if isinstance(maker, str) and re.fullmatch(r"screen[ _-]*(?:shot|capture)", maker.strip(), re.I):
             raise Held(SCREENSHOT)
-    return ImageOps.exif_transpose(im).convert("RGB")
+    upright = ImageOps.exif_transpose(im).convert("RGB")
+    if phone_controls(upright):
+        raise Held(SCREENSHOT)
+    return upright
 
 
 # ------------------------------------------------------------------ light: turn the photo's own paper into the page colour

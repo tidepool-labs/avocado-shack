@@ -1,6 +1,6 @@
 # Part 1, points 3 to 8: the console port with nothing real on it
 
-After points 1 and 2 of CONSOLE-GO-LIVE.md. The door (`hass-console-door`) holds the port, the console is stopped: beside it this doesn't start. Never send a real cookie or form. Stop and take off the routes if a check fails.
+After points 1 and 2 of CONSOLE-GO-LIVE.md. Both doors (`hass-console-door@a` and `hass-console-door@b`) hold the port, and the console is stopped: beside it this doesn't start. Never send a real cookie or form. Take off the routes first if a check fails.
 ```sh
 stand() { python3 -B -I deploy/console-worker/stand_in.py "$@"; }
 marks=/private/new-marks.jsonl; log=/private/new-witness.jsonl # choose new paths in a private directory

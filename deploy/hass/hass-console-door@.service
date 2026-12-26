@@ -1,0 +1,14 @@
+[Unit]
+Description=Hass console door %i: keeps the local port without listening (AGE-8149; template, not installed by default)
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+WorkingDirectory=%h/.local/share/hass/runtime
+ExecStart=/usr/bin/python3 -B -I %h/.local/share/hass/runtime/hass/console_server.py hold --host %h/.local/state/hass/host/host.json
+Restart=always
+RestartSec=1
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true

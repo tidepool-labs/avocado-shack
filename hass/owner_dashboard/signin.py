@@ -7,7 +7,7 @@ imports no writer. `people` maps the name somebody types, in small letters, to a
 - The first time, Hass texts a link. Opening it shows a button and changes nothing: Messages opens links on its own to draw a preview. The page is
   the same for any link: its secret stands behind the #, which a browser keeps to itself, so it is in no server's log on the way here. Pressing the
   button sends it in the form, spends the link, signs the phone in and goes to his own page, to make a passkey or a password.
-- Later: Face ID or a fingerprint, or the name and password. On a device we don't remember, six digits by text as well.
+- Later: Face ID or a fingerprint, or the name and password if the host allows passwords. On a device we don't remember, six digits by text as well.
 - A wrong name, a wrong password, a locked one: the visitor always gets the page that asks for the six digits, and there the same sentence.
   `tell(who, words, until=None)`, where `until` is the moment the code in it stops working, must only put the text in a queue: a page that waits for a right password's text to go out would be slower, and say so.
 - The cookies are random secrets, not identities: `verify` asks the store whose session it is, on every request. They are for this one host
@@ -86,6 +86,7 @@ class _Visit:
     people: dict = field(repr=False)
     tell: object
     who: str | None = field(repr=False)   # the owner the gate let through, else None
+    passwords: bool
 
     @property
     def session(self):
@@ -147,8 +148,9 @@ def _unb64(text):
 
 FIRST = _go("sign-in", outcome="denied")   # nobody is signed in here
 SPENT = _show("Link not valid", "<h1>That link doesn't work any more.</h1><p>It works once, for ten minutes. Text the word console to Hass for a new one.</p>", 403, "denied")
-UNKNOWN = _show("Not signed in", f"<h1>That didn't work.</h1><p>This passkey isn't one of ours, or the page was open for more than five minutes.</p>{AGAIN}"
-                                 "<p>No passkey here yet? Use your password, or text the word console to Hass. He sends you a link.</p>", 403, "denied")
+_UNKNOWN = f"<h1>That didn't work.</h1><p>This passkey isn't one of ours, or the page was open for more than five minutes.</p>{AGAIN}"
+UNKNOWN = _show("Not signed in", _UNKNOWN + "<p>No passkey here yet? Use your password, or text the word console to Hass. He sends you a link.</p>", 403, "denied")
+UNKNOWN_WITHOUT_PASSWORD = _show("Not signed in", _UNKNOWN + "<p>No passkey here yet? Text the word console to Hass. He sends you a link.</p>", 403, "denied")
 
 
 # signing in
@@ -178,19 +180,20 @@ def _locked(visit, who):
     visit.text(who, LOCKED_TEXT)
 
 
-def _passkey_form(action, challenge, label, **more):
+def _passkey_form(action, challenge, label, *, passwords, **more):
     data = "".join(f' data-{k}="{escape(v)}"' for k, v in {"challenge": _b64(challenge), **more}.items())
     names = ("client", "data") if more else ("id", "client", "data", "signature")
+    again = "Try again, or use a password." if passwords else "Please try again."
     return (f'<form class="filters" id="passkey" method="post" action="{action}"{data}>' + "".join(f'<input type="hidden" name="{n}">' for n in names)
-            + f'<button type="submit">{label}</button></form><p id="passkey-note" hidden>That didn\'t work. Try again, or use a password.</p>')
+            + f'<button type="submit">{label}</button></form><p id="passkey-note" hidden>That didn\'t work. {again}</p>')
 
 
 def _sign_in_page(visit):
-    return _show("Sign in", "<h1>Avocado Shack</h1>" + _passkey_form("passkey", visit.store.challenge(visit.now), "Sign in with Face ID or fingerprint")
-                 + '<details><summary>Use a password</summary><form class="filters" method="post" action="password"><label for="name">Your first name</label>'
-                   '<input id="name" name="name" autocomplete="username" required maxlength="80"><label for="password">Password</label>'
-                   '<input id="password" name="password" type="password" autocomplete="current-password" required maxlength="200"><button type="submit">Sign in</button></form></details>'
-                   "<p>First time here, or a new phone? Text the word console to Hass. He sends you a link.</p>", script=PASSKEY)
+    password = ('<details><summary>Use a password</summary><form class="filters" method="post" action="password"><label for="name">Your first name</label>'
+                '<input id="name" name="name" autocomplete="username" required maxlength="80"><label for="password">Password</label>'
+                '<input id="password" name="password" type="password" autocomplete="current-password" required maxlength="200"><button type="submit">Sign in</button></form></details>')
+    return _show("Sign in", "<h1>Avocado Shack</h1>" + _passkey_form("passkey", visit.store.challenge(visit.now), "Sign in with Face ID or fingerprint", passwords=visit.passwords)
+                 + (password if visit.passwords else "") + "<p>First time here, or a new phone? Text the word console to Hass. He sends you a link.</p>", script=PASSKEY)
 
 
 def _link_page(visit):
@@ -210,7 +213,7 @@ def _use_passkey(visit):
     session, more = visit.store.sign_in(*map(_unb64, visit.fields("id", "client", "data", "signature")), _cookie(visit.request, DEVICE), visit.now, _send_code(visit))
     if session is not None:
         return _go("./", _set(COOKIE, *session), outcome="signed-in")
-    return _ask_code(more) if more.pending else UNKNOWN
+    return _ask_code(more) if more.pending else (UNKNOWN if visit.passwords else UNKNOWN_WITHOUT_PASSWORD)
 
 
 def _use_password(visit):
@@ -225,20 +228,20 @@ def _use_password(visit):
 def _code_page(visit, wrong=False):
     if _cookie(visit.request, WAITING) is None:
         return FIRST
+    no_text = "Then the name or password wasn't right, or it is locked for a while." if visit.passwords else "Please try signing in again."
     return _show("Your code", "<h1>Your code</h1>" + ("<p><strong>That didn't work.</strong> A code works once, for five minutes and three tries.</p>" if wrong else "")
                  + "<p>If what you gave was right, Hass is texting you six digits now.</p>"
                    '<form class="filters" method="post" action="code"><label for="code">Six digits</label><input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" required maxlength="12">'
-                   f'<button type="submit">Sign in</button></form><p>No text after a minute? Then the name or password wasn\'t right, or it is locked for a while.</p>{AGAIN}',
+                   f'<button type="submit">Sign in</button></form><p>No text after a minute? {no_text}</p>{AGAIN}',
                  403 if wrong else 200, "denied" if wrong else "shown")
 
 
 def _use_code(visit):
     code, = visit.fields("code")
     pending = _cookie(visit.request, WAITING)
-    who = visit.store.whose(pending)
-    got, locked = visit.store.confirm(pending, "".join(code.split()), visit.now)
+    got, locked = visit.store.confirm(pending, "".join(code.split()), visit.now, passwords=visit.passwords)
     if locked:
-        _locked(visit, who)
+        _locked(visit, visit.store.whose(pending))
     return _code_page(visit, wrong=True) if got is None else _signed_in(visit, got, "./")
 
 
@@ -253,13 +256,13 @@ def _account(visit, note=""):
     name = next((n for n, who in visit.people.items() if who == visit.who), "owner").title()
     rows = "".join(f'<li>Made {_day(made)}, last used {_day(used)}<form class="filters" method="post" action="remove-passkey"><input type="hidden" name="id" value="{_b64(i)}">'
                    '<button type="submit">Remove</button></form></li>' for i, made, used in visit.store.mine(visit.session, visit.now))
+    password = ('<section class="card"><h2>Password</h2><p>For a device without Face ID or fingerprint. Each time you sign in with it, Hass also texts you six digits. A new password signs your other devices out.</p>'
+                '<form class="filters" method="post" action="new-password"><label for="password">New password, at least 12 characters</label>'
+                '<input id="password" name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="200"><button type="submit">Save the password</button></form></section>')
     return _show("How you sign in", f'<h1>How you sign in, {escape(name)}</h1><p><a href="./">Go to the shop\'s numbers</a></p>' + (f"<p><strong>{escape(note)}</strong></p>" if note else "")
                  + '<section class="card"><h2>Face ID or fingerprint</h2><p>The easiest way. Your face or finger never leaves your phone.</p>'
-                 + _passkey_form("new-passkey", challenge, "Set it up on this device", person=_b64(person), name=name, has=" ".join(map(_b64, has))) + f"<ul>{rows}</ul></section>"
-                 + '<section class="card"><h2>Password</h2><p>For a device without Face ID or fingerprint. Each time you sign in with it, Hass also texts you six digits. A new password signs your other devices out.</p>'
-                   '<form class="filters" method="post" action="new-password"><label for="password">New password, at least 12 characters</label>'
-                   '<input id="password" name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="200"><button type="submit">Save the password</button></form></section>'
-                   '<section class="card"><h2>Sign out everywhere</h2><p>Signs out every phone and computer, this one too.</p>'
+                 + _passkey_form("new-passkey", challenge, "Set it up on this device", passwords=visit.passwords, person=_b64(person), name=name, has=" ".join(map(_b64, has))) + f"<ul>{rows}</ul></section>"
+                 + (password if visit.passwords else "") + '<section class="card"><h2>Sign out everywhere</h2><p>Signs out every phone and computer, this one too.</p>'
                    '<form class="filters" method="post" action="sign-out"><button type="submit">Sign out everywhere</button></form></section>', 400 if note else 200, script=ACCOUNT)
 
 
@@ -306,11 +309,12 @@ PAGES = {
     "/new-password": (None, _new_password, True),
     "/sign-out": (None, _sign_out, True),
 }
+PASSWORD_PAGES = frozenset({"/password", "/new-password"})
 
 
-def front(request, form=(), *, now, config=OFF, store=None, sources=None, people=None, tell=None):
+def front(request, form=(), *, now, config=OFF, store=None, sources=None, people=None, tell=None, passwords=False):
     """The Response to `request`; `form` is the (name, value) pairs of a posted form, read by the host only for a POST to one of PAGES."""
-    response = _front(request, tuple(form), now, config, store, sources, people or {}, tell)
+    response = _front(request, tuple(form), now, config, store, sources, people or {}, tell, passwords is True)
     return replace(response, body=b"") if request.method == "HEAD" else response
 
 
@@ -347,9 +351,11 @@ def _private_page(response, grant, now, *, account=False):
     return replace(response, body=body, headers=headers)
 
 
-def _front(request, form, now, config, store, sources, people, tell):
+def _front(request, form, now, config, store, sources, people, tell, passwords):
     if store is None or tell is None or not _owners(config, people):
         return views.DENIED
+    if not passwords and request.path in PASSWORD_PAGES:
+        return views.NOT_FOUND
     start = monotonic()
 
     def clock():
@@ -382,7 +388,7 @@ def _front(request, form, now, config, store, sources, people, tell):
         # Check after delivery, once the page is listening for sign-out. No challenge or data read.
         return _private_page(views.Response(200, b"", "shown"), grant, clock(), account=True)
     try:
-        response = page(_Visit(request, form, now, store, people, tell, grant and grant.entitlement.principal))
+        response = page(_Visit(request, form, now, store, people, tell, grant and grant.entitlement.principal, passwords))
         if signed_in and response.body:
             return _private_page(response, access.authorize(request, config, sign_in, clock()), clock(), account=True)
         return response

@@ -7,6 +7,7 @@ a form that waited and still counts after its time, or after the console was swi
 a page that waits for the text of a right password; a code in the transcript or a secret in the log; a changed schema that keeps a session alive;
 an emergency switch-off that waits for the console or says it is gone while the port is still taken; a connection from another user that gets a visitor's place.
 A door that listens, gives up the port when the server stops, or is counted by off --fresh; a server that mistakes its own bind for a holder.
+Password forms that still make a visitor wait when turned off, or an old password code that still signs in.
 """
 import errno
 import http.client
@@ -29,13 +30,14 @@ from unittest import mock
 from urllib.parse import urlencode
 
 from hass import console_credentials, console_passkeys, console_server as server, console_store, console_words, conversation, editor, voice
-from hass.owner_dashboard import views
+from hass.owner_dashboard import signin, views
 from hass.tests.owner_dashboard_fixtures import IDENTITY, NOW, every_status_rows, till_state
 from hass.tests.test_console_passkeys import Phone
 
 MIKE, GRAHAM = "iMessage;-;mike@shop.example", "iMessage;-;graham@shop.example"
 HOST, PASSWORD = "shop.example", "plum jam on rye bread"
-BLOCK = {"on": True, "site": f"https://{HOST}", "port": 8471, "people": {"mike": MIKE, "graham": GRAHAM}}
+BLOCK = {"on": True, "site": f"https://{HOST}", "port": 8471, "people": {"mike": MIKE, "graham": GRAHAM}, "passwords": True}
+NO_PASSWORDS = {k: v for k, v in BLOCK.items() if k != "passwords"}
 FORM = {"Content-Type": server.FORM, "Origin": BLOCK["site"]}
 
 
@@ -56,7 +58,9 @@ class Case(unittest.TestCase):
 
 class Settings(Case):
     def test_it_is_off_unless_everything_is_right(self):
-        self.assertEqual(server.settings(self.state), (BLOCK["site"], 8471, BLOCK["people"]))
+        for block, passwords in ((NO_PASSWORDS, False), ({**BLOCK, "passwords": False}, False), (BLOCK, True)):
+            self.set(block)
+            self.assertEqual(server.settings(self.state), (BLOCK["site"], 8471, BLOCK["people"], passwords))
         for why, block in (("off", None), ("off", {**BLOCK, "on": "true"}), ("off", {**BLOCK, "on": 1}), ("off", [BLOCK]), ("console", {**BLOCK, "owners": []}),
                            ("console", {k: v for k, v in BLOCK.items() if k != "people"}), ("site", {**BLOCK, "site": "http://shop.example"}), ("site", {**BLOCK, "site": 7}),
                            ("port", {**BLOCK, "port": "8471"}), ("port", {**BLOCK, "port": True}), ("port", {**BLOCK, "port": 80}), ("people", {**BLOCK, "people": {}}),
@@ -71,6 +75,13 @@ class Settings(Case):
         self.assertRaises(server.Off, server.settings, self.state)
         (self.state / "config.json").unlink()
         self.assertRaises(server.Off, server.settings, self.state)
+
+    def test_only_json_booleans_are_accepted_for_passwords(self):
+        for value in (None, 0, 1, "true", "false", [], {}):
+            with self.subTest(value=value):
+                self.set({**BLOCK, "passwords": value})
+                with self.assertRaisesRegex(server.Off, "^passwords$"):
+                    server.settings(self.state)
 
 
 class PeerTable(unittest.TestCase):
@@ -226,6 +237,53 @@ class OverTheSocket(Case):
         self.assertEqual(len(seen), 1, seen)
         self.assertEqual(len(self.outbox()), before + 1)
 
+    def test_password_pages_are_absent_before_reading_or_waiting_when_disabled(self):
+        phone = self.phone()
+        pages = (("/admin/sign-in", {}, b'action="password"', b'action="passkey"'),
+                 ("/admin/account", phone, b'action="new-password"', b'action="new-passkey"'))
+        for path, headers, hidden, _ in pages:
+            self.assertIn(hidden, self.ask("GET", path, headers=headers)[2])
+        for block in (NO_PASSWORDS, {**BLOCK, "passwords": False}):
+            self.set(block)
+            for path, headers, hidden, kept in pages:
+                status, _, page = self.ask("GET", path, headers=headers)
+                self.assertEqual(status, 200)
+                self.assertNotIn(hidden, page)
+                self.assertIn(kept, page)
+            with mock.patch.object(server.Handler, "_form") as read, mock.patch.object(server, "_turn") as turn, \
+                    mock.patch.object(self.server.console._at_once, "acquire") as place, mock.patch.object(self.server.console, "_may_try") as counted, \
+                    mock.patch.object(console_credentials, "_slow") as slow:
+                for path in ("/admin/password", "/admin/new-password"):
+                    for method, body in (("GET", None), ("HEAD", None), ("POST", b"\xff")):
+                        status, headers, page = self.ask(method, path + "?bad=%ff", body, phone)
+                        self.assertEqual((status, page, headers["Set-Cookie"]), (404, b"" if method == "HEAD" else views.NOT_FOUND.body, None))
+                for action in (read, turn, place, counted, slow):
+                    action.assert_not_called()
+
+    def test_an_old_password_code_cannot_sign_in_while_disabled_and_the_password_stays(self):
+        phone = self.phone()
+        self.assertEqual(self.post("/admin/new-password", phone, password=PASSWORD)[0], 303)
+        asked = self.post("/admin/password", name="Mike", password=PASSWORD)
+        self.assertEqual(asked[1]["Location"], "code")
+        waiting = self.cookies(asked)
+        code = re.search(r"is ([0-9]{6})\.", self.outbox()[-1][1])
+        assert code is not None
+        with closing(sqlite3.connect(self.store._path)) as db:
+            password = db.execute("SELECT * FROM passwords").fetchall()
+            pending = db.execute("SELECT * FROM codes").fetchall()
+            self.set(NO_PASSWORDS)
+            for cookie in (waiting, {"Cookie": waiting["Cookie"].replace(signin.WAITING + "=", signin.WAITING + "=passkey.")}):
+                got = self.post("/admin/code", cookie, code=code[1])
+                self.assertEqual((got[0], got[1]["Set-Cookie"]), (403, None))
+            self.assertEqual(db.execute("SELECT * FROM codes").fetchall(), pending)
+            self.assertEqual(db.execute("SELECT * FROM passwords").fetchall(), password)
+            self.assertTrue(password and pending)
+        self.assertEqual(self.post("/admin/password", name="Mike", password=PASSWORD)[0], 404)
+        self.assertEqual(self.post("/admin/new-password", phone, password="buttered crumpets")[0], 404)
+        self.set(BLOCK)
+        self.assertEqual(self.post("/admin/password", name="Mike", password=PASSWORD)[0], 303)
+        self.assertEqual(len(self.outbox()), 3)   # the changed password and the two enabled requests for a code
+
     def test_switching_off_or_taking_a_person_out_works_at_once(self):
         mike, graham = self.phone(), self.phone(GRAHAM)
         self.set({**BLOCK, "people": {"graham": GRAHAM}})
@@ -368,8 +426,10 @@ class OverTheSocket(Case):
         phone = self.phone()
         self.post("/admin/new-password", phone, password=PASSWORD)
         texts, real, front, link = len(self.outbox()), server.settings, server.signin.front, self.store.new_link(MIKE, NOW)
-        for change in ({"on": False}, {"people": {"graham": GRAHAM}}):
+        for change in ({"on": False}, {"people": {"graham": GRAHAM}}, {"passwords": False}):
             for path, form in (("/admin/sign-in", None), ("/admin/password", {"name": "mike", "password": PASSWORD})):
+                if "passwords" in change and path != "/admin/password":
+                    continue
                 for when in ("in the queue", "after his turn came"):
                     with self.subTest(change=change, path=path, when=when):
                         self.set(BLOCK)

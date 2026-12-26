@@ -18,6 +18,7 @@ import unittest
 from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
+from types import EllipsisType
 from unittest import mock
 
 from hass import console_credentials as cc, console_passkeys as cp, console_store, console_words, statebackup
@@ -42,11 +43,13 @@ class Case(unittest.TestCase):
         cheap.start()
         self.addCleanup(cheap.stop)
 
-    def ask(self, method="GET", path="/", query=(), form=(), cookie=None, now=NOW, config=ON, store=..., headers=(), tell=..., origin=SITE):
+    def ask(self, method="GET", path="/", query=(), form=(), cookie=None, now=NOW, config=ON, store: object = ..., headers=(), tell: object = ..., origin: str | None = SITE,
+            passwords: bool | EllipsisType = True):
         """`origin`: a browser says with every form where it comes from."""
         headers = (*headers, *(() if cookie is None else (("cookie", cookie),)), *((("Origin", origin),) if method == "POST" and origin is not None else ()))
         return signin.front(views.Request(method, path, query, headers), form, now=now, config=config, store=self.store if store is ... else store,
-                            sources={"till": self.till}, people={"mike": MIKE, "graham": GRAHAM}, tell=(lambda *text, **more: self.texts.append(text)) if tell is ... else tell)
+                            sources={"till": self.till}, people={"mike": MIKE, "graham": GRAHAM}, tell=(lambda *text, **more: self.texts.append(text)) if tell is ... else tell,
+                            **({} if passwords is ... else {"passwords": passwords}))
 
     def press(self, link, now=NOW, **kw):
         return self.ask("POST", "/sign-in", form=(("t", link),), now=now, **kw)
@@ -174,8 +177,8 @@ class WhoMayLook(Case):
     def test_switched_off_the_sign_in_page_is_the_same_denial_and_uses_nothing(self):
         link = self.store.new_link(MIKE, NOW)
         for method, form in (("GET", ()), ("POST", (("t", link),))):
-            for kw in ({"config": OFF}, {"store": None}, {"tell": None}):
-                self.assertIs(self.ask(method, "/sign-in", (("t", link),), form, **kw), views.DENIED)
+            for config, store, tell in ((OFF, ..., ...), (ON, None, ...), (ON, ..., None)):
+                self.assertIs(self.ask(method, "/sign-in", (("t", link),), form, config=config, store=store, tell=tell), views.DENIED)
         self.assertEqual(self.press(link).status, 303)
 
     def test_other_methods_and_a_link_on_other_pages(self):
@@ -196,17 +199,17 @@ class Signing(Case):
         """The challenge in a page, as the script takes it."""
         return signin._unb64(re.search(rb'data-challenge="([^"]+)"', page.body)[1].decode())
 
-    def enrolled(self):
+    def enrolled(self, *, passwords=True):
         """(the cookies of Mike's phone, the phone with a passkey made on his page)."""
-        cookies, phone = self.cookies(self.press(self.store.new_link(MIKE, NOW))), Phone()
-        client, data = phone.make(self.asked(self.ask(path="/account", cookie=cookies)))
-        got = self.post("/new-passkey", cookies, client=cp._b64(client), data=cp._b64(data))
+        cookies, phone = self.cookies(self.press(self.store.new_link(MIKE, NOW), passwords=passwords)), Phone()
+        client, data = phone.make(self.asked(self.ask(path="/account", cookie=cookies, passwords=passwords)))
+        got = self.ask("POST", "/new-passkey", cookie=cookies, form=(("client", cp._b64(client)), ("data", cp._b64(data))), passwords=passwords)
         self.assertEqual((got.status, dict(got.headers)["Location"]), (303, "account"))
         return cookies, phone
 
-    def touch(self, phone, cookie=None):
-        parts = phone.answer(self.asked(self.ask(path="/sign-in")))
-        return self.post("/passkey", cookie, **dict(zip(("id", "client", "data", "signature"), map(cp._b64, parts))))
+    def touch(self, phone, cookie=None, *, passwords=True):
+        parts = phone.answer(self.asked(self.ask(path="/sign-in", passwords=passwords)))
+        return self.ask("POST", "/passkey", cookie=cookie, form=tuple(zip(("id", "client", "data", "signature"), map(cp._b64, parts))), passwords=passwords)
 
     def test_a_passkey_from_the_link_to_the_next_sign_in(self):
         cookies, phone = self.enrolled()
@@ -226,6 +229,22 @@ class Signing(Case):
         tablet = next(c for c in self.cookies(done).split("; ") if c.startswith(signin.DEVICE))
         self.assertEqual((dict(self.touch(phone, tablet).headers)["Location"], self.texts), ("./", []))   # from now on the tablet is known
         self.assertIs(self.touch(Phone(b"passkey-canary-9999")), signin.UNKNOWN)
+
+    def test_without_passwords_a_new_passkey_device_can_still_enter_its_code(self):
+        cookies, phone = self.enrolled(passwords=False)
+        for path in ("/password", "/new-password"):
+            self.assertIs(self.ask("POST", path, cookie=cookies, origin=None, passwords=...), views.NOT_FOUND)
+        got = self.touch(phone, passwords=False)
+        self.assertEqual(dict(got.headers)["Location"], "code")
+        code = re.search(r"is ([0-9]{6})\.", self.texts[-1][1])
+        assert code is not None
+        form = (("code", code[1]),)
+        waiting = self.cookies(got)
+        with mock.patch.object(self.store, "_wrong", side_effect=AssertionError("counted like a password")):
+            wrong = self.ask("POST", "/code", form=(("code", "bad"),), cookie=waiting, passwords=False)
+            self.assertEqual(wrong.status, 403)
+        done = self.ask("POST", "/code", form=form, cookie=waiting, passwords=False)
+        self.assertEqual(self.ask(cookie=self.cookies(done), passwords=False).status, 200)
 
     def test_a_stranger_learns_nothing_from_the_password_page(self):
         cookies = self.phone()

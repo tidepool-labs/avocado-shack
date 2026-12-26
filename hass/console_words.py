@@ -284,7 +284,7 @@ def take(conv, msg):
     from hass import console_server   # lazy: it imports this module
     store = console_store.Store(conv.sdir)
     try:
-        site, _, people = console_server.settings(conv.sdir)
+        site, _, people, _ = console_server.settings(conv.sdir)
         on = msg.chat in people.values()
     except console_server.Off:
         on = False

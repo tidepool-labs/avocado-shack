@@ -10,7 +10,8 @@ settings every page is the same fixed refusal.
 can be kept between the last look at the settings and the change, and both end every session, link, code and remembered device of those concerned.
 That comes first. "failed" means: they may be signed out, but the settings may be the old ones; do it again. When it goes on failing, something holds the
 sign-in file: stop the server, then do it again. A sign-in file that is damaged is set aside: then everybody is signed out and begins with a new link.
-Use `off --fresh` after a suspected break-in: it switches off first, sets the whole console folder aside without opening it, then checks the port.
+After a suspected break-in, take down the outside routes, stop the console and check that its cgroup is empty, then use `off --fresh`.
+It switches off, sets the whole console folder aside without opening it, then checks the port. See docs/hass/OWNER-DASHBOARD.md.
 Editing the file by hand also counts from the next look on, but it ends nothing and has no such lock: use the commands.
 
 It listens on 127.0.0.1 only. `hold` keeps the port when the server is down, without listening. The website is plain files and can't check a sign-in, so one day the path /admin alone is passed on to here; that is
@@ -122,7 +123,7 @@ def _bound(port):
     return door
 
 
-def _hold(state, port):
+def _hold(port):
     try:
         door = _bound(port)
     except OSError as exc:
@@ -133,16 +134,10 @@ def _hold(state, port):
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) if address else nullcontext() as notice:
             if notice is not None:
                 notice.connect("\0" + address[1:] if address.startswith("@") else address)
-            confine.shut_in([state], [])   # edits can replace the settings file; the holder never writes here
+            confine.shut_in([], [])
             if notice is not None:
                 notice.sendall(b"READY=1")
-        while True:
-            time.sleep(0.5)
-            try:
-                if _hold_port(state) != port:
-                    return 3
-            except Off:   # no new port yet; keep the one we have
-                pass
+        signal.pause()   # SIGTERM ends the process; nothing to read or poll
 
 
 def _at_the_port(sock):
@@ -178,7 +173,7 @@ def _at_the_port(sock):
 
 
 def settings(state):
-    """(site, port, {name: chat}) from the settings as they are now, or Off."""
+    """(site, port, {name: chat}, passwords) from the settings as they are now, or Off."""
     try:
         known = conversation.load_settings(state)
         block = json.loads(conversation._config_bytes(state).decode("utf-8"))["settings"].get("console")
@@ -187,8 +182,11 @@ def settings(state):
     if not isinstance(block, dict) or block.get("on") is not True:
         raise Off("off")
     site, port, people = block.get("site"), block.get("port"), block.get("people")
-    if set(block) != {"on", "site", "port", "people"}:
+    if set(block) - {"passwords"} != {"on", "site", "port", "people"}:
         raise Off("console")
+    passwords = block.get("passwords", False)
+    if type(passwords) is not bool:
+        raise Off("passwords")
     try:
         console_passkeys.Passkeys(state, site)
     except (ValueError, TypeError, AttributeError):
@@ -198,7 +196,7 @@ def settings(state):
     if not isinstance(people, dict) or not people or not all(NAME.fullmatch(n) and isinstance(c, str) and c in chats and ";-;" in c for n, c in people.items()) \
             or len(set(people.values())) != len(people):
         raise Off("people")
-    return site, port, people
+    return site, port, people, passwords
 
 
 def shut(state, name=None):
@@ -301,7 +299,7 @@ class Console:
         """`body` reads the posted form (bytes), or raises ValueError; it is called only for a page that takes one. At `until` (time.monotonic) his
         time is up: TimeoutError, and nothing is kept or texted after it."""
         try:
-            site, _, people = asked = settings(self.state)
+            site, _, people, passwords = asked = settings(self.state)
         except Off:
             return views.DENIED
         if [v.casefold() for n, v in headers if n.lower() == "host"] != [urlsplit(site).netloc.casefold()]:
@@ -312,6 +310,8 @@ class Console:
         if not path.startswith(MOUNT + "/"):
             return views.NOT_FOUND
         path, form = path.removeprefix(MOUNT), ()
+        if not passwords and path in signin.PASSWORD_PAGES:
+            return views.NOT_FOUND
         try:
             query = _pairs(query)
             if method == "POST" and signin.PAGES.get(path, (None, None))[1] is not None:
@@ -336,7 +336,7 @@ class Console:
         def page():
             left()
             got = signin.front(views.Request(method, path, query, headers), form, now=self.clock(), config=config,
-                               store=console_passkeys.Passkeys(self.state, site, left, config.owners), sources=self.sources, people=people, tell=tell)
+                               store=console_passkeys.Passkeys(self.state, site, left, config.owners), sources=self.sources, people=people, tell=tell, passwords=passwords)
             left()   # signin makes a page of every error, also of these two
             return got
         try:
@@ -586,9 +586,8 @@ def main(argv=None):
                 raise host.HostConfigError(["state"])
             if not sys.flags.isolated:
                 raise confine.Unconfined(0, "not isolated")
-            result = _hold(Path(state), _hold_port(state))
-            print(json.dumps({"result": "replaced"}))
-            return result
+            _hold(_hold_port(state))
+            return 0
         cfg = host.load_host(args.host)
         if (args.cmd == "out") != bool(args.name):
             raise Off("name")
@@ -601,7 +600,7 @@ def main(argv=None):
             return 0
         if cfg.get("clover") is None:
             raise Off("clover")
-        _, port, people = settings(cfg["state"])
+        _, port, people, _ = settings(cfg["state"])
     except host.HostConfigError as exc:
         if args.fresh:
             print(json.dumps({"result": "failed", "why": "settings"}))

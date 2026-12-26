@@ -4,7 +4,7 @@ Run: python3 -B -m unittest hass.tests.test_confine
 Believable bugs caught: a console that can read the till's keys, send something out, or have a program started by the service manager; a rule that holds for one thread only; a server that goes on
 when the kernel can't shut it in; one that inherits a file, can change its metadata, get a descriptor from a Unix stream, or start a process;
 one that is shut in so well that it can't sign anybody in, or that opens the peer table before closing what it inherited.
-A holder that gives up the port on off or stays at an old port; a server that starts without a holder or shares visitors with another server.
+A holder that gives up its port on an edit or can read the state folder after it shuts in; a server that starts without a holder or shares visitors with another server.
 """
 import array
 import json
@@ -304,19 +304,19 @@ class TheRealServer(fixture.Case):
             with self.subTest(why=why), console_server._bound(0) as door, mock.patch.object(console_server, "_bound", return_value=door), \
                     mock.patch.dict(os.environ, NOTIFY_SOCKET="@canary"), mock.patch.object(socket, "socket") as make, \
                     mock.patch.object(confine, "close_extra"), mock.patch.object(confine, "shut_in", side_effect=why) as shut, \
-                    mock.patch.object(console_server, "_hold_port", return_value=12345), mock.patch.object(time, "sleep"):
+                    mock.patch.object(signal, "pause") as wait:
                 notice = make.return_value.__enter__.return_value
                 order.reset_mock()
-                for name, action in (("connect", notice.connect), ("shut_in", shut), ("send", notice.sendall)):
+                for name, action in (("connect", notice.connect), ("shut_in", shut), ("send", notice.sendall), ("wait", wait)):
                     order.attach_mock(action, name)
                 if why is None:
-                    self.assertEqual(console_server._hold(self.state, 12346), 3)
+                    console_server._hold(12346)
                 else:
                     with self.assertRaises(confine.Unconfined):
-                        console_server._hold(self.state, 12346)
-                calls = [mock.call.connect("\0canary"), mock.call.shut_in([self.state], [])]
+                        console_server._hold(12346)
+                calls = [mock.call.connect("\0canary"), mock.call.shut_in([], [])]
                 if why is None:
-                    calls.append(mock.call.send(b"READY=1"))
+                    calls.extend((mock.call.send(b"READY=1"), mock.call.wait()))
                 self.assertEqual(order.mock_calls, calls)
 
     @contextmanager
@@ -358,8 +358,16 @@ class TheRealServer(fixture.Case):
             with self.assertRaises(OSError), socket.socket() as other:
                 other.bind(("127.0.0.1", port))
             replace(self.state / "config.json", {"settings": {"console": {"port": new_port, "on": False}}})
-            out, errors = door.communicate(timeout=10)
-            self.assertEqual((door.returncode, json.loads(out)), (3, {"result": "replaced"}), errors)
+            time.sleep(0.65)
+            self.assertIsNone(door.poll())
+            with self.assertRaises(OSError), socket.socket() as other:
+                other.bind(("127.0.0.1", port))
+            with self.assertRaises(ConnectionRefusedError):
+                socket.create_connection(("127.0.0.1", port), 2).close()
+            with socket.socket() as other:
+                other.bind(("127.0.0.1", new_port))
+            door.terminate()
+            self.assertEqual(door.wait(timeout=5), -signal.SIGTERM)
         with socket.socket() as other:
             other.bind(("127.0.0.1", port))
         with self.holding(str(path), new_port):

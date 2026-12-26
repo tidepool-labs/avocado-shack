@@ -127,7 +127,7 @@ class Passkeys(Credentials):
             if isinstance(device, str) and SECRET.fullmatch(device) and db.execute(
                     "SELECT 1 FROM devices WHERE hash=? AND who=? AND made>?", (_hash(device), who, at - DEVICE_DAYS * 86_400)).fetchone():
                 return self._sign_in(db, who, at), Try()
-            return None, self._new_code(db, made, who, at)
+            return None, self._new_code(db, made, who, at, passkey=True)
 
     # his devices and passkeys
 

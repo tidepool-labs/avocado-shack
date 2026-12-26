@@ -382,15 +382,36 @@ class HousePhoto(unittest.TestCase):
         self.assertEqual(self.picture(chat, self.product(chat, "Whole milk")), seen["a"])
 
     def test_resending_the_same_listing_during_outages_has_two_retries(self):
-        chat, brain = self.chat(MILK, settings={**ON, "photoOwnerCheck": True})
+        chat, brain = self.chat(MILK, settings={**ON, "photoOwnerCheck": True, "interpreterDailyCap": 10})
         edit = chat.conv.polish_transport = NoSignIn()
         self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")
         before = self.card(chat)
-        for calls in (2, 3, 3):
+        used = chat.conv._calls(chat.now)[1]
+        for calls, charged in ((2, 1), (3, 2), (3, 2)):  # no call left, so nothing counted against the day
             self.assertEqual(self.say(chat, "show me the preview")[0], "proposed")
             self.assertEqual(edit.calls, calls)
+            self.assertEqual(chat.conv._calls(chat.now)[1], used + charged)
             self.assertEqual(self.card(chat), before)
         self.assertEqual(len(brain.calls), 1)
+
+    def test_a_picture_finished_on_the_last_retry_reaches_the_preview_without_a_charge(self):
+        chat, _ = self.chat(MILK, settings={**ON, "interpreterDailyCap": 10})
+        outage = chat.conv.polish_transport = NoSignIn()
+        self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")
+        before = self.card(chat)
+        sha = chat.conv.editor.show(before["change_id"])["draft"]["ops"][0]["args"]["photo"]
+        for transport in (NoSignIn(), SlowEdit(0)):
+            worker = photo_polish.start(chat.conv.settings["mediaRoot"], sha, new_item=True, transport=transport)
+            self.assertIsNotNone(worker)
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+        used = chat.conv._calls(chat.now)[1]
+        self.assertEqual(self.say(chat, "show me the preview")[0], "proposed")
+        self.assertEqual((outage.calls, chat.conv._calls(chat.now)[1]), (1, used))
+        card = self.card(chat)
+        self.assertNotEqual(card["change_id"], before["change_id"])
+        self.assertEqual(self.say(chat, "yes " + card["code"])[0], "approved")
+        self.assertEqual(self.picture(chat, self.product(chat, "Whole milk")), self.styled)
 
     def test_replacement_from_an_outage_uses_only_the_ordinary_edit(self):
         chat, brain = self.chat(MILK, settings=ON)

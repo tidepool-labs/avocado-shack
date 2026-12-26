@@ -393,7 +393,8 @@ def _resend_listing(conv, state, now, *, missing_only=False):
                 pinned = photo_polish.decision(root, sha, attempt=draft.get("photo_attempts", {}).get(sha, 0))
             except (OSError, media.Refused):
                 pinned = None
-            if photo_polish.retryable(pinned) and _spend(conv, now):
+            # Charge the daily cap only when a call is left; a picture that finished meanwhile is still offered.
+            if photo_polish.retryable(pinned) and (not photo_polish.can_retry(root, sha) or _spend(conv, now)):
                 _polish_wait(conv, plan["ops"], single=fields["photo_view"] == "shelf_front")
                 candidate = _prepare(conv, plan["ops"]).get("draft")
                 if (candidate and candidate.get("assets") != draft.get("assets")

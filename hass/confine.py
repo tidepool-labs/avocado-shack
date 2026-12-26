@@ -10,7 +10,7 @@ systemd takes the lines and does nothing, without a word (tried on 2026-12-23 wi
 - run no program, and signal or look into no other process.
 What is open already stays open: so open the one port first. Files and connections are two locks because each kind of lock knows only its own things.
 Call it before the first thread is started; it refuses when there is a second one. It counts for all threads that come later.
-A path in `read` or `write` may not be a link: the right would be for what it points to at that moment.
+A path in `read` or `write` may have no link in it, also not in a folder on the way: the right would be for what it points to at that moment.
 It raises Unconfined when the kernel can't do all of that; the caller must not go on then. Not covered: looking whether a name exists.
 """
 import ctypes
@@ -21,6 +21,7 @@ import stat
 import struct
 
 CREATE, ADD, RESTRICT, NO_NEW_PRIVS = 444, 445, 446, 38   # the three calls have these numbers on every kind of processor
+OPEN, HERE, NO_LINKS = 437, -100, 0x04                     # openat2, and what it has over open: a link is refused in every part of the path, by the kernel, in one step
 WRITE_FILE, READ_FILE, READ_DIR, TRUNCATE = 1 << 1, 1 << 2, 1 << 3, 1 << 14
 ALL_FILES = (1 << 16) - 1                                  # everything version 5 knows, also running a program and talking to devices
 CHANGE = WRITE_FILE | TRUNCATE | 1 << 5 | 1 << 7 | 1 << 8 | 1 << 13   # and: take a file away, make a folder, make a file, move one (never a socket, link or device)
@@ -52,6 +53,17 @@ def _call(number, *args):
     return got
 
 
+def _open(path):
+    """The file or folder itself, only to name it in a rule."""
+    how = struct.pack("=QQQ", os.O_PATH | os.O_CLOEXEC, 0, NO_LINKS)   # not O_NOFOLLOW: with O_PATH that opens a link as the last part
+    try:
+        return _call(OPEN, ctypes.c_int(HERE), os.fsencode(path), how, ctypes.c_size_t(len(how)))
+    except Unconfined as exc:
+        if exc.errno == errno.ELOOP:
+            raise Unconfined(0, "a link") from None
+        raise
+
+
 def _filter():
     """The little program the kernel asks at every call: (what, jump when true, jump when false, value). It sees numbers only, so it can't be talked round."""
     no = (GIVE, 0, 0, REFUSE | errno.EPERM)
@@ -74,11 +86,9 @@ def shut_in(read, write):
     try:
         for paths, may in ((read, READ_FILE | READ_DIR), (write, READ_FILE | READ_DIR | CHANGE)):
             for path in paths:
-                at = os.open(path, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)
+                at = _open(path)
                 try:
                     kind = os.fstat(at).st_mode   # of what was opened, not of the name
-                    if stat.S_ISLNK(kind):
-                        raise Unconfined(0, "a link")
                     rule = struct.pack("=Qi", may if stat.S_ISDIR(kind) else may & OF_A_FILE, at)
                     _call(ADD, ctypes.c_int(fd), ctypes.c_int(1), rule, ctypes.c_uint(0))
                 finally:

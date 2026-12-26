@@ -120,13 +120,15 @@ class ShutIn(unittest.TestCase):
         """In a process of its own: were it not to refuse, this one would be shut in."""
         with TemporaryDirectory() as made:
             base = Path(made).resolve()
-            (base / "real").mkdir()
+            (base / "real" / "in").mkdir(parents=True)
+            (base / "real" / "in" / "file").write_text("x")
             (base / "link").symlink_to(base / "real")
-            for paths, wait in (([str(base / "link")], 0), ([], 5)):
+            links = [str(base / "link" / part) for part in ("", "in", "in/file")]   # as the last part, and as a folder on the way
+            for read, write, wait in [([p], [], 0) for p in links] + [([], [p], 0) for p in links] + [([], [], 5)]:
                 child = (f"import sys, threading, time; sys.path.insert(0, {str(ROOT)!r})\nfrom hass import confine\nthreading.Thread(target=time.sleep, args=({wait},), daemon=True).start()\n"
-                         f"time.sleep(0.5)\ntry: confine.shut_in([], {paths!r})\nexcept confine.Unconfined as exc: print(exc)")
+                         f"time.sleep(0.5)\ntry: confine.shut_in({read!r}, {write!r})\nexcept confine.Unconfined as exc: print(exc)")
                 ran = subprocess.run([sys.executable, "-B", "-"], input=child, capture_output=True, text=True, timeout=60)
-                self.assertIn("a link" if paths else "a thread", ran.stdout, ran.stderr[-500:])
+                self.assertIn("a link" if read or write else "a thread", ran.stdout, ran.stderr[-500:])
 
 
 class TheRealServer(fixture.Case):

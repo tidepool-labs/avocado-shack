@@ -8,6 +8,7 @@ import json
 import tempfile
 import threading
 import unittest
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace as Item
@@ -67,6 +68,57 @@ class BoardTests(unittest.TestCase):
                 table = board.rows({"products": products}, links, {}, items, live, lambda _: "floating", {}, lambda _: True)
                 self.assertEqual([row[3] for row in table], [["barcode-twice"] if duplicate else []] * 2)
                 self.assertEqual(board.page(table, {}, T, T).count(warning), 3 if duplicate else 0)
+
+    def test_competing_direct_owners_are_not_clean_links(self):
+        target, neighbor = "fictional-till-fig", "fictional-till-other-fig"
+        warning = "Multiple active listings claim the same till item"
+        for count in (1, 2, 3):
+            for reverse in (False, True):
+                with self.subTest(count=count, reverse=reverse):
+                    owners = [f"p-{i:03}" for i in range(1, count + 1)]
+                    products = [P(pid) for pid in [*owners, "p-004", "p-005"]] + [P("p-006", status="hidden")]
+                    content = {"products": products}
+                    links = {pid: {"cloverId": target} for pid in [*owners, "p-006", "p-007"]}
+                    links["p-004"] = {"cloverId": neighbor}
+                    notes = {"p-005": {"why": "shared", "cloverId": target}}
+                    items = till(**{target: {"code": "036000291452"}, neighbor: {"code": "012345678905"}})
+                    for item in items.values():
+                        item.name = "Fig jam"
+                    if reverse:
+                        products.reverse()
+                        links = dict(reversed(links.items()))
+                    live = {p["id"]: p for p in products}
+                    inputs = (content, links, notes, items, live)
+                    before = deepcopy(inputs)
+                    table = board.rows(*inputs, lambda _: "floating", {}, lambda _: True)
+                    conflict = owners if count > 1 else []
+                    self.assertEqual([pid for pid, _, _, _ in table], [*owners, "p-004", "p-005"])
+                    for pid, _, stages, faults in table:
+                        self.assertEqual(stages[2][0], board.BAD if pid in conflict else board.OK)
+                        self.assertEqual(faults, ["link-conflict"] if pid in conflict else [])
+                    text = board.page(table, {}, T, T)
+                    self.assertIn(f"<th>Linked</th><td>{len(table) - len(conflict)} of {len(table)}</td>", text)
+                    self.assertEqual(text.count(warning), len(conflict) + 1 if conflict else 0)
+                    self.assertEqual(text.count(f'<p class="wait">Wrong: {warning}</p>'), len(conflict))
+                    self.assertEqual("<p>Nothing.</p>" in text, not conflict)
+                    if conflict:
+                        who = ", ".join(pid.split("-")[1] for pid in conflict)
+                        self.assertIn(f"<b>{warning}</b><br>{len(conflict)}: {who}</td>", text)
+                    self.assertIn('content="noindex"', text)
+                    for item in items.values():
+                        self.assertNotIn(item.id, text)
+                        self.assertNotIn(item.code, text)
+                    self.assertEqual(inputs, before)
+
+    def test_owner_conflict_keeps_existing_till_faults(self):
+        products = [P("p-001"), P("p-002")]
+        links = {p["id"]: {"cloverId": "T1"} for p in products}
+        live = {p["id"]: p for p in products}
+        for items, fault in [({}, "till-gone"), (till(T1={"hidden": True}), "till-hidden"),
+                             (till(T1={"code": "036000291452"}, T2={"code": "0036000291452"}), "barcode-twice")]:
+            with self.subTest(fault=fault):
+                table = board.rows({"products": products}, links, {}, items, live, lambda _: "floating", {"p-001": ["link-conflict"]}, lambda _: True)
+                self.assertEqual([row[3] for row in table], [["link-conflict", fault]] * 2)
 
     def test_a_reason_counts_but_a_missing_one_is_a_fault(self):
         self.assertEqual(self.one()[1], ["no-reason"])

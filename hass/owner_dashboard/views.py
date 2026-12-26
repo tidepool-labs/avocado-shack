@@ -183,8 +183,8 @@ _COUNT_GAP = {"no-count": "no count", "unreadable": "unreadable", "not-quoted": 
 _SHOWN = {"visible": "Shown", "hidden": "Hidden", "unavailable": "Unavailable"}
 _SORT = {"label": "Name", "count": "Count", "category": "Category"}
 _ORDER = {"asc": "Ascending", "desc": "Descending"}
-_PANELS = (("Website", "Not available yet."),
-           ("Hass activity", "Not available yet."))
+_PANELS = (("Website", "No verified site feed or page-view figures are connected."),
+           ("Hass activity", "No verified activity feed is connected."))
 _ALERT_ROWS = 10           # per alert list on the overview; the inventory page lists every row
 _PAGES = (("/", "Overview", "./"), ("/inventory", "Inventory", "inventory"), ("/sells", "Stock decreases", "sells"))
 _REPORTS = {"sales": "Sales", "margin": "Cost and margin"}
@@ -247,7 +247,7 @@ def _range(key, now):
     span = periods.bounds(key, now)
     if span.current is None:
         return "All time: each measure starts at its earliest proven record; there is no earlier period to compare."
-    return (f"{_LABEL[key]} · {display.intervals((span.current,))} Pacific. "
+    return (f"{_LABEL[key]} · {display.intervals((span.current,))}. "
             f"Comparisons use the {span.comparison} to the same point.")
 
 
@@ -276,7 +276,8 @@ def _alert_list(title, items, key, stock=None):
     link = ""
     if stock is not None:
         href = _href("inventory", [("period", key), ("stock", stock), ("visibility", "visible")])
-        link = f'<p><a href="{href}">Open these {len(items)} in the item list</a></p>'
+        label = "View out-of-stock items" if stock == "out" else "View low stock"
+        link = f'<p><a href="{href}">{label}</a></p>'
     tail = f"<p>And {more} more.</p>" if more > 0 and not link else ""
     return f'<h3>{title}: {len(items)}</h3>\n<ul class="alerts">{rows}</ul>\n{link}{tail}'
 
@@ -291,8 +292,10 @@ def _inventory_card(view, key):
             tally = (("Items listed", len(view.items)), ("Out", len(out)), ("Low", len(low)), ("No count", len(missing)))
             parts.append('<ul class="tally">' + "".join(f"<li>{label}<strong>{n}</strong></li>" for label, n in tally)
                          + "</ul>")
-            parts += [_alert_list("Out of stock", out, key, "out"), _alert_list("Low", low, key, "low"),
-                      _alert_list("No count", missing, key), f'<p class="note">{_UNIVERSAL_NOTE}</p>']
+            alerts = (_alert_list("Out of stock", out, key, "out"), _alert_list("Low", low, key, "low"),
+                      _alert_list("No count", missing, key))
+            parts.append('<div class="alert-groups">' + "".join(f"<div>{group}</div>" for group in alerts) + "</div>")
+            parts.append(f'<p class="note">{_UNIVERSAL_NOTE}</p>')
             if below := sum(i.on_hand is not None and i.on_hand < 0 for i in view.items):
                 parts.append(f'<p class="note">Below zero: {below}. {escape(_BELOW_ZERO)}</p>')
         else:
@@ -310,7 +313,7 @@ def _overview(grant, params, sources, now):
     projection = sales_views.read(grant, sources, now)
     panels = sales_views.summary(grant, projection, key, now)
     panels += margin_views.summary(grant, sources, projection, key, now)
-    panels += "\n".join(f'<section class="card"><h2>{escape(name)}</h2><p>{escape(why)}</p></section>'
+    panels += "\n".join(f'<section class="card" aria-label="{escape(name)}"><h2>{escape(name)}</h2><p>{escape(why)}</p></section>'
                        for name, why in _PANELS)
     body = _TEMPLATES["overview"].substitute(_nav("/", key, now), inventory=_inventory_card(_snapshot(sources, now), key),
                                              panels=panels)
@@ -334,7 +337,7 @@ def _filters(key, chosen, categories):
             + _options("stock", "Count status", _STATUS.items(), chosen["stock"], "Any")
             + _options("visibility", "On the till", _SHOWN.items(), chosen["visibility"], "Any")
             + _options("sort", "Sort by", _SORT.items(), chosen["sort"], "Name (default)")
-            + _options("order", "Order", _ORDER.items(), chosen["order"], "Ascending (default)")
+            + _options("order", "Order", _ORDER.items(), chosen["order"], "Default (asc.)")
             + '<div><button type="submit">Show items</button></div></form>')
 
 

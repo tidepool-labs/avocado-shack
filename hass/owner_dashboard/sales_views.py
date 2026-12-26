@@ -89,6 +89,35 @@ def _figures(figures):
             + "<p>Net item sales exclude tax, tips and fees. Average sale divides net item sales by completed orders.</p>")
 
 
+def _plot(points, grain, labels):
+    """A small overview above the exact table. Zero is a tick. Missing time has no bar."""
+    amounts = [p.net for p in points if p.net is not None]
+    if not any(amounts) or not 2 <= len(points) <= 72:
+        return ""
+    high, low = max(0, *amounts), min(0, *amounts)
+    unit = Decimal(100) / (high - low)
+    zero = high * unit
+    width = len(points) * 12
+    marks = [f'<line x1="0" y1="{zero:.3f}" x2="{width}" y2="{zero:.3f}"/>']
+    for index, point in enumerate(points):
+        x = index * 12 + 2
+        if point.net is None:
+            marks.append(f'<path class="gap" d="M{x} 45l8 10m0 -10l-8 10"/>')
+            continue
+        if point.net == 0:
+            marks.append(f'<line class="quiet" x1="{x}" x2="{x + 8}" y1="{zero:.3f}" y2="{zero:.3f}"/>')
+            continue
+        height = abs(point.net) * unit
+        y = zero if point.net < 0 else zero - height
+        kind = "negative" if point.net < 0 else "positive"
+        marks.append(f'<rect class="{kind}" x="{x}" y="{y:.3f}" width="8" height="{height:.3f}" rx="1"/>')
+    partial = " · partial" if any(p.net is None or p.coverage.gaps for p in points) else ""
+    return (f'<figure class="trend"><figcaption>Net item sales by {grain}{partial}</figcaption>'
+            f'<svg aria-hidden="true" focusable="false" viewBox="0 -4 {width} 108" preserveAspectRatio="none">'
+            + "".join(marks) + '</svg>'
+            + f'<div><span>{labels[0]}</span><span>{labels[-1]}</span></div></figure>')
+
+
 def _chart(points, grain, net):
     """Show the actual covered part of each bucket. The length of a bar repeats its written amount."""
     if net.value is None:
@@ -108,8 +137,10 @@ def _chart(points, grain, net):
         rows.append((label, _value("net", p.net, p.coverage) + meter, count,
                      dates(p.coverage)))
     description = "Partial subtotal" if net.coverage.gaps else "Total"
-    return (f"<p>{description} · <strong>{money(net.value)}</strong> in net item sales. "
-            "Bars show size. Negative amounts run from the right. Gaps have no recorded amount.</p>" +
+    plot = _plot(points, grain, [row[0] for row in rows])
+    key = "Below the line is negative. A dash means zero and a cross means a gap. " if plot else ""
+    return (f"<p>{description} · <strong>{money(net.value)}</strong> in net item sales.</p>" + plot +
+            f'<p class="note">{key}The table gives exact times and amounts for the covered intervals.</p>' +
             table(f"Net item sales by {grain}", ("Pacific", "Net item sales", "Orders", "Coverage"), rows))
 
 

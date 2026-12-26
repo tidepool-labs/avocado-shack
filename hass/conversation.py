@@ -337,6 +337,8 @@ class Outbox:
                         continue
                     if went is None: break  # the sign-in file is in use; only console texts are left now
                     if not went: continue
+                elif console_words.is_answer(self.db, row["id"]):  # AGE-8149
+                    if not console_words.send_answer(adapter, row, head + words): continue
                 elif self.job_dispatch is None:
                     adapter.send(row["chat"], head + words, json.loads(row["attachments"]))
                 elif not self.job_dispatch(adapter, row, head + words):

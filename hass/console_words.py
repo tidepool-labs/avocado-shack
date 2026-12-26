@@ -169,6 +169,35 @@ def put(db, chat, words, at, until=None, reply_to=None, checked=False):
         db.execute("INSERT INTO console_text(outbox_id, until) VALUES(?,?)", (row, until.isoformat() if until else ""))
 
 
+def _put_answer(db, chat, words, at, reply_to):
+    """What Hass says to one of these words without a link in it. It has no secret and needs no look at the people: the one to a sign-out also goes after `off`. But it is
+    the console's, so it doesn't count as one of Hass's replies. The same words still waiting are not said twice. The caller has the transaction."""
+    db.execute("CREATE TABLE IF NOT EXISTS console_answer(outbox_id INTEGER PRIMARY KEY)")   # a table of its own: an older version of Hass doesn't look here and sends it like any reply
+    db.execute("CREATE TRIGGER IF NOT EXISTS console_answer_gone AFTER DELETE ON outbox BEGIN DELETE FROM console_answer WHERE outbox_id=OLD.id; END")
+    db.execute("DELETE FROM outbox WHERE chat=? AND text=? AND sent_at IS NULL AND id IN (SELECT outbox_id FROM console_answer)", (chat, plain(words)))
+    put(db, chat, words, at, reply_to=reply_to)
+    db.execute("INSERT INTO console_answer SELECT max(id) FROM outbox")
+
+
+def is_answer(db, row_id):
+    """Whether this outbox row is such an answer."""
+    return (db.execute("SELECT 1 FROM sqlite_master WHERE name='console_answer'").fetchone() is not None
+            and db.execute("SELECT 1 FROM console_answer WHERE outbox_id=?", (row_id,)).fetchone() is not None)
+
+
+def _send(adapter, chat, words):
+    aside = getattr(adapter, "send_aside", None)
+    aside(chat, words) if aside else adapter.send(chat, words, [])
+
+
+def send_answer(adapter, row, words):
+    """Whether it went; else it waits for room."""
+    if not room(adapter, row["chat"]):
+        return False
+    _send(adapter, row["chat"], words)
+    return True
+
+
 def _found(db, row_id):
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='console_text'").fetchone():
         return db.execute("SELECT until FROM console_text WHERE outbox_id=?", (row_id,)).fetchone()
@@ -237,8 +266,7 @@ def hand_over(box, adapter, row, words):
             return False
         if row["chat"] in people and (note := _note(box.db, row["chat"], box._now())) is not None:
             try:
-                aside = getattr(adapter, "send_aside", None)
-                aside(row["chat"], words) if aside else adapter.send(row["chat"], words, [])
+                _send(adapter, row["chat"], words)
             except Exception:   # it didn't go, so it doesn't count
                 box.db.execute("DELETE FROM console_handed WHERE id=?", (note,))
                 raise
@@ -328,6 +356,9 @@ def take(conv, msg):
         text, done = OFTEN, "console-often"
     except Exception:  # noqa: BLE001 - the store can't be used; its words are not for the owner
         text, done = BROKEN, "console-failed"
-    put(conv.db, msg.chat, text, now, until, conv._answering)
+    if until:
+        put(conv.db, msg.chat, text, now, until, conv._answering)
+    else:
+        _put_answer(conv.db, msg.chat, text, now, conv._answering)
     conv._record(msg, done, owner=conv._is_owner(msg))
     return done

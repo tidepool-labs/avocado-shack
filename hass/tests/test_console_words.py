@@ -459,18 +459,47 @@ class Words(ConversationTestCase):
         store = relay.RelayStore(Path(self.enterContext(tempfile.TemporaryDirectory())))
         self.addCleanup(store.db.close)
         sender = relay.RelaySender(store, MCHAT, lambda: int(self.now.timestamp()), g_chat=GCHAT)
-        for words in ("console", "sign out everywhere"):
-            self.say(words, sender=GRAHAM, chat=GCHAT)
+        self.say("console", sender=GRAHAM, chat=GCHAT)
+        self.assertEqual(self.conv.flush(sender), 1)
         console_words.drop(self.repo.state, GCHAT, FOR_GRAHAM)
-        self.assertEqual(self.conv.flush(sender), 2)
-        self.assertEqual(len(self.conv.outbox.unsent()), 1)   # the notice waits for the link's place
+        for _ in range(3):
+            self.say("sign out everywhere", sender=GRAHAM, chat=GCHAT)
+        self.assertEqual(self.conv.flush(sender), 0)
+        self.assertEqual(len(self.conv.outbox.unsent()), 2)   # the notice and one answer wait for the link's place
         self.switch(False)
-        self.conv.outbox.add(GCHAT, "An ordinary reply.")
+        self.say("sign out everywhere", sender=GRAHAM, chat=GCHAT)
+        replies = ["One reply.", "Another reply."]
+        for words in replies:
+            self.conv.outbox.add(GCHAT, words)
         with self.assertLogs("hass.console", "WARNING"):
-            self.assertEqual(self.conv.flush(sender), 1)
-        self.assertEqual(self.conv.outbox.unsent(), [])
+            self.assertEqual(self.conv.flush(sender), 2)
         self.assertEqual((store.unacked(GCHAT), store.unacked(GCHAT, aside=True)), (2, 1))
-        self.assertEqual(store.db.execute("SELECT text FROM relay ORDER BY id DESC").fetchone(), ("An ordinary reply.",))
+        self.assertEqual([text for (text,) in store.db.execute("SELECT text FROM relay ORDER BY id")][1:], replies)
+        [answer] = self.conv.outbox.unsent()   # only this: it takes nothing away from anybody, and he should hear it
+        store.db.execute("UPDATE relay SET acked_at=1")   # the Mac is back
+        self.assertEqual(self.conv.flush(sender), 1)
+        self.assertIn("You are signed out of the console", store.db.execute("SELECT text FROM relay ORDER BY id DESC").fetchone()[0])
+        self.assertEqual((answer["text"], self.conv.outbox.unsent()), (store.db.execute("SELECT text FROM relay ORDER BY id DESC").fetchone()[0], []))
+
+    def test_every_answer_to_a_console_word_is_counted_apart(self):
+        """Too many links, and a sign-in file that can't be used. And a number that is free again gives the next reply nothing of it."""
+        self.turn(True)
+        store = relay.RelayStore(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        self.addCleanup(store.db.close)
+        sender = relay.RelaySender(store, MCHAT, lambda: int(self.now.timestamp()), g_chat=GCHAT)
+        for error, words in ((console_store.TooMany(), console_words.OFTEN), (OSError(), console_words.BROKEN)):
+            with self.subTest(words), mock.patch.object(console_store.Store, "new_link", side_effect=error):
+                self.say("console", sender=GRAHAM, chat=GCHAT)
+                self.assertEqual(self.conv.flush(sender), 1)
+                self.assertEqual((store.unacked(GCHAT), store.unacked(GCHAT, aside=True)), (0, 1))
+                self.assertEqual(store.db.execute("SELECT text FROM relay ORDER BY id DESC").fetchone(), (words,))
+                store.db.execute("UPDATE relay SET acked_at=1")
+        self.say("sign out everywhere", sender=GRAHAM, chat=GCHAT)
+        [row] = self.conv.outbox.unsent()
+        self.conv.db.execute("DELETE FROM outbox WHERE id=?", (row["id"],))
+        self.assertEqual(self.conv.outbox.add(GCHAT, "An ordinary reply."), row["id"])
+        self.assertEqual(self.conv.flush(sender), 1)
+        self.assertEqual((store.unacked(GCHAT), store.unacked(GCHAT, aside=True)), (1, 0))
 
     def test_what_cannot_go_to_one_person_does_not_keep_the_other_waiting(self):
         self.two()

@@ -42,7 +42,7 @@ if __package__ in (None, ""):
 
 from hass.content_model import (  # noqa: E402
     DEFAULT_CLUB_INTRO, DEFAULT_HEADLINE, DEFAULT_INTRO, DEFAULT_STORY, PRODUCT_OPTIONAL_PUBLIC, PRODUCT_PUBLIC_FIELDS, REPO_ROOT, Content, ContentError,
-    checked_on, iso_day, load_and_validate, shop_today, INFO_PAGES,
+    checked_on, iso_day, load_and_validate, shop_today, HOME_IMAGE_RE, INFO_PAGES,
 )
 from hass import specials  # noqa: E402
 from hass.notice import BANNER_JS, banner_link, NOTICE_JS, slots as notice_slots, stale_paths  # noqa: E402,F401
@@ -199,13 +199,13 @@ def availability_state(product: dict, store: dict, today) -> str | None:
     return word if (today - on).days <= STALE_AFTER_DAYS else None
 
 
-def _catalog_js(content: Content) -> bytes:
+def _catalog_js(content: Content, *, public=False, products=None) -> bytes:
     """AV1622-04: the catalog carries the recorded check dates and raw state, never a finished word or the build date;
     shop.js turns them into words with the same rule as availability_label/checked_line against the visitor's Pacific day."""
     records = []
-    for p in content.active_products():
+    for p in content.active_products() if products is None else products:
         record = {k: v for k, v in p.items() if k in PRODUCT_PUBLIC_FIELDS + PRODUCT_OPTIONAL_PUBLIC}
-        if _known_word(p.get("available")) and iso_day(p.get("available_on")) is not None:
+        if not public and _known_word(p.get("available")) and iso_day(p.get("available_on")) is not None:
             record["availabilityState"], record["availabilityCheckedOn"] = p["available"], p["available_on"]
         records.append(record)
     day = checked_on(content.store)
@@ -552,6 +552,59 @@ def counter_card_layout(site: Path) -> dict[str, bytes]:
     return changes
 
 
+CATALOG_CARD = "home/catalog-card.html"
+_CATALOG_GRID = re.compile(br'(<div class="products" id="catalog-grid">)</div>\s*<noscript><p class="micro">[^<]*(?:<a [^>]+>[^<]*</a>[^<]*)?</p></noscript>')
+_COUNTER_SHELVES = {"pantry", "dairy", "drinks", "eggs", "meat"}
+_COUNTER_HOLDS = {"photo-product-008", "photo-product-009", "photo-product-010", "photo-product-012", "photo-product-030"}
+_COUNTER_OPENING = ("photo-product-002", "photo-product-082", "photo-product-018", "photo-product-087")
+
+
+def _public_catalog(page: bytes, card_template: str, content: Content) -> tuple[bytes, bytes]:
+    """Render the public grid and the browser data together; the compact counter has narrower shelf rules."""
+    products = content.active_products()
+    ordered = products
+    if re.search(br'<body class="[^"\n]*\bcounter-home\b', page):
+        # Match the existing compact counter's public shelves and package holds.
+        products = [p for p in products if p["id"] not in _COUNTER_HOLDS
+                    and (p["category"] in _COUNTER_SHELVES or p["id"] == "photo-product-018")]
+        opening = {pid: i for i, pid in enumerate(_COUNTER_OPENING)}
+        ordered = sorted(products, key=lambda p: opening.get(p["id"], len(opening)))
+        if products:
+            page = page.replace(b'id="gallery-empty">', b'id="gallery-empty" hidden>', 1)
+    if b'id="catalog-grid"' not in page:  # the owner can hide the market section
+        return page, _catalog_js(content, public=True, products=products)
+    if len(_CATALOG_GRID.findall(page)) != 1:
+        raise ValueError("publish: expected one empty catalog grid with a fallback note")
+
+    makers = _visible_makers(content)
+    def escape(s):
+        return html.escape(s).replace("{", "&#123;").replace("}", "&#125;")
+
+    cards = []
+    for p in ordered:
+        maker = makers.get(p.get("producerKey")) or {}
+        brand = p.get("displayBrand") or p["brand"]
+        alt = p.get("imageAlt") or p["name"]
+        origin = ("From " + p["supplier"] if p.get("supplier") else
+                  "Based in " + maker["place"] if maker.get("place") else "")
+        cards.append(render_template(card_template, {
+            "id": escape(p["id"]), "category": escape(p["category"]),
+            "name": escape(p["name"]), "description": escape(p["description"]), "image": escape(p["image"]),
+            "alt": escape(alt + ("" if HOME_IMAGE_RE.fullmatch(p["image"]) else " (illustration)")),
+            "brand": (f'<p class="product-meta" itemprop="brand" itemscope itemtype="https://schema.org/Brand">'
+                      f'<span itemprop="name">{escape(brand)}</span></p>'
+                      if brand not in ("Producer not identified", "From the market") else ""),
+            "origin": f'<p class="origin-label">{escape(origin)}</p>' if origin else "",
+            # The published compact JS renderer intentionally hides prices.
+            # Supply the approved price only in the scripts-off fallback.
+            "price": (f'<noscript><p class="product-meta product-price">${escape(p["sellingPrice"])}</p></noscript>'
+                      if p.get("sellingPrice") else ""),
+        }))
+    grid_body = ("\n" + "".join(cards)).encode("utf-8") if cards else b""
+    page = _CATALOG_GRID.sub(lambda m: m[1] + grid_body + b"</div>", page, count=1)
+    return page, _catalog_js(content, public=True, products=products)
+
+
 def publish_files(content: Content, repo: Path, template_dir: Path | None = None, today=None, *,
                   preserve_counter=False) -> dict[str, bytes]:
     """{site-relative path: bytes} for the publishable static site: generated pages and scripts, the allowlisted
@@ -571,6 +624,16 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
             files[path + "/index.html"] = rendered[SITE_PREFIX + path + "/index.html"]
     for rel in NO_CLUB_SERVICE_PAGES:
         files[rel] = _mark_no_club_service(rel, files[rel])
+    # The release source opts in with its card template. Rebuilding an older
+    # approved writer commit must still produce its original bytes for undo.
+    card_template = template_dir / CATALOG_CARD
+    if _linked(template_dir, CATALOG_CARD):
+        raise ValueError("publish: catalog card template must not be a symlink")
+    if card_template.exists():
+        if not card_template.is_file():
+            raise ValueError("publish: catalog card template must be a regular file")
+        files["index.html"], files["catalog-products.js"] = _public_catalog(
+            files["index.html"], card_template.read_text(encoding="utf-8"), content)
     files["community.json"] = _public_community_json(content)
     for rel in PUBLISH_PAGES:
         files[rel] = render_template((Path(template_dir or repo / "hass" / "templates") / rel).read_bytes().decode("utf-8"), {}).encode("utf-8")

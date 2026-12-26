@@ -114,6 +114,11 @@ class PeriodSwitches(unittest.TestCase):
             extra_periods = {"ytd": "Went out, year to date", "all": "Went out, all time"}
             labels = [n.text() for n in nodes if n.tag == "dt" and n.text() in extra_periods.values()]
             self.assertEqual(labels, [extra_periods[key]] if key in extra_periods else [])
+            # The selected period's own figure: the one decrease was yesterday, so only Today has none.
+            label = {"today": "today", "week": "this week", "month": "this month",
+                     "ytd": "year to date", "all": "all time"}[key]
+            amount = "0" if key == "today" else "3"
+            self.assertIn(f"<dt>Went out, {label}</dt><dd>{amount} each <span".encode(), body)
 
     def test_two_slow_switches_fail_even_if_another_page_is_fast(self):
         require_warm_budget("fast page", [0.1] * 20)

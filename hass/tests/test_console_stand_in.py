@@ -1,6 +1,7 @@
 """Count what reached the actual socket and never keep the request itself."""
 from base64 import b64encode
-from contextlib import ExitStack, suppress
+from collections import defaultdict
+from contextlib import ExitStack, redirect_stdout, suppress
 import fcntl
 from hashlib import sha256
 from http.server import HTTPServer
@@ -375,10 +376,7 @@ class StandIn(unittest.TestCase):
         ours(port).listen()   # and right after it the console can start, though the witness hung up first
 
     def test_it_shares_the_port_with_the_door_and_with_nobody_else(self):
-        spec = spec_from_file_location("stand_in", SCRIPT)
-        assert spec is not None and spec.loader is not None
-        stand_in = module_from_spec(spec)
-        spec.loader.exec_module(stand_in)
+        stand_in = self.module()
         with socket.socket() as door:
             door.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
             door.bind(("127.0.0.1", 0))
@@ -535,7 +533,7 @@ class StandIn(unittest.TestCase):
         self.finish()
         self.cover_window()
         table = self.cli("--read", self.log).stdout
-        for row in ("33 | 0 | 0 | right", "34 | 0 | 0 | wrong: status", "35 | 0 | 0 | wrong: status",
+        for row in ("33 | 0 | 0 | right", "34 | 0 | 0 | unclear", "35 | 0 | 0 | wrong: status",
                     "44 | 0 | 1 | wrong: count", "45 | 0 | 0 | right", "51 | 0 | 0 | right", "73 | 0 | 0 | right"):
             self.assertIn(row, table)
 
@@ -658,7 +656,36 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as pee
         self.marks.write_text(before)
         self.assertEqual(table(seen), ["right"] * 21)
         self.assertEqual(table(["429", *seen[1:]])[0], "right")
+        # One without an answer: all again, and all can still be right. One that failed: all again too, but it is not forgotten.
+        for first, later in (("000", "yes"), ("500", "no")):
+            got = table([first, *seen[1:]], [2100])
+            self.assertEqual((got[0], set(got[1:])), ("unclear" if first == "000" else "wrong: status", {"unclear"}))
+            self.assertNotEqual(self.cli("--again", *burst[1:], "--read", self.log, check=False).returncode, 0)
+            self.cli("--again", *burst, "--read", self.log)
+            stand_in = self.module()
+            with self.marks.open("r+") as file:
+                manifest_now, sent, noted = stand_in.marks_file(file)
+            self.assertEqual((sent, dict(noted), manifest_now["round"]), ({}, {}, 1))
+            manifest_now["tries"] = {n: want for n, want in manifest_now["tries"].items() if n in burst}
+            manifest_now["tries"].update({n: dict(manifest["tries"][n], count=0, status=["200"]) for n in ("71", "72")})
+            arrivals = {(1, n): [(i, 9000, set())] for i, (n, status) in enumerate(zip(burst, seen)) if status == "303"}
+            data = {0: (0, 5000), 1: (6000, 12000)}, defaultdict(list, arrivals), defaultdict(list)
+            at = {**dict.fromkeys(burst, 9000), "71": 1000, "72": 1000}
+            noted = defaultdict(list, {n: [(status, at[n])] for n, status in zip(at, (*seen, "200", "200"))})
+            out = StringIO()
+            with redirect_stdout(out):
+                stand_in.table(data, manifest_now, at, noted)
+            self.assertIn(f"All right: {later}\n", out.getvalue())
+            self.assertEqual("Before it was sent again: 801 | wrong: status\n" in out.getvalue(), later == "no")
         self.assertEqual(table([*seen[:-1], "429"])[-1], "wrong: status")
+
+    @staticmethod
+    def module():
+        spec = spec_from_file_location("stand_in", SCRIPT)
+        assert spec is not None and spec.loader is not None
+        stand_in = module_from_spec(spec)
+        spec.loader.exec_module(stand_in)
+        return stand_in
 
     def test_a_door_that_died_comes_back_when_the_witness_ends(self):
         """Until then the kernel keeps it out like everybody else. The port is never free in between, and nobody is answered any more."""

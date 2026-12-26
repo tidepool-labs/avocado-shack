@@ -256,6 +256,7 @@ def marks_file(file):
     for row in map(json.loads, file):
         if "again" in row and row["round"] == manifest["round"] + 1:
             manifest["round"] = row["round"]
+            manifest.setdefault("wrong", []).extend(row["wrong"].items())   # a failure isn't undone by a better round
             for n, want in row["again"].items():
                 manifest["tries"][n] = dict(want, round=row["round"])
                 sent.pop(n, None)
@@ -299,7 +300,7 @@ def table(data, manifest, sent, got):
         if isinstance(count, dict) and statuses and statuses[0] in want["status"]:
             allowed = [count[statuses[0]]]
         wrong = {fault for _, _, faults in visits for fault in faults}
-        if any(s == "000" or s not in want["status"] for s in statuses):
+        if any(s not in (*want["status"], "000") for s in statuses):
             wrong.add("status")
         if total > max(allowed):
             wrong.add("count")
@@ -311,7 +312,7 @@ def table(data, manifest, sent, got):
             result = "unclear"
         elif wrong:
             result = "wrong: " + ", ".join(sorted(wrong))
-        elif not quiet or any(at - WINDOW <= t <= last + WINDOW for t in strangers[r]):
+        elif "000" in statuses or not quiet or any(at - WINDOW <= t <= last + WINDOW for t in strangers[r]):
             result = "unclear"
         else:
             result = "right" if total in allowed else "wrong: count"
@@ -326,8 +327,13 @@ def table(data, manifest, sent, got):
         for n in BURST:   # a new round needs all of them again, within a minute
             results[n] = (*results[n][:2], "wrong: no limit seen" if burst == {"right"} else "unclear" if results[n][2] == "right" else results[n][2])
     print("Try | Arrived | Expected | Result", *(f"{n} | {a} | {e} | {s}" for n, (a, e, s) in results.items()), sep="\n")
-    print(f"All right: {'yes' if all(row[2] == 'right' for row in results.values()) else 'no'}")
-    return {n for n, row in results.items() if row[2] == "unclear"}
+    before = manifest.get("wrong", [])
+    print(*(f"Before it was sent again: {n} | {what}" for n, what in before), sep="\n", end="\n" if before else "")
+    print(f"All right: {'yes' if not before and all(row[2] == 'right' for row in results.values()) else 'no'}")
+    unclear = {n for n, row in results.items() if row[2] == "unclear"}
+    for group in (PAIR, BURST):
+        unclear |= group if group & unclear else set()
+    return unclear, {n: row[2] for n, row in results.items() if row[2].startswith("wrong")}
 
 def alone(port):
     # The door binds but does not listen.
@@ -431,7 +437,7 @@ def main():
             else:
                 with open_log(args.read) as log:
                     data = read_log(log, manifest)
-                unclear = table(data, manifest, sent, got)
+                unclear, wrong = table(data, manifest, sent, got)
                 if args.again:
                     windows, _, _ = data
                     names = set(args.again)
@@ -439,7 +445,7 @@ def main():
                             or len(names) != len(args.again) or any(names & group and not group <= names for group in (PAIR, BURST))):
                         cli.error("repeat only unclear tries after the witness ends; 71 and 72 go together, and so do 801 to 821")
                     fresh = make_marks()["tries"]
-                    record(file, dict(again={n: fresh[n] for n in args.again}, round=r + 1))
+                    record(file, dict(again={n: fresh[n] for n in args.again}, round=r + 1, wrong={n: wrong[n] for n in args.again if n in wrong}))
     except (OSError, ValueError, KeyError, TypeError):
         cli.exit(1, "stand-in: could not open files, listen or read the table\n")
 

@@ -16,8 +16,8 @@ show() ( ids=$1; shift; : >"$out/head"; : >"$out/body"; status=$(curl -q -sS -D 
 get() ( n=$1; shift; m=$(sent "$n") && show "$n" -b "probe=$m" "$@"; )
 u=https://theavocadoman.com; t='Content-Type: application/x-www-form-urlencoded'
 ```
-Stamp immediately before sending. Don't retry or follow redirects. Run tries at least two minutes from either end of listening. Keep both files and the displayed answers private. After the witness ends and all clients finish, run `stand --read "$log" --marks "$marks"`. A `000` is not a successful check. Any unmarked arrival from two minutes before a try to two minutes after its last noted answer can be a lost mark, even when the expected copies arrived.
-For `unclear` rows only, run `stand --again NUMBER... --read "$log" --marks "$marks"`, start the witness again with the same `--log` and `--marks`, and send only those tries with the commands below. Always repeat 71 and 72 together, and 801 to 821 together. The table uses each try's newest round.
+Stamp immediately before sending. Don't retry or follow redirects. Run tries at least two minutes from either end of listening. Keep both files and the displayed answers private. After the witness ends and all clients finish, run `stand --read "$log" --marks "$marks"`. A `000` (no whole answer seen) is unclear, never right. Any unmarked arrival from two minutes before a try to two minutes after its last noted answer can be a lost mark, even when the expected copies arrived.
+For `unclear` rows only, run `stand --again NUMBER... --read "$log" --marks "$marks"`, start the witness again with the same `--log` and `--marks`, and send only those tries with the commands below. Always repeat 71 and 72 together, and 801 to 821 together, also when one of them is wrong; what was wrong stays in the table, and then only a new run with new files can be all right. The table uses each try's newest round.
 The framing check reports extra bytes the witness saw before answering, not bytes that might have come later.
 
 ### 3. The doors

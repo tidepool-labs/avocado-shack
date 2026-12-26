@@ -41,6 +41,7 @@ import unicodedata
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote_from_bytes
 from zoneinfo import ZoneInfo
 
 if __package__ in (None, ""):
@@ -491,10 +492,20 @@ def photos_in(inbox, *, skipped=None):
             p = Path(folder) / name
             if name.startswith(".") or p.is_symlink() or not p.is_file():
                 continue
+            relative = str(p.relative_to(inbox))
+            try:
+                relative.encode("utf-8")
+            except UnicodeEncodeError:
+                # Never hand a changed path to the renderer. The ./ prefix separates a display-only, escaped
+                # name from a real relative name such as IMG_%E9.jpg. A parent directory can need renaming too.
+                if skipped is not None:
+                    display = "./" + quote_from_bytes(os.fsencode(relative))
+                    skipped.append({"photo": display, "why": "the file or folder name is not UTF-8; rename it and try again (bytes shown as %XX)"})
+                continue
             if p.suffix.lower() in PICTURES:
                 found.append(p)
             elif skipped is not None:
-                skipped.append({"photo": str(p.relative_to(inbox)), "why": "unsupported file type; export photos as JPEG, PNG, WebP or HEIC/HEIF"})
+                skipped.append({"photo": relative, "why": "unsupported file type; export photos as JPEG, PNG, WebP or HEIC/HEIF"})
     if skipped is not None:
         skipped.sort(key=lambda row: row["photo"])
     return [(p, str(p.relative_to(inbox))) for p in sorted(found, key=lambda p: [int(t) if t.isdecimal() else t.lower() for t in re.split(r"(\d+)", str(p))])]
@@ -561,9 +572,6 @@ def write(path, text):
 
 
 def main(argv=None):
-    from hass import editor, host
-    from hass.clover import cache, cli, reports
-    from hass.content_model import CATEGORIES
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ("--host", "--inbox", "--work", "--page"):
         ap.add_argument(name, required=True)
@@ -582,6 +590,9 @@ def main(argv=None):
               '<p>The current intake is incomplete. Wait for it to finish. If it stopped, check the photo folder and till snapshot before trying again.</p>')
         photos = photos_in(args.inbox, skipped=skipped)
         tell(0, 0)
+        from hass import editor, host
+        from hass.clover import cache, cli, reports
+        from hass.content_model import CATEGORIES
         open_heic()
         clover, state = cli._setup(args.host)
         snapshot, _ = cache.read(state, cache.identity_of(clover))

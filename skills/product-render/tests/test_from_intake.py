@@ -4,6 +4,7 @@ No model file needed: the renderer is replaced. Needs the picture packages, like
 import fcntl
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -144,6 +145,29 @@ class FromIntake(unittest.TestCase):
         # An intake work folder missing its progress is not a standalone export.
         self.assertEqual(self.run_report()[0], 2)
         self.assertNotIn("Marmalade", page.read_text())
+        self.assertEqual(len(list(self.out.glob("*.webp"))), 1)
+
+    def test_a_failed_intake_lock_open_cannot_validate_an_old_digest(self):
+        self.photos(a="good a")
+        self.run_all(product("a.jpg", name="Marmalade"))
+        progress = {"state": "finished", "report_sha256": render.sha((self.dir / "report.json").read_bytes())}
+        (self.dir / "progress.json").write_text(json.dumps(progress))
+        lock = self.dir / "run.lock"
+        lock.touch()
+        real_open = os.open
+
+        def readonly(path, flags, *args, **kw):
+            if Path(path) == lock and flags & os.O_RDWR:
+                raise PermissionError("read only")
+            return real_open(path, flags, *args, **kw)
+
+        self.asked.clear()
+        with mock.patch.object(fi, "picture", side_effect=AssertionError("used the previous report")):
+            with mock.patch.object(os, "open", readonly):
+                self.assertEqual(self.run_report()[0], 2)
+            lock.unlink()
+            lock.symlink_to(self.dir / "report.json")
+            self.assertEqual(self.run_report()[0], 2)
         self.assertEqual(len(list(self.out.glob("*.webp"))), 1)
 
     def test_one_run_at_a_time_for_a_folder_and_for_a_page(self):

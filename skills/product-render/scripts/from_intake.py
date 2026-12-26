@@ -62,7 +62,9 @@ def only_run(out, page, report=None):
     try:
         if report is not None and Path(report).name == "report.json":
             try:
-                fd = os.open(Path(report).with_name("run.lock"), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                # Require the same access as the intake. It cannot have withdrawn an old digest if it
+                # couldn't open this lock for writing.
+                fd = os.open(Path(report).with_name("run.lock"), os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
             except FileNotFoundError:
                 pass
             else:
@@ -237,6 +239,9 @@ def main(argv=None):
     except BlockingIOError:
         print("another run is using the intake, picture folder or page; nothing was changed", file=sys.stderr)
         return 75
+    except OSError:
+        print("cannot access the intake lock, picture folder or review page; check the private work folder", file=sys.stderr)
+        return 2
 
 
 def make(args, out):

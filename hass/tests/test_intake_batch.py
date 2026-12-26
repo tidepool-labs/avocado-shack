@@ -461,8 +461,14 @@ class LookTests(unittest.TestCase):
         (inbox / "bad.jpg").write_bytes(b"")
         (inbox / "more").mkdir()
         (inbox / ".skip").mkdir()
-        for name in ("more/extra<1>.DNG", "clip.mov", "info", ".skip/1.jpg", "._sidecar"):
+        for name in ("more/extra<1>.DNG", "clip.mov", "info", ".skip/1.jpg", "._sidecar", "IMG_%E9.mov", "café.mov"):
             (inbox / name).write_bytes(b"private")
+        # A non-UTF-8 movie, a photo and a folder holding a photo must not block the valid neighbour.
+        (inbox / os.fsdecode(b"IMG_\xe9.mov")).write_bytes(b"private")
+        (inbox / os.fsdecode(b"IMG_\xe9.jpg")).write_bytes(b"private")
+        folder = inbox / os.fsdecode(b"day\xff")
+        folder.mkdir()
+        (folder / "2.jpg").write_bytes(b"private")
         (inbox / "link.jpg").symlink_to(inbox / "1.jpg")
         key = hashlib.sha256(b"one").hexdigest()
         saved = work / "reads" / (key + ".json")
@@ -488,7 +494,11 @@ class LookTests(unittest.TestCase):
             out = json.loads(report)
             self.assertEqual(opened, ["1.jpg", "bad.jpg"])
             self.assertEqual(out["products"][0]["photos"], ["1.jpg"])
-            self.assertCountEqual([u["photo"] for u in out["unusable"]], ["bad.jpg", "more/extra<1>.DNG", "clip.mov", "info"])
+            invalid = ["./IMG_%E9.mov", "./IMG_%E9.jpg", "./day%FF/2.jpg"]
+            self.assertCountEqual([u["photo"] for u in out["unusable"]], ["bad.jpg", "more/extra<1>.DNG", "clip.mov", "info", "IMG_%E9.mov", "café.mov", *invalid])
+            self.assertCountEqual([u["photo"] for u in out["unusable"] if "UTF-8" in u["why"]], invalid)
+            self.assertIn("café.mov", page.read_text())
+            self.assertIn("./day%FF/2.jpg", page.read_text())
             self.assertTrue(all(u["why"] for u in out["unusable"]))
             self.assertIn("extra&lt;1&gt;.DNG", page.read_text())
             self.assertNotIn("private", page.read_text())
@@ -504,7 +514,7 @@ class LookTests(unittest.TestCase):
             self.assertNotIn("report_sha256", json.loads(progress.read_text()))
             self.assertEqual((work / "report.json").read_bytes(), report)
             cache.read.return_value = (Item(items=TILL), None)
-            with self.assertRaises((SystemExit, FileNotFoundError)):
+            with self.assertRaisesRegex(SystemExit, "photo folder is missing"):
                 intake.main([str(inbox / "absent") if arg == str(inbox) else arg for arg in argv])
             self.assertNotIn("report_sha256", json.loads(progress.read_text()))
             self.assertEqual(intake.main(argv), 0)

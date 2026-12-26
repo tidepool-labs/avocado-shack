@@ -195,12 +195,13 @@ class CloverLinkHealthTests(unittest.TestCase):
 
     def test_c2_7_shared(self):
         # Count all links in the collision, not just the losing links or one per ID.
+        # A duplicate claim is not a missing ID, even when its SKU could match another item.
         fixture = self.fixture()
         fixture.products(product("a"), product("b"), product("c"))
         fixture.links({"c": {"cloverId": CID}, "b": {"cloverId": CID, "sku": SKU}, "a": {"cloverId": CID}})
         fixture.cache((CID, TILL_NAME, "", 0), ("synthetic-fallback", "Fallback example", SKU, 0))
-        self.assert_report(self.invoke(fixture.args), 1, "links 3", "by-id 1", "by-sku 1",
-                           "FAIL stale-id 1", "FAIL broken 1", "FAIL shared 3")
+        self.assert_report(self.invoke(fixture.args), 1, "links 3", "by-id 1", "by-sku 0",
+                           "FAIL broken 2", "FAIL shared 3")
 
     def test_c2_8_hidden_target(self):
         # Hidden items still resolve and must count in both resolution modes.

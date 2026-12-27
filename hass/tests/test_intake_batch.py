@@ -142,9 +142,13 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(a["draft"]["photo"], b["draft"]["photo"])
 
     def test_a_lone_barcode_photo_is_never_joined_to_its_neighbour(self):
-        out = self.run_({"1.jpg": ([], FRONT), "2.jpg": ([JAM], {})})
-        self.assertEqual([r["verdict"] for r in out["products"]], ["ask", "ask"])
-        self.assertEqual(out["products"][1]["neighbours"], ["1.jpg"])
+        """Its place in the folder is no reason. Only the till can bring the two together, as a question (the test with one till item below)."""
+        for code in (UNKNOWN, TEA, "073366118108"):   # not on the till, on two items, on another item
+            out = self.run_({"1.jpg": ([], FRONT), "2.jpg": ([code], {})})
+            self.assertEqual([(r["photos"], r["verdict"], r["draft"]) for r in out["products"]], [(["1.jpg"], "ask", None), (["2.jpg"], "ask", None)])
+            self.assertEqual(out["products"][1]["neighbours"], ["1.jpg"])
+            self.assertEqual("The till has this barcode on Jayleaf Arugula" in out["products"][1]["why"], code == "073366118108")
+        self.assertNotIn("Old Syrup", self.one(["5901234123457"], {})["why"])   # hidden on the till
 
     def test_shared_barcode_with_conflicting_sizes_needs_review(self):
         shots = [("front.jpg", ([JAM], FRONT)), ("back.jpg", ([JAM], {**FRONT, "size": "5 oz"}))]
@@ -252,6 +256,45 @@ class IntakeTests(unittest.TestCase):
             with self.subTest(size=size, till=till_size):
                 got = row(size, till_size)
                 self.assertEqual((got["verdict"], bool(got["draft"])), (say, True), got["why"])
+
+    def test_a_front_and_a_barcode_side_of_one_till_item_are_one_question(self):
+        """AGE-8149: the back often shows only the barcode. Each such product came out as two questions that did not name each other."""
+        till = [T("T1", "Linns Boysenberry Preserves 10 oz", JAM), T("T2", "Linns Plum Preserves 10 oz", TEA)]
+        front = {"name": "Boysenberry Preserves", "brand": "Linns", "size": "10 oz"}
+
+        def rows(*photos, till=till):
+            looks = [{"photo": n, "sha": n, "codes": codes, "label": label} for n, codes, label in photos]
+            return intake.run(looks, till, [], {})["products"]
+
+        for back in ({}, {"brand": "Linns"}, {"name": "Linns"}, {"brand": "Linns", "name": "Boysenberry Preserves"}, {"size": "10 oz"}):
+            pair = ("f.jpg", [], front), ("b.jpg", [JAM], back)
+            for photos in (pair, pair[::-1], (pair[1], ("x.jpg", [TEA], {}), pair[0])):
+                with self.subTest(back=back, order=[p[0] for p in photos]):
+                    row, *rest = rows(*photos)
+                    self.assertEqual((sorted(row["photos"]), row["verdict"], [t["id"] for t in row["till"]], row["draft"], row["name"], row["neighbours"]),
+                                     (["b.jpg", "f.jpg"], "ask", ["T1"], None, "Boysenberry Preserves", []))
+                    self.assertIn("same product?", row["why"])
+                    self.assertEqual([r["photos"] for r in rest], [["x.jpg"]] * (len(photos) - 2))
+
+        def apart(*photos, **kw):
+            got = rows(*photos, **kw)
+            self.assertEqual([len(r["photos"]) for r in got], [1] * len(photos))
+            self.assertEqual({(r["verdict"], r["draft"]) for r in got}, {("ask", None)})
+        f, b = ("f.jpg", [], front), ("b.jpg", [JAM], {})
+        apart(f, ("b.jpg", [TEA], {}))                                              # the barcode of another item
+        apart(f, ("b.jpg", [UNKNOWN], {}))                                          # not on the till
+        apart(f, ("b.jpg", [JAM], {"brand": "Other Maker"}))                        # the back names another maker
+        apart(f, ("b.jpg", [JAM], {"size": "12 oz"}))                               # or another size
+        apart(("f.jpg", [], {**front, "size": "12 oz"}), b)                         # the front is another size
+        apart(("f.jpg", [], {**front, "size": None}), b)                            # or shows none
+        apart(("f.jpg", [], {**front, "name": "Boysenberry Preserves Light"}), b)   # or one word more
+        apart(("f.jpg", [], {**front, "barcode": "036000291453"}), b)               # its own barcode was misread
+        apart(f, b, till=[*till, T("T3", "Linns Boysenberry Preserves 10 oz")])     # two till items with that name
+        apart(f, b, till=[*till, T("T3", "Linns Fig Preserves 10 oz", JAM)])        # or with that barcode
+        apart(f, b, till=[T("T1", "Linns Boysenberry Preserves 10 oz", JAM, hidden=True)])
+        apart(f, ("g.jpg", [], {**front, "size": "10oz"}), b)                       # two fronts whose labels were read differently
+        alone, linked = rows(f, ("b.jpg", [JAM], {**front, "size": "10oz"}))        # a barcode side with a whole label links by itself, as before
+        self.assertEqual((alone["photos"], alone["verdict"], linked["photos"], linked["verdict"]), (["f.jpg"], "ask", ["b.jpg"], "linked"))
 
     def test_a_barcode_of_zeros_is_no_barcode(self):
         for zeros in ("00000000", "000000000000", "0000000000000", "00000000000000"):

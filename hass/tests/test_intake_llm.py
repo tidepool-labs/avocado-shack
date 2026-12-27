@@ -17,7 +17,7 @@ from hass.clover.chat import TillDesk
 from hass.skills import intake_llm
 from hass.skills import item_intake as ii
 from hass.tests import test_item_add_dispatch as base
-from hass.tests.test_clover_chat import BLOCK
+from hass.tests.test_clover_chat import BLOCK, seed
 from hass.tests.test_label_reader import reader, recorded
 
 MIX = {"name": "Buttermilk Pancake & Waffle Mix", "brand": "Sample Mill Co", "category": "pantry",
@@ -55,6 +55,25 @@ class Brain:
 
 
 class LlmIntake(unittest.TestCase):
+    def test_open_listing_routes_explicit_till_reads_on_a_read_only_desk(self):
+        chat, brain = self.chat(answer(intent="edit_listing", reply="ok", price="3.00", quantity=3))
+        self.assertEqual(chat.say("", base.JAR)[0], "question")
+        request = chat.live()
+        state = chat.kit.repo.state
+        seed(state, now=chat.conv._now())
+        chat.conv.till = TillDesk(state, BLOCK)
+
+        for words, expected in (
+            ("How many Hass avocado on the till?", "Hass avocado: 40 in the till."),
+            ("Is Hass avocado in stock on the till?", "Yes, Hass avocado: 40 in the till."),
+            ("Stock count of Hass avocado in the till", "Hass avocado: 40 in the till."),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(chat.say(words), ("till-read", [expected]))
+                self.assertEqual(chat.live(), request)
+        self.assertEqual(len(brain.calls), 0)
+        self.assertEqual(chat.commits(), 0)
+
     def test_open_listing_routes_explicit_till_words_but_keeps_quantity_answers(self):
         code = "1a2b3c4d"
         chat, brain = self.chat(answer(intent="edit_listing", reply="ok", price="3.00", quantity=3))

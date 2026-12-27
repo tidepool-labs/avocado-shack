@@ -157,6 +157,7 @@ HOW_MANY = re.compile(r"how (?:many|much) (?P<q>.+?)(?: (?:do we have(?: left)?|
 COUNT_OF = re.compile(r"(?:what(?:'s| is) (?:the )?)?(?:count|stock count|stock level|stock) (?:of|for|on) (?P<q>.+?)")
 IN_STOCK = re.compile(r"(?:is|are) (?:there )?(?:any )?(?P<q>.+?) (?P<pred>in stock|sold out|left)(?: in the till| on the till)?"
                       r"|(?:do we have|have we got|we got) (?:any )?(?P<q2>.+?) (?:in stock|left)(?: in the till| on the till)?")
+STOCK_LOOKUPS = ((HOW_MANY, "how_many"), (COUNT_OF, "how_many"), (IN_STOCK, "in_stock"))
 PRICE_WRITE = re.compile(r"\b(?:change|set|update|raise|lower|increase|decrease|drop|cut|bump|adjust|edit|fix|mark (?:up|down))\b(?: \S+){0,4}? prices?\b"
                          r"|\bprices? (?:of|for|on) .+? (?:to|=) ?\$?\d|\bnew prices?\b")
 TILL_WRITE = re.compile(r"\b(?:add|put|create|change|update|set|edit|rename|remove|delete|hide|unhide|take|mark|enter|ring up)\b.*"
@@ -199,10 +200,19 @@ def _first_write(text):
         return "named"
 
 
+def _scoped_read(text):
+    """A stock read with an explicit till suffix; return the words before that suffix."""
+    for suffix in (" in the till", " on the till"):
+        if text.endswith(suffix):
+            stem = text.removesuffix(suffix)
+            if LOW.fullmatch(stem) or any(pattern.fullmatch(stem) for pattern, _ in STOCK_LOOKUPS):
+                return stem
+
+
 def first_words(text):
     """Only till syntax; the desk still checks sender and chat before claiming a code."""
     clean = _clean(text)
-    return bool(_first_write(clean) or CODED.fullmatch(clean) or NEXT.fullmatch(clean) or COUNTS.fullmatch(text or ""))
+    return bool(_first_write(clean) or _scoped_read(clean) or CODED.fullmatch(clean) or NEXT.fullmatch(clean) or COUNTS.fullmatch(text or ""))
 
 
 def _query(q):
@@ -224,15 +234,19 @@ class TillDesk:
 
     def first(self, text, sender, chat):
         """Explicit till words or a till change code belonging to this sender and chat."""
-        t = _clean(text) if self.engine is not None else ""
+        t = _clean(text)
+        if _scoped_read(t):
+            return self.parse(text)
+        if self.engine is None:
+            return None
         write = _first_write(t)
         if write == "named":
             return self._till_write(text)
         if write == "new":
             return self.parse(text)
-        if self.engine is not None and (m := COUNTS.fullmatch(text or "")):
+        if m := COUNTS.fullmatch(text or ""):
             return ("till", "counts", m[1].strip(), None)
-        if self.engine is not None and NEXT.fullmatch(t):
+        if NEXT.fullmatch(t):
             return ("till", "next", None, None)
         if m := CODED.fullmatch(t):
             with self.engine.journal.locked() as db:
@@ -263,10 +277,11 @@ class TillDesk:
         if self.engine is not None and (m := LINKS.fullmatch(t)) and (not m["sku"] or any(i.sku and i.sku.casefold() == m["sku"] for i in getattr(self._snapshot()[0], "items", ()))):
             # HASS-LINK: owners only (checked again in answer). `link X to Y` is claimed only when Y is exactly a till SKU: other talk of linking goes on as before
             return ("link", {"all": "all", "sku": "one", "u": "unlink", "c": m["w"]}[m.lastgroup], m["all"] or m["x"] or m["u"] or m["c"], m["sku"])
-        if LOW.fullmatch(t):
+        read_words = _scoped_read(t) or t
+        if LOW.fullmatch(read_words):
             return ("low",)
-        for pattern, kind in ((HOW_MANY, "how_many"), (COUNT_OF, "how_many"), (IN_STOCK, "in_stock")):
-            m = pattern.fullmatch(t)
+        for pattern, kind in STOCK_LOOKUPS:
+            m = pattern.fullmatch(read_words)
             if m:
                 q = _query(m.group("q") or "") if "q2" not in m.re.groupindex else _query(m.group("q") or m.group("q2") or "")
                 if "pred" in m.re.groupindex and m.group("pred") == "sold out":

@@ -38,19 +38,66 @@ class RetainHassReportsTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-B", str(HELPER), str(self.repo),
                                str(destination or self.backup)], capture_output=True, text=True)
 
-    def test_backup_survives_an_ordinary_fast_forward(self):
+    def prepare_report_removal(self):
         base = self.git("rev-parse", "HEAD").decode().strip()
         self.git("switch", "-qc", "report-removal")
         self.git("rm", "-q", "--", *REPORTS)
         (self.repo / ".gitignore").write_text("\n".join(REPORTS) + "\n")
         self.git("add", ".gitignore")
         self.git("commit", "-qm", "stop tracking synthetic reports")
+        target = self.git("rev-parse", "HEAD").decode().strip()
         self.git("switch", "-qc", "existing-clean-checkout", base)
         self.assertEqual(self.git("status", "--porcelain"), b"")
+        return base, target
+
+    def advance(self, target):
+        doc = HELPER.parents[1] / "docs/hass/REPORT-RETENTION.md"
+        command, = (part for part in doc.read_text().splitlines() if part.startswith("python3 ") and "--advance" in part)
+        args = shlex.split(command)
+        substitutions = {
+            "python3": sys.executable,
+            "PRIVATE_DIR/retain_hass_reports.py": str(HELPER),
+            "CHECKOUT_ROOT": str(self.repo),
+            "PRIVATE_DIR/reports-before-996": str(self.backup),
+            "APPROVED_TARGET_SHA": target,
+        }
+        return subprocess.run([substitutions.get(arg, arg) for arg in args], capture_output=True, text=True)
+
+    def test_plain_fast_forward_removes_unarchived_reports(self):
+        _, target = self.prepare_report_removal()
+        self.git("merge", "--ff-only", target)
+        self.assertFalse(self.backup.exists())
+        self.assertEqual(sum(not (self.repo / name).exists() for name in REPORTS), len(REPORTS))
+
+    def test_guarded_fast_forward_refuses_missing_or_changed_archive(self):
+        base, target = self.prepare_report_removal()
+
+        def refused(revision):
+            result = self.advance(revision)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("do not update", result.stderr)
+            self.assertEqual(self.git("rev-parse", "HEAD").decode().strip(), base)
+            self.assertEqual({name: (self.repo / name).read_bytes() for name in REPORTS}, self.data)
+
+        refused(target)
+        self.backup.mkdir(mode=0o700)
+        (self.backup / "COMPLETE").touch()
+        refused(target)  # a marker alone is not an archive
+        self.backup.rename(self.private / "incomplete")
+        self.assertEqual(self.retain().returncode, 0)
+        refused("report-removal")  # not pinned, even though the archive is valid
+        (self.backup / REPORTS[-1]).write_bytes(b"changed archive")
+        refused(target)
+
+    def test_backup_survives_guarded_fast_forward(self):
+        base, target = self.prepare_report_removal()
         result = self.retain()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.git("status", "--porcelain"), b"")
-        self.git("merge", "--ff-only", "report-removal")
+        result = self.advance(target)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"verifying {len(REPORTS)} affected", result.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD").decode().strip(), target)
         self.assertEqual(self.git("ls-files", "--", *REPORTS), b"")
         self.assertTrue((self.backup / "COMPLETE").is_file())
         for name, content in self.data.items():

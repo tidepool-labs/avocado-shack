@@ -119,6 +119,38 @@ class RetryCeiling(unittest.TestCase):
         self.assertEqual(self.calls, [sha] * 2)
         self.assertEqual(polish.latest(self.root, sha), 1)
 
+    def test_retake_keeps_settled_reason_until_other_generation_finishes(self):
+        sha = self.photo("red")
+        self.assertTrue(polish._settle(self.root, sha, "house", "colour"))
+        conv = SimpleNamespace(settings={"houseRender": True, "photo_polish": True, "mediaRoot": self.root},
+                               _problem=mock.Mock())
+
+        def answer():
+            state = {"turns": [{"owner": "This is the front photo"}]}
+            listing = {"photo": sha, "intake": {}}
+            with mock.patch.object(route, "_say"), mock.patch("hass.skills.intake_simple.preview", return_value="Preview"):
+                self.assertEqual(route._retake(conv, state, SimpleNamespace(name="add_product"), {}, listing,
+                                               new_photos=False), "question")
+            question = state["question"]
+            assert isinstance(question, str)
+            return question
+
+        settled = answer()
+        self.assertTrue(settled.startswith("The cleanup changed the product's colour."), settled)
+        # The new writer reserves an actual durable retry. The other process uses
+        # only disk state to choose what it tells the owner while that retry runs.
+        reservation = polish._claim_attempt(self.root, sha, new_item=True, replacement=False)
+        assert reservation is not None
+        attempt, _ = reservation
+        self.assertEqual(attempt, 1)
+        claim = polish._folder(self.root, sha) / f"{sha}.try-1.json"
+        before = claim.read_bytes()
+        self.assertEqual(answer(), settled)
+        self.assertEqual(claim.read_bytes(), before)
+        self.assertTrue(polish._settle(self.root, sha, "house", "timeout", attempt=attempt, replace_claim=True))
+        completed = answer()
+        self.assertTrue(completed.startswith("Photo cleanup isn't available right now."), completed)
+
     def test_replacement_turns_share_the_ceiling_and_keep_gate_rejections(self):
         sha = self.photo("red")
         transport = mock.Mock(side_effect=self.outage)

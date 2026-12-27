@@ -91,15 +91,19 @@ class LlmIntake(unittest.TestCase):
                         engine=SimpleNamespace(journal=SimpleNamespace(locked=locked)))
         chat.conv.till = till
         with mock.patch.object(till, "answer", return_value="Nothing changed on the till.") as respond:
-            for words, expected in (("hide saffron on the till", "till-draft"),
-                                    ("new till item: saffron", "till-draft"), (f"undo {code}", "till-undo")):
+            cases = (("hide saffron on the till", "till-draft"),
+                     ("new till item: saffron", "till-draft"), (f"undo {code}", "till-undo"),
+                     ("take saffron off the till", "till-draft"),
+                     ("delete saffron from the till permanently", "till-draft"),
+                     ("permanently remove saffron from the till", "till-draft"))
+            for words, expected in cases:
                 with self.subTest(words=words):
                     self.assertEqual(chat.say(words)[0], expected)
                     self.assertEqual(chat.live(), request)
-            self.assertEqual(respond.call_count, 3)
+            self.assertEqual(respond.call_count, len(cases))
             self.assertEqual(brain.calls, [])
             self.assertEqual(chat.say("set quantity to 3")[0], "proposed")
-            self.assertEqual(respond.call_count, 3)
+            self.assertEqual(respond.call_count, len(cases))
         self.assertEqual(len(brain.calls), 1)
         self.assertEqual(chat.commits(), 0)
 

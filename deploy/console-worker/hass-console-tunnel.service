@@ -1,0 +1,21 @@
+[Unit]
+Description=Hass console tunnel: Cloudflare to the console's port and nowhere else (AGE-8149; template, not installed by default)
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B -I %h/.local/share/hass-console-tunnel/tunnel.py run
+Restart=on-failure
+RestartSec=10
+# 2: no key, a key others can read, or the kernel can't lock it in. That stays so until somebody changes something.
+RestartPreventExitStatus=2
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+MemoryMax=256M
+TasksMax=64
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

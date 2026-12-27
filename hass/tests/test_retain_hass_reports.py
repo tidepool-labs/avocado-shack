@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import runpy
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -57,6 +58,26 @@ class RetainHassReportsTests(unittest.TestCase):
                 self.assertFalse((self.repo / name).exists())
                 self.assertEqual((self.backup / name).read_bytes(), content)
                 self.assertEqual((self.backup / name).stat().st_mode & 0o077, 0)
+
+        # Execute the runbook's undo command, not a separately hardcoded safe command.
+        doc = HELPER.parents[1] / "docs/hass/REPORT-RETENTION.md"
+        command, = (part for part in doc.read_text().split("`") if part.startswith("git switch "))
+        git, *args = shlex.split(command)
+        self.assertEqual((git, args[:2], args[-1]), ("git", ["switch", "--detach"], "APPROVED_OLD_SHA"))
+        self.assertIn(args[2:-1], ([], ["--no-overwrite-ignore"]))
+        args[-1] = base
+        name = REPORTS[0]
+        later = self.repo / name
+        later.parent.mkdir(parents=True, exist_ok=True)
+        later.write_bytes(b"synthetic report created after update")
+        self.git("check-ignore", "--", name)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git(*args)
+        self.assertEqual(later.read_bytes(), b"synthetic report created after update")
+        self.assertEqual(self.git("ls-files", "--", name), b"")
+        later.rename(self.private / "saved-later-report")
+        self.git(*args)
+        self.assertEqual(later.read_bytes(), self.data[name])
 
     def test_copies_local_edits_and_does_not_overwrite_existing_backup(self):
         name = REPORTS[0]

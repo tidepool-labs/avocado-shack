@@ -192,6 +192,10 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
     require_consistent returns None in those cases, distinct from an empty dict
     when no typed amounts were recognized.
     """
+    return _caption_answers(caption, extracted, require_consistent=require_consistent)
+
+
+def _caption_answers(caption, extracted, *, require_consistent, photo_sale_tails=False):
     # _read_intake tags photo turns in the existing per-turn handoff. Their
     # caption must keep the original routing into the label/preview path.
     photo = False
@@ -272,7 +276,7 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
             if value is not None:
                 got["cost" if cost else "price"] = value
         remaining = part.strip()
-        if not got and not (purchase or qty or money or retail):
+        if (not photo or photo_sale_tails) and not got and not (purchase or qty or money or retail):
             # Retain the owner words before a finance tail, without accepting a
             # prefix of a malformed amount or guessing between two values.
             if not photo and (match := re.search(r"(?:^|\s+)(?:and\s+)?" + stock + r"$", text, re.I)):
@@ -334,6 +338,11 @@ def caption_answers(caption, extracted=None, *, require_consistent=False):
     if contextual_rate:
         # A separate, accepted sale stands on its own. A reader's number may
         # come from the unresolved rate, and cannot supply or override it.
+        # On a photo, only in this case use the generic sale-tail reader;
+        # otherwise preserve the original caption handoff to the label path.
+        if photo and not photo_sale_tails:
+            return _caption_answers(caption, {"photo_fields": extracted},
+                                    require_consistent=require_consistent, photo_sale_tails=True)
         model.pop("price", None)
         if "price" not in answers:
             conflicts.update(("price", "sold_by", "price_unit"))

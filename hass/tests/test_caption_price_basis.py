@@ -103,6 +103,13 @@ class CaptionPriceBasis(unittest.TestCase):
                         self.assertEqual(facts.get("sold_by", "item"), unit)
                         self.assertNotIn("$20", intake.without_unresolved_finance(remainder))
 
+    def test_regular_photo_keeps_reader_and_label_preview_path(self):
+        caption = "pear syrup $5"
+        numbers = {"price_cents": 500, "cost_cents": None, "quantity": None}
+        self.assertEqual(intake.caption_answers(caption, {"photo_fields": None}), (caption, {}))
+        self.assertEqual(intake.caption_answers(caption, {"photo_fields": numbers}), ("", {"price": "5.00"}))
+        self.assertEqual(route._typed_listing_numbers(caption, {}), {"price": "5.00", "unit": "each"})
+
     def test_contextual_rate_cannot_supply_a_sale_price(self):
         caption = "Add pear syrup; they were $20 a case from the farm"
         numbers = {"price_cents": 2000, "cost_cents": None, "quantity": None}

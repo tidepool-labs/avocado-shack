@@ -25,6 +25,7 @@ from hass.stagelog import short as _short  # noqa: E402
 from hass.skills import dispatch as dispatch_mod, intake_llm, intake_simple, item_intake, openreq  # noqa: E402
 from hass.simple import route as simple_route  # noqa: E402  AGE-2036: the simple, playbook-driven owner path
 from hass.clover import approvals as till_approvals  # noqa: E402
+from hass.clover.chat import first_words as till_first_words  # noqa: E402
 from hass import npp as npp_package  # noqa: E402
 from hass.npp import job as listing_jobs, reply as npp_reply  # noqa: E402
 from hass.npp.receipt import confirmation as card_confirmation, instant as npp_instant  # noqa: E402
@@ -1647,7 +1648,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         intake_answer = bool(self.dispatch and getattr(self.dispatch, "simple_intake", lambda req: False)(req) and (
             self.dispatch.takes_answer(msg.text, now) if req else item_intake.caption_answers(msg.text)[1]))
         memory = None if command or msg.attachments > 0 or intake_answer else read_memory(msg.text)
-        first = None if msg.attachments > 0 or self.till is None or intake_answer else self.till.first(msg.text, self._asker, msg.chat)  # HASS-CLOVER-4: till code words, before commands
+        # Only explicit till words and this owner's till codes can preempt a listing answer.
+        first = None
+        if self.till is not None and msg.attachments == 0 and (not intake_answer or (req is not None and till_first_words(msg.text))):
+            first = self.till.first(msg.text, self._asker, msg.chat)
         if first: command = memory = None
         till = first or (None if command or memory or msg.attachments > 0 or self.till is None or intake_answer else self.till.parse(msg.text))  # HASS-CLOVER-2
         if memory and memory[0] == "memory" or till: expired = []  # AV0222-05: the bare `memory` listing is read-only; writes still sweep

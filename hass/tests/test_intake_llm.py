@@ -5,14 +5,19 @@ are the photo label reader (a recorded reply) and the brain (scripted JSON answe
 paraphrase the owner's 2026-11-30 test; no private chat text is copied here.
 Run: python3 -B -m unittest hass.tests.test_intake_llm -v
 """
+from contextlib import closing, contextmanager
 import json
 import os
+import sqlite3
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from hass.clover.chat import TillDesk
 from hass.skills import intake_llm
 from hass.skills import item_intake as ii
 from hass.tests import test_item_add_dispatch as base
+from hass.tests.test_clover_chat import BLOCK
 from hass.tests.test_label_reader import reader, recorded
 
 MIX = {"name": "Buttermilk Pancake & Waffle Mix", "brand": "Sample Mill Co", "category": "pantry",
@@ -50,6 +55,35 @@ class Brain:
 
 
 class LlmIntake(unittest.TestCase):
+    def test_open_listing_routes_explicit_till_words_but_keeps_quantity_answers(self):
+        code = "1a2b3c4d"
+        chat, brain = self.chat(answer(intent="edit_listing", reply="ok", price="3.00", quantity=3))
+        self.assertEqual(chat.say("", base.JAR)[0], "question")
+        request = chat.live()
+
+        @contextmanager
+        def locked():
+            with closing(sqlite3.connect(":memory:")) as db:
+                db.execute("CREATE TABLE changes(code, sender, chat)")
+                db.execute("INSERT INTO changes VALUES (?, ?, ?)", (code, base.testkit.OWNER, base.testkit.CHAT))
+                yield db
+
+        till = TillDesk(chat.kit.repo.state, BLOCK, read=lambda *_: (None, True),
+                        engine=SimpleNamespace(journal=SimpleNamespace(locked=locked)))
+        chat.conv.till = till
+        with mock.patch.object(till, "answer", return_value="Nothing changed on the till.") as respond:
+            for words, expected in (("hide saffron on the till", "till-draft"),
+                                    ("new till item: saffron", "till-draft"), (f"undo {code}", "till-undo")):
+                with self.subTest(words=words):
+                    self.assertEqual(chat.say(words)[0], expected)
+                    self.assertEqual(chat.live(), request)
+            self.assertEqual(respond.call_count, 3)
+            self.assertEqual(brain.calls, [])
+            self.assertEqual(chat.say("set quantity to 3")[0], "proposed")
+            self.assertEqual(respond.call_count, 3)
+        self.assertEqual(len(brain.calls), 1)
+        self.assertEqual(chat.commits(), 0)
+
     def test_delivered_preview_reminder_uses_the_current_code(self):
         # The model can talk about waiting for the card even after it arrives. The same
         # question while a newer draft is unsent must not remind the owner of either code.

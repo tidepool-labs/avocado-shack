@@ -189,6 +189,22 @@ def _clean(text):
     return re.sub(r"[\s?.!]+$", "", t)
 
 
+def _first_write(text):
+    if text.startswith(("new till item:", "new hidden till item:", "new counted till item:")):
+        return "new"
+    if text.endswith(" on the till") and text.startswith((
+        "hide ", "show ", "rename ", "change the name of ", "put ", "label ", "take the label ",
+        "remove the label ", "add the choices ", "take the choices ", "remove the choices ", "charge ",
+    )):
+        return "named"
+
+
+def first_words(text):
+    """Only till syntax; the desk still checks sender and chat before claiming a code."""
+    clean = _clean(text)
+    return bool(_first_write(clean) or CODED.fullmatch(clean) or NEXT.fullmatch(clean) or COUNTS.fullmatch(text or ""))
+
+
 def _query(q):
     q = re.sub(r"^(?:the|any|some|our|of|of the) ", "", q.strip())
     return q.strip()
@@ -207,10 +223,13 @@ class TillDesk:
         return "TillDesk(read-only)"
 
     def first(self, text, sender, chat):
-        """Till words before the commands: (yes|no|undo, code) of this sender's till change here, or `show <item> on the till`, a till rename or a till category, a label, choices, the tax of an item or counts."""
+        """Explicit till words or a till change code belonging to this sender and chat."""
         t = _clean(text) if self.engine is not None else ""
-        if t.startswith(("show ", "rename ", "change the name of ", "put ", "label ", "take the label ", "remove the label ", "add the choices ", "take the choices ", "remove the choices ", "charge ")) and t.endswith(" on the till"):
+        write = _first_write(t)
+        if write == "named":
             return self._till_write(text)
+        if write == "new":
+            return self.parse(text)
         if self.engine is not None and (m := COUNTS.fullmatch(text or "")):
             return ("till", "counts", m[1].strip(), None)
         if self.engine is not None and NEXT.fullmatch(t):

@@ -32,7 +32,9 @@ python3 -B hass/transcript.py export --state <state-dir> --since <since> > <priv
 python3 -B scripts/hass/npp_review_export.py --export <private-dir>/transcript.jsonl --receipts <media-root>/npp --since <since> --out <private-dir>/review.jsonl
 ```
 
-You should see `PASS npp_review_export <n> events <n> jobs`. A `NOTE bad-receipt <job-id>` line counts as a finding.
+You should see `PASS npp_review_export <n> events <n> jobs`. A `NOTE bad-receipt <job-id>` or
+`NOTE bad-evidence <job-id>` line counts as a finding. A job summary gives measured segment lengths, questions,
+delivered revisions and evidence counts. Missing timing or evidence is unknown, not zero. Evidence names are not exported.
 On any `FAIL` line, stop and report it on the card. Never hand-edit the inputs. To re-run over an existing file, add `--force`.
 
 **Three. Read.** Follow the skill: read the metrics trend first, then `review.jsonl`. Note every owner edit, fallback,

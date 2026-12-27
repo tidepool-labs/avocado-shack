@@ -125,6 +125,10 @@ settings of `<state>/config.json`:
   The usual lines of a service file (`InaccessiblePaths=`, `ProtectHome=`, `IPAddressDeny=`) do nothing on this machine for a service of an ordinary user, and nobody says so.
   After closing inherited files and before shutting itself in, the server opens `/proc/self/net/tcp` read only, then checks each connection against that open file before reading from the visitor.
   It hangs up without an answer unless the client's socket belongs to the server's own user, so the tunnel must run as that same user.
+- The tunnel is `deploy/console-worker/tunnel.py`, a file that stands alone, with its template `hass-console-tunnel.service`; nothing installs them. The reviewed file is copied to
+  `~/.local/share/hass-console-tunnel/`. `tunnel.py key` takes the tunnel's key from Graham at a hidden prompt and saves it for this user only; `tunnel.py run` is the service.
+  Where a tunnel leads is a setting in the Cloudflare account. So before cloudflared starts, the kernel is told that by TCP it may reach only port 8471 and Cloudflare's port 7844, and no socket file:
+  a wrong setting there can't open another program of this machine. UDP is not covered; cloudflared needs it. When the console's port changes, `PORTS` in the file changes with it.
 - `python3 -B hass/console_server.py check --host host.json` checks the settings and reports the till copy as `ok` or `none`, not whether the door is running. Proof: `hass/tests/test_console_server.py`.
 - Each sync that updates Hass's till cache replaces the private console copy (0700 folder, 0600 file), including when it records a failed pull. The server sees the new copy without a restart. If the console is off, sync removes the copy and leaves the folder alone.
   Backup `create` skips `<state>/console-till` entirely; `restore` and the drill leave it absent and the console off. When rolling back to a version that does not know this folder, remove `<state>/console-till` before the nightly backup runs.

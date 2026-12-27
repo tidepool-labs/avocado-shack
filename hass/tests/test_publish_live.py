@@ -718,6 +718,70 @@ class ReleaseCase(unittest.TestCase):
                 self.live.books.write(j, state)
                 self.assertEqual(self.live.operate('resolve', j['change_id'], resolution='live')['state'], 'live')
 
+    def test_a_release_of_more_than_ten_files_is_settled_by_the_attended_resolve_only(self):
+        # chg-7cb8de7b09ff changed 63 pictures: all were served, yet no check could ever call it live, so every later change and undo was held.
+        build, extra = self.live.build, {}
+        self.live.build = lambda *a, **kw: {**build(*a, **kw), **extra}
+        self.live.cfg['liveUrl'] = 'https://fixture.invalid'
+
+        def release():
+            self.now += timedelta(seconds=61)
+            preview = self.live.operate('baseline')
+            self.live.operate('baseline', confirm=preview['manifest'])
+            self.assertEqual(self.entry()['state'], 'pushed')
+            self.now += timedelta(minutes=30)
+            self.settle()
+            self.now += timedelta(minutes=30)
+            self.settle()
+            self.assertEqual(self.entry()['state'], 'unconfirmed')   # everything is served; the background check stays bounded
+            return preview, self.entry()['change_id']
+
+        def resolve(cid, how, wrong=None):
+            """The answer when `wrong` (a file, at the visitor's address or the probe's) is served as something else."""
+            def fetch(url, base):
+                rel, _, probe = url[len(base) + 1:].partition('?')
+                return b'something else' if (rel, bool(probe)) == wrong else self.fetch(url, base)
+            self.live.fetch = fetch
+            try: return self.live.operate('resolve', cid, resolution=how)['result']
+            finally: self.live.fetch = self.fetch
+
+        changed, gone, new = ([f'assets/products/{kind}-{i:02}.webp' for i in range(11)] for kind in ('changed', 'gone', 'new'))
+        extra.update({rel: b'first ' + rel.encode() for rel in changed + gone})
+        preview, first = release()
+        self.assertEqual((preview['changed'], preview['removed'], preview['needs_resolve']), (22, 0, True))
+        self.assertEqual(self.live.operate('baseline')['result'], 'held')
+        self.assertEqual(resolve(first, 'live'), 'ok')
+        before = self.entry()['site_commit']
+
+        extra.clear()
+        extra.update({rel: b'second ' + rel.encode() for rel in changed + new})
+        preview, second = release()
+        self.assertEqual((preview['changed'], preview['removed'], preview['needs_resolve']), (22, 11, True))
+        for rel in (changed[0], changed[-1], new[-1], gone[0], gone[-1]):
+            for probe in (False, True):
+                self.assertEqual(resolve(second, 'live', (rel, probe)), 'unconfirmed', (rel, probe))
+                self.assertEqual(self.entry()['state'], 'unconfirmed')
+
+        # The same release taken back by hand: the old bytes, the removed files back and the new ones gone, all of them.
+        git(self.site, 'push', '-q', '--force', 'origin', before + ':refs/heads/main')
+        git(self.site, 'reset', '-q', '--hard', before)
+        self.assertEqual(resolve(second, 'live'), 'unconfirmed')
+        for rel in (changed[-1], gone[-1], new[0], new[-1]):
+            for probe in (False, True):
+                self.assertEqual(resolve(second, 'reverted', (rel, probe)), 'unconfirmed', (rel, probe))
+        self.assertEqual(resolve(second, 'reverted'), 'ok')
+        self.assertEqual(self.entry()['state'], 'reverted')
+
+        # Ten files are proved without a person, and the preview says so.
+        extra.clear()
+        extra.update({rel: b'first ' + rel.encode() for rel in changed + gone} | {rel: b'third' for rel in changed[:10]})
+        self.now += timedelta(seconds=61)
+        preview = self.live.operate('baseline')
+        self.assertEqual((preview['changed'], preview['removed'], preview['needs_resolve']), (10, 0, False))
+        self.live.operate('baseline', confirm=preview['manifest'])
+        self.settle()
+        self.assertEqual(self.entry()['state'], 'live')
+
     def test_real_archive_build_checks(self):
         # Exercise the production builder and subprocess against a full isolated source archive.
         full = self.root / 'full'

@@ -239,6 +239,9 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs): raise ValueError('redirect')
 
 
+PROOF_FILES = 10  # the background live check reads at most this many files of a release, and as many removals
+
+
 def fetch_live(url, base):
     target, allowed = urllib.parse.urlsplit(url), urllib.parse.urlsplit(base)
     if target.scheme != 'https' or target.netloc != allowed.netloc or target.username or target.fragment:
@@ -1305,17 +1308,19 @@ class LiveEditor(conversation.Editor):
     def live_url(self, rel, j):
         return self.cfg['liveUrl'] + '/' + urllib.parse.quote(self.served_path(rel), safe='/') + '?hass=' + j['change_id']
 
-    def live_matches(self, j, *, visitor=False):
-        """Check manifest bytes; a removal needs explicit absence at both visitor and probe URLs."""
+    def live_matches(self, j, *, visitor=False, limit=PROOF_FILES):
+        """Check manifest bytes; a removal needs explicit absence at both visitor and probe URLs. More than `limit` files of one kind
+        are never proved: that bounds the background check. The attended `resolve` passes None and reads every file, up to the first wrong one."""
         paths, removed = sorted(j['manifest']), sorted(j.get('removed', ()))
         matched = True
-        for rel in paths[:10]:
+        for rel in paths[:limit]:
+            if limit is None and not matched: return False
             try:
                 probe = self.live_url(rel, j)
                 for url in ((probe.partition('?')[0], probe) if visitor else (probe,)):
                     if sha(self.fetch(url, self.cfg['liveUrl'])) != j['manifest'][rel]: matched = False
             except (OSError, ValueError): matched = False
-        for rel in removed[:10]:
+        for rel in removed[:limit]:
             probe = self.live_url(rel, j)
             for url in (probe.partition('?')[0], probe):
                 try:
@@ -1325,7 +1330,7 @@ class LiveEditor(conversation.Editor):
                     with exc:
                         if exc.code not in (404, 410): return False
                 except (OSError, ValueError): return False
-        return matched and len(paths) <= 10 and len(removed) <= 10
+        return matched and (limit is None or max(len(paths), len(removed)) <= limit)
 
     def _reverted_matches(self, j):
         """Build the reverse proof from pinned Git objects, not mutable checkout bytes or forward digests."""
@@ -1354,13 +1359,12 @@ class LiveEditor(conversation.Editor):
                 old_blobs[rel] = old_blob
             else:
                 return False
-        if len(old_blobs) > 10 or len(absent) > 10: return False  # Same proof limits as live_matches.
         # Git's usual helper returns text; hash the raw blob so binary files and trailing newlines survive.
         old = {rel: sha(subprocess.run(['git', '-C', str(self.site), '--no-replace-objects', 'cat-file', 'blob', oid],
                                       capture_output=True, check=True, timeout=60).stdout)
                for rel, oid in old_blobs.items()}
         probe_id = j['change_id'] + '-revert-' + uuid4().hex
-        return self.live_matches({'change_id': probe_id, 'manifest': old, 'removed': absent}, visitor=True)
+        return self.live_matches({'change_id': probe_id, 'manifest': old, 'removed': absent}, visitor=True, limit=None)
 
     def _reconcile(self, notify=True):
         _books, entries = self.load()
@@ -1400,7 +1404,7 @@ class LiveEditor(conversation.Editor):
                 facts['matches'] = self.live_matches(j) if age <= 72 * 3600 else False
                 facts['expired'] = age >= self.cfg['verifyMinutes'] * 60
                 fields['checked_at'] = self.clock().isoformat()
-                fields['unchecked'] = sorted(j['manifest'])[10:]
+                fields['unchecked'] = sorted(j['manifest'])[PROOF_FILES:]
             new, action = journal.decide(state, facts)
             if action == 'reset': self.git('reset', '--hard', j['site_before'])
             if new == 'not-published' and state != new: fields.update(step=action or 'interrupted', reason='the release was interrupted')
@@ -1531,14 +1535,17 @@ class LiveEditor(conversation.Editor):
                 head = self.git('rev-parse', 'HEAD', cwd=self.wt)
                 files = self.build(head, self.day(), 'baseline', 'baseline', checks=True, **({'keep_layout': True} if keep_layout else {}))
                 manifest = manifest_code(files)
-                risks = baseline_privacy(files, self.tree(), 'hass baseline: ' + head, self.private_values())
+                old = self.tree()
+                risks = baseline_privacy(files, old, 'hass baseline: ' + head, self.private_values())
                 if confirm != manifest or risks:
                     # The exact pages this baseline would publish (writer HEAD, today's date), for G to open and look at.
                     shown = self.root / 'build' / 'baseline-preview'
                     if shown.exists(): shutil.rmtree(shown)
                     shown.mkdir(parents=True, mode=0o700)
                     sitegen.write_files(files, shown)
+                    changed, removed = sum(old.get(rel) != data for rel, data in files.items()), len(old.keys() - files.keys())
                     return {'result': 'preview', 'paths': len(files), 'privacy': risks, 'manifest': manifest, 'preview_dir': str(shown), 'writer_head': head,
+                            'changed': changed, 'removed': removed, 'needs_resolve': max(changed, removed) > PROOF_FILES,  # True: it stays open until `resolve`
                             'new_layout': not keep_layout and self._pending_counter(self.wt)}  # True: a card layout nobody released yet rides along
                 cid = 'chg-' + sha((head + manifest + self.clock().isoformat()).encode())[:12]
                 j = dict(change_id=cid, code=manifest, kind='baseline', orig=None, draft_hash=manifest, writer_before=head,
@@ -1575,7 +1582,7 @@ class LiveEditor(conversation.Editor):
                     self.site_state(j['site_before'])  # Git may have drifted while serving the proof.
                 else:
                     try:
-                        confirmed = (self.remote() == j['site_commit'] and self.live_matches(j, visitor=True)
+                        confirmed = (self.remote() == j['site_commit'] and self.live_matches(j, visitor=True, limit=None)
                                      and self.remote() == j['site_commit'])
                     except (OSError, ValueError, IndexError, subprocess.SubprocessError): confirmed = False
                     if not confirmed: return {'result': 'unconfirmed', 'change_id': cid}

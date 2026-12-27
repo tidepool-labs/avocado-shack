@@ -12,7 +12,9 @@ is busy. Try later. A complete or partial report has a matching digest in progre
 
 Rules, in this order:
   1. Photos belong together when they show the same barcode, or the same maker, name and size, all three read. Nothing else joins them: a
-     photo with only a barcode, or only a front, is asked about with its neighbours in the folder, never joined by guess. The same maker
+     photo with only a barcode, or only a front, is asked about with its neighbours in the folder, never joined by guess. When the barcode
+     is on exactly one till item and one front in the folder says exactly that item, they are asked about together, as one row, in any
+     order; that never links or drafts, because a barcode can be saved on the wrong till item. The same maker
      and name with a size that was not read, or the same words in another order (12 x 6 oz and 6 x 12 oz, milk chocolate and chocolate
      milk), may be one product or two: that is asked. One exception: two nearly identical
      pictures (a burst) with the same words and nothing that speaks against it are one product.
@@ -190,6 +192,41 @@ UNITS = {"fl": ("fluid", False, 1), "ml": ("fluid", True, 1), "l": ("fluid", Tru
 PLAIN = frozenset("net wt weight vol volume contents e jar bottle bag box can".split())   # what may stand beside a size and leave it clear
 
 
+def pair_up(groups, seen, till):
+    """(groups, {first photo: (verdict, reason, [till item])}): a front without a barcode and a barcode side without a whole label, put in one
+    row when each of them alone points at the same single till item, and there is one of each. Only a question: the till may be wrong."""
+    fronts, backs = {}, {}
+    for members in groups:
+        codes, labels = set().union(*(seen[n]["codes"] for n in members)), [seen[n]["label"] for n in members]
+        whole = [lab for lab in labels if all(lab.get(k) for k in ("brand", "name", "size"))]
+        if len(codes) == 1 and not whole:
+            hits = [t for t in till if t.code and check_digit(t.code) and key(t.code) in codes]
+            side = backs
+        elif not codes and whole and not any(seen[n]["has_barcode"] for n in members):
+            hits = [t for t in till if same_name(whole[0], t.name) and same_size(whole[0], t.name)]
+            side = fronts
+        else:
+            continue
+        if len(hits) == 1 and not hits[0].hidden:
+            side.setdefault(hits[0].id, []).append((members, labels, hits[0]))
+    joined, asked = {}, {}
+    for item in fronts.keys() & backs.keys():
+        if len(fronts[item]) > 1 or len(backs[item]) > 1:
+            continue
+        (front, one, hit), (back, two, _) = fronts[item][0], backs[item][0]
+        if not one_size(one + two) or any(disagree(a, b) for a in one for b in two):
+            continue
+        both = [n for n in seen if n in front or n in back]
+        joined.update({front[0]: both, back[0]: both})
+        asked[both[0]] = ("ask", f"the barcode photo ({', '.join(back)}) and the front ({', '.join(front)}) both point to {hit.name}; are they the same product?", [hit])
+    out = []
+    for members in groups:
+        both = joined.get(members[0], members)
+        if both not in out:
+            out.append(both)
+    return out, asked
+
+
 def lower(text):
     return re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", str(text or "").lower())
 
@@ -323,7 +360,9 @@ def verdict(codes, label, till, links):
     if len(codes) > 1:
         return "ask", "these photos show more than one barcode", []
     if not label.get("name"):
-        return "ask", "the product name is not readable; a clear photo of the front is needed", []
+        on = [t for t in till if codes and t.code and check_digit(t.code) and key(t.code) == key(next(iter(codes)))]
+        known = f". The till has this barcode on {on[0].name}" if len(on) == 1 and not on[0].hidden else ""
+        return "ask", "the product name is not readable; a clear photo of the front is needed" + known, []
     if codes:
         code = next(iter(codes))
         hits = [t for t in till if t.code and check_digit(t.code) and key(t.code) == key(code)]
@@ -406,7 +445,8 @@ def run(looks, till, site, links, makers=()):
     for p in site:
         by_name.setdefault((norm_name(p.get("displayBrand") or p.get("brand") or ""), norm_name(p["name"])), []).append(p["id"])
     known = {norm_name(m): m for m in makers}
-    order, rows, groups = list(seen), [], group(seen)
+    order, rows = list(seen), []
+    groups, asked = pair_up(group(seen), seen, till)
     named = {}   # words of (maker, name) -> {first photo: words of the sizes read} of every product with those words in this folder
     for members in groups:
         for lab in (seen[n]["label"] for n in members):
@@ -437,7 +477,7 @@ def run(looks, till, site, links, makers=()):
                          "verdict": "ask", "why": why,
                          "till": [], "on_site": None, "maybe_on_site": [], "draft": None, "neighbours": []})
             continue
-        say, why, items = verdict(got, label, till, links)
+        say, why, items = asked.get(members[0]) or verdict(got, label, till, links)
         others = named.get((same_words(label.get("brand")), same_words(label.get("name"))), {})
         own = others.get(members[0], set())
         twins = [first for first, sizes in others.items() if first != members[0] and ("" in sizes | own or sizes & own)]   # not joined, so not proven the same

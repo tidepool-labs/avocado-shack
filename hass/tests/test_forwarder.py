@@ -313,6 +313,29 @@ class GChatTests(ForwarderCase):
         self.assertEqual(len(self.posts), 2)
         self.assertGreaterEqual(self.spool.status()["dropped_events"], before)
 
+    def test_g_chat_arrival_keeps_normal_relay_cadence(self):
+        # Accepted here means read-only access, not owner-only tapbacks or fast pulls.
+        self.enqueue(chats=[{"guid": self.G_CHAT}], handle={"address": self.G_CHAT.split(";")[-1]})
+        self.f.deliver()
+        self.assertEqual([event["body"]["chat"] for event in self.posts], [self.G_CHAT])
+        self.assertEqual(self.spool.db.execute("SELECT COUNT(*) FROM ack").fetchone()[0], 0)
+        for _ in range(60):
+            self.now += 1
+            self.f.cycle()
+        self.assertIn(sum(path == "/v1/relay" for path, _ in self.calls), range(11, 15))
+
+    def test_fast_window_uses_the_configured_card_chat_set(self):
+        other = "iMessage;-;other-owner@example.invalid"
+        self.cfg["ownerChats"] = [OWNER_CHAT, other]
+        self.f = fwd.Forwarder(self.cfg, self.spool, lambda: self.now, self.transport, self.sender)
+        allowed = [(OWNER_CHAT, True), (other, True), (self.G_CHAT, False),
+                   ("iMessage;-;stranger@example.invalid", False)]
+        for idx, (chat, expected) in enumerate(allowed):
+            with self.subTest(chat=chat):
+                self.spool.set("fast_until", 0)
+                self.enqueue(str(idx), chats=[{"guid": chat}], handle={"address": chat.split(";")[-1]})
+                self.assertEqual(self.spool.get("fast_until") > self.now, expected)
+
     def test_g_chat_gets_text_only_and_every_other_chat_is_still_refused(self):
         self.items = [{"id": 1, "chat": self.G_CHAT, "text": "the last problems", "pictures": 0},
                       {"id": 2, "chat": self.G_CHAT, "text": "with a picture", "pictures": 1},

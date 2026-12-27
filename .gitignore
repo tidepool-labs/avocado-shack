@@ -31,6 +31,7 @@
 
 # Retained locally, not part of the public checkout. Keep source and QA scripts tracked.
 /reports/hass-chaos/
+/reports/hermes-handoff/OWNER_AND_PRODUCT_BRIEF.txt
 /reports/hermes-handoff/archive-verification.json
 /reports/hermes-handoff/migration-api-verification.json
 /reports/hiking-club/catalog-hike-installed-20261028.json

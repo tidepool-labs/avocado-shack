@@ -92,7 +92,9 @@ not published. An ambiguous push stays unknown until the remote proves delivery
 or two observations of the old head at least 120 seconds apart prove no delivery.
 A foreign or unreachable remote never proves unchanged. Hash checks have bounded
 HTTPS reads, no proxy or redirects, and check at most ten paths; omitted paths
-prevent claiming full verification. A late deployment can settle unconfirmed.
+prevent claiming full verification. A late deployment can settle unconfirmed. A
+release of more than ten files always does, and holds every later change and undo
+until `resolve`, which reads all of its files.
 
 STOP is detected by lstat (including dangling links), after the interval wait and
 immediately before each push attempt. STOP before push resets only the local
@@ -115,10 +117,13 @@ owner text, identifiers of owner chats, credentials, or subprocess output.
   No grandfathering is used for baseline publication. `new_layout: true` in the preview
   means a card layout that nobody released yet would go out too; `--keep-layout` (on both
   runs) leaves it out. The publish step builds only the bytes the code stands for.
+  `changed` and `removed` count files; `needs_resolve: true` means there are more than ten
+  of one kind, so G has to settle this release with `resolve` after it is served.
 - `retry CHANGE_ID`: only a not-published release, only if the remote does not
   already contain it. Rebuild/check, check STOP again, and attempt a normal push.
 - `resolve CHANGE_ID --as live|reverted`: G's attended conclusion for unknown or
-  unconfirmed. Reverted requires exact local/remote old head.
+  unconfirmed. Reverted requires exact local/remote old head. Either way every file of
+  the release is read at the visitor's and a fresh address; one wrong answer changes nothing.
 - `unblock [CHANGE_ID]`: only after the writer was undone privately and exact
   baseline equality is restored. No site push. A sole held release is implicit.
 

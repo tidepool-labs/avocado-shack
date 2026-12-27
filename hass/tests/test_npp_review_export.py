@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 
+from hass.npp.evidence import Evidence
 from scripts.hass.npp_review_export import redact
 
 
@@ -68,7 +69,9 @@ class NppReviewExportTests(unittest.TestCase):
                                 disposition="queued"),
             first | dict(dir="out", kind="text", text_redacted="Use this title", attachments=0, disposition="queued"),
             dict(job="feed", state="card_out", segments=1, versions=[dict(n=2, state="building", image_variant=None),
-                 dict(n=1, state="delivered", image_variant="raw")]),
+                 dict(n=1, state="delivered", image_variant="raw")],
+                 summary=dict(segment_s=[None], slow=False, edits=0, questions=0, evidence="missing",
+                              stages=None, fallbacks=None, drifted_steps=None, failed_checks=None)),
         ])
 
     def test_c2_redaction(self):
@@ -138,6 +141,46 @@ class NppReviewExportTests(unittest.TestCase):
                 redacted = json.loads(self.out.read_text().splitlines()[0])["text_redacted"]
                 self.assertNotIn("<<", redacted)
                 self.assertEqual(redacted, "<id>; <email>; <url> ; <url> ; <phone>; <n>; <n>")
+
+    def test_job_summary_uses_only_timing_counts_and_fixed_stage_fields(self):
+        # A schema-valid private name must never be exported as a fallback, drift step or failed check.
+        ev = Evidence()
+        ev.stage("S2", 10, 240, "fallback", "syntheticprivateperson")
+        ev.fallback("syntheticprivateperson")
+        ev.model("syntheticprivateperson", "fixture-pinned", "fixture-other")
+        ev.check("syntheticprivateperson", "fail")
+        self.receipt(evidence=ev.doc(), segments=[
+            dict(accepted_at=f"{DAY}T08:45:00Z", ended_at=f"{DAY}T08:46:16Z", outcome="question"),
+            dict(accepted_at=f"{DAY}T08:46:16Z", ended_at=None),
+        ], versions=[dict(n=1, state="superseded", image_variant="raw", delivered_at=f"{DAY}T08:45:00Z"),
+                     dict(n=2, state="delivered", image_variant="house")])
+        result = self.run_cli()
+        self.assert_pass(result, 0, 1)
+        self.assertEqual(json.loads(self.out.read_bytes())["summary"], dict(
+            segment_s=[76.0, None], slow=True, edits=1, questions=1, evidence="recorded",
+            stages=[dict(stage="S2", ms=230, outcome="fallback")],
+            fallbacks=1, drifted_steps=1, failed_checks=1,
+        ))
+        for output in (self.out.read_text(), result.stdout, result.stderr):
+            self.assertNotIn("syntheticprivateperson", output)
+            self.assertNotIn("fixture-pinned", output)
+
+    def test_job_summary_keeps_old_and_malformed_optional_evidence_distinct(self):
+        ev = Evidence()
+        ev.stage("S1", 0, 10 ** 500, "ok")  # integer is schema-valid, but not a usable duration
+        self.receipt()
+        self.receipt("badd", evidence=ev.doc())
+        self.receipt("badf", segments=[dict(accepted_at=f"{DAY}T08:45:00Z", ended_at=f"{DAY}T08:44:59Z")])
+        result = self.run_cli()
+        self.assert_pass(result, 0, 2)
+        old, bad = sorted((json.loads(line) for line in self.out.read_text().splitlines()),
+                          key=lambda row: row["job"], reverse=True)
+        self.assertEqual((old["summary"]["evidence"], bad["summary"]["evidence"]), ("missing", "bad"))
+        for row in (old, bad):
+            self.assertIsNone(row["summary"]["stages"])
+            self.assertIsNone(row["summary"]["failed_checks"])
+        self.assertIn("NOTE bad-evidence badd", result.stdout)
+        self.assertIn("NOTE bad-receipt badf", result.stdout)
 
     def test_c3_private_output(self):
         # C3: catch stale/wide modes, silent clobber, and a worktree reached through an alias.

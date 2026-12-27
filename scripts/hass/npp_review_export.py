@@ -4,6 +4,7 @@
 import argparse
 from datetime import date, datetime
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ import unicodedata
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from hass.npp import evidence
 from hass.npp.private_numbers import values
 from hass.npp.receipt import JOB_RE, read_artifact
 
@@ -40,6 +42,7 @@ OTHER_NUMBERS = re.compile(
 JOB_STATES = frozenset("working asking card_out editing retake expired approved published publish_failed".split())
 VERSION_STATES = frozenset("building queued delivered superseded approved".split())
 IMAGE_VARIANTS = (None, "raw", "house", "polished")
+SLOW_SEGMENT_S = 75
 
 
 def redact(text):
@@ -114,6 +117,48 @@ def events(path, since):
                  disposition=_redact(row["disposition"], identities)) for day, row in raw]
 
 
+def _instant(value):
+    if value is None:
+        return None
+    instant = datetime.fromisoformat(value)
+    if instant.utcoffset() is None:
+        raise ValueError
+    return instant
+
+
+def _segment_seconds(segment):
+    start, end = _instant(segment.get("accepted_at")), _instant(segment.get("ended_at"))
+    if start is None or end is None:
+        return None
+    # Compare UTC instants without converting extreme timestamps out of range.
+    seconds = (end - start).total_seconds()
+    if seconds < 0:
+        raise ValueError
+    return seconds
+
+
+def _evidence_counts(doc):
+    # The schema allows private names in valid identifiers. Export no identifier
+    # at all: only fixed stage/outcome labels, durations and aggregate counts.
+    unavailable = dict(stages=None, fallbacks=None, drifted_steps=None, failed_checks=None)
+    if doc is None:
+        return dict(evidence="missing", **unavailable)
+    try:
+        if evidence.validate(doc):
+            raise ValueError
+        stages = []
+        for stage in doc["stages"]:
+            ms = stage["ended_ms"] - stage["started_ms"]
+            if not isfinite(ms):
+                raise ValueError
+            stages.append(dict(stage=stage["stage"], ms=round(ms, 3), outcome=stage["outcome"]))
+    except (ValueError, OverflowError):
+        return dict(evidence="bad", **unavailable)
+    return dict(evidence="recorded", stages=stages, fallbacks=len(set(doc["fallbacks"])),
+                drifted_steps=len({row["step"] for row in doc["models"] if row["drift"]}),
+                failed_checks=len({row["name"] for row in doc["checks"] if row["verdict"] == "fail"}))
+
+
 def receipt_summary(path):
     job = path.parent.name
     if not re.fullmatch(JOB_RE, job) or path.parent.is_symlink():
@@ -126,14 +171,23 @@ def receipt_summary(path):
     if not isinstance(row["versions"], list):
         raise ValueError
     versions = []
+    delivered = set()
     for version in row["versions"]:
         if not isinstance(version, dict):
             raise ValueError
         n, state, image = version["n"], version["state"], version["image_variant"]
         if type(n) is not int or n < 1 or state not in VERSION_STATES or image not in IMAGE_VARIANTS:
             raise ValueError
+        if _instant(version.get("delivered_at")) is not None or state in ("delivered", "approved"):
+            delivered.add(n)
         versions.append(dict(n=n, state=state, image_variant=image))
-    return dict(job=job, state=row["state"], segments=len(row["segments"]), versions=versions)
+    seconds = [_segment_seconds(segment) for segment in row["segments"]]
+    summary = dict(segment_s=[None if s is None else round(s, 3) for s in seconds],
+                   slow=any(s is not None and s > SLOW_SEGMENT_S for s in seconds),
+                   edits=max(0, len(delivered) - 1),
+                   questions=sum(segment.get("outcome") == "question" for segment in row["segments"]),
+                   **_evidence_counts(row.get("evidence")))
+    return dict(job=job, state=row["state"], segments=len(row["segments"]), versions=versions, summary=summary)
 
 
 class UnsafeOutput(ValueError):
@@ -195,10 +249,14 @@ def main(argv=None):
     jobs = []
     for path in receipts:
         try:
-            jobs.append(receipt_summary(path))
+            job_row = receipt_summary(path)
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             job = path.parent.name
             print("NOTE bad-receipt " + (job if re.fullmatch(JOB_RE, job) else "<invalid-job>"))
+            continue
+        if job_row["summary"]["evidence"] == "bad":
+            print("NOTE bad-evidence " + job_row["job"])
+        jobs.append(job_row)
     try:
         out = output_path(args.out)
         if out == args.export.resolve() or out in receipts:

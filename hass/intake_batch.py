@@ -175,7 +175,10 @@ def group(seen):
     return list(out.values())
 
 
-SIZE = re.compile(r"(\d+(?:\.\d+)?|\.\d+)\s*-?\s*(fl\.?\s*oz|fluid ounces?|oz|ounces?|lbs?|pounds?|kg|g|grams?|ml|l|lit(?:er|re)s?)\b")
+UNIT = r"(fl\.?\s*oz|fluid ounces?|oz|ounces?|lbs?|pounds?|kg|g|grams?|ml|l|lit(?:er|re)s?)\b"
+SIZE = re.compile(r"(\d+(?:\.\d+)?|\.\d+)\s*-?\s*" + UNIT)
+# The whole number before a unit, with its fraction: [whole] number [/ under] unit. SIZE alone reads "0/3 g" as 3 g.
+MEASURE = re.compile(r"(?<![0-9.,])(?:([0-9]+)[ -]+(?=[0-9]+\s*/))?([0-9]*[.,]?[0-9]+)(?:\s*/\s*([0-9]+))?\s*-?\s*(?:mg\b|" + UNIT + ")")
 COUNT_WORDS = dict(zip("one two three four five six seven eight nine ten eleven twelve".split(), map(str, range(1, 13))))
 COUNT_NUMBER = rf"(?:[0-9]+|(?:{'|'.join(COUNT_WORDS)})\b)"
 COUNT_UNIT = r"(?:packs?|pk|ct|count|bars?|pieces?|units?|items?)"
@@ -194,6 +197,12 @@ def lower(text):
 def amounts(text):
     """[(kind, metric?, ounces or grams or millilitres)] of the sizes in a text; the kind is "oz" when it doesn't say whether fluid or by weight."""
     return [(UNITS[unit[:2]][0], UNITS[unit[:2]][1], float(n) * UNITS[unit[:2]][2]) for n, unit in SIZE.findall(lower(text))]
+
+
+def impossible(text):
+    """True when a text states a size no package has: none of a unit, or a fraction over zero."""
+    return any(under and not int(under) or not int(whole or 0) and not float(number.replace(",", "."))
+               for whole, number, under, *_ in (m.groups() for m in MEASURE.finditer(lower(text))))
 
 
 def same_amount(a, b):
@@ -225,7 +234,7 @@ def one_size(labels):
 def same_size(label, name):
     """True or False when label and till name each give one clear size, else None: no size, a pack of several, or two sizes that don't belong together."""
     mine, theirs = stated(label), amounts(name)
-    if not mine or not theirs:
+    if not mine or not theirs or any(map(impossible, (label.get("size"), label.get("name"), name))):
         return None
     if not all(same_amount(a, b) for side in (mine, theirs) for a in side for b in side):
         return None
@@ -438,6 +447,9 @@ def run(looks, till, site, links, makers=()):
         pack_why = pack_question(labels, till_name) or (pack_question(earlier, till_name) if earlier != labels else None)
         if pack_why:
             say, why = "ask", f"{why}; {pack_why}" if say == "ask" else pack_why
+        if any(impossible(lab.get("size")) for lab in labels + earlier):
+            zero = "a package size reads as zero or has a zero under the line; check the size on the pack"
+            say, why = "ask", f"{why}; {zero}" if say == "ask" else zero
         brand = label.get("brand")
         title = label_reader.identity_text("name", label.get("name"), title=True)
         already, question = (website_match(label, items[0].id if say == "linked" else None, listed, by_name, links)

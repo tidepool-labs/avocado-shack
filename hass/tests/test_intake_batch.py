@@ -231,6 +231,28 @@ class IntakeTests(unittest.TestCase):
                 row, = intake.run(looks, till, [], {})["products"]
                 self.assertEqual((row["verdict"], bool(row["draft"])), (expected, expected == "linked"), row["why"])
 
+    def test_a_size_of_nothing_never_links_or_drafts(self):
+        """Bug: "0 oz" agreed with "1 g" by the rounding allowance, and a zero size still made a draft."""
+        def row(size, till_size=None, name="Sage"):
+            till = [] if till_size is None else [T("T1", "Pine Sage " + till_size, JAM)]
+            label = {"name": name, "brand": "Pine", "size": size}
+            return intake.run([{"photo": "a.jpg", "sha": "a", "codes": [JAM], "label": label}], till, [], {})["products"][0]
+
+        for size, till_size, name in (("0 oz", "1 g", "Sage"), ("0 fl oz", "1 ml", "Sage"), ("1 g", "0 oz", "Sage"), ("0 ml", "0 ml", "Sage"),
+                                      ("0.00 kg", "0 kg", "Sage"), ("1 g", "1 g", "Sage 0 oz"), ("3 g", "0/3 g", "Sage"),
+                                      ("0 oz", None, "Sage"), ("Net wt. 0.0 oz", None, "Sage"), ("0,0 ml", None, "Sage"), ("0 mg", None, "Sage"),
+                                      ("0/3 g", None, "Sage"), ("0 0/3 lb", None, "Sage"), ("1/0 oz", None, "Sage"), ("1 1/0 lb", None, "Sage")):
+            with self.subTest(size=size, till=till_size, name=name):
+                got = row(size, till_size, name)
+                self.assertEqual((got["verdict"], got["draft"]), ("ask", None), got["why"])
+        for size, till_size, say in (("16 oz", "1 lb", "linked"), ("0.035 oz", "1 g", "linked"), (".5 fl oz", "15 ml", "linked"),
+                                     ("1,000 g", "1 kg", "linked"), ("10 oz", "10 oz", "linked"), ("0,5 kg", None, "not on the till"),
+                                     ("1/2 lb", None, "not on the till"), ("1 0/3 lb", None, "not on the till"),
+                                     ("0 1/3 lb", None, "not on the till"), ("wt.0.5 oz", None, "not on the till")):
+            with self.subTest(size=size, till=till_size):
+                got = row(size, till_size)
+                self.assertEqual((got["verdict"], bool(got["draft"])), (say, True), got["why"])
+
     def test_a_barcode_of_zeros_is_no_barcode(self):
         for zeros in ("00000000", "000000000000", "0000000000000", "00000000000000"):
             self.assertFalse(intake.check_digit(zeros))

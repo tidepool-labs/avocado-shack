@@ -436,6 +436,25 @@ class WeightReaderTest(unittest.TestCase):
                 self.assertEqual(result, data)
                 self.assertEqual(out, "")
 
+    def test_full_shard_weights_do_not_change_the_pr_budget(self):
+        path = self.dir / "weights.json"
+        path.write_text(json.dumps({
+            "seconds": {cs.SMOKE: 1, cs.PRIVACY_GUARD: 1, "test_leaf": 479, "test_other": 100},
+            "full_shard_seconds": {"test_leaf": 25},
+        }), encoding="utf-8")
+        budget = cs.load_weights(path)
+        scheduling = cs.load_weights(path, full_shard=True)
+        self.assertEqual(scheduling, budget | {"test_leaf": 25})
+        modules = [cs.SMOKE, cs.PRIVACY_GUARD, "test_leaf", "test_other"]
+        with mock.patch.object(cs, "changed_paths", return_value=["hass/leaf.py"]), \
+                mock.patch.object(cs, "build_graph", return_value=({}, {
+                    cs.test_path("test_leaf"): {"hass/leaf.py"}})):
+            plan = cs.make_plan("pull_request", "base", 2, budget, modules, full_shard_weights=scheduling)
+        self.assertEqual(plan["tier"], "full")  # original budget is 481 seconds, not 27
+        self.assertEqual(plan["shards"], cs.partition(modules, 2, scheduling))
+        self.assertNotEqual(plan["shards"], cs.partition(modules, 2, budget))
+        self.assertTrue(cs.union_proof(modules, plan["shards"])[0])
+
     def test_existing_invalid_weights_keep_fallback(self):
         cases = {"absent": None, "malformed": "{not json", "root-null": "null", "root-list": "[]",
                  "missing-seconds": "{}", "zero": '{"seconds": {"test_a": 0}}',

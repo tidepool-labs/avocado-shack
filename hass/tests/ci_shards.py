@@ -100,18 +100,26 @@ def all_modules(tests=TESTS):
     return sorted(names)
 
 
-def load_weights(path=WEIGHTS):
+def load_weights(path=WEIGHTS, *, full_shard=False):
     """Measured seconds per module; {} on any defect (sharding still works, only balance suffers)."""
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        seconds = data["seconds"]
+    def validate(key, seconds):
         if not isinstance(seconds, dict) or not all(
                 isinstance(k, str) and type(v) is int and v >= 1 for k, v in seconds.items()):
-            raise ValueError("seconds must map module names to ints >= 1")
+            raise ValueError(f"{key} must map module names to ints >= 1")
         return seconds
+
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        seconds = validate("seconds", data["seconds"])
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"::warning::shard weights unavailable ({error}); every module weighs {DEFAULT_WEIGHT}s", flush=True)
         return {}
+    if full_shard:
+        try:
+            return seconds | validate("full_shard_seconds", data.get("full_shard_seconds", {}))
+        except ValueError as error:
+            print(f"::warning::full shard overrides unavailable ({error}); using base weights", flush=True)
+    return seconds
 
 
 def weight(name, weights):
@@ -341,7 +349,7 @@ def count_tests(names):
     return unittest.defaultTestLoader.loadTestsFromNames([PREFIX + n for n in names]).countTestCases()
 
 
-def make_plan(event, base, shards, weights, modules=None):
+def make_plan(event, base, shards, weights, modules=None, *, full_shard_weights=None):
     """The plan dict; prints the reasoning. Deterministic for the same tree, event, base and shard count."""
     modules = all_modules() if modules is None else modules
     if not modules:
@@ -373,7 +381,7 @@ def make_plan(event, base, shards, weights, modules=None):
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             reason = f"affected mapping unavailable ({error})"
     if tier == "full":
-        groups = partition(modules, shards, weights)
+        groups = partition(modules, shards, weights if full_shard_weights is None else full_shard_weights)
         expected_set = modules
     else:
         groups = [sorted(selected)]
@@ -399,8 +407,9 @@ def show_plan(plan, weights, modules):
 
 def cmd_plan(a):
     weights = load_weights()
+    full_shard_weights = load_weights(full_shard=True)
     modules = all_modules()
-    plan = make_plan(a.event, a.base, a.shards, weights, modules)
+    plan = make_plan(a.event, a.base, a.shards, weights, modules, full_shard_weights=full_shard_weights)
     expected = modules if plan["tier"] == "full" else plan["shards"][0]
     plan["tests"] = count_tests(expected)
     if plan["tier"] == "full":
@@ -411,7 +420,7 @@ def cmd_plan(a):
             return 1
     else:
         print(f"tests: {plan['tests']} in the selected modules", flush=True)
-    if not show_plan(plan, weights, modules):
+    if not show_plan(plan, full_shard_weights if plan["tier"] == "full" else weights, modules):
         print("::error::shard union differs from the expected module list", flush=True)
         return 1
     text = json.dumps(plan, separators=(",", ":"), sort_keys=True)
@@ -536,7 +545,7 @@ def run_worker(names, log_path, checkout):
 
 
 def run_parallel(names, stream, rec, workers):
-    groups = partition(names, workers, load_weights())
+    groups = partition(names, workers, load_weights(full_shard=True))
     spawn = multiprocessing.get_context("spawn")
     # Merge only after every subprocess returns; a crash cannot yield a successful shard record.
     with tempfile.TemporaryDirectory(prefix="workers-", dir=rec) as tmp:
@@ -655,7 +664,8 @@ def cmd_verify(a):
     modules = all_modules()
     recomputed = None
     try:
-        recomputed = make_plan(plan.get("event", ""), a.base, a.shards, weights, modules)
+        recomputed = make_plan(plan.get("event", ""), a.base, a.shards, weights, modules,
+                               full_shard_weights=load_weights(full_shard=True))
     except (SystemExit, Exception) as error:  # noqa: BLE001 - any failure here is reported, never hidden
         problems.append(f"could not recompute the plan ({error})")
     records, logs = {}, {}

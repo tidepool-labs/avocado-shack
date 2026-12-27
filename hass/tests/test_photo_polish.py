@@ -23,6 +23,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest import mock
 
 from hass import media, photo_polish
@@ -138,9 +139,15 @@ class Bare:
         return out, ctx.assets.get(out) if isinstance(out, str) else None
 
 
-@unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
-@mock.patch.object(photo_polish, "words", NO_LABEL)
-class ContractTests(unittest.TestCase):
+if TYPE_CHECKING:
+    _PhotoPolishContractBase = unittest.TestCase
+else:
+    _PhotoPolishContractBase = object
+
+
+# The separate contract module supplies the discoverable TestCase. Keep its
+# methods here with the fixtures without collecting them in both modules.
+class _PhotoPolishContracts(_PhotoPolishContractBase):
     def polish(self, bare, sha, stub):
         log = Log()
         code = photo_polish.run(bare.media, sha, log=log, transport=stub)

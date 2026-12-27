@@ -313,6 +313,41 @@ class EditLoopJobTests(unittest.TestCase):
         self.assertEqual(len(self.transport.cards), 3)
         self.assertTrue(list(self.transport.cards.values())[-1][0].startswith(f"Post this? Reply yes {code}-3,"))
 
+    def test_all_twelve_price_phrases_deliver_a_revised_card(self):
+        # #256: stage-only parsing could pass while the real conversation never sent the revised card.
+        cases = (("$5 each", "each"), ("make it $5 each", "each"), ("sell it for $5 each", "each"),
+                 ("$5 a pound", "lb"), ("$5", None), ("make it $5", None), ("change the price to $5", None),
+                 ("the price is $5 each", "each"), ("price: $5", None), ("sell them for $5", None),
+                 ("price is now $5", None), ("it's $5 now", None))
+        for words, unit in cases:
+            with self.subTest(words=words):
+                # Give each phrase an independent delivered v1; a previous phrase must not supply its unit or state.
+                case = EditLoopJobTests()
+                try:
+                    case.setUp()
+                    case.say("sell $2", photos=1)
+                    case.work()
+                    case.confirm(1)
+                    code = case.job()["job_id"]
+                    jobs = case.conv.npp
+                    assert jobs is not None
+                    original = jobs.version(code, 1)["listing_json"]
+                    self.assertEqual(case.say(words), "npp-working")
+                    case.work()
+                    self.assertEqual(case.job()["job_id"], code)
+                    revised = jobs.version(code, 2)
+                    assert revised is not None
+                    listing = json.loads(revised["listing_json"])
+                    self.assertEqual((listing["sellingPrice"], listing.get("priceUnit")), ("5.00", unit))
+                    self.assertEqual(len(case.transport.cards), 2)
+                    self.assertTrue(case.transport.cards[revised["outbox_id"]][0].startswith(f"Post this? Reply yes {code}-2,"))
+                    case.confirm(2)
+                    self.assertEqual(jobs.version(code, 2)["state"], "delivered")
+                    self.assertEqual(jobs.version(code, 1)["listing_json"], original)
+                    self.assertEqual(case.conv.db.execute("SELECT COUNT(*) FROM approvals").fetchone()[0], 0)
+                finally:
+                    case.doCleanups()
+
     def test_now_price_words_revise_only_the_waiting_card(self):
         # Explicit corrections revise a delivered card; uncertainty, cost and a question do not.
         for words in ("price is now $5", "it's $5 now"):

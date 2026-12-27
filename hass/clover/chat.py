@@ -40,11 +40,11 @@ TILL_WRITES = (("received", re.compile(r"(?:we )?received (?P<n>\d+(?:\.\d+)?) (
                ("unlabel", re.compile(r"(?:take|remove) the label (?P<n>.+?) (?:off|from) (?P<q>.+) on the till", re.I)),
                ("choices", re.compile(r"add the choices (?P<n>.+?) to (?P<q>.+) on the till", re.I)),
                ("unchoices", re.compile(r"(?:take|remove) the choices (?P<n>.+?) (?:off|from) (?P<q>.+) on the till", re.I)),
-               ("tax", re.compile(r"charge (?P<n>no )?(?:the )?(?:usual |sales )?tax on (?P<q>.+) on the till", re.I)),
-               # AGE-2237: take off = hidden + not for sale (undo puts it back); delete = gone for good, only with "permanently"
-               ("delete", re.compile(r"(?:delete|remove) (?P<q>.+?) (?:from|off) the till (?:permanently|for good|forever)", re.I)),
-               ("delete", re.compile(r"permanently (?:delete|remove) (?P<q>.+?) (?:from|off) the till", re.I)),
-               ("take_off", re.compile(r"(?:take|remove) (?P<q>.+?) (?:off|from) the till", re.I)))
+               ("tax", re.compile(r"charge (?P<n>no )?(?:the )?(?:usual |sales )?tax on (?P<q>.+) on the till", re.I)))
+# AGE-2237: take off = hidden + not for sale (undo puts it back); delete requires explicit permanence.
+TILL_REMOVALS = (("delete", re.compile(r"(?:delete|remove) (?P<q>.+?) (?:from|off) the till (?:permanently|for good|forever)", re.I)),
+                 ("delete", re.compile(r"permanently (?:delete|remove) (?P<q>.+?) (?:from|off) the till", re.I)),
+                 ("take_off", re.compile(r"(?:take|remove) (?P<q>.+?) (?:off|from) the till", re.I)))
 COUNTS = re.compile(r"\s*counts? on the till\s*:(.+)", re.I | re.S)   # AGE-7674: many in one message, also one per line
 CODED, SITE_OPS = re.compile(r"(yes|no|undo) ([0-9a-f]{8})"), frozenset({"product.set_availability", "product.clear_availability"})
 NEXT = re.compile(r"(?:show me )?(?:the )?next till change")   # AGE-7674: the prepared changes, one yes each
@@ -193,6 +193,8 @@ def _clean(text):
 def _first_write(text):
     if text.startswith(("new till item:", "new hidden till item:", "new counted till item:")):
         return "new"
+    if any(pattern.fullmatch(text) for _, pattern in TILL_REMOVALS):
+        return "removal"
     if text.endswith(" on the till") and text.startswith((
         "hide ", "show ", "rename ", "change the name of ", "put ", "label ", "take the label ",
         "remove the label ", "add the choices ", "take the choices ", "remove the choices ", "charge ",
@@ -244,6 +246,10 @@ class TillDesk:
             return self._till_write(text)
         if write == "new":
             return self.parse(text)
+        if write == "removal":
+            parsed = self.parse(text)
+            if parsed and parsed[:2] in (("till", "take_off"), ("till", "delete")):
+                return parsed
         if m := COUNTS.fullmatch(text or ""):
             return ("till", "counts", m[1].strip(), None)
         if NEXT.fullmatch(t):
@@ -296,7 +302,7 @@ class TillDesk:
     def _till_write(self, text):
         """("till", kind, query, value) for a fixed sentence; `X is sold out` and `X costs us 6.20` only when X is exactly a till item (else the site's words)."""
         o = re.sub(r"\s+", " ", (text or "").replace("\u2019", "'").strip()).rstrip(".!")
-        for kind, pattern in TILL_WRITES:
+        for kind, pattern in TILL_WRITES + TILL_REMOVALS:
             if m := pattern.fullmatch(o):
                 q = _query(m["q"].lower()) if kind != "new" else m["q"].strip()
                 if kind in ("sold_out", "cost") and not ((snap := self._snapshot()[0]) is not None and reads.exact(q, snap)):

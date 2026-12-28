@@ -10,7 +10,8 @@ and “each” or “for” and the number of items in the pack. Send one fact p
 product ID uses that listing. A short label like “milk” can stand on its own, without inheriting the picture,
 price or history of a similarly named listing. Repeat a note to correct it. Use “clear milk expiry”,
 “clear milk received” or “clear milk cost” to clear an owner note. A separate recorded delivery may still
-have its own purchase information.
+have its own purchase information. Use “milk cost” for a private note. The existing “costs us” wording
+can request a separate till preview.
 
 “Any deal ideas?” reads local private records. It returns at most five items, with missing facts marked.
 The short-date window includes today through seven days ahead. For slower sales Hass checks two complete

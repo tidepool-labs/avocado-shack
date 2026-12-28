@@ -14,7 +14,9 @@ from hass.skills import item_intake
 
 IDEAS = re.compile(r"(?:any |show (?:me )?|suggest )?(?:weekly )?(?:deal|special) ideas[?!.]?", re.I)
 NAME = r"[^\W\d_][^\W_]*(?:[ '’\-]+[^\W_]+)*?"
-NOTE = re.compile(rf"(?P<name>{NAME}) +(?P<kind>expires?|best by|received|costs?)\b(?P<value>.*)", re.I)
+# A complete "costs us" sentence belongs to the till. Cost corrections with me/is/was belong to intake.
+NOTE = re.compile(rf"(?P<name>{NAME}) +(?P<kind>expires?|best by|received|costs?(?!\s+(?:us|me|is|was)\b))\b"
+                  r"(?P<value>.*)", re.I)
 CLEAR = re.compile(rf"clear +(?P<name>{NAME}) +(?P<kind>expiry|received|cost)", re.I)
 COST = re.compile(r"\$?((?:0|[1-9][0-9]{0,5})(?:\.[0-9]{1,2})?)(?: +(?:each|for +([1-9][0-9]{0,5})))?", re.I)
 EXAMPLE = "Try “milk expires Jan 4” or “milk cost $2.40 each”."

@@ -276,6 +276,22 @@ class OwnerIdeas(unittest.TestCase):
 
 
 class Evidence(unittest.TestCase):
+    def test_private_note_and_existing_till_request_remain_distinct(self):
+        """Only the existing 'costs us' sentence should open a till preview."""
+        from hass.tests.test_clover_chat_writes import TillWriteChat
+        chat = TillWriteChat()
+        self.addCleanup(chat.doCleanups)
+        chat.setUp()
+        reads = len(chat.till.seen)
+        self.assertEqual(chat.say("Hass avocado cost $0.75 each"), "memory-saved")
+        self.assertNotIn("Reply yes", chat.replies()[0])
+        self.assertEqual(len(chat.till.seen), reads)
+        self.assertFalse(chat.journal())
+        self.assertEqual(chat.say("Hass avocado costs us $0.90 each"), "till-draft")
+        self.assertIn("Reply yes", chat.replies()[0])
+        self.assertTrue(all(r.method == "GET" for r in chat.till.seen))
+        self.assertEqual([f.cost.pack for f in source.read(chat.conv, chat.now).values() if f.cost], ["0.75"])
+
     def test_no_slow_inference_from_incomplete_or_ambiguous_inputs(self):
         store = history()
         links = {"a": {"cloverId": ITEM}}

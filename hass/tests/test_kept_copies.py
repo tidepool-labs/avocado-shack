@@ -25,7 +25,7 @@ class KeptCopies(fixtures.ReleaseCase):
         git(self.site, 'push', '-q', 'origin', 'main')
         anchor = self.hostdir / 'publish.json'
         fixtures.r.atomic(anchor, {**fixtures.r.read(anchor), 'anchor_site_commit': git(self.site, 'rev-parse', 'HEAD')})
-        self.css, self.extra, self.answers = b'second css', {}, {'plain': OLD}
+        self.css, self.extra, self.answers = b'second css', {'script.js': b'its own script'}, {'plain': OLD}
         plain_build = self.fixture_build
         self.live.build = lambda *a, **k: {**plain_build(*a[:4]), 'style.css': self.css, **self.extra}
         self.live.fetch = self.host
@@ -64,14 +64,50 @@ class KeptCopies(fixtures.ReleaseCase):
         self.assertEqual(self.live.operate('resolve', self.first, resolution='live')['result'], 'unconfirmed')
         self.css = b'fourth css'  # and once more, with the first release's own files long replaced
         self.assertEqual(self.baseline()['result'], 'ok')
+        self.settle()
         self.answers = {}
         self.now += timedelta(minutes=11)
         self.settle()
         self.assertEqual(self.live.operate('status')['open'], [])
 
+    def test_a_followed_release_still_needs_each_of_its_files_that_nobody_replaced(self):
+        self.css = b'third css'
+        self.assertEqual(self.baseline()['result'], 'ok')
+        self.settle()
+        self.css = b'fourth css'
+        for stale in ('/script.js', '/script.js?'):
+            self.live.fetch = lambda url, base, stale=stale: b'stale' if (stale in url if stale[-1] == '?' else url.endswith(stale)) else self.host(url, base)
+            self.answers = {'plain': OLD}
+            with self.subTest(stale=stale, step='next baseline'): self.assertEqual(self.live.operate('baseline')['result'], 'held')
+            self.answers = {}
+            with self.subTest(stale=stale, step='resolve'):
+                self.assertEqual(self.live.operate('resolve', self.first, resolution='live')['result'], 'unconfirmed')
+            if stale[-1] == '?':  # the background check reads the probe address
+                self.now += timedelta(minutes=11)
+                self.settle()
+                self.assertEqual(self.state(self.first), 'unconfirmed')
+        self.live.fetch = self.host
+        self.assertEqual(self.live.operate('resolve', self.first, resolution='live')['result'], 'ok')
+
+    def test_a_replaced_file_counts_only_when_the_release_that_replaced_it_is_live(self):
+        self.css = b'third css'
+        self.assertEqual(self.baseline()['result'], 'ok')
+        second = self.entry()['change_id']
+        self.answers = {}
+        self.live.fetch = lambda url, base: b'stale' if '/style.css' in url else self.host(url, base)
+        self.now += timedelta(minutes=11)
+        self.settle()
+        self.assertEqual((self.state(self.first), self.state(second)), ('unconfirmed', 'unconfirmed'))
+        self.assertEqual(self.live.operate('resolve', self.first, resolution='live')['result'], 'unconfirmed')
+        self.assertEqual(self.live.operate('baseline')['result'], 'held')
+        self.live.fetch = self.host
+        self.assertEqual(self.live.operate('resolve', second, resolution='live')['result'], 'ok')
+        self.assertEqual(self.live.operate('resolve', self.first, resolution='live')['result'], 'ok')
+
     def test_after_the_background_check_ends_the_attended_resolve_still_needs_both_gone_and_the_last_head(self):
         self.css = b'third css'
         self.assertEqual(self.baseline()['result'], 'ok')
+        self.settle()
         self.now += timedelta(hours=73)
         self.settle()
         self.assertEqual(self.live.operate('resolve', self.first, resolution='live')['result'], 'unconfirmed')
@@ -114,7 +150,7 @@ class KeptCopies(fixtures.ReleaseCase):
             with self.subTest(stale=stale): self.assertEqual(self.live.operate('baseline')['result'], 'held')
 
     def test_a_baseline_that_brings_the_removed_file_back_is_held(self):
-        self.extra = {PICTURE: OLD}
+        self.extra[PICTURE] = OLD
         self.assertEqual(self.live.operate('baseline')['result'], 'held')
 
     def test_a_change_from_chat_stays_refused(self):

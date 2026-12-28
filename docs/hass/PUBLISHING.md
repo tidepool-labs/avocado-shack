@@ -110,8 +110,10 @@ at both addresses, each removed file is gone at the probe address, and the visit
 address answers gone or exactly the old bytes. `status` and the preview name such
 releases in `kept_copies`, each with the removed files that are still served. They
 stay open and reported until both addresses answer 404 or 410;
-after 72 hours that takes `resolve CHANGE_ID --as live`. A baseline that brings one
-of these files back is held. Changes from chat stay refused.
+after 72 hours that takes `resolve CHANGE_ID --as live`. Every changed file that no
+later release replaced is checked until then, and a release that replaced one must be
+`live` first. A baseline that brings a removed file back is held. Changes from chat
+stay refused.
 
 ## Attended CLI
 

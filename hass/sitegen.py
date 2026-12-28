@@ -495,6 +495,10 @@ def _public_community_json(content: Content) -> bytes:
 # do answer /api/community, never carry it; a host that adds the service drops this marker.
 NO_CLUB_SERVICE_MARKER = '<meta name="club-service" content="none">'
 NO_CLUB_SERVICE_PAGES = ("index.html", "hike/index.html")
+# AGE-10269: this file in the release source opens the forms. Without it a page's form markers are taken out and nothing else changes.
+CLUB = "home/club.json"
+CLUB_SERVICE = "https://club.avoshack.com"   # deploy/club-worker; the only address a page may send a form to
+_CLUB_FORM = re.compile(r"<!-- club-(news|hikes) -->\n")
 VERSION_HOME_ASSETS = b"<!-- version-home-assets -->"
 HOME_ASSET_LINK = re.compile(rb'(?P<link>(?:href|src)=")(?P<asset>style\.css|(?:catalog-products|producers|script|shop|community)\.js)"')
 
@@ -504,6 +508,34 @@ def _mark_no_club_service(rel: str, page: bytes) -> bytes:
     if text.count(anchor) != 1 or NO_CLUB_SERVICE_MARKER in text:
         raise ValueError(f"publish: cannot place the club-service marker in {rel}")
     return text.replace(anchor, anchor + NO_CLUB_SERVICE_MARKER).encode("utf-8")
+
+
+def _club_forms(files: dict[str, bytes], template_dir: Path) -> None:
+    """Put the sign-up forms where the pages have a marker for them, if the release source opens them; else take the markers out."""
+    path = template_dir / CLUB
+    if _linked(template_dir, CLUB):
+        raise ValueError("publish: the club switch must not be a symlink")
+    opens = path.exists()
+    if opens and json.loads(path.read_text(encoding="utf-8")) != {"service": CLUB_SERVICE}:
+        raise ValueError("publish: the club switch does not read")
+    placed = 0
+    for rel in [rel for rel in files if rel.endswith(".html")]:
+        page = files[rel].decode("utf-8")
+        if not _CLUB_FORM.search(page):
+            continue
+        page, n = _CLUB_FORM.subn(lambda m: (template_dir / f"home/club-{m[1]}.html").read_text(encoding="utf-8") if opens else "", page)
+        placed += n
+        if opens:
+            for old, new in ((NO_CLUB_SERVICE_MARKER, NO_CLUB_SERVICE_MARKER.replace("none", CLUB_SERVICE)), ("connect-src 'self';", f"connect-src 'self' {CLUB_SERVICE};")):
+                if page.count(old) != 1:
+                    raise ValueError(f"publish: cannot open the forms in {rel}")
+                page = page.replace(old, new)
+        files[rel] = page.encode("utf-8")
+    if opens:
+        words, closed = files["script.js"].decode("utf-8"), "const clubOpen=false;"
+        if not placed or words.count(closed) != 1:
+            raise ValueError("publish: the forms are open, but the pages have no place or no privacy words for them")
+        files["script.js"] = words.replace(closed, "const clubOpen=true;").encode("utf-8")
 
 
 def newsletter_sources(template_dir, site):
@@ -731,6 +763,7 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
         if rel.startswith("assets/products/") and not (home and rel == home["image"]) and hashlib.sha256(data).hexdigest() in withdrawn:
             continue
         files[rel] = data
+    _club_forms(files, template_dir)
     if VERSION_HOME_ASSETS in files["index.html"]:
         # Opt-in preserves exact rebuilds of old releases. Use the public bytes
         # so every version bypasses browser caches holding pre-release assets.

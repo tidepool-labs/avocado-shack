@@ -183,6 +183,45 @@ class Pages(unittest.TestCase):
         # A pending layout makes the live writer refuse every product change (publish_live._pending_counter).
         self.assertEqual(sitegen.counter_card_layout(self.repo / "storefront-mockup"), {})
 
+    def test_one_file_opens_the_forms_and_without_it_the_pages_are_as_approved(self):
+        switch = self.repo / "hass/templates" / sitegen.CLUB
+        self.addCleanup(switch.unlink, missing_ok=True)
+
+        def build(text):
+            switch.write_text(text, encoding="utf-8")
+            return sitegen.publish_files(self.content, self.repo, today=date(2026, 12, 28))
+
+        for rel in PAGES:
+            self.assertNotIn("club-news", self.files[rel].decode())
+            self.assertNotIn("club-hikes", self.files[rel].decode())
+        self.assertIn(b"const clubOpen=false;", self.files["script.js"])
+        opened = build(json.dumps({"service": sitegen.CLUB_SERVICE}))
+        self.assertEqual({rel for rel in opened if re.search(rb"<form\b", opened[rel]) and rel.endswith(".html")}, {"newsletter/index.html", "hike/index.html"})
+        for rel, form in (("newsletter/index.html", "community-newsletter"), ("hike/index.html", "hike-updates")):
+            page = opened[rel].decode()
+            with self.subTest(rel=rel):
+                self.assertEqual([page.count(x) for x in (f'<form id="{form}">', f"connect-src 'self' {sitegen.CLUB_SERVICE};", f'<meta name="club-service" content="{sitegen.CLUB_SERVICE}">', "/community.js?v=", sitegen.NO_CLUB_SERVICE_MARKER)], [1, 1, 1, 1, 0])
+        self.assertIn(b"const clubOpen=true;", opened["script.js"])
+        # Nobody may be asked for an address without the words that say what is kept, and no other address may get it.
+        for bad in ("{}", "[]", '{"service": "https://club.avoshack.com.evil.example"}', '{"service": "https://club.avoshack.com", "x": 1}', "{"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                build(bad)
+        script = self.repo / "storefront-mockup/script.js"
+        self.addCleanup(script.write_bytes, script.read_bytes())
+        script.write_bytes(script.read_bytes().replace(b"const clubOpen=false;", b""))
+        with self.assertRaisesRegex(ValueError, "privacy words"):
+            build(json.dumps({"service": sitegen.CLUB_SERVICE}))
+
+    def test_the_privacy_words_and_the_club_service_name_the_same_terms(self):
+        words, worker = (DESIGN / "storefront-mockup/script.js").read_text("utf-8"), (REPO_ROOT / "deploy/club-worker/worker.mjs")
+        dialog = (DESIGN / "storefront-mockup/community.js").read_text("utf-8")
+        if not worker.exists():
+            self.skipTest("the club service is in its own change")
+        asked, hike = re.search(r"KEEP = \{ asked: (\d+), hike: (\d+) \}", worker.read_text("utf-8")).groups()
+        self.assertIn(f"after {asked} days if you never confirm", words)
+        self.assertIn(f"{hike} days after the hike", words)
+        self.assertIn(f"{hike} days after the hike", dialog)
+
     def test_newsletter_keeps_the_anchors_the_letter_writer_uses(self):
         page = self.files["newsletter/index.html"].decode("utf-8")
         for mark in ('<article class="newsletter-letter" id="letter"', 'class="letter-body"', 'id="subscribe"'):

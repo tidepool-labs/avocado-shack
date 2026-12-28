@@ -1,0 +1,24 @@
+{
+  // The settings that go with worker.mjs. A merge to main deploys them once Graham has connected this folder (README.md).
+  "name": "avoshack-club",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-22",
+  // The test address. It goes off ("workers_dev": false) in the change that says OPEN: "yes".
+  "workers_dev": true,
+  "preview_urls": false,
+  "routes": [{ "pattern": "avoshack.com/club/*", "zone_name": "avoshack.com" }],
+  "vars": {
+    "SITE": "https://avoshack.com",
+    // Until avoshack.com shows the new site, the hikes are read at the address that does.
+    "HIKES": "https://theavocadoman.com/community.json",
+    // "yes" only after a real entry has gone all the way: mail, link, on the list, off again.
+    "OPEN": "no"
+  },
+  // No id, on purpose: the first deploy makes the database, later ones find it.
+  "d1_databases": [{ "binding": "DB", "database_name": "avoshack-club" }],
+  // Forms from one visitor in a minute, at one Cloudflare location.
+  "ratelimits": [{ "name": "FORMS", "namespace_id": "102691", "simple": { "limit": 10, "period": 60 } }],
+  "triggers": { "crons": ["17 10 * * *"] },
+  // Secrets, by Graham in the dashboard, never here: RESEND_KEY (may only send), and later HASS_KEY.
+  "observability": { "enabled": false }
+}

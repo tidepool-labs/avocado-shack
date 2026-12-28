@@ -179,6 +179,41 @@ class OwnerLetters(unittest.TestCase):
         self.assertEqual(before, (chat.kit.wt / "hass/content/store.json").read_bytes())
         self.assertFalse(brain.calls)
 
+    def test_one_edition_per_day_even_on_repeated_yes(self):
+        """A delayed yes, a replacement text and a direct write must all preserve the approved edition."""
+        from hass.ops import OpContext, Refused, load_registry
+
+        chat, brain = self.shop()
+        wt = chat.kit.wt
+        path = wt / "hass/content/store.json"
+        self.assertEqual(self.say(chat, "Newsletter: Hello from the garden.")[0], "proposed")
+        card, = self.waiting(chat)
+        approval = "yes " + card["code"]
+        self.say(chat, approval)
+        saved = path.read_bytes()
+        head = testkit._git(wt, "rev-parse", "HEAD")
+        edition, = json.loads(saved)["newsletters"]
+        self.assertEqual(edition["paragraphs"], ["Hello from the garden."])
+        self.assertEqual(self.say(chat, approval)[0], "no-target")
+        status, replies = self.say(chat, "Newsletter: A different letter.")
+        self.assertEqual(status, "question")
+        self.assertIn("already a newsletter for today", replies[-1])
+        self.assertFalse(self.waiting(chat))
+        self.assertEqual(len(chat.drafts()), 1)
+        self.assertEqual((path.read_bytes(), testkit._git(wt, "rev-parse", "HEAD")), (saved, head))
+        self.assertFalse(brain.calls)
+
+        # The operation also refuses these writes if a caller never went through chat.
+        content = load_and_validate(wt / "hass/content", wt / sitegen.SITE_PREFIX)
+        tomorrow = chat.now + datetime.timedelta(days=1)
+        ctx = OpContext(tomorrow, wt / sitegen.SITE_PREFIX, {})
+        op = load_registry()[newsletter.OP]
+        day = datetime.date.fromisoformat(edition["date"])
+        for delta, words in ((0, ["Replacement."]), (-1, ["Older."]), (1, edition["paragraphs"])):
+            args = {"date": (day + datetime.timedelta(days=delta)).isoformat(), "paragraphs": words}
+            self.assertIsInstance(op.apply(content, args, ctx), Refused)
+            self.assertEqual(content.store, json.loads(saved))
+
     def test_letter_ad(self):
         chat, brain = self.shop()
         for text in ("Advertisement: shop now", "Sponsored by a neighbour.", "Today only, 2 for 7!",

@@ -1,4 +1,9 @@
 {
+ "photos": {
+  "packaged": {"height": 300, "shelf": "food", "alt": "Jars with green lids in a row on a shelf at the Shack"},
+  "fresh": {"height": 300, "shelf": "produce", "alt": "Dark avocados spread over a wooden table at the Shack"},
+  "entrance": {"height": 600, "shelf": "", "alt": "The front of Avocado Shack on Main Street, with its green sign, two open doors and plants in green pots"}
+ },
  "opening": [
   "photo-product-002",
   "photo-product-173",

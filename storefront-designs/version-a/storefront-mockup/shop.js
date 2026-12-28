@@ -240,6 +240,12 @@ if(grid&&published)(()=>{
  note.hidden=true;
  grid.before(note);
  const controls=[$('.counter-find'),$('.shelf-choices')];
+ // The shelf's picture follows the first four products, only while the whole shelf is open.
+ const pictures=[...document.querySelectorAll('[data-shelf-photo]')];
+ function picture(){
+   const img=pictures.find(i=>i.dataset.shelfPhoto===shelf),fourth=grid.children[3];
+   if(img&&fourth&&!query()&&!maker.value){img.hidden=false;fourth.after(img)}
+ }
  function add(){
    const group=matching.slice(rendered,rendered+12);
    if(group.length)grid.insertAdjacentHTML('beforeend',group.map(p=>link(p,false)).join(''));
@@ -263,7 +269,7 @@ if(grid&&published)(()=>{
      return terms.every(t=>words.includes(t));
    });
    grid.classList.toggle('single-photo',matching.length>1&&matching[0].image!=null&&!matching[1].image);
-   grid.replaceChildren();rendered=0;add();schedule();
+   grid.replaceChildren();rendered=0;add();picture();schedule();
  }
  function schedule(){
    if(!frame)frame=requestAnimationFrame(()=>{
@@ -295,7 +301,7 @@ if(grid&&published)(()=>{
  input.addEventListener('input',()=>draw(true));
  maker.addEventListener('change',()=>draw(true));
  $('#maker-reset').addEventListener('click',()=>{maker.value='';draw(true);maker.focus()});
- more.addEventListener('click',()=>{const next=rendered;add();grid.children[next]?.querySelector('a')?.focus()});
+ more.addEventListener('click',()=>{const next=rendered;add();grid.querySelectorAll('article')[next]?.querySelector('a')?.focus()});
  function pause(){
    navigating=true;
    clearTimeout(stopTimer);

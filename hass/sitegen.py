@@ -562,6 +562,8 @@ _COUNTER_OPENING = ("photo-product-002", "photo-product-082", "photo-product-018
 # The two-shelf market opts in with this file: which listings open each shelf and which pictures wait for a better photo.
 MARKET = "home/market.json"
 _MARKET_KEYS = {"opening", "produceOpening", "heldPictures", "shopPhotos"}
+_SHOP_PHOTO = re.compile(r"<!-- shop-photo ([a-z]+) -->")  # goes in at publish time; "photos" in the choices names each one
+_SHOP_WIDTHS = (640, 1200)
 _MARKET_FIELDS = ("id", "category", "name", "image", "imageAlt", "brand", "displayBrand", "description", "producerKey", "supplier")
 _MARKET_ASSET = re.compile(rb'((?:href|src)="/?)([\w.-]+\.(?:css|js))"')
 
@@ -574,10 +576,24 @@ def _market(template_dir: Path) -> dict | None:
     if not path.exists():
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or set(data) != _MARKET_KEYS or not all(
-            isinstance(v, list) and all(isinstance(x, str) for x in v) for v in data.values()):
+    if not isinstance(data, dict) or set(data) - {"photos"} != _MARKET_KEYS or not all(
+            isinstance(data[k], list) and all(isinstance(x, str) for x in data[k]) for k in _MARKET_KEYS):
         raise ValueError("publish: market choices do not read")
+    photos = data.setdefault("photos", {})
+    if not isinstance(photos, dict) or not all(
+            re.fullmatch("[a-z]+", name) and isinstance(p, dict) and set(p) == {"alt", "height", "shelf"} and type(p["height"]) is int
+            and isinstance(p["alt"], str) and p["alt"].strip() and p["shelf"] in ("", "food", "produce") for name, p in photos.items()):
+        raise ValueError("publish: shop photos do not read")
     return data
+
+
+def _shop_photo(name: str, photo: dict) -> str:
+    """One picture of the shop. A shelf picture starts hidden; shop.js puts the open shelf's one between the products."""
+    files = [f"/assets/shop/{name}-{w}.webp" for w in _SHOP_WIDTHS]
+    shelf = f' class="shelf-photo" data-shelf-photo="{photo["shelf"]}" hidden' if photo["shelf"] else ""
+    sizes = "(max-width: 1290px) 92vw, 1200px" if photo["shelf"] else "(max-width: 720px) 92vw, 620px"
+    return (f'<img{shelf} loading="lazy" src="{files[-1]}" srcset="{", ".join(f"{f} {w}w" for f, w in zip(files, _SHOP_WIDTHS))}" '
+            f'sizes="{sizes}" alt="{html.escape(photo["alt"])}" width="{_SHOP_WIDTHS[-1]}" height="{photo["height"]}">')
 
 
 def _market_shelf(products: list, opening: list, market: dict, site: Path) -> list[dict]:
@@ -692,6 +708,13 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
     home = content.store.get("homeImage")
     images = sorted({p["image"] for p in content.active_products()} | ({home["image"]} if home else set()))
     layout = {} if preserve_counter else counter_card_layout(site)
+    if market is not None:
+        page = files["index.html"].decode("utf-8")
+        used = _SHOP_PHOTO.findall(page)
+        if set(used) - set(market["photos"]):
+            raise ValueError("publish: a page names a shop photo the market choices do not have")
+        files["index.html"] = _SHOP_PHOTO.sub(lambda m: _shop_photo(m[1], market["photos"][m[1]]), page).encode("utf-8")
+        images += [f"assets/shop/{name}-{w}.webp" for name in used for w in _SHOP_WIDTHS]
     for rel in PUBLISH_STATIC + PUBLISH_ASSETS + tuple(images):
         if rel in layout:
             files[rel] = layout[rel]

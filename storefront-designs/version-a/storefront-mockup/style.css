@@ -712,3 +712,11 @@ body.hike-page .club-intro-copy p:last-child{margin-bottom:0}
 .counter-home main .welcome-copy h1 em::before{content:" "}
 .counter-home main .welcome-copy .welcome-intro{text-wrap:balance}
 .no-banner{display:none}
+/* Photos of the shop: one slim picture per shelf, and the front door beside Michael. */
+.counter-home .shelf-photo[hidden]{display:none}
+.counter-home #catalog-grid .shelf-photo{display:block;grid-column:1/-1;width:100%;height:auto;aspect-ratio:4.8/1;object-fit:cover;margin:4px 0}
+.counter-home #visit .visit-photos{display:grid;gap:clamp(12px,1.6vw,20px);align-content:start}
+.counter-home #visit .visit-photos img{display:block;width:100%;height:auto;object-fit:cover}
+.counter-home #visit .visit-photos img:first-child{aspect-ratio:2/1}
+.counter-home #visit .visit-photos img+img{aspect-ratio:4/3}
+@media(max-width:770px){.counter-home #catalog-grid .shelf-photo{aspect-ratio:4/1}}

@@ -74,7 +74,8 @@ class Shelves(unittest.TestCase):
         root = self.site / "templates"
         (root / "home").mkdir(parents=True)
         self.assertIsNone(sitegen._market(root))
-        for bad in ('{"opening": []}', '{"opening": "x", "produceOpening": [], "heldPictures": [], "shopPhotos": []}', "[]", "{"):
+        for bad in ('{"opening": []}', '{"opening": "x", "produceOpening": [], "heldPictures": [], "shopPhotos": []}', "[]", "{",
+                    '{"opening": [], "produceOpening": [], "heldPictures": [], "shopPhotos": [], "photos": {"../private": {"alt": "x", "height": 1, "shelf": ""}}}'):
             (root / sitegen.MARKET).write_text(bad)
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 sitegen._market(root)
@@ -119,6 +120,24 @@ class Pages(unittest.TestCase):
             for name, version in links:
                 with self.subTest(rel=rel, name=name):
                     self.assertEqual(version, b"?v=" + hashlib.sha256(self.files[name.decode()]).hexdigest()[:16].encode())
+
+    def test_every_shop_photo_a_page_names_is_published_without_camera_data(self):
+        used = {m for rel in PAGES for m in re.findall(rb"/(assets/shop/[\w.-]+)", self.files[rel])}
+        published = {rel.encode() for rel in self.files if rel.startswith("assets/shop/")}
+        self.assertTrue(used)
+        self.assertEqual(used, published)
+        for rel in published:
+            data = self.files[rel.decode()]
+            self.assertEqual((data[:4], data[8:12]), (b"RIFF", b"WEBP"))
+            self.assertFalse([tag for tag in (b"EXIF", b"XMP ", b"Exif", b"GPS") if tag in data], rel)
+
+    def test_an_unknown_shop_photo_stops_the_build(self):
+        template = self.repo / "hass/templates/home/visit.html"
+        kept = template.read_text(encoding="utf-8")
+        self.addCleanup(template.write_text, kept, encoding="utf-8")
+        template.write_text(kept.replace("shop-photo entrance", "shop-photo entrence"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "names a shop photo"):
+            sitegen.publish_files(self.content, self.repo, today=date(2026, 12, 28))
 
     def test_active_deal_sits_between_the_welcome_and_the_shelves(self):
         self.assertNotIn("weekly-specials", self.files["index.html"].decode())

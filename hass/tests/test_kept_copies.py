@@ -1,4 +1,5 @@
 """AGE-8150: a removed file the host keeps serving for a while holds its own release open, not the next attended baseline."""
+import itertools
 import unittest
 import urllib.error
 from datetime import timedelta
@@ -70,22 +71,43 @@ class KeptCopies(fixtures.ReleaseCase):
         self.settle()
         self.assertEqual(self.live.operate('status')['open'], [])
 
-    def test_a_followed_release_still_needs_each_of_its_files_that_nobody_replaced(self):
+    def test_a_followed_release_still_needs_each_of_its_files_replaced_or_not(self):
         self.css = b'third css'
         self.assertEqual(self.baseline()['result'], 'ok')
         self.settle()
         self.css = b'fourth css'
-        for stale in ('/script.js', '/script.js?'):
-            self.live.fetch = lambda url, base, stale=stale: b'stale' if (stale in url if stale[-1] == '?' else url.endswith(stale)) else self.host(url, base)
+        self.assertEqual(self.entry()['state'], 'live')
+        for stale, bad in itertools.product(('/script.js', '/script.js?', '/style.css', '/style.css?'), (b'stale', b'second css', OSError('net'))):
+            def fetch(url, base, stale=stale, bad=bad):
+                if not (stale in url if stale[-1] == '?' else url.endswith(stale)): return self.host(url, base)
+                if isinstance(bad, Exception): raise bad
+                return bad
+            self.live.fetch = fetch
             self.answers = {'plain': OLD}
             with self.subTest(stale=stale, step='next baseline'): self.assertEqual(self.live.operate('baseline')['result'], 'held')
             self.answers = {}
             with self.subTest(stale=stale, step='resolve'):
                 self.assertEqual(self.live.operate('resolve', self.first, resolution='live')['result'], 'unconfirmed')
-            if stale[-1] == '?':  # the background check reads the probe address
-                self.now += timedelta(minutes=11)
+            self.now += timedelta(minutes=11)
+            with self.subTest(stale=stale, step='background'):
                 self.settle()
                 self.assertEqual(self.state(self.first), 'unconfirmed')
+        self.live.fetch = self.host
+        self.assertEqual(self.live.operate('resolve', self.first, resolution='live')['result'], 'ok')
+
+    def test_a_file_that_a_later_release_removed_must_be_gone_at_both_addresses(self):
+        self.extra = {}
+        self.assertEqual(self.baseline()['result'], 'ok')
+        self.settle()
+        self.assertEqual((self.entry()['removed'], self.entry()['state']), (['script.js'], 'live'))
+        self.css, self.answers = b'fourth css', {'plain': OLD}
+        self.assertEqual(self.live.operate('baseline')['result'], 'preview')
+        for back in ('/script.js', '/script.js?'):
+            self.live.fetch = lambda url, base, back=back: b'its own script' if (back in url if back[-1] == '?' else url.endswith(back)) else self.host(url, base)
+            self.answers = {'plain': OLD}
+            with self.subTest(back=back): self.assertEqual(self.live.operate('baseline')['result'], 'held')
+            self.answers = {}
+            with self.subTest(back=back): self.assertEqual(self.live.operate('resolve', self.first, resolution='live')['result'], 'unconfirmed')
         self.live.fetch = self.host
         self.assertEqual(self.live.operate('resolve', self.first, resolution='live')['result'], 'ok')
 

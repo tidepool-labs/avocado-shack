@@ -1334,15 +1334,26 @@ class LiveEditor(conversation.Editor):
 
     @staticmethod
     def standing(j, entries):
-        """(j with only the changed files that no later landed release replaced, whether every release that replaced one is live).
-        Later releases exist only after kept_copies(j), so a replaced file was proved then; now its proof is the later release's."""
-        proof, settled = dict(j['manifest']), True
-        for e in entries:
-            if e['seq'] <= j['seq'] or e['state'] not in journal.LANDED: continue
-            replaced = j['manifest'].keys() & {*e['manifest'], *e.get('removed', ())}
-            for rel in replaced: proof.pop(rel, None)
-            settled = settled and (not replaced or e['state'] == 'live')
-        return {**j, 'manifest': proof}, settled
+        """What proves every changed file of j today: (j with the newest released bytes of each, those a later release removed, whether
+        any release landed later, whether each release that replaced or removed one is live). No file ever leaves the proof."""
+        manifest, gone, settled = dict(j['manifest']), set(), True
+        later = [e for e in entries if e['seq'] > j['seq'] and e['state'] in journal.LANDED]  # entries come in release order
+        for e in later:
+            for rel in j['manifest']:
+                if rel in e['manifest']:
+                    manifest[rel] = e['manifest'][rel]
+                    gone.discard(rel)
+                elif rel in e.get('removed', ()):
+                    manifest.pop(rel, None)
+                    gone.add(rel)
+                else: continue
+                settled = settled and e['state'] == 'live'
+        return {**j, 'manifest': manifest}, sorted(gone), bool(later), settled
+
+    def proved(self, j, entries, visitor, limit=PROOF_FILES):
+        """live_matches for j as it should be served today; once a release landed later, always at both addresses."""
+        now, gone, followed, settled = self.standing(j, entries)
+        return settled and self.live_matches({**now, 'removed': [*j.get('removed', ()), *gone]}, visitor=visitor or followed, limit=limit)
 
     def kept_copies(self, j, entries):
         """The removed files the visitor address still serves, when an unconfirmed release waits only for its host to drop such kept
@@ -1352,7 +1363,8 @@ class LiveEditor(conversation.Editor):
         gone or exactly the old bytes. The release itself stays open until live_matches sees both addresses gone."""
         removed = j.get('removed') or []
         if j['state'] != 'unconfirmed' or not removed or max(len(removed), len(j['manifest'])) > PROOF_FILES: return None
-        if not self.live_matches({**self.standing(j, entries)[0], 'removed': []}, visitor=True): return None
+        now, gone, _followed, _settled = self.standing(j, entries)  # a later release that is still open is judged here by itself
+        if not self.live_matches({**now, 'removed': gone}, visitor=True): return None
         served = []
         for rel in removed:
             probe = self.live_url(rel, j)
@@ -1440,8 +1452,7 @@ class LiveEditor(conversation.Editor):
                     if notify: self.notify(j)
                     continue
                 age = (self.clock() - journal.instant(j.get('pushed_at', j['at']))).total_seconds()
-                proof, settled = self.standing(j, entries)
-                facts['matches'] = settled and self.live_matches(proof) if age <= 72 * 3600 else False
+                facts['matches'] = self.proved(j, entries, visitor=False) if age <= 72 * 3600 else False
                 facts['expired'] = age >= self.cfg['verifyMinutes'] * 60
                 fields['checked_at'] = self.clock().isoformat()
                 fields['unchecked'] = sorted(j['manifest'])[PROOF_FILES:]
@@ -1627,10 +1638,9 @@ class LiveEditor(conversation.Editor):
                     self.site_state(j['site_before'])  # Git may have drifted while serving the proof.
                 else:
                     try:
-                        proof, settled = self.standing(j, entries)
                         head = j['site_commit']
                         if any(e['site_before'] == head and e['state'] in journal.LANDED for e in entries): head = books['last_site_commit']
-                        confirmed = settled and self.remote() == head and self.live_matches(proof, visitor=True, limit=None) and self.remote() == head
+                        confirmed = self.remote() == head and self.proved(j, entries, visitor=True, limit=None) and self.remote() == head
                     except (OSError, ValueError, IndexError, subprocess.SubprocessError): confirmed = False
                     if not confirmed: return {'result': 'unconfirmed', 'change_id': cid}
                 self.books.write(j, 'live' if resolution == 'live' else 'reverted')

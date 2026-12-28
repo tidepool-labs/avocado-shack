@@ -559,9 +559,49 @@ _COUNTER_HOLDS = {"photo-product-008", "photo-product-009", "photo-product-010",
 _COUNTER_OPENING = ("photo-product-002", "photo-product-082", "photo-product-018", "photo-product-087")
 
 
-def _public_catalog(page: bytes, card_template: str, content: Content) -> tuple[bytes, bytes]:
+# The two-shelf market opts in with this file: which listings open each shelf and which pictures wait for a better photo.
+MARKET = "home/market.json"
+_MARKET_KEYS = {"opening", "produceOpening", "heldPictures", "shopPhotos"}
+_MARKET_FIELDS = ("id", "category", "name", "image", "imageAlt", "brand", "displayBrand", "description", "producerKey", "supplier")
+_MARKET_ASSET = re.compile(rb'((?:href|src)="/?)([\w.-]+\.(?:css|js))"')
+
+
+def _market(template_dir: Path) -> dict | None:
+    """The market choices of this release source, or None for an older source without them. A file that does not read stops the build."""
+    path = template_dir / MARKET
+    if _linked(template_dir, MARKET):
+        raise ValueError("publish: market choices must not be a symlink")
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or set(data) != _MARKET_KEYS or not all(
+            isinstance(v, list) and all(isinstance(x, str) for x in v) for v in data.values()):
+        raise ValueError("publish: market choices do not read")
+    return data
+
+
+def _market_shelf(products: list, opening: list, market: dict, site: Path) -> list[dict]:
+    """The public records of one shelf in page order: checked pictures first, then words only. No price, cost or stock.
+    A picture is held by its digest, so a new picture of the same listing shows without an edit of the choices."""
+    order = {pid: i for i, pid in enumerate(opening)}
+    rows = []
+    for p in products:
+        if _linked(site, p["image"]) or not (site / p["image"]).is_file():
+            raise OSError(errno.ENOENT, f"publish source missing or a symlink: {p['image']}")
+        digest = hashlib.sha256((site / p["image"]).read_bytes()).hexdigest()
+        row = {k: p[k] for k in _MARKET_FIELDS if k in p and k not in ("image", "imageAlt")}
+        if digest not in market["heldPictures"]:
+            real = HOME_IMAGE_RE.fullmatch(p["image"]) or digest in market["shopPhotos"]
+            row.update(image=p["image"], imageAlt=(p.get("imageAlt") or p["name"]) + ("" if real else " (illustration)"))
+        held = "image" not in row
+        rows.append((held, order.get(p["id"], len(order)), held or "addedOn" not in p, row))  # a new listing follows the opening row
+    return [row for *_, row in sorted(rows, key=lambda r: r[:3])]
+
+
+def _public_catalog(page: bytes, card_template: str, content: Content, market=None, site=None) -> tuple[bytes, bytes]:
     """Render the public grid and the browser data together; the compact counter has narrower shelf rules."""
     products = content.active_products()
+    produce = [p for p in products if p["category"] in ("fruit", "vegetables") and p["id"] != "photo-product-018"]
     ordered = products
     if re.search(br'<body class="[^"\n]*\bcounter-home\b', page):
         # Match the existing compact counter's public shelves and package holds.
@@ -571,8 +611,13 @@ def _public_catalog(page: bytes, card_template: str, content: Content) -> tuple[
         ordered = sorted(products, key=lambda p: opening.get(p["id"], len(opening)))
         if products:
             page = page.replace(b'id="gallery-empty">', b'id="gallery-empty" hidden>', 1)
+    script = _catalog_js(content, public=True, products=products)
+    if market is not None:
+        ordered = _market_shelf(products, market["opening"], market, site)
+        lists = {"catalog": ordered, "produceList": _market_shelf(produce, market["produceOpening"], market, site)}
+        script = "".join(f"const {name}={json.dumps(rows, ensure_ascii=False)};\n" for name, rows in lists.items()).encode("utf-8")
     if b'id="catalog-grid"' not in page:  # the owner can hide the market section
-        return page, _catalog_js(content, public=True, products=products)
+        return page, script
     if len(_CATALOG_GRID.findall(page)) != 1:
         raise ValueError("publish: expected one empty catalog grid with a fallback note")
 
@@ -585,12 +630,16 @@ def _public_catalog(page: bytes, card_template: str, content: Content) -> tuple[
         maker = makers.get(p.get("producerKey")) or {}
         brand = p.get("displayBrand") or p["brand"]
         alt = p.get("imageAlt") or p["name"]
+        if market is None:
+            alt += "" if HOME_IMAGE_RE.fullmatch(p["image"]) else " (illustration)"
+        image = escape(p.get("image", ""))
         origin = ("From " + p["supplier"] if p.get("supplier") else
                   "Based in " + maker["place"] if maker.get("place") else "")
         cards.append(render_template(card_template, {
             "id": escape(p["id"]), "category": escape(p["category"]),
-            "name": escape(p["name"]), "description": escape(p["description"]), "image": escape(p["image"]),
-            "alt": escape(alt + ("" if HOME_IMAGE_RE.fullmatch(p["image"]) else " (illustration)")),
+            "name": escape(p["name"]), "description": escape(p["description"]), "image": image, "alt": escape(alt),
+            "picture": (f'<div class="product-image"><img itemprop="image" loading="lazy" width="800" height="800" src="{image}" alt="{escape(alt)}"></div>'
+                        if image else ""),
             "brand": (f'<p class="product-meta" itemprop="brand" itemscope itemtype="https://schema.org/Brand">'
                       f'<span itemprop="name">{escape(brand)}</span></p>'
                       if brand not in ("Producer not identified", "From the market") else ""),
@@ -602,7 +651,7 @@ def _public_catalog(page: bytes, card_template: str, content: Content) -> tuple[
         }))
     grid_body = ("\n" + "".join(cards)).encode("utf-8") if cards else b""
     page = _CATALOG_GRID.sub(lambda m: m[1] + grid_body + b"</div>", page, count=1)
-    return page, _catalog_js(content, public=True, products=products)
+    return page, script
 
 
 def publish_files(content: Content, repo: Path, template_dir: Path | None = None, today=None, *,
@@ -629,11 +678,14 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
     card_template = template_dir / CATALOG_CARD
     if _linked(template_dir, CATALOG_CARD):
         raise ValueError("publish: catalog card template must not be a symlink")
+    market = _market(template_dir)
+    if market is not None and not card_template.exists():
+        raise ValueError("publish: market choices need the catalog card template")
     if card_template.exists():
         if not card_template.is_file():
             raise ValueError("publish: catalog card template must be a regular file")
         files["index.html"], files["catalog-products.js"] = _public_catalog(
-            files["index.html"], card_template.read_text(encoding="utf-8"), content)
+            files["index.html"], card_template.read_text(encoding="utf-8"), content, market, site)
     files["community.json"] = _public_community_json(content)
     for rel in PUBLISH_PAGES:
         files[rel] = render_template((Path(template_dir or repo / "hass" / "templates") / rel).read_bytes().decode("utf-8"), {}).encode("utf-8")
@@ -656,6 +708,14 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
             return match["link"] + asset + b"?v=" + version + b'"'
 
         files["index.html"] = HOME_ASSET_LINK.sub(version_link, files["index.html"]).replace(VERSION_HOME_ASSETS, b"")
+    if market is not None:
+        # Every page shares the new menu and stylesheet, so none may run on a cached older copy.
+        def pin(match):
+            data = files.get(match[2].decode("ascii"))
+            return match[0] if data is None else match[1] + match[2] + b"?v=" + hashlib.sha256(data).hexdigest()[:16].encode("ascii") + b'"'
+
+        for rel in [rel for rel in files if rel.endswith(".html")]:
+            files[rel] = _MARKET_ASSET.sub(pin, files[rel])
     return files
 
 

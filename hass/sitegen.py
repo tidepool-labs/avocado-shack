@@ -513,18 +513,18 @@ def _mark_no_club_service(rel: str, page: bytes) -> bytes:
 def _club_forms(files: dict[str, bytes], template_dir: Path) -> None:
     """Put the sign-up forms where the pages have a marker for them, if the release source opens them; else take the markers out."""
     path = template_dir / CLUB
-    if _linked(template_dir, CLUB):
-        raise ValueError("publish: the club switch must not be a symlink")
+    if any(_linked(template_dir, rel) for rel in (CLUB, "home/club-news.html", "home/club-hikes.html", "home/club-top.html")):
+        raise ValueError("publish: the club switch and forms must not be symlinks")
     opens = path.exists()
     if opens and json.loads(path.read_text(encoding="utf-8")) != {"service": CLUB_SERVICE}:
         raise ValueError("publish: the club switch does not read")
-    placed = 0
+    placed = set()
     for rel in [rel for rel in files if rel.endswith(".html")]:
         page = files[rel].decode("utf-8")
         if not _CLUB_FORM.search(page):
             continue
-        page, n = _CLUB_FORM.subn(lambda m: (template_dir / f"home/club-{m[1]}.html").read_text(encoding="utf-8") if opens else "", page)
-        placed += n
+        placed.update(_CLUB_FORM.findall(page))
+        page = _CLUB_FORM.sub(lambda m: (template_dir / f"home/club-{m[1]}.html").read_text(encoding="utf-8") if opens else "", page)
         if opens:
             for old, new in ((NO_CLUB_SERVICE_MARKER, NO_CLUB_SERVICE_MARKER.replace("none", CLUB_SERVICE)), ("connect-src 'self';", f"connect-src 'self' {CLUB_SERVICE};")):
                 if page.count(old) != 1:
@@ -533,7 +533,7 @@ def _club_forms(files: dict[str, bytes], template_dir: Path) -> None:
         files[rel] = page.encode("utf-8")
     if opens:
         words, closed = files["script.js"].decode("utf-8"), "const clubOpen=false;"
-        if not placed or words.count(closed) != 1:
+        if not {"news", "hikes"} <= placed or words.count(closed) != 1:
             raise ValueError("publish: the forms are open, but the pages have no place or no privacy words for them")
         files["script.js"] = words.replace(closed, "const clubOpen=true;").encode("utf-8")
 

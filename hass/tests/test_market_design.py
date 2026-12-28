@@ -204,6 +204,16 @@ class Pages(unittest.TestCase):
         self.assertIn('href="#newsletter"', opened["newsletter/index.html"].decode())   # the form is below a long letter
         self.assertNotIn('href="#newsletter"', self.files["newsletter/index.html"].decode())
         self.assertIn(b"const clubOpen=true;", opened["script.js"])
+        # Hass's own screen: an address in these pages would stop every release, also with the forms closed.
+        self.assertEqual(publish_live.baseline_privacy(self.files, self.files, ""), [])
+        self.assertEqual(publish_live.privacy(opened, self.files, ""), [])
+        self.assertEqual(publish_live.baseline_privacy({rel: data for rel, data in opened.items() if rel != sitegen.NEWSLETTER_PAGE}, {}, ""), [])
+        hikes = self.repo / "hass/templates/hike/index.html"
+        text = hikes.read_bytes()
+        hikes.write_bytes(text.replace(b"<!-- club-hikes -->\n", b""))
+        with self.assertRaisesRegex(ValueError, "no place"):   # one form alone is a mistake
+            build(json.dumps({"service": sitegen.CLUB_SERVICE}))
+        hikes.write_bytes(text)
         # Nobody may be asked for an address without the words that say what is kept, and no other address may get it.
         for bad in ("{}", "[]", '{"service": "https://club.avoshack.com.evil.example"}', '{"service": "https://club.avoshack.com", "x": 1}', "{"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):

@@ -9,7 +9,7 @@ from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
-from hass import sitegen
+from hass import publish_live, sitegen
 from hass.content_model import REPO_ROOT, SITE_DIR, load_and_validate
 
 DESIGN = REPO_ROOT / "storefront-designs" / "version-a"
@@ -213,14 +213,14 @@ class Pages(unittest.TestCase):
             build(json.dumps({"service": sitegen.CLUB_SERVICE}))
 
     def test_the_privacy_words_and_the_club_service_name_the_same_terms(self):
-        words, worker = (DESIGN / "storefront-mockup/script.js").read_text("utf-8"), (REPO_ROOT / "deploy/club-worker/worker.mjs")
+        words, worker = (DESIGN / "storefront-mockup/script.js").read_text("utf-8"), (REPO_ROOT / "deploy/club-worker/worker.mjs").read_text("utf-8")
         dialog = (DESIGN / "storefront-mockup/community.js").read_text("utf-8")
-        if not worker.exists():
-            self.skipTest("the club service is in its own change")
-        asked, hike = re.search(r"KEEP = \{ asked: (\d+), hike: (\d+) \}", worker.read_text("utf-8")).groups()
+        asked, hike = re.search(r"KEEP = \{ asked: (\d+), hike: (\d+) \}", worker).groups()
         self.assertIn(f"after {asked} days if you never confirm", words)
         self.assertIn(f"{hike} days after the hike", words)
         self.assertIn(f"{hike} days after the hike", dialog)
+        shops = json.loads(re.search(r'"SHOPS": (\[.*?\])', (REPO_ROOT / "deploy/club-worker/wrangler.jsonc").read_text("utf-8"))[1])
+        self.assertIn(publish_live.URL, shops)   # the page Hass publishes may use the forms
 
     def test_newsletter_keeps_the_anchors_the_letter_writer_uses(self):
         page = self.files["newsletter/index.html"].decode("utf-8")

@@ -172,7 +172,7 @@ async function send(form,path,data){const status=form.querySelector('.form-statu
  let result=null;if((r.headers.get('Content-Type')||'').includes('application/json'))result=await r.json().catch(()=>null);
  if(!r.ok||!result||typeof result.message!=='string'){status.textContent=result&&typeof result.error==='string'?result.error:SIGNUP_CLOSED;return false}
  status.textContent=result.message;form.reset();return true
-}finally{button.disabled=form.getAttribute('aria-disabled')==='true'}}
+}finally{button.disabled=form.getAttribute('aria-disabled')==='true';status.scrollIntoView({block:'nearest'})}}  // on a phone the answer is below the edge of the hike dialog
 if($('#hike-updates'))$('#hike-updates').onsubmit=e=>{e.preventDefault();send(e.currentTarget,CLUB+'/subscriptions',{website:e.currentTarget.elements.website?.value||'',email:e.currentTarget.email.value,newsletter:false,hikes:true})};
 if($('#community-newsletter'))$('#community-newsletter').onsubmit=e=>{e.preventDefault();send(e.currentTarget,CLUB+'/subscriptions',{website:e.currentTarget.elements.website?.value||'',email:e.currentTarget.email.value,newsletter:true,hikes:e.currentTarget.hikes.checked})};
 // AV1422-07: without the club service both signup forms say so up front and are disabled; while the probe is pending they stay enabled. Same cached probe as send(); it shares the page's one in-flight GET /api/community.

@@ -497,6 +497,11 @@ def _weekly_offer(conv, msg, now, text, state):
     if state.get("special_waiting") and weekly.day(text, today):
         text = state["special_waiting"] + " through " + text
     fields = weekly.read(text, today)
+    if match := weekly.REMOVE.fullmatch(text):
+        _, content = shop(conv, now)
+        matches = [sp for sp in content.store.get("specials", []) if sp["title"].casefold() == match[1].casefold()]
+        fields = ({"action": "remove", "special": matches[0]["id"]} if len(matches) == 1
+                  else "Which deal? Please use its full title, or clear expired deals first.")
     if fields is None:
         return None
     if conv._paused():
@@ -505,7 +510,7 @@ def _weekly_offer(conv, msg, now, text, state):
     if isinstance(fields, str):
         conv._reply(fields)
         return "question"
-    if not fields.get("end"):
+    if fields["action"] == "add" and not fields.get("end"):
         _save(conv, msg.chat, {**state, "special_waiting": text.rstrip(".! ")}, now)
         conv._reply(weekly.ASK_END)
         return "question"
@@ -513,7 +518,7 @@ def _weekly_offer(conv, msg, now, text, state):
     action = {"action": "playbook", "playbook": "special", "fields": fields, "say": "", "evidence": text}
     # No photo or private listing context can become evidence for a new offer.
     request = {"photos": [], "turns": [{"owner": text}]}
-    if state.get("playbook") == "special" and state.get("fields", {}).get("title") == fields["title"]:
+    if fields.get("title") and state.get("playbook") == "special" and state.get("fields", {}).get("title") == fields["title"]:
         request.update(playbook="special", card=state.get("card"))
     return _act(conv, msg, now, action, request, content, originals=[])
 

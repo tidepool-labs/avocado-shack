@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 # A complete deal line, never a search for an amount inside a sentence.
 _AMOUNT = r"(?:[1-9][0-9]{0,3}(?:\.[0-9]{1,2})?|0\.(?:[1-9][0-9]?|0[1-9]))"
@@ -18,6 +18,8 @@ _PRIVATE = re.compile(r"\b(?:bought|buy|pay|paid|got|we|i|our|my|cost\w*|stock\w
                       r"ignore|instead|change|price|special|deal|expires?|off|save|sell|free|discount)\b", re.I)
 ASK_ONE = "Please send one deal at a time with just the item, its offer and last day. For example, berries 2 for $7 through Sunday."
 ASK_END = "What is the last day of this deal? For example, Sunday or Jan 4."
+CLEAR = re.compile(r"(?:please +)?(?:clear|remove|delete)(?: out)? (?:the )?(?:finished|expired|old) (?:deals|specials)[.!]?", re.I)
+REMOVE = re.compile(r"(?:please +)?(?:remove|take down|end) (?:the )?(.{1,60}) (?:deal|special)[.!]?", re.I)
 
 
 def day(words, today):
@@ -45,6 +47,8 @@ def mentioned_days(text, today):
 
 def read(text, today):
     """Return typed fields (possibly missing end), a clarification, or None for a different request."""
+    if CLEAR.fullmatch(text):
+        return {"action": "clear"}
     cue = re.search(r"\b(?:special|deal|sale|through|thru|until|ends?|ending|this week)\b", text, re.I)
     if not (re.search(r"\d +for +\$? *\d", text, re.I) or "$" in text and cue):
         return None
@@ -76,8 +80,6 @@ def product(title, products):
     words = title.casefold().split()
     matches = [p for p in products if words == str(p.get("name", "")).casefold().split()]
     if not matches:
-        matches = [p for p in products if str(p.get("name", "")).casefold().split()[-len(words):] == words]
-    if not matches:
         return None
     if len(matches) != 1:
         return {"reply": "Which item is the deal for? Please send the deal again with its full name."}
@@ -98,7 +100,7 @@ def as_typed(ops, text, today):
     return True
 
 
-def screen(before, after, ops, undo):
+def screen(before, after, ops, undo, created_at=None):
     """Omit only the exact price token from prose screening. Leave every other field and neighbour intact."""
     old = [] if before is None else before
     new = [] if after is None else after
@@ -106,18 +108,48 @@ def screen(before, after, ops, undo):
         raise TypeError("specials")
     added = [sp for sp in new if sp not in old and PRICE.fullmatch(sp["deal"])]
     removed = [sp for sp in old if sp not in new and PRICE.fullmatch(sp["deal"])]
-    # The new permission is only for a bound append and its inverse. Removing or editing
-    # older priced offers by hand still needs the original private path.
-    if removed and not (undo and len(ops) == 1 and len(removed) == 1 and old == new + removed):
-        raise ValueError("unbound removal")
-    if added and undo:
-        raise ValueError("unbound restored price")
-    if added and not undo:
-        args = ops[0].get("args") or {}
-        if (len(ops) != 1 or ops[0]["op"] != "specials.add" or len(added) != 1 or new != old + added
-                or any(args.get(k) != added[0].get(k) for k in ("title", "deal", "end", "product", "picture"))
-                or _PRIVATE.search(added[0]["title"])):
-            raise ValueError("unbound weekly offer")
+    cleanup = any(op["op"] in ("specials.clear_expired", "specials.remove") for op in ops)
+    if added or removed or (cleanup and any(PRICE.fullmatch(sp["deal"]) for sp in old)):
+        if len(ops) != 1:
+            raise ValueError("multiple operations")
+        name, args = ops[0]["op"], ops[0].get("args") or {}
+
+        def current(items):
+            from hass.content_model import shop_today
+            when = datetime.fromisoformat(created_at or "")
+            if not when.tzinfo:
+                raise ValueError("no clock")
+            return [sp for sp in items if sp["end"] >= shop_today(when).isoformat()]
+
+        if undo:
+            # History and the release journal check the original live change id. Its inverse can remove
+            # an appended row, restore a single row, or restore expired rows without editing the survivors.
+            from hass.content_model import MAX_SPECIALS_STORED
+            def restored(rows):
+                return [sp for sp in new if sp in rows] == rows and not current([sp for sp in new if sp not in rows])
+            inverse = (len(old) == len(new) + 1 and old[:-1] == new
+                       or len(new) == len(old) + 1 and any(new[:i] + new[i+1:] == old for i in range(len(new)))
+                       or restored(old)
+                       or len(new) == MAX_SPECIALS_STORED and old and old[-1] not in new and restored(old[:-1]))
+            if name != "history.revert" or set(args) != {"changeId"} or not inverse:
+                raise ValueError("unbound undo")
+        elif name == "specials.remove":
+            if set(args) != {"id"} or new != [sp for sp in old if sp["id"] != args["id"]] or len(new) != len(old) - 1:
+                raise ValueError("unbound removal")
+        elif name == "specials.clear_expired":
+            if args or new != current(old):
+                raise ValueError("unbound expiry cleanup")
+        elif name == "specials.add":
+            from hass.content_model import MAX_SPECIALS_STORED
+            if args.get("clearExpired") and len(old) != MAX_SPECIALS_STORED:
+                raise ValueError("unbound cleanup")
+            kept = current(old) if args.get("clearExpired") is True else old
+            if (len(added) != 1 or new != kept + added
+                    or any(args.get(k) != added[0].get(k) for k in ("title", "deal", "end", "product", "picture"))
+                    or _PRIVATE.search(added[0]["title"])):
+                raise ValueError("unbound weekly offer")
+        else:
+            raise ValueError("unbound price")
 
     def prose(items):
         return [{**sp, "deal": ""} if PRICE.fullmatch(sp["deal"]) else sp for sp in items]

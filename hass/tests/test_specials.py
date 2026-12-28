@@ -377,8 +377,79 @@ class OwnerOffers(unittest.TestCase):
                          weekly.ASK_ONE)
         self.assertIn("reply", store_special({**fields, "end": None}, {"said": words, "today": today}))
         self.assertIn("reply", weekly.product("milk", [{"name": "Milk", "status": "held"}]))
-        self.assertEqual(weekly.product("milk", [{"id": "milk", "name": "Whole milk", "status": "active"}]),
-                         {"product": "milk", "picture": True})
+        for variant in ("Whole milk", "Half gallon milk", "Organic whole milk"):
+            self.assertIsNone(weekly.product("milk", [{"id": "milk", "name": variant, "status": "active"}]))
+        products = [{"id": "milk", "name": "Whole milk", "status": "active"},
+                    {"id": "other", "name": "Tall whole milk", "status": "active"}]
+        for items in (products, products[::-1]):
+            self.assertEqual(weekly.product("whole milk", items), {"product": "milk", "picture": True})
+            self.assertIsNone(weekly.product("milk", items))
+
+    def test_remove_one_and_clear_expired_owner_offers(self):
+        chat, brain = self.chat()
+        chat.conv.settings["liveSite"] = "fixture.example.invalid"
+        saved = chat.kit.wt / "hass/content/store.json"
+        original = json.loads(saved.read_text())
+        def item(n, end, deal):
+            return dict(id=f"case-{n}", title=("Cherries", "Oranges", "Pears")[n], order=n,
+                        start="2026-11-01", end=end, deal=deal)
+        expired = item(0, "2026-11-07", "2 for $5")
+        plain = item(1, "2026-11-06", "Free sample")
+        live = item(2, "2026-11-08", "$3 each")
+        rows = [expired, live, plain]
+        self.seed(chat, original, rows)
+        for words, left in (("clear expired deals", [live]), ("remove the Pears deal", [expired, plain])):
+            disposition, replies = self.say(chat, words)
+            self.assertEqual(disposition, "proposed", replies)
+            card, = self.waiting(chat)
+            draft = chat.conv.editor.show(card["change_id"])["draft"]
+            self.assertEqual(live_policy.check(draft), [])
+            for row in rows:
+                if row not in left:
+                    self.assertIn(row["deal"], " ".join(replies))
+            self.assertEqual(json.loads(saved.read_text())["specials"], rows)
+            wrong = copy.deepcopy(draft)
+            wrong["ops"][0]["args"] = {"id": "other"}
+            self.assertTrue(live_policy.check(wrong))
+            if words.startswith("clear"):
+                for bad in ([], [live, plain], [expired, live], [dict(live, deal="$8")]):
+                    changed = copy.deepcopy(draft)
+                    changed["records"][0]["after"]["specials"] = bad
+                    self.assertTrue(live_policy.check(changed))
+            self.say(chat, "yes " + card["code"])
+            self.assertEqual(json.loads(saved.read_text()).get("specials"), left)
+            self.say(chat, "undo")
+            self.say(chat, "yes " + chat.drafts()[-1]["code"])
+            self.assertEqual(json.loads(saved.read_text())["specials"], rows)
+        self.assertFalse(brain.calls)
+
+    def seed(self, chat, original, rows):
+        from hass.tests.test_editor import git
+        saved = chat.kit.wt / "hass/content/store.json"
+        saved.write_text(json.dumps({**original, "specials": rows}, ensure_ascii=False, indent=2) + "\n")
+        content = load_content(chat.kit.wt / "hass/content")
+        (chat.kit.wt / INDEX).write_bytes(sitegen.render(content, today=shop_today(chat.now))[INDEX])
+        git(chat.kit.wt, "commit", "-qam", "Fixture specials")
+
+    def test_twenty_finished_offers_leave_room_for_next_week(self):
+        chat, _ = self.chat()
+        chat.conv.settings["liveSite"] = "fixture.example.invalid"
+        saved = chat.kit.wt / "hass/content/store.json"
+        rows = [dict(id=f"old-{n}", title=f"Fruit {n}", order=n, start="2026-11-01", end="2026-11-05",
+                     deal="2 for $5" if n % 2 else "Free sample") for n in range(20)]
+        self.seed(chat, json.loads(saved.read_text()), rows)
+        status, replies = self.say(chat, "milk 2 for 7 through Friday")
+        self.assertEqual(status, "proposed", replies)
+        card, = self.waiting(chat)
+        self.assertIn("2 for 7", " ".join(replies))
+        self.assertIn("Fruit 19", " ".join(replies))
+        self.assertFalse(any(k in card["ops_json"] for k in ('"product"', '"picture"')))
+        self.say(chat, "yes " + card["code"])
+        new, = json.loads(saved.read_text())["specials"]
+        self.assertEqual(new["deal"], "2 for 7")
+        self.say(chat, "undo")
+        self.say(chat, "yes " + chat.drafts()[-1]["code"])
+        self.assertEqual(json.loads(saved.read_text())["specials"], rows)
 
 
 class OpTests(StoreTestCase):

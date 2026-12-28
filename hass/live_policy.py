@@ -519,7 +519,7 @@ def check(draft) -> list[str]:
                 if collection == "store" and field == "specials":
                     from hass.weekly import screen
                     try:
-                        b, a = screen(b, a, ops, undo)
+                        b, a = screen(b, a, ops, undo, draft.get("created_at"))
                     except ValueError:
                         reasons.add("protected sentences: prices")
                 if collection == "products" and field in {"labelSource", "ownerSource"}:

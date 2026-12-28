@@ -562,6 +562,9 @@ _COUNTER_OPENING = ("photo-product-002", "photo-product-082", "photo-product-018
 # The two-shelf market opts in with this file: which listings open each shelf and which pictures wait for a better photo.
 MARKET = "home/market.json"
 _MARKET_KEYS = {"opening", "produceOpening", "heldPictures", "shopPhotos"}
+# Optional: true also takes the files of held pictures off the website. Without it no page or list names them, but the files stay
+# public as they are, because a release that removes more than ten files stays open until a person resolves it, and so does its undo.
+_MARKET_WITHDRAW = "withdrawHeld"
 _MARKET_FIELDS = ("id", "category", "name", "image", "imageAlt", "brand", "displayBrand", "description", "producerKey", "supplier")
 _MARKET_ASSET = re.compile(rb'((?:href|src)="/?)([\w.-]+\.(?:css|js))"')
 
@@ -574,8 +577,9 @@ def _market(template_dir: Path) -> dict | None:
     if not path.exists():
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or set(data) != _MARKET_KEYS or not all(
-            isinstance(v, list) and all(isinstance(x, str) for x in v) for v in data.values()):
+    if not isinstance(data, dict) or set(data) - {_MARKET_WITHDRAW} != _MARKET_KEYS or not all(
+            isinstance(data[k], list) and all(isinstance(x, str) for x in data[k]) for k in _MARKET_KEYS) or type(
+            data.get(_MARKET_WITHDRAW, False)) is not bool:
         raise ValueError("publish: market choices do not read")
     return data
 
@@ -692,13 +696,17 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
     home = content.store.get("homeImage")
     images = sorted({p["image"] for p in content.active_products()} | ({home["image"]} if home else set()))
     layout = {} if preserve_counter else counter_card_layout(site)
+    withdrawn = set(market["heldPictures"]) if market and market.get(_MARKET_WITHDRAW) else set()
     for rel in PUBLISH_STATIC + PUBLISH_ASSETS + tuple(images):
         if rel in layout:
             files[rel] = layout[rel]
             continue
         if _linked(site, rel) or not (site / rel).is_file():
             raise OSError(errno.ENOENT, f"publish source missing or a symlink: {rel}")
-        files[rel] = (site / rel).read_bytes()
+        data = (site / rel).read_bytes()
+        if rel.startswith("assets/products/") and not (home and rel == home["image"]) and hashlib.sha256(data).hexdigest() in withdrawn:
+            continue
+        files[rel] = data
     if VERSION_HOME_ASSETS in files["index.html"]:
         # Opt-in preserves exact rebuilds of old releases. Use the public bytes
         # so every version bypasses browser caches holding pre-release assets.

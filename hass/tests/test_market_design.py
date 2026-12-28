@@ -74,7 +74,8 @@ class Shelves(unittest.TestCase):
         root = self.site / "templates"
         (root / "home").mkdir(parents=True)
         self.assertIsNone(sitegen._market(root))
-        for bad in ('{"opening": []}', '{"opening": "x", "produceOpening": [], "heldPictures": [], "shopPhotos": []}', "[]", "{"):
+        for bad in ('{"opening": []}', '{"opening": "x", "produceOpening": [], "heldPictures": [], "shopPhotos": []}', "[]", "{",
+                    '{"opening": [], "produceOpening": [], "heldPictures": [], "shopPhotos": [], "withdrawHeld": "yes"}'):
             (root / sitegen.MARKET).write_text(bad)
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 sitegen._market(root)
@@ -119,6 +120,29 @@ class Pages(unittest.TestCase):
             for name, version in links:
                 with self.subTest(rel=rel, name=name):
                     self.assertEqual(version, b"?v=" + hashlib.sha256(self.files[name.decode()]).hexdigest()[:16].encode())
+
+    def test_held_picture_files_leave_the_website_only_when_the_choices_say_so(self):
+        choices = self.repo / "hass/templates" / sitegen.MARKET
+        kept = choices.read_text(encoding="utf-8")
+        self.addCleanup(choices.write_text, kept, encoding="utf-8")
+        products = [p for p in self.content.active_products() if p["image"] != (self.content.store.get("homeImage") or {}).get("image")]
+        picture = self.repo / "storefront-mockup" / products[0]["image"]
+        original = picture.read_bytes()
+        self.addCleanup(picture.write_bytes, original)
+        held = {**json.loads(kept), "heldPictures": [hashlib.sha256(original).hexdigest()]}
+
+        def files(**more):
+            choices.write_text(json.dumps({**held, **more}), encoding="utf-8")
+            return sitegen.publish_files(self.content, self.repo, today=date(2026, 12, 28))
+
+        stays, gone = files(), files(withdrawHeld=True)
+        same = {p["image"] for p in products if stays[p["image"]] == original}
+        self.assertEqual(stays[products[0]["image"]], original)
+        self.assertEqual(stays, {**gone, **dict.fromkeys(same, original)})  # nothing else changes, so no page or list named them
+        self.assertEqual(stays.keys() - gone.keys(), same)
+        self.assertFalse([rel for rel in same for data in gone.values() if rel.encode() in data])
+        picture.write_bytes(b"a better photo")
+        self.assertEqual(files(withdrawHeld=True)[products[0]["image"]], b"a better photo")
 
     def test_active_deal_sits_between_the_welcome_and_the_shelves(self):
         self.assertNotIn("weekly-specials", self.files["index.html"].decode())

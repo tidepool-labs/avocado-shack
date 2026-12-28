@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><link rel="icon" type="image/png" href="assets/favicon.png">
+<title>Avocado Shack · Good food, close to home.</title>
+<meta name="description" content="Explore the food and people behind Avocado Shack in Morro Bay. Seasonal produce, local growers, small producers, and good things for your table.">
+<!-- version-home-assets -->
+<link rel="stylesheet" href="style.css">
+<script type="application/ld+json">{{store.jsonLd}}</script>
+</head>
+<body class="catalog-only counter-home">
+<a class="skip-link" href="#market">Skip to the food</a>
+<header class="market-header"><a class="brand" href="/" aria-label="Avocado Shack home"><img src="/assets/logo-header.png" alt="" width="148" height="116"><span>AVOCADO SHACK</span></a><nav aria-label="Main">{{home.navHtml}}</nav></header>
+{{front.bannerHtml}}
+<main>
+{{store.noticeHtml}}<section class="welcome-hero" aria-labelledby="welcome-title">
+  <figure class="welcome-photo"><picture>{{store.heroImageHtml}}</picture></figure>
+  <div class="welcome-copy">
+    <div><h1 id="welcome-title">{{store.headlineHtml}}</h1>
+    <p class="welcome-intro">{{store.introHtml}}</p></div>
+    <a class="hours-link" href="#store-details" aria-label="Hours and location"><span>Hours<span class="hours-location"> &amp; location</span></span><span aria-hidden="true">↓</span></a>
+  </div>
+</section>
+{{specials.html}}{{home.sections}}
+</main>
+<footer><strong>AVOCADO SHACK</strong><p>Good food, close to home.</p>{{home.footerLinksHtml}}<button data-policy>Privacy</button></footer>
+<dialog id="dialog"><button class="close" aria-label="Close details">×</button><div id="dialog-content"></div></dialog>
+<script src="catalog-products.js"></script><script src="producers.js"></script><script src="script.js"></script><script src="shop.js"></script><script src="community.js"></script>
+{{store.noticeScript}}{{specials.script}}{{front.bannerScript}}</body></html>

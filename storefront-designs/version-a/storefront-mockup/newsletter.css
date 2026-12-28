@@ -1,0 +1,39 @@
+/* The newsletter uses the market's existing ink, paper, accent and type. */
+.newsletter-page .newsletter-masthead{margin:34px 4% 0;padding:38px 0 44px;border-top:1px solid var(--line)}
+.newsletter-masthead .label{margin-bottom:18px}
+.newsletter-masthead h1{font-size:clamp(42px,5.3vw,76px);line-height:1.06;max-width:1000px;margin:0}
+.newsletter-letter{display:grid;grid-template-columns:minmax(180px,1fr) minmax(0,690px);gap:7%;max-width:1080px;margin:0 auto;padding:38px 4% 76px;border-top:1px solid var(--line);scroll-margin-top:30px}
+.letter-byline .label{font-size:10px;letter-spacing:.12em;margin-bottom:14px}
+.letter-byline h2{font:27px/1.2 Georgia,serif;letter-spacing:-.02em;margin:0 0 22px}
+.letter-byline>p:not(.label){font-size:14px;line-height:1.7;margin:0 0 22px}
+.letter-byline>p>span{font-size:12px}
+.letter-byline .text-link{display:inline-flex;align-items:center;gap:16px}
+.letter-body{font:19px/1.82 Georgia,serif;min-width:0}
+.letter-body p{margin:0 0 1.4em}
+.letter-body a{text-decoration-thickness:1px;text-underline-offset:4px;overflow-wrap:anywhere}
+.letter-body .letter-signoff{font-style:italic;font-size:25px;margin:36px 0 0}
+.letter-signoff span{display:block;font:14px/1.7 Arial,sans-serif;margin-top:18px}
+.newsletter-page .community-newsletter{margin-top:0;border-top:1px solid var(--line)}
+.newsletter-page nav a[aria-current="page"]{text-decoration:underline;text-underline-offset:7px;text-decoration-thickness:1px}
+@media(max-width:800px){
+ .newsletter-page .newsletter-masthead{margin:20px 6% 0;padding:26px 0 30px}
+ .newsletter-masthead .label{font-size:10px;letter-spacing:.09em;max-width:30ch}
+ .newsletter-letter{display:block;margin:0 6%;padding:24px 0 48px}
+ .letter-byline{border-bottom:1px solid var(--line);padding:0 0 18px;margin-bottom:26px}
+ .letter-byline .label{display:none}
+ .letter-byline h2{font-size:25px;margin-bottom:8px}
+ .letter-byline>p:not(.label){display:inline-block;margin:0 16px 0 0;vertical-align:middle}
+ .letter-byline .text-link{vertical-align:middle;font-size:12px}
+ .letter-body{font-size:18px;line-height:1.8}
+ .letter-body p{margin-bottom:1.3em}
+ .letter-body .letter-signoff{font-size:24px}
+}
+@media(max-width:360px){.newsletter-masthead h1{font-size:39px}.letter-body{font-size:17px}.letter-byline .text-link{margin-top:8px}}
+@media print{
+ .newsletter-page header,.newsletter-page .topline,.newsletter-page footer,.newsletter-page .community-newsletter,.letter-byline .text-link{display:none}
+ .newsletter-page .newsletter-masthead{margin:0;padding:0 0 18px}
+ .newsletter-masthead h1{font-size:32px}
+ .newsletter-letter{display:block;max-width:none;padding:18px 0 0;margin:0}
+ .letter-byline{border:0;margin-bottom:20px}
+ .letter-body{font-size:12pt;line-height:1.5}
+}

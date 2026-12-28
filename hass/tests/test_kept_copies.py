@@ -5,10 +5,12 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from hass import publish_live as p
+from hass import release_journal as journal
 from hass.tests import test_publish_live as fixtures
 from hass.tests.test_publish_live import git
 
 PICTURE = 'assets/products/photo-fixture.jpg'
+SECOND = 'assets/products/photo-second.jpg'
 OLD = b'old picture\n\x00\xff'
 
 
@@ -17,6 +19,7 @@ class KeptCopies(fixtures.ReleaseCase):
         super().setUp()
         (self.site / PICTURE).parent.mkdir(parents=True)
         (self.site / PICTURE).write_bytes(OLD)
+        (self.site / SECOND).write_bytes(OLD + b'2')
         git(self.site, 'add', '-A')
         git(self.site, 'commit', '-q', '-m', 'seed picture')
         git(self.site, 'push', '-q', 'origin', 'main')
@@ -27,15 +30,15 @@ class KeptCopies(fixtures.ReleaseCase):
         self.live.build = lambda *a, **k: {**plain_build(*a[:4]), 'style.css': self.css, **self.extra}
         self.live.fetch = self.host
         out = self.baseline()
-        self.assertEqual((out['result'], self.entry()['removed']), ('ok', [PICTURE]))
+        self.assertEqual((out['result'], self.entry()['removed']), ('ok', [PICTURE, SECOND]))
         self.first = self.entry()['change_id']
         self.now += timedelta(minutes=6)
         self.settle()
 
     def host(self, url, base):
-        """The site, but the removed picture answers as self.answers says ('plain' and 'probe' address)."""
-        if PICTURE in url:
-            answer = self.answers.get('probe' if '?' in url else 'plain', 404)
+        """The site, but the removed pictures answer as self.answers says ('plain' and 'probe' address, 'second ...' for the other)."""
+        if PICTURE in url or SECOND in url:
+            answer = self.answers.get(('second ' if SECOND in url else '') + ('probe' if '?' in url else 'plain'), 404)
             if isinstance(answer, int): raise urllib.error.HTTPError(url, answer, 'fixture', None, None)
             if isinstance(answer, Exception): raise answer
             return answer
@@ -51,12 +54,13 @@ class KeptCopies(fixtures.ReleaseCase):
     def test_the_next_baseline_goes_out_and_the_removal_stays_open_until_both_addresses_are_gone(self):
         self.assertEqual(self.state(self.first), 'unconfirmed')
         self.css = b'third css'
-        self.assertEqual(self.live.operate('baseline')['kept_copies'], [self.first])
+        self.assertEqual(self.live.operate('baseline')['kept_copies'], {self.first: [PICTURE]})
         self.assertEqual(self.baseline()['result'], 'ok')
         second = self.entry()['change_id']
         self.settle()
         self.assertEqual((self.state(self.first), self.state(second)), ('unconfirmed', 'live'))
-        self.assertEqual([j['change_id'] for j in self.live.operate('status')['open']], [self.first])
+        status = self.live.operate('status')
+        self.assertEqual((status['open'], status['kept_copies']), ([{'change_id': self.first, 'state': 'unconfirmed'}], {self.first: [PICTURE]}))
         self.assertEqual(self.live.operate('resolve', self.first, resolution='live')['result'], 'unconfirmed')
         self.css = b'fourth css'  # and once more, with the first release's own files long replaced
         self.assertEqual(self.baseline()['result'], 'ok')
@@ -82,9 +86,24 @@ class KeptCopies(fixtures.ReleaseCase):
     def test_anything_but_the_exact_old_bytes_holds_the_next_baseline(self):
         self.css = b'third css'
         for answers in ({'plain': OLD[:-1]}, {'plain': b''}, {'plain': b'<html>fallback</html>'}, {'plain': 301}, {'plain': 403}, {'plain': 500},
-                        {'plain': OSError('net')}, {'plain': OLD, 'probe': OLD}, {'probe': OLD}, {'plain': OLD, 'probe': 500}):
+                        {'plain': OSError('net')}, {'plain': OLD, 'probe': OLD}, {'probe': OLD}, {'plain': OLD, 'probe': 500},
+                        {'plain': OLD, 'second plain': OLD}, {'plain': OLD, 'second probe': OLD + b'2'}, {'plain': OLD, 'second plain': OSError('net')}):
             self.answers = answers
-            with self.subTest(answers=answers): self.assertEqual(self.live.operate('baseline')['result'], 'held')
+            with self.subTest(answers=answers):
+                self.assertEqual(self.live.operate('baseline')['result'], 'held')
+                self.assertEqual(self.live.operate('status')['kept_copies'], {})
+        self.answers = {'plain': OLD, 'second plain': OLD + b'2'}  # each file is compared with its own old bytes
+        self.assertEqual(self.live.operate('baseline')['kept_copies'], {self.first: [PICTURE, SECOND]})
+
+    def test_old_bytes_that_cannot_be_read_and_a_release_over_ten_files_hold_it(self):
+        self.css = b'third css'
+        entry, entries = self.entry(), self.live.books.journals()
+        self.assertEqual(self.live.kept_copies(entry, entries), [PICTURE])
+        self.assertIsNone(self.live.kept_copies({**entry, 'site_before': '0' * 40}, entries))
+        for field, value in (('removed', [f'assets/products/p{i}.jpg' for i in range(11)]), ('manifest', {f'p{i}.js': '0' * 64 for i in range(11)})):
+            with self.subTest(field=field): self.assertIsNone(self.live.kept_copies({**entry, field: value}, entries))
+        for state in journal.STATES - {'unconfirmed'}:
+            with self.subTest(state=state): self.assertIsNone(self.live.kept_copies({**entry, 'state': state}, entries))
 
     def test_a_changed_file_that_is_not_served_right_at_either_address_holds_it(self):
         self.css = b'third css'
@@ -99,7 +118,8 @@ class KeptCopies(fixtures.ReleaseCase):
         self.assertEqual(self.live.operate('baseline')['result'], 'held')
 
     def test_a_change_from_chat_stays_refused(self):
-        self.assertEqual(self.apply()['result'], 'refused')
+        self.assertEqual(self.live.operate('status')['kept_copies'], {self.first: [PICTURE]})
+        self.assert_refused_unchanged(self.draft())
 
     def test_a_release_that_removed_nothing_holds_as_before(self):
         self.answers = {}

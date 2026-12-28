@@ -107,8 +107,9 @@ removed file at its exact old address for up to a week, per data centre, and a
 cache purge does not clear that copy. An `unconfirmed` release that waits for
 nothing else does not hold the next baseline. Required: its changed files are right
 at both addresses, each removed file is gone at the probe address, and the visitor
-address answers gone or exactly the old bytes. The preview names such releases in
-`kept_copies`. They stay open and reported until both addresses answer 404 or 410;
+address answers gone or exactly the old bytes. `status` and the preview name such
+releases in `kept_copies`, each with the removed files that are still served. They
+stay open and reported until both addresses answer 404 or 410;
 after 72 hours that takes `resolve CHANGE_ID --as live`. A baseline that brings one
 of these files back is held. Changes from chat stay refused.
 

@@ -111,7 +111,8 @@ class IntakeTests(unittest.TestCase):
         views = {"front.jpg": ([], FRONT), "rear.jpg": ([JAM], FRONT)}
         row, = self.run_(views)["products"]
         self.assertEqual(row["draft"]["photo_sha256"], {n: n for n in views})
-        self.assertIsNotNone(self.one([UNKNOWN], {"name": "Guava", "brand": "Acme", "size": "8 oz"})["draft"])
+        guava = {"name": "Guava", "brand": "Acme", "size": "8 oz"}
+        self.assertIsNotNone(self.run_({"front.jpg": ([], guava), "rear.jpg": ([UNKNOWN], guava)})["products"][0]["draft"])
 
     def test_a_complete_label_beats_the_code_panel_even_when_the_panel_arrives_first(self):
         for panel in (([JAM], {**FRONT, "category": "Jam"}), ([], {**FRONT, "barcode": JAM})):
@@ -126,15 +127,31 @@ class IntakeTests(unittest.TestCase):
                     self.assertFalse(draft["check_front"])
                     self.assertEqual(draft["photo_sha256"], {n: n for n, _ in views})
 
-    def test_only_equally_complete_views_are_alternatives_and_a_code_needs_a_front_check(self):
-        photos = {"b.jpg": ([JAM], FRONT), "a.jpg": ([JAM], {"brand": FRONT["brand"]})}
-        row, = self.run_(photos)["products"]
-        self.assertEqual(row["draft"]["picture_photos"], ["b.jpg"])
-        self.assertTrue(row["draft"]["check_front"])
-        single = self.one([JAM], FRONT)
-        self.assertTrue(single["draft"]["check_front"])
-        self.assertIn("Check that the picture shows the front", intake.page({"products": [single], "unusable": []}, [], datetime(2026, 12, 26)))
-        photos.update({"z.jpg": ([], FRONT), "y.jpg": ([], FRONT)})
+    def test_a_barcode_side_alone_is_never_drafted(self):
+        """AGE-8150: the back of a chocolate bar was drafted by itself, with the company of the small print as its maker."""
+        back = {"name": "Dark Chocolate Bar", "brand": "Acme Sweets", "size": "1 bar"}
+        for photos, say in (({"b.jpg": ([JAM], FRONT)}, "linked"), ({"b.jpg": ([JAM], FRONT), "a.jpg": ([JAM], {"brand": FRONT["brand"]})}, "linked"),
+                            ({"b.jpg": ([UNKNOWN], back)}, "not on the till"), ({"b.jpg": ([], {**FRONT, "barcode": JAM})}, "linked")):
+            with self.subTest(photos=photos):
+                row, = self.run_(photos)["products"]
+                self.assertEqual((row["verdict"], row["draft"]), (say, None))   # what the till says still counts
+                self.assertIn("no draft until a photo shows the front without the barcode", row["why"])
+
+    def test_a_maker_repeated_in_the_name_is_the_same_product(self):
+        """AGE-8150: "PineTree / PineTree Pear Tea" in front and "Pinetree / Pear Tea" behind came out as a question and a draft of the back."""
+        front, rear = {**FRONT, "name": "LINN'S Boysenberry Preserves"}, ([JAM], FRONT)
+        for photos in ({"f.jpg": ([], front), "r.jpg": rear}, {"r.jpg": rear, "x.jpg": ([], {}), "f.jpg": ([], front)}):
+            row = self.run_(photos)["products"][0]
+            self.assertEqual((sorted(row["photos"]), row["verdict"], row["draft"]["photo"]), (["f.jpg", "r.jpg"], "linked", "f.jpg"))
+        for other in ({**front, "name": "Linn's Fig Preserves"}, {**front, "size": "12 oz"}, {**front, "brand": "Linn"},
+                      {**front, "name": "Boysenberry Preserves by Linn's"}, {**front, "name": "Linn's"}):
+            with self.subTest(other=other):
+                self.assertEqual([r["photos"] for r in self.run_({"f.jpg": ([], other), "r.jpg": rear})["products"]], [["f.jpg"], ["r.jpg"]])
+        juice = {"brand": "Pine", "size": "8 oz"}   # only a whole word is the maker
+        self.assertEqual(len(self.run_({"1.jpg": ([], {**juice, "name": "Pineapple Juice"}), "2.jpg": ([], {**juice, "name": "Apple Juice"})})["products"]), 2)
+
+    def test_only_equally_complete_views_are_alternatives(self):
+        photos = {"b.jpg": ([JAM], FRONT), "a.jpg": ([JAM], {"brand": FRONT["brand"]}), "z.jpg": ([], FRONT), "y.jpg": ([], FRONT)}
         a, = self.run_(photos)["products"]
         b, = self.run_(dict(reversed(list(photos.items()))))["products"]
         self.assertEqual(a["draft"]["picture_photos"], b["draft"]["picture_photos"])
@@ -172,7 +189,7 @@ class IntakeTests(unittest.TestCase):
                           ({**FRONT, "name": "Boysenberry preserves 284 g"}, "linked"), ({"name": "Boysenberry preserves"}, "linked")):
             for photos in ({"1.jpg": ([JAM], FRONT), "2.jpg": ([JAM], back)}, {"1.jpg": ([JAM], back), "2.jpg": ([JAM], FRONT)}):
                 with self.subTest(back=back, first=next(iter(photos.values()))[1]):
-                    row, = self.run_(photos)["products"]
+                    row, = self.run_({**photos, "front.jpg": ([], FRONT)})["products"]
                     self.assertEqual((row["verdict"], bool(row["draft"])), (say, say == "linked"), row["why"])
                     self.assertEqual("conflicting package sizes" in row["why"], say == "ask")
         inline = {"name": "Boysenberry preserves 10 oz", "brand": "Linn's"}
@@ -211,6 +228,7 @@ class IntakeTests(unittest.TestCase):
                         label = intake.OneProductReader.keep(panel, ["pantry"])
                         self.assertEqual(label.get("count"), panel.get("count"))
                         looks.append({"photo": f"{i}.jpg", "sha": str(i), "codes": [codes[i]], "label": label})
+                    looks.append({"photo": "front.jpg", "sha": "front", "codes": [], "label": next(x["label"] for x in looks if x["label"].get("name"))})
                     row, = intake.run(looks, till, [], {})["products"]
                     self.assertEqual(row["photos"], [look["photo"] for look in looks])
                     self.assertEqual((row["verdict"], bool(row["draft"])), (expected, expected == "linked"), row["why"])
@@ -230,7 +248,7 @@ class IntakeTests(unittest.TestCase):
                                                 ("Milk Chocolate", "6 pack", False, "ask")):
             with self.subTest(name=name, count=count, has_till=has_till):
                 label = intake.OneProductReader.keep({"name": name, "brand": "Fir", "size": "6 oz", "count": count}, ["pantry"])
-                looks = [{"photo": "front.jpg", "sha": "front", "codes": [JAM], "label": label}]
+                looks = [{"photo": n, "sha": n, "codes": c, "label": label} for n, c in (("front.jpg", []), ("rear.jpg", [JAM]))]
                 till = [T("T1", f"Fir {name} 6 oz", JAM)] if has_till else []
                 row, = intake.run(looks, till, [], {})["products"]
                 self.assertEqual((row["verdict"], bool(row["draft"])), (expected, expected == "linked"), row["why"])
@@ -240,7 +258,8 @@ class IntakeTests(unittest.TestCase):
         def row(size, till_size=None, name="Sage"):
             till = [] if till_size is None else [T("T1", "Pine Sage " + till_size, JAM)]
             label = {"name": name, "brand": "Pine", "size": size}
-            return intake.run([{"photo": "a.jpg", "sha": "a", "codes": [JAM], "label": label}], till, [], {})["products"][0]
+            got, = intake.run([{"photo": n, "sha": n, "codes": c, "label": label} for n, c in (("front.jpg", []), ("rear.jpg", [JAM]))], till, [], {})["products"]
+            return got
 
         for size, till_size, name in (("0 oz", "1 g", "Sage"), ("0 fl oz", "1 ml", "Sage"), ("1 g", "0 oz", "Sage"), ("0 ml", "0 ml", "Sage"),
                                       ("0.00 kg", "0 kg", "Sage"), ("1 g", "1 g", "Sage 0 oz"), ("3 g", "0/3 g", "Sage"),
@@ -481,9 +500,11 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual((row["draft"], [p["id"] for p in row["maybe_on_site"]]), (None, ["p-1"]))
 
     def test_a_draft_uses_the_makers_name_on_the_site_and_flags_claims(self):
-        draft = self.one([JAM], {**FRONT, "brand": "LINN'S", "printed_claims": ["organic"]}, makers=["Linn's"])["draft"]
+        def draft_of(label, **kw):
+            return self.run_({"front.jpg": ([], label), "rear.jpg": ([JAM], label)}, **kw)["products"][0]["draft"]
+        draft = draft_of({**FRONT, "brand": "LINN'S", "printed_claims": ["organic"]}, makers=["Linn's"])
         self.assertEqual((draft["name"], draft["maker"], draft["maker_known"], draft["check"]), ("Boysenberry Preserves", "Linn's", True, ["organic"]))
-        self.assertFalse(self.one([JAM], FRONT)["draft"]["maker_known"])
+        self.assertFalse(draft_of(FRONT)["maker_known"])
 
     def test_the_page_escapes_label_text(self):
         looks = [{"photo": "a.jpg", "sha": "a", "codes": [], "label": {"name": "<script>x</script>", "brand": "B"}, "thumb": "AA=="}]
@@ -577,7 +598,7 @@ class LookTests(unittest.TestCase):
                     report = intake.run(looks, TILL, site, {})
                     bad, good = report["products"]
                     self.assertEqual((bad["verdict"], bad["draft"], bad["on_site"]), ("ask", None, None))
-                    self.assertEqual((good["draft"]["name"], good["draft"]["photo"]), ("Pears", b.name))
+                    self.assertEqual((good["name"], good["photos"], good["verdict"]), ("Pears", [b.name], "not on the till"))
                     self.assertNotIn("Draft: None", intake.page(report, looks, datetime(2026, 12, 26)))
 
     def test_a_removed_saved_name_cannot_turn_a_shared_barcode_conflict_into_a_match(self):
@@ -726,7 +747,7 @@ class LookTests(unittest.TestCase):
                 page = intake.page(report, looks, datetime.now())
                 self.assertIn("saved reading", page)
                 self.assertEqual([p["photos"] for p in report["products"]], [["b.jpg"]])
-                self.assertTrue(report["products"][0]["draft"])
+                self.assertEqual(report["products"][0]["verdict"], "linked")
         self.assertEqual(len(reader.seen), 3)
 
     def test_bad_legacy_store_preserves_per_photo_reads_and_holds_unknowns_without_reasking(self):

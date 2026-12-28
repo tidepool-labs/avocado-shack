@@ -25,8 +25,8 @@ Rules, in this order:
   3. A name never links. It only lists till items to choose from.
   4. A shelf photo with several products is reported, never split and never joined to anything.
   5. A draft needs a readable maker, product, size and barcode, with no open question or possible website listing. Each view is
-     identified by its bytes so a new photo with the same filename cannot become the picture of an earlier product. Prefer a
-     complete view without a barcode for the picture. Only a person can confirm which side is the front.
+     identified by its bytes so a new photo with the same filename cannot become the picture of an earlier product. The picture is a
+     complete view without a barcode; a barcode side alone is never drafted. Only a person can confirm which side is the front.
 Verdicts: ``linked`` | ``ask`` | ``not on the till``. A product without a readable name is always ``ask``.
 """
 import argparse
@@ -147,9 +147,9 @@ def group(seen):
         s = seen[n]
         marks = [("code", c) for c in s["codes"]]
         lab = s["label"]
-        label = tuple(norm_name(str(lab.get(k) or "")) for k in ("brand", "name", "size"))
-        if all(label):
-            marks.append(("label", *label))
+        brand, name, size = (norm_name(str(lab.get(k) or "")) for k in ("brand", "name", "size"))
+        if brand and name and size:   # a front often repeats the maker before the name
+            marks.append(("label", brand, name.removeprefix(brand + " "), size))
         for m in marks:
             if m in first:
                 parent[root(n)] = root(first[m])
@@ -404,15 +404,10 @@ def verdict(codes, label, till, links):
 
 
 def picture_views(members, seen):
-    """The group already agrees on maker, name and size. Require all three in the picture itself.
-
-    A separate barcode panel can identify a product but should never replace a damaged label. When all complete
-    views show a code, keep a private preview and flag the side for inspection. Break ties by content, not arrival.
-    """
-    complete = sorted((n for n in members if all(seen[n]["label"].get(k) for k in ("brand", "name", "size"))),
-                      key=lambda n: seen[n]["sha"])
-    plain = [n for n in complete if not seen[n]["has_barcode"]]
-    return plain or complete, not plain
+    """The group already agrees on maker, name and size. Require all three in the picture itself, and no barcode: a barcode panel can
+    identify a product, but it is not its front. Break ties by content, not arrival."""
+    return sorted((n for n in members if all(seen[n]["label"].get(k) for k in ("brand", "name", "size")) and not seen[n]["has_barcode"]),
+                  key=lambda n: seen[n]["sha"])
 
 
 def size_words(labels):
@@ -520,11 +515,12 @@ def run(looks, till, site, links, makers=()):
             say, why = "ask", "the product name is not readable; a clear photo of the front is needed"
         elif say != "ask" and not (brand and label.get("size")):
             why += "; no draft until the maker and package size are readable"
-        elif say in ("linked", "not on the till") and len(got) == 1 and not already and not maybe:
-            views, check_front = picture_views(members, seen)
+        elif say != "ask" and len(got) == 1 and not already and not maybe and not (views := picture_views(members, seen)):
+            why += "; no draft until a photo shows the front without the barcode"
+        elif say != "ask" and len(got) == 1 and not already and not maybe:
             draft = {"name": title, "maker": known.get(norm_name(brand or ""), brand),
                      "maker_known": norm_name(brand or "") in known, "size": label.get("size"), "category": label.get("category"),
-                     "photo": views[0], "picture_photos": views, "check_front": check_front,
+                     "photo": views[0], "picture_photos": views, "check_front": False,   # the renderer still asks for it
                      "photo_sha256": {n: seen[n]["sha"] for n in members},
                      "check": label.get("printed_claims", [])}
         rows.append({"photos": members, "name": label.get("name"), "brand": brand, "size": label.get("size"), "barcode": sorted(got),
@@ -723,7 +719,6 @@ def page(out, looks, now):
             d = r["draft"]
             notes.append(f"Draft: {d['name']}" + (f", {d['size']}" if d["size"] else "") + (f". Maker {d['maker']}" + ("" if d["maker_known"] else " (new)") if d["maker"] else ". Maker not readable") + ".")
             if d["check"]: notes.append("Words to check before use: " + "; ".join(d["check"]) + ".")
-            if d.get("check_front"): notes.append("Check that the picture shows the front. Every complete label view includes a barcode.")
         return (f"<article><h3>{esc(shown)}</h3>" + "".join(f'<img alt="{esc(p)}" src="data:image/jpeg;base64,{thumbs[p]}">' for p in r["photos"] if thumbs.get(p))
                 + "".join(f"<p>{esc(n)}</p>" for n in notes) + f"<small>{esc(', '.join(r['photos']))}</small></article>")
 

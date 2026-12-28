@@ -32,10 +32,12 @@ def _fold(name):
 def _note_value(note):
     """Keep malformed numbers and dates on the clarification path, but never take a clause from prose."""
     raw = note["value"].casefold()
+    # The till owns "costs us" even in a message with several clauses. Give it the whole sentence.
+    if re.search(r"\bcosts\s+us\b", note[0], re.I):
+        return False
     if re.search(r"(?:\band\b|\bor\b|[,;])\s+.+?\s+(?:costs?|expires?|best by|received)\b", raw):
         return True  # two notes in one message, ask for just one
     if note["kind"].casefold().startswith("cost"):
-        # "costs us" is a separate, existing till sentence. Never save part of it as a private note.
         words = set(re.findall(r"[^\W\d_]+", raw))
         return words <= {"me", "is", "was", "each", "for", "per", "item", "pack", "lb", "pound", "or", "and"}
     return weekly.date_fragment(raw)

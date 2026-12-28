@@ -317,8 +317,15 @@ class Evidence(unittest.TestCase):
         self.assertNotIn("Reply yes", chat.replies()[0])
         self.assertEqual(len(chat.till.seen), reads)
         self.assertFalse(chat.journal())
-        self.assertEqual(chat.say("Hass avocado costs us 0.90"), "till-draft")
-        self.assertIn("Reply yes", chat.replies()[0])
+        for join in (", ", " and ", " or "):
+            words = "Hass avocado costs us $0.90 each" + join + "milk costs us $2"
+            with self.subTest(join=join), patch.object(chat.desk, "parse", wraps=chat.desk.parse) as parse:
+                self.assertNotIn(chat.say(words), ("deal-note", "memory-saved", "till-draft"))
+                parse.assert_any_call(words)
+                self.assertNotIn("Reply yes", "\n".join(chat.replies()))
+        for sentence in ("Hass avocado costs us 0.90", "Hass avocado costs us $0.95 each"):
+            self.assertEqual(chat.say(sentence), "till-draft")
+            self.assertIn("Reply yes", chat.replies()[0])
         self.assertTrue(all(r.method == "GET" for r in chat.till.seen))
         self.assertEqual([f.cost.pack for f in source.read(chat.conv, chat.now).values() if f.cost], ["0.75"])
 

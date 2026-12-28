@@ -100,7 +100,6 @@ def store_notice(f, ctx):
 
 
 def store_special(f, ctx):
-    from hass.content_model import MAX_SPECIALS_STORED
     from hass import weekly
     if f["action"] == "clear":
         if not weekly.CLEAR.fullmatch(ctx.get("said", "")):
@@ -124,10 +123,6 @@ def store_special(f, ctx):
         link = weekly.product(f["title"], ctx["content"].products) or {}
         if "reply" in link:
             return link
-        # A full list of past offers cannot prevent next week's offer. One preview covers both changes.
-        saved = ctx["content"].store.get("specials", [])
-        if len(saved) >= MAX_SPECIALS_STORED and any(sp["end"] < today.isoformat() for sp in saved):
-            args["clearExpired"] = True
         return {"ops": [{"op": "specials.add", "args": {**args, **link}}]}
     if f["deal"] not in said or f["title"].casefold() not in said.casefold():
         return {"reply": weekly.ASK_ONE}

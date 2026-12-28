@@ -103,6 +103,7 @@ def _save(content, specials, before, *, today):
 
 
 def _add(content, args, ctx):
+    from hass import weekly
     today = shop_today(ctx.now)
     title, deal = args["title"], args["deal"]
     if refused := _text_problems(title, deal):
@@ -115,7 +116,8 @@ def _add(content, args, ctx):
         return refused
     specials = copy.deepcopy(_list(content))
     live = [sp for sp in specials if (iso_day(sp["end"]) or today) >= today]
-    if args.get("clearExpired") and len(specials) >= MAX_SPECIALS_STORED:
+    # A priced add at capacity previews the finished rows it replaces. There is no cleanup switch.
+    if len(specials) == MAX_SPECIALS_STORED and weekly.PRICE.fullmatch(deal):
         specials = live
     if len(specials) >= MAX_SPECIALS_STORED:
         return Refused(f"there are already {len(specials)} saved specials; clear the finished ones first")
@@ -207,7 +209,6 @@ def _clear_expired(content, args, ctx):
 
 OPS = (
     Op("specials.add", {"title": Arg("text"), "deal": Arg("deal"), "end": Arg("date"), "start": Arg("date", required=False),
-                        "clearExpired": Arg("bool", required=False),
                         "product": Arg("id", required=False), "picture": Arg("bool", required=False),
                         "order": Arg("int", required=False, minimum=0)}, _add),
     Op("specials.edit", {"id": Arg("id"), "title": Arg("text", required=False), "deal": Arg("deal", required=False),

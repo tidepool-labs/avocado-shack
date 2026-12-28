@@ -16,7 +16,7 @@ from pathlib import Path
 from hass.content_model import FORBIDDEN_TEXT, INVISIBLE_RE, special_text_problem
 
 FOLDER = Path(__file__).resolve().parents[1] / "playbooks"
-TYPES = ("text", "deal", "money", "int", "enum", "date", "bool", "product", "photo", "text_list", "special")
+TYPES = ("text", "deal", "money", "int", "enum", "date", "bool", "product", "photo", "text_list", "special", "letter")
 BLOCK = re.compile(r"```json\s*\n(.*?)\n```", re.S)
 NAME = re.compile(r"[a-z][a-z0-9_]{1,40}")
 
@@ -149,6 +149,11 @@ def _one(f, value, ctx):
         return value
     if kind == "money":
         return money(value)
+    if kind == "letter":
+        from hass.newsletter import problem
+        if problem(value):
+            raise ValueError("letter")
+        return list(value)
     if kind == "int":
         if isinstance(value, str) and value.strip().isdigit():
             value = int(value.strip())

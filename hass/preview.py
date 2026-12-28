@@ -107,6 +107,13 @@ def target_for(record: dict, today=None, *, store=None) -> dict:
                 "place": after.get("place") or "", "hidden": "hidden" in after}
     if collection == "store":
         from hass.content_model import INFO_PAGES
+        from hass import newsletter
+        if newsletter.changed(record):
+            letters = after.get("newsletters", [])
+            if not newsletter.valid(letters):
+                return {"kind": "unreadable"}
+            return {"kind": "store", "page": sitegen.NEWSLETTER_PAGE,
+                    "letter": letters[0] if letters else None, "dates": [row["date"] for row in letters]}
         for path, (key, _) in INFO_PAGES.items():
             if (record.get("before") or {}).get(key) != after.get(key):
                 value = after.get(key, {})

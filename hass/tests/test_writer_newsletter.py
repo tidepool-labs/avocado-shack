@@ -1,13 +1,17 @@
 """An existing writer's newsletter survives a runtime-only upgrade."""
 
 import datetime
+import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
 
-from hass import editor, publish_live, sitegen
+from hass import editor, live_policy, newsletter, preview, publish_live, sitegen
 from hass.content_model import REPO_ROOT, load_and_validate
+from hass.skills import testkit
+from hass.tests import test_simple_brain as owner
 
 DAY = datetime.date(2026, 12, 2)
 PAGE = sitegen.NEWSLETTER_PAGE
@@ -95,3 +99,179 @@ class WriterNewsletter(unittest.TestCase):
         mixed = approved + other_mailbox
         self.assertIn('owner', scan({PAGE: mixed}, {PAGE: mixed}, 'listing', forbidden))
         self.assertIn('owner', scan({PAGE: approved}, {PAGE: approved}, MAILBOX, forbidden))
+
+
+def add_archive(wt):
+    templates = wt / "hass/templates"
+    (templates / PAGE).parent.mkdir()
+    (templates / PAGE).write_text(
+        '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+        '<link rel="stylesheet" href="/newsletter.css"></head><body><main><h1>Our newsletter</h1>'
+        '<article class="newsletter-letter" id="letter"><h2>Previous letter</h2><p>Our first letter.</p></article>'
+        '{{newsletter.signupHtml}}</main></body></html>')
+    for part in ("nav", "footer"):
+        (templates / f"home/newsletter-{part}.html").write_text("<span>Shop</span>")
+    (wt / sitegen.SITE_PREFIX / CSS).write_text(".letter-body{max-width:58ch} article{padding:16px}")
+    testkit._git(wt, "add", "hass/templates", sitegen.SITE_PREFIX + CSS)
+    testkit._git(wt, "commit", "-q", "-s", "-m", "Fixture newsletter archive")
+
+
+class OwnerLetters(unittest.TestCase):
+    say, waiting = owner.Simple.say, owner.Simple.waiting
+
+    def shop(self, *answers):
+        chat, brain = owner.Simple.chat(self, *answers)
+        add_archive(chat.kit.wt)
+        chat.conv.settings["liveSite"] = "fixture.example.invalid"
+        return chat, brain
+
+    def test_letter_text(self):
+        chat, brain = self.shop()
+        before = (chat.kit.wt / "hass/content/store.json").read_bytes()
+        words = "Good evening, friends.\n\nThank you for the lemons & limes."
+        status, replies = self.say(chat, "Newsletter: " + words)
+        self.assertEqual(status, "proposed", replies)
+        card, = self.waiting(chat)
+        self.assertIn(words, replies[-1])
+        self.assertIn("yes " + card["code"], replies[-1])
+        self.assertEqual(before, (chat.kit.wt / "hass/content/store.json").read_bytes())
+        draft = chat.conv.editor.show(card["change_id"])["draft"]
+        self.assertFalse(live_policy.check(draft))
+        rendered = chat.conv.editor.render_draft(card["change_id"])["files"]
+        page = rendered[sitegen.SITE_PREFIX + PAGE].decode()
+        self.assertLess(page.index("lemons &amp; limes"), page.index("Our first letter"))
+        self.assertEqual(page.count('id="letter"'), 1)
+        self.assertEqual(page.count('id="community-newsletter"'), 1)
+        self.say(chat, "yes " + card["code"])
+        store = json.loads((chat.kit.wt / "hass/content/store.json").read_text())
+        self.assertEqual(store["newsletters"][0]["paragraphs"], words.split("\n\n"))
+        self.say(chat, "undo")
+        self.say(chat, "yes " + chat.drafts()[-1]["code"])
+        self.assertEqual(before, (chat.kit.wt / "hass/content/store.json").read_bytes())
+        self.assertFalse(brain.calls)
+
+    def test_letter_ad(self):
+        chat, brain = self.shop()
+        for text in ("Advertisement: shop now", "Sponsored by a neighbour.", "Today only, 2 for 7!",
+                     "my cost and margin", "Write to us at sample@example.invalid",
+                     "Our inventory for tomorrow", "We have 15 bottles left", "<em>Extra</em>", "[unreadable]"):
+            result, _ = self.say(chat, "Newsletter: Hello friends.\n" + text + "\nWith gratitude.")
+            self.assertEqual(result, "question", text)
+        self.assertFalse(brain.calls)
+        self.assertFalse(chat.drafts())
+        self.assertFalse(chat.conv.db.execute("SELECT 1 FROM approvals").fetchone())
+
+    def test_letter_pages(self):
+        from unittest.mock import patch
+        chat, brain = self.shop()
+        lines = ["Hello dear friends.", "We picked lemons yesterday.", "See you on Saturday."]
+        with patch("hass.simple.letters.transcribe", side_effect=[[s] for s in lines]) as read:
+            result, replies = self.say(chat, "Newsletter", owner.base.JAR, owner.base.BAG, owner.base.TILTED)
+        self.assertEqual(result, "proposed", replies)
+        self.assertEqual(read.call_count, 3)
+        self.assertIn("\n\n".join(lines), replies[-1])
+        card, = self.waiting(chat)
+        op, = json.loads(card["ops_json"])
+        self.assertEqual(op, {"op": newsletter.OP, "args": {"date": "2026-11-08", "paragraphs": lines}})
+        self.assertFalse(brain.calls)
+
+    def test_letter_unreadable(self):
+        from unittest.mock import patch
+        chat, _ = self.shop()
+        with patch("hass.simple.letters.transcribe", side_effect=[["First page."], None]):
+            self.assertEqual(self.say(chat, "Newsletter 1 of 3", owner.base.JAR)[0], "question")
+            self.assertEqual(self.say(chat, "Newsletter 2 of 3", owner.base.BAG)[0], "question")
+            result, replies = self.say(chat, "Newsletter 3 of 3", owner.base.TILTED)
+        self.assertEqual(result, "question")
+        self.assertIn("page 2", replies[-1])
+        self.assertFalse(self.waiting(chat))
+
+    def test_missing_template_or_duplicate_page(self):
+        chat, _ = owner.Simple.chat(self)
+        result, replies = self.say(chat, "Newsletter: The garden is open.")
+        self.assertNotEqual(result, "proposed", replies)
+        self.assertFalse(self.waiting(chat))
+        chat, _ = self.shop()
+        for text, images in (("Newsletter 2 of 3", [owner.base.BAG]),
+                             ("Newsletter", [owner.base.BAG, owner.base.BAG])):
+            self.assertEqual(self.say(chat, text, *images)[0], "question")
+            self.assertFalse(self.waiting(chat))
+
+    @unittest.skipUnless(shutil.which("tesseract"), "requires local Tesseract")
+    def test_real_photo_or_blur(self):
+        """The same photo passes from inbox to media to OCR, with no model supplying missing words."""
+        import io
+        from unittest.mock import patch
+        from PIL import Image, ImageDraw, ImageFilter, ImageFont
+        page = Image.new("RGB", (1200, 620), "white")
+        words = "Hello friends.\nOur lemons are ready.\nSee you on Sunday."
+        ImageDraw.Draw(page).multiline_text((100, 100), words, "black",
+                                            font=ImageFont.truetype("DejaVuSans.ttf", 51), spacing=16)
+        chat, brain = self.shop()
+        for image, expect in ((page.filter(ImageFilter.GaussianBlur(16)), "question"), (page, "proposed")):
+            data = io.BytesIO()
+            image.save(data, "JPEG", quality=94)
+            with patch.object(chat.photos, "fetch", return_value=[data.getvalue()]):
+                status, replies = self.say(chat, "Newsletter", "fixture")
+            self.assertEqual(status, expect, replies)
+            if expect == "question":
+                self.assertFalse(self.waiting(chat))
+                self.assertIn("page 1", replies[-1])
+        card, = self.waiting(chat)
+        paragraphs = json.loads(card["ops_json"])[0]["args"]["paragraphs"]
+        self.assertEqual(" ".join(paragraphs), " ".join(words.splitlines()))
+        self.assertFalse(brain.calls)
+
+    def test_two_letters_release_and_undo_with_local_readback(self):
+        """A real journal and local bare site catch wrong release paths, missing archive and stale readback."""
+        from types import SimpleNamespace
+        from hass.ops import load_registry
+        from hass.tests.test_publish_live import ReleaseCase, git, _req
+        case = ReleaseCase()
+        self.addCleanup(case.doCleanups)
+
+        def build(commit, today, cid, label, checks=False):
+            if cid == "seed":
+                add_archive(case.repo.wt)
+            content = SimpleNamespace(store=json.loads(git(case.repo.wt, "show", commit + ":hass/content/store.json")))
+            return {"index.html": b"Fixture home", "community.json": b"{}", CSS: b"body{}",
+                    PAGE: sitegen._newsletter_page(content, case.repo.wt / "hass/templates",
+                                                   datetime.date.fromisoformat(today))}
+
+        case.fixture_build = build
+        case.setUp()
+        case.live.registry[newsletter.OP] = load_registry()[newsletter.OP]
+
+        def release(op, args):
+            draft = editor.prepare(_req((op, args)), state=case.repo.state, registry=case.live.registry)
+            self.assertEqual(draft["result"], "ok", draft)
+            result = case.apply(draft["draft"])
+            self.assertEqual(result["result"], "applied", result)
+            case.settle()
+            self.assertEqual(case.entry()["state"], "live", case.entry())
+            self.assertEqual(set(case.entry()["manifest"]), {PAGE})
+            case.wait(90)
+            return git(case.bare, "show", "main:" + PAGE)
+
+        today = datetime.date.fromisoformat(case.live.day())
+        yesterday = (today - datetime.timedelta(days=1)).isoformat()
+        guarded = editor.prepare(_req((newsletter.OP, {"date": yesterday, "paragraphs": ["Greetings from the farm."]})),
+                                 state=case.repo.state, registry=case.live.registry)
+        self.assertIn("protected sentences: origin/organic", live_policy.check(guarded["draft"]))
+        previous = release(newsletter.OP, {"date": yesterday, "paragraphs": ["Greetings, friends."]})
+        latest = release(newsletter.OP, {"date": today.isoformat(), "paragraphs": ["Welcome to the garden."]})
+        self.assertLess(latest.index("Welcome to the garden"), latest.index("Greetings, friends."))
+        self.assertLess(latest.index("Greetings, friends."), latest.index("Our first letter"))
+        self.assertEqual(release("history.revert", {"changeId": case.entry()["change_id"]}), previous)
+
+    @unittest.skipUnless(os.environ.get("PLAYWRIGHT_MODULE"), "requires installed browser")
+    def test_letter_screenshot_checks_the_words_in_the_article(self):
+        chat, _ = self.shop()
+        self.say(chat, "Newsletter: We are happy to see you again.")
+        card, = self.waiting(chat)
+        draft = chat.conv.editor.render_draft(card["change_id"])
+        target = preview.target_for(draft["records"][0])
+        self.assertEqual(target["page"], PAGE)
+        shot = preview.Previewer(chat.kit.wt).capture(draft["files"], target, chat.kit.repo.state / "letter.png")
+        self.assertTrue(shot["ok"], shot)
+        self.assertTrue(shot["checks"]["letterWords"])

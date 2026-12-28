@@ -23,6 +23,7 @@ PENDING_UNLISTED = {"product.set_restock"}  # in the registry, in neither table:
 # AGE-899 (G, 2026-12-05): the built website skills (hours, notice, banner, Questions, pages, home, story, makers), each with
 # the exact arguments it may carry live (every argument the op takes: a missing one would leave the skill unusable from chat).
 AGE_899 = {
+    "store.add_newsletter": {"date", "paragraphs"},
     "store.set_hours": {"hours"}, "store.set_notice": {"text", "until", "from"}, "store.clear_notice": set(),
     "store.set_banner": {"text", "start", "end", "link"}, "store.clear_banner": set(),
     "store.set_faq": {"question", "answer"}, "store.remove_faq": {"question"},

@@ -11,6 +11,10 @@ a standard set of procedures so that routine work always runs the same way.
 2. A complete weekly offer such as “strawberries 2 for 7 through Sunday” goes straight to the special
    playbook. The owner supplies the exact price and last day. Only that deal line may show an offer.
    The preview and approval apply to the website alone. **Photos** use the classic photo checks.
+   Send “Newsletter” with a colon and the full text or as a caption on up to four page photos. For separate
+   messages label each photo “Newsletter 1 of 3”, “Newsletter 2 of 3”, and so on. The local reader compares
+   two transcriptions. It asks for a clearer copy on a mismatch, an uncertain word or an advert. Only the
+   words appear on the dated page. The existing article stays below the new one. No mailing is sent.
 3. **One brain call** (`hass/simple/brain.py`) is made on the host's cloud route (`interpreter`: Claude Sonnet through the
    Hermes profile, or Codex). It gets the text, every photo, the open request, a summary of the shop (products with ids,
    hours, notice, specials, FAQ, today's date) and every playbook. It returns ONE action:

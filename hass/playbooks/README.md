@@ -20,7 +20,7 @@ Each `*.md` file has (Duet Brief 12, section 7.1; `hass/simple/playbooks.py` ref
   - `tests`: the owner-chat suite case ids that exercise this playbook (the suite checks that each id exists).
   - `executor`: the code step that turns the checked fields into editor operations or a till sentence (`hass/simple/executors.py`).
   - `fields`: a schema for each field:
-    - `type`: `text`, `deal`, `money`, `int`, `enum`, `date`, `bool`, `product`, `photo`, `text_list` or `special`.
+    - `type`: `text`, `deal`, `money`, `int`, `enum`, `date`, `bool`, `product`, `photo`, `text_list`, `letter` or `special`.
     - `required` and `max`.
     - `choices` (enum only).
     - `private`: never public.

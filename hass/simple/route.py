@@ -27,7 +27,7 @@ from datetime import datetime, timedelta
 
 from hass import house_style, live_policy, media, photo_polish, weekly
 from hass.content_model import active_specials, load_content, shop_today
-from hass.simple import brain as brain_mod, executors, playbooks as pb_mod, private
+from hass.simple import brain as brain_mod, executors, letters, playbooks as pb_mod, private
 
 STATE = "CREATE TABLE IF NOT EXISTS simple_requests (chat TEXT PRIMARY KEY, state_json TEXT NOT NULL, updated_at TEXT NOT NULL)"
 KEEP_MINUTES = 60   # an open request older than this is forgotten (as the classic open request)
@@ -545,6 +545,10 @@ def take(conv, msg, now, command, last_try=False):
         conv._reply(cmod.HOSTILE_REPLY)
         return "unsupported"
     state = _load(conv, msg.chat, now)
+    if (letter := letters.take(conv, msg, now, text, state, last_try)) is not None:
+        return letter
+    state.pop("letter_batch", None)
+    state.pop("letter_photos", None)
     if not msg.attachments and (offer := _weekly_offer(conv, msg, now, text, state)) is not None:
         return offer
     state.pop("special_waiting", None)
@@ -642,6 +646,14 @@ def take(conv, msg, now, command, last_try=False):
         _say(conv, state, ask)
         state["turns"] = [*state["turns"], {"hass": ask}][-MAX_TURNS:]
         _save(conv, msg.chat, state, now)
+        return "question"
+    if action.get("playbook") == "newsletter" and stored and not text:
+        pages = [row["sha256"] for row in stored]
+        if len(set(pages)) != len(pages):
+            conv._reply("I received a page twice. Please send the complete newsletter in order.")
+        else:
+            _save(conv, msg.chat, {**state, "letter_photos": pages}, now)
+            conv._reply("Are these newsletter pages? Reply “Newsletter” to preview their words on the website.")
         return "question"
     if not retry:
         action = _evidenced(conv, now, action, payload, [img for _, img in shown], state, text, msg.attachments)

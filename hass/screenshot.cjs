@@ -11,7 +11,7 @@
 const VIEWPORTS={phone:{width:390,height:844},desktop:{width:1280,height:900}},vp=process.env.VIEWPORT||'phone';
 if(!Object.hasOwn(VIEWPORTS,vp)){console.error('bad VIEWPORT');process.exit(1);}
 const base=process.env.PREVIEW_URL,target=JSON.parse(process.env.TARGET||'{}'),out=process.env.OUT;
-if(target.kind==='store'&&target.page&&!['about/index.html','getting-here/index.html','policies/index.html','faq/index.html'].includes(target.page)){console.error('bad template page');process.exit(1);}
+if(target.kind==='store'&&target.page&&!['about/index.html','getting-here/index.html','policies/index.html','faq/index.html','newsletter/index.html'].includes(target.page)){console.error('bad template page');process.exit(1);}
 // AV1104-10 operator design preview: {kind:'design',page:'home'|'hike'}; the page is a fixed enum checked before any navigation.
 if(target.kind==='design'&&!['home','hike'].includes(target.page)){console.error('bad design page');process.exit(1);}
 // AVB-19: a preview-only browser day (a future banner start), checked before the browser library is even loaded.
@@ -64,7 +64,18 @@ function cardEvidence(card){
     }else if(target.kind==='store'&&target.page){
       const reply=await page.goto(base+'/'+target.page,{waitUntil:'networkidle'});
       checks.pageLoaded=reply!==null&&reply.status()===200&&await page.locator('main h1').isVisible();
-      checks.pageTitle=await page.locator('main h1').textContent()===target.pageTitle;
+      if(target.page==='newsletter/index.html'){
+        const dates=await page.locator('article[data-letter]').evaluateAll(items=>items.map(el=>el.dataset.letter));
+        checks.letterDates=JSON.stringify(dates)===JSON.stringify(target.dates);
+        const latest=page.locator('article#letter');
+        checks.letterShown=await latest.isVisible();
+        if(target.letter){
+          const text=await latest.locator('.letter-body > p').allTextContents();
+          checks.letterWords=JSON.stringify(text)===JSON.stringify(target.letter.paragraphs);
+          checks.letterDay=await latest.locator('time').getAttribute('datetime')===target.letter.date;
+          checks.originalLetter=await page.locator('article#original-letter').isVisible();
+        }
+      }else checks.pageTitle=await page.locator('main h1').textContent()===target.pageTitle;
       checks.noHorizontalOverflow=await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth);
     }else if(target.kind==='event'){
       await page.goto(base+'/hike',{waitUntil:'networkidle'});
@@ -269,6 +280,8 @@ function cardEvidence(card){
       if(JSON.stringify(before)===JSON.stringify(after)){
         cardOutput.cardEvidence={...after,pngSha256:createHash('sha256').update(png).digest('hex')};
       }
+    }else if(target.kind==='store'&&target.page==='newsletter/index.html'){
+      await page.locator('article#letter').screenshot({path:out});
     }else await page.screenshot({path:out});
     checks.noPageErrors=errors.length===0;
     checks.noPosts=!blocked.some(m=>m!=='GET'&&m!=='HEAD');

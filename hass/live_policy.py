@@ -188,6 +188,7 @@ LIVE = {
     "product.set_availability": {"id", "available"}, "product.clear_availability": {"id"},
     "store.confirm_selection": None,                                         # the shelf-check day that goes with a stock word
     "specials.add": None, "specials.edit": None, "specials.remove": None, "specials.clear_expired": None,
+    "store.add_newsletter": {"date", "paragraphs"},
     "hike.create": None, "hike.update": None, "hike.cancel": None,           # sign-up off only (see _signup)
     "maker.edit": {"key", "story"},                                          # the maker's about text only
     "product.set_photo": {"id", "photo", "imageAlt"},                        # HASS-LIVE-ADD-2: a picture of a stored photo, house style
@@ -481,6 +482,18 @@ def check(draft) -> list[str]:
         if any(not isinstance(name, str) for name in names): return UNREADABLE.copy()
         undo = all(name == "history.revert" for name in names)
         reasons = set()
+        from hass import newsletter
+        letters = [r for r in records if newsletter.changed(r)]
+        if letters or newsletter.OP in names:
+            if len(records) != 1 or len(letters) != 1 or len(ops) != 1:
+                return UNREADABLE.copy()
+            before, after = letters[0]["before"], letters[0]["after"]
+            old, new = before.get("newsletters", []), after.get("newsletters", [])
+            if (not newsletter.valid(old) or not newsletter.valid(new)
+                    or {field for field, _, _ in _changes(before, after)} != {"newsletters"}
+                    or (undo and (not old or new != old[1:]))
+                    or (not undo and (names != [newsletter.OP] or new != [ops[0]["args"], *old]))):
+                return UNREADABLE.copy()
         if len(records) > MAX_RECORDS: reasons.add(f"more than {MAX_RECORDS} records")
         for name in () if undo else names:
             if name.startswith("route.") or name in OPS: reasons.add(f"protected operation: {name}")

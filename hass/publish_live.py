@@ -1206,6 +1206,9 @@ class LiveEditor(conversation.Editor):
                 allowed = set(DESIGN_SITE) if design else {'community.json'}
                 if collections & {'products', 'store'}: allowed |= {'index.html', 'catalog-products.js', 'hike/index.html'}
                 if 'store' in collections: allowed |= {'about/index.html', 'getting-here/index.html', 'policies/index.html', 'faq/index.html'}
+                from hass.newsletter import changed as letter_changed
+                letter = any(letter_changed(r) for r in record.get('records', []))
+                if letter: allowed.add(sitegen.NEWSLETTER_PAGE)
                 if 'makers' in collections: allowed |= {'index.html', 'producers.js', 'catalog-products.js'}
                 if collections & {'events', 'routeIdeas', 'club'}: allowed |= {'index.html', 'hike/index.html'}
                 for touched in record.get('records', []):
@@ -1214,6 +1217,8 @@ class LiveEditor(conversation.Editor):
                             image = value.get('image') or (value.get('homeImage') or {}).get('image')
                             if image: allowed.add(image)
                 changed = {p for p in before.keys() | files.keys() if before.get(p) != files.get(p)}
+                if letter and (len(record['records']) != 1 or design or changed != {sitegen.NEWSLETTER_PAGE}):
+                    raise ValueError('mixed newsletter change')
                 if any(p not in allowed and (design or not (p.startswith('assets/products/photo-') and p not in before)) for p in changed):
                     raise ValueError('unexplained-diff')
             scan = baseline_privacy if j['kind'] == 'baseline' else privacy

@@ -233,6 +233,12 @@ def _compute(ops, wt: Path, settings, registry, now, sdir=None, *, photo_attempt
     writes.update({p: files[p] for p in generated})
     writes.update({sitegen.SITE_PREFIX + p: data for p, data in ctx.assets.items()})
     if not writes: return {"result": "refused", "reason": "the operations change nothing"}
+    if content.store.get("newsletters") != new.store.get("newsletters"):
+        from hass.content_model import shop_today
+        try:
+            files.update(sitegen.newsletter_preview(new, wt, shop_today(ctx.now)))
+        except (OSError, ValueError):
+            return {"result": "refused", "reason": "the newsletter page is unavailable"}
     assets = {p: "sha256:" + hashlib.sha256(data).hexdigest() for p, data in sorted(ctx.assets.items())}  # SKILLS-PIC-1
     return {"result": "ok", "base": base, "records": records, "generated": generated, "assets": assets,
             "photo_attempts": {sha: n for sha, n in ctx.photo_attempts.items() if n},

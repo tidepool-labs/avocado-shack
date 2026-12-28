@@ -12,7 +12,7 @@ function d1() {
   const db = new DatabaseSync(":memory:");
   const go = (sql, args) => (/^SELECT/.test(sql) ? { results: db.prepare(sql).all(...args) } : { meta: { changes: Number(db.prepare(sql).run(...args).changes) } });
   const wrap = (sql, args = []) => ({ go: () => go(sql, args), bind: (...a) => wrap(sql, a), run: async () => go(sql, args), first: async () => db.prepare(sql).get(...args) ?? null, all: async () => go(sql, args) });
-  return { db, prepare: (sql) => wrap(sql), batch: async (all) => { db.exec("BEGIN"); try { const got = all.map((one) => one.go()); db.exec("COMMIT"); return got; } catch (e) { db.exec("ROLLBACK"); throw e; } } };
+  return { db, prepare: (sql) => wrap(sql), batch: async (all) => { if (!all.length) throw new Error("D1_ERROR: No SQL statements detected."); db.exec("BEGIN"); try { const got = all.map((one) => one.go()); db.exec("COMMIT"); return got; } catch (e) { db.exec("ROLLBACK"); throw e; } } };
 }
 
 function shop({ hikes = [HIKE], ...more } = {}) {
@@ -287,6 +287,7 @@ test("every night: unconfirmed after 7 days, places 14 days after the hike, and 
   assert.equal(s.rows("places").length, 1);
   await assert.rejects(night(hike + 15));
   assert.equal(s.rows("places").length, 0);
+  for (s.here.hikes of [[], [{ ...HIKE, startsAt: "soon" }]]) await night(1);   // no hike with a day is an ordinary night, not a failed one
   s.here.hikes = [HIKE];
   await s.post("rsvps", { eventId: "bluff", email: "ann@example.com", name: "Ann", partySize: 1 });
   await night(hike + 13);

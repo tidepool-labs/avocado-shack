@@ -563,6 +563,7 @@ _COUNTER_OPENING = ("photo-product-002", "photo-product-082", "photo-product-018
 MARKET = "home/market.json"
 _MARKET_KEYS = {"opening", "produceOpening", "heldPictures", "shopPhotos"}
 _SHOP_PHOTO = re.compile(r"<!-- shop-photo ([a-z]+) -->")  # goes in at publish time; "photos" in the choices names each one
+_SHOP_MARK = re.compile(r"<!--\s*shop-photo", re.I)  # anything meant as a marker; one the line above does not read stops the build
 _SHOP_WIDTHS = (640, 1200)
 # Optional: true also takes the files of held pictures off the website. Without it no page or list names them, but the files stay
 # public as they are, because a release that removes more than ten files stays open until a person resolves it, and so does its undo.
@@ -714,7 +715,7 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
     layout = {} if preserve_counter else counter_card_layout(site)
     page = files["index.html"].decode("utf-8")
     used = _SHOP_PHOTO.findall(page)
-    if set(used) - set((market or {}).get("photos", ())):
+    if set(used) - set((market or {}).get("photos", ())) or _SHOP_MARK.search(_SHOP_PHOTO.sub("", page)):
         raise ValueError("publish: a page names a shop photo the market choices do not have")
     if used:
         files["index.html"] = _SHOP_PHOTO.sub(lambda m: _shop_photo(m[1], market["photos"][m[1]]), page).encode("utf-8")

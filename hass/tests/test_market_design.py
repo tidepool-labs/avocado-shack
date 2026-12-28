@@ -136,9 +136,14 @@ class Pages(unittest.TestCase):
         template = self.repo / "hass/templates/home/visit.html"
         kept = template.read_text(encoding="utf-8")
         self.addCleanup(template.write_text, kept, encoding="utf-8")
-        template.write_text(kept.replace("shop-photo entrance", "shop-photo entrence"), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "names a shop photo"):
-            sitegen.publish_files(self.content, self.repo, today=date(2026, 12, 28))
+        marker = "<!-- shop-photo entrance -->"
+        self.assertEqual(kept.count(marker), 1)
+        for bad in ("<!-- shop-photo entrence -->", "<!-- shop-photo Entrance -->", "<!-- shop-photo entrance2 -->",
+                    "<!--shop-photo entrance-->", "<!--  Shop-Photo  entrance -->", "<!-- shop-photo -->"):
+            for page in (bad, marker + bad, bad + marker):
+                template.write_text(kept.replace(marker, page), encoding="utf-8")
+                with self.subTest(page=page), self.assertRaisesRegex(ValueError, "names a shop photo"):
+                    sitegen.publish_files(self.content, self.repo, today=date(2026, 12, 28))
         template.write_text(kept, encoding="utf-8")  # a known photo, but no choices at all
         choices = self.repo / "hass/templates" / sitegen.MARKET
         self.addCleanup(choices.write_bytes, choices.read_bytes())

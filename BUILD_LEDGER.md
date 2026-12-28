@@ -7,12 +7,6 @@ Migration passed. Completion report and evidence: reports/hermes-handoff/.
 
 # Avocado Shack build ledger
 
-## AGE-10078 — Weekly offers (December 28, 2026)
-
-Owner chat previews one exact website offer and its last day. The shop calendar
-uses Pacific time. The existing approval, expiry and undo paths apply. Fixture
-checks cover both phone and desktop. Installation is separate.
-
 ## AGE-596 — Private shop dashboard (December 26, 2026)
 
 The [owner dashboard](docs/hass/OWNER-DASHBOARD.md) shows the source and time of a till

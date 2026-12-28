@@ -428,6 +428,34 @@ def _fold(text) -> str:
     return " ".join(plain.translate(_FOLD_PUNCT).replace("'", "").split()).casefold()
 
 
+_PACK_MEASURE = re.compile(
+    r"(?<![\w.,/])((?:\d+ )?\d+ */ *\d+|\d*[.,]\d+|\d+) *-? *"
+    r"(fl\.? *oz|fluid ounces?|ounces?|oz|lbs?|pounds?|grams?|kg|mg|g|ml|lit(?:er|re)s?|l)\b"
+)
+
+
+def _pack_text(text):
+    # NFKD turns '1½' into '11⁄2'; keep the whole-number part separate.
+    return _fold(re.sub(r"(?<=\d)(?=[¼-¾⅐-⅞])", " ", str(text))).replace("⁄", "/")
+
+
+def _pack_key(match):
+    amount, unit = match.groups()
+    return re.sub(r" */ *", "/", amount), unit.replace(" ", "").replace(".", "").removesuffix("s")
+
+
+def product_measure_parts(text):
+    """Other words and complete pack measures, kept apart for a product-choice reply."""
+    folded = _pack_text(text)
+    return _PACK_MEASURE.sub(" ", folded), {_pack_key(m) for m in _PACK_MEASURE.finditer(folded)}
+
+
+def _pack_lookup_text(text):
+    # Delimit each complete measure so a substring cannot start inside one, or
+    # use a matching measurement from a different part of the name.
+    return _PACK_MEASURE.sub(lambda m: "\0" + " ".join(_pack_key(m)) + "\0", _pack_text(text))
+
+
 def lookup(content, kind, query, aliases=None):
     """Read-only name lookup: {"match": id} for one hit, {"candidates": [...]} (<=10, by id) otherwise.
     H15 aliases {name: (kind, id)}: a folded query equal to an alias of this kind whose record still exists gives
@@ -441,9 +469,11 @@ def lookup(content, kind, query, aliases=None):
             return {"match": ident, "via": f"alias {name}"}
     hits = []
     if needle and kind == "product":
+        packed = _pack_lookup_text(query)
+        needle, fold = (packed, _pack_lookup_text) if "\0" in packed else (needle, _fold)
         hits = [(p["id"], {"id": p["id"], "name": p["name"], "brand": p["brand"], "status": p["status"]})
                 for p in content.products
-                if any(needle in _fold(p.get(f, "")) for f in ("name", "brand", "displayBrand"))]
+                if any(needle in fold(p.get(f, "")) for f in ("name", "brand", "displayBrand"))]
     elif needle:
         hits = [(k, {"id": k, "name": m["name"], "status": "hidden" if m.get("hidden") else "visible"})
                 for k, m in content.makers.items() if needle in _fold(k) or needle in _fold(m["name"])]

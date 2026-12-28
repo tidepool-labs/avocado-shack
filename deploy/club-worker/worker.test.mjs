@@ -1,5 +1,6 @@
 // node --test deploy/club-worker/worker.test.mjs   (hass/tests/test_club_worker.py runs it). No network, no real address: the store is SQLite, the mail service a stand-in.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import test, { afterEach, mock } from "node:test";
 import worker from "./worker.mjs";
@@ -298,6 +299,7 @@ test("an issue goes once to each reader who said yes to that list, with the shop
   assert.deepEqual(await send(s), { status: 200, sent: 1, unsure: 0, waiting: 0, stopped: null });
   assert.deepEqual(await send(s), { status: 200, sent: 1, unsure: 0, waiting: 0, stopped: null });
   assert.deepEqual([s.issues.length, s.here.tries, s.issues[0].to, s.issues[0].subject], [1, 1, ["ann@example.com"], LETTER.subject]);
+  assert.deepEqual([s.rows("had").length, s.rows("mails").find((r) => r.who === "all").n], [1, 3]);   // taken and counted: only she, beside the two mails of the forms
   assert.match(s.issues[0].text, /^Good evening from Cambria\.\n\nMichael\n\n--\nYou get this because.*2190 Main Street, Morro Bay, CA 93442$/s);
   // The button of a mail program: a POST without a page. The link in the text: a page, and nothing happens before the button.
   const { "List-Unsubscribe": out, "List-Unsubscribe-Post": how } = s.issues[0].headers;
@@ -367,6 +369,37 @@ test("an issue: a no to the second try says nothing about the first, one after t
     const end = await send(s);
     assert.deepEqual([once(s), end.sent, end.waiting, end.unsure, s.rows("mails").find((r) => r.who === "all").n], [3, 3, 0, 0, 3], String(modes));
   }
+});
+
+test("yesterday's issue and today's at the same moment: nobody gets one twice, or the old one after the new one", async () => {
+  // The older call is held before each of its steps in turn, and the newer one runs in full in between.
+  const older = new Date(Date.now() - DAY).toISOString().slice(0, 10);
+  let held = 0;
+  for (let step = 0; step < 14; step++) {
+    const s = shop();
+    await s.ask("/api"); readers(s, 3);
+    const whole = s.env.DB;
+    let n = 0;
+    const wait = async () => { if (n++ === step) { held++; s.env.DB = whole; await send(s, { text: "The new one" }); } };
+    const slow = (one) => ({ ...one, bind: (...x) => slow(one.bind(...x)), first: async () => { await wait(); return one.first(); }, run: async () => { await wait(); return one.run(); }, all: async () => { await wait(); return one.all(); } });
+    s.env.DB = { ...whole, prepare: (sql) => slow(whole.prepare(sql)), batch: async (all) => { await wait(); return whole.batch(all); } };
+    const old = await send(s, { id: older, text: "The old one" });
+    s.env.DB = whole;
+    await send(s, { text: "The new one" });
+    const got = {};
+    for (const m of s.issues) (got[m.to[0]] ||= []).push(/The (old|new) one/.exec(m.text)[1]);
+    for (const [who, all] of Object.entries(got)) assert.ok(["new", "old,new"].includes(all.join()), `step ${step}: ${who} got ${all}`);
+    assert.equal(Object.keys(got).length, 3);
+    if (!s.issues.some((m) => m.text.includes("old"))) assert.equal(old.status, 409, `step ${step}`);
+  }
+  assert.ok(held >= 6, "the calls must meet: " + held);
+});
+
+test("an issue on the paid plan goes in batches of a hundred, the most Resend takes at once", async () => {
+  const { default: paid } = await import("data:text/javascript," + encodeURIComponent(readFileSync(new URL("./worker.mjs", import.meta.url), "utf8").replace("news: 75", "news: 2000")));
+  const s = shop(), call = async () => JSON.parse(await (await paid.fetch(new Request(HOME + "/hass/issue", { method: "POST", headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" }, body: JSON.stringify(LETTER) }), s.env)).text());
+  await s.ask("/api"); readers(s, 250);
+  assert.deepEqual([(await call()).waiting, (await call()).waiting, (await call()).waiting, once(s)], [150, 50, 0, 250]);
 });
 
 test("closed: the forms say so and keep nothing, the links in old mails still work; the test address has its own hike", async () => {

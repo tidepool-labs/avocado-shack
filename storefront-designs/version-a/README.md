@@ -15,7 +15,8 @@ at run time.
 - `shop.js` has two parts: Hass's private listing pictures (as before) and the public market.
 
 - `home/club-news.html` and `home/club-hikes.html` are the sign-up forms (AGE-10269), `home/club-top.html` the link to the first. They are on the pages only while the writer also has
-  `home/club.json` with `{"service": "https://club.avoshack.com"}`. That one file opens them, together with the privacy words, and
+  `home/club.json` with `{"service": "https://club.avoshack.com", "forms": ["news", "hikes"]}`, or one of the two (the newsletter's form changes the page
+  with Michael's letter, the hiking forms don't). That one file opens them, together with the privacy words, and
   taking it away closes them. It is not in this folder, on purpose: it comes after Graham's test (deploy/club-worker/README.md).
   To stop sign-ups for a while, set `"OPEN": "no"` in the service instead: then the pages say so, and the privacy words stay while entries are kept.
 

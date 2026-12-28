@@ -495,9 +495,10 @@ def _public_community_json(content: Content) -> bytes:
 # do answer /api/community, never carry it; a host that adds the service drops this marker.
 NO_CLUB_SERVICE_MARKER = '<meta name="club-service" content="none">'
 NO_CLUB_SERVICE_PAGES = ("index.html", "hike/index.html")
-# AGE-10269: this file in the release source opens the forms. Without it a page's form markers are taken out and nothing else changes.
+# AGE-10269: this file in the release source opens the forms it names, "news", "hikes" or both. Without it a page's form markers are taken out and nothing else changes.
 CLUB = "home/club.json"
 CLUB_SERVICE = "https://club.avoshack.com"   # deploy/club-worker; the only address a page may send a form to
+_CLUB_OPEN = '<meta name="club-open" content="yes">'   # with it script.js shows what is kept of a sign-up
 _CLUB_FORM = re.compile(r"<!-- club-(news|hikes|top) -->\n")
 VERSION_HOME_ASSETS = b"<!-- version-home-assets -->"
 HOME_ASSET_LINK = re.compile(rb'(?P<link>(?:href|src)=")(?P<asset>style\.css|(?:catalog-products|producers|script|shop|community)\.js)"')
@@ -515,27 +516,35 @@ def _club_forms(files: dict[str, bytes], template_dir: Path) -> None:
     path = template_dir / CLUB
     if any(_linked(template_dir, rel) for rel in (CLUB, "home/club-news.html", "home/club-hikes.html", "home/club-top.html")):
         raise ValueError("publish: the club switch and forms must not be symlinks")
-    opens = path.exists()
-    if opens and json.loads(path.read_text(encoding="utf-8")) != {"service": CLUB_SERVICE}:
-        raise ValueError("publish: the club switch does not read")
+    opens = set()
+    if path.exists():
+        switch = json.loads(path.read_text(encoding="utf-8"))
+        if switch not in [{"service": CLUB_SERVICE, "forms": forms} for forms in (["news"], ["hikes"], ["news", "hikes"])]:
+            raise ValueError("publish: the club switch does not read")
+        opens = set(switch["forms"])
+    shown = opens | ({"top"} if "news" in opens else set())   # the link to the newsletter's form goes with it
     placed = set()
     for rel in [rel for rel in files if rel.endswith(".html")]:
         page = files[rel].decode("utf-8")
         if not _CLUB_FORM.search(page):
             continue
-        placed.update(_CLUB_FORM.findall(page))
-        page = _CLUB_FORM.sub(lambda m: (template_dir / f"home/club-{m[1]}.html").read_text(encoding="utf-8") if opens else "", page)
-        if opens:
+        here = shown.intersection(_CLUB_FORM.findall(page))
+        placed |= here
+        page = _CLUB_FORM.sub(lambda m: (template_dir / f"home/club-{m[1]}.html").read_text(encoding="utf-8") if m[1] in shown else "", page)
+        if here:
             for old, new in ((NO_CLUB_SERVICE_MARKER, NO_CLUB_SERVICE_MARKER.replace("none", CLUB_SERVICE)), ("connect-src 'self';", f"connect-src 'self' {CLUB_SERVICE};")):
                 if page.count(old) != 1:
                     raise ValueError(f"publish: cannot open the forms in {rel}")
                 page = page.replace(old, new)
         files[rel] = page.encode("utf-8")
     if opens:
-        words, closed = files["script.js"].decode("utf-8"), "const clubOpen=false;"
-        if not {"news", "hikes"} <= placed or words.count(closed) != 1:
+        if not opens <= placed or files["script.js"].count(b'meta[name="club-open"]') != 1:
             raise ValueError("publish: the forms are open, but the pages have no place or no privacy words for them")
-        files["script.js"] = words.replace(closed, "const clubOpen=true;").encode("utf-8")
+        for rel in [rel for rel in files if rel.endswith(".html") and (rel != NEWSLETTER_PAGE or "news" in opens)]:
+            # The page with Michael's letter stays byte for byte while its own form is closed: the privacy screen lets his address through only so.
+            if files[rel].count(b"</head>") != 1:
+                raise ValueError(f"publish: cannot open the forms in {rel}")
+            files[rel] = files[rel].replace(b"</head>", _CLUB_OPEN.encode("ascii") + b"\n</head>")
 
 
 def newsletter_sources(template_dir, site):

@@ -52,11 +52,10 @@ async function club(env, test) {
 async function mail(env, to, subject, lines) {
   // True only when Resend took it. The address is counted by its fingerprint, so that it is really gone when somebody leaves.
   const db = await store(env), day = new Date().toISOString().slice(0, 10);
-  // Counted in the statement that writes, so that mails asked for at the same moment count too.
-  const count = (who, most, week) => db.prepare(`INSERT INTO mails SELECT ?1, ?2, 1 WHERE (SELECT COALESCE(SUM(n), 0) FROM mails WHERE who = ?2) < ?4
+  // Counted in the statement that writes, so that mails asked for at the same moment count too. The seven days are counted here and don't wait for the night.
+  const count = (who, most, week = Number.MAX_SAFE_INTEGER) => db.prepare(`INSERT INTO mails SELECT ?1, ?2, 1 WHERE (SELECT COALESCE(SUM(n), 0) FROM mails WHERE who = ?2 AND day > date(?1, '-7 days')) < ?4
     ON CONFLICT DO UPDATE SET n = n + 1 WHERE n < ?3 RETURNING n`).bind(day, who, most, week).first();
-  const all = env.OPEN === "yes" ? MAILS.all : MAILS.test;
-  if (!await count("all", all, 7 * all + 1)) return false;   // the same for every address
+  if (!await count("all", env.OPEN === "yes" ? MAILS.all : MAILS.test)) return false;   // the same for every address, and a limit of the day only
   // An address that had its share gets nothing, and the visitor must not notice: it would tell him that we know the address. So the same call
   // is made, as long and as likely to fail, with an empty mail to the address Resend keeps for tests.
   if (!await count(await print(to), MAILS.day, MAILS.week)) [to, subject, lines] = [NOBODY, "Not sent: enough mails to one address", []];

@@ -173,6 +173,19 @@ test("one address gets three mails a day and six a week, everybody together nine
   assert.equal(t.inbox.length, 20);
 });
 
+test("busy days before, or a night that didn't run, stop nobody's mail today", async () => {
+  const s = shop(), news = (who) => s.post("subscriptions", { email: who, newsletter: true });
+  for (let d = 0; d < 7; d++) await at(d, () => news("ann@example.com"));
+  assert.equal(s.inbox.length, 6);
+  s.env.DB.db.exec("UPDATE mails SET n = 95 WHERE who = 'all'");   // seven full days, and no night since
+  await at(7, async () => { for (let i = 0; i < 5; i++) assert.equal((await news(`a${i}@example.com`)).status, 200); await news("ann@example.com"); });
+  assert.deepEqual([s.inbox.length, s.inbox.at(-1).to], [12, ["ann@example.com"]]);   // the first of her six is more than a week ago
+  s.env.OPEN = "no";   // closed again: the test address isn't held up by the days that were open
+  const dev = "https://avoshack-club.shop.workers.dev";
+  await at(8, () => s.ask(dev + "/api/subscriptions", { method: "POST", headers: { origin: dev, "content-type": "application/json" }, body: '{"email":"t@example.com","newsletter":true}' }));
+  assert.equal(s.inbox.length, 13);
+});
+
 test("an address that had its share of mails looks to a stranger like one we never saw", async () => {
   const s = shop({ hikes: [{ ...HIKE, capacity: 40 }] }), news = (who) => s.post("subscriptions", { email: who, newsletter: true }), go = (who) => s.post("rsvps", { eventId: "bluff", email: who, name: "X", partySize: 1 });
   await go("ann@example.com");

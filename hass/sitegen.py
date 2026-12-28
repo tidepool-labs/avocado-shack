@@ -563,8 +563,9 @@ OLD_PATHS = {"hours": ("/#store-details", "Hours and location"), "about": ("/#vi
              "inventory": ("/#market", "The food"), "gallery": ("/", "The shop"), "coming-soon": ("/", "The shop")}
 
 
-def _add_address(files: dict[str, bytes], template_dir: Path) -> None:
-    """Name each page's own address in it, and add the site map and the former site's paths. A page we publish wins over an old path."""
+def _add_address(files: dict[str, bytes], template_dir: Path, kept: str | None = None) -> None:
+    """Name each page's own address in it, and add the site map and the former site's paths. A page we publish wins over an old path.
+    The page `kept` as published is in the site map only."""
     if _linked(template_dir, ADDRESS_FILE):
         raise ValueError("publish: the address file must not be a symlink")
     if not (template_dir / ADDRESS_FILE).exists():
@@ -573,6 +574,8 @@ def _add_address(files: dict[str, bytes], template_dir: Path) -> None:
         raise ValueError("publish: the address file does not hold the shop's address")
     pages = {rel: f"{ADDRESS}/{rel.removesuffix('index.html')}" for rel in sorted(files) if ("/" + rel).endswith("/index.html")}
     for rel, url in pages.items():
+        if rel == kept:
+            continue
         head, anchor, rest = files[rel].partition(b'<meta charset="utf-8">')
         if not anchor or anchor in rest or b'rel="canonical"' in rest:
             raise ValueError(f"publish: cannot place the address in {rel}")
@@ -778,16 +781,16 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
             return match["link"] + asset + b"?v=" + version + b'"'
 
         files["index.html"] = HOME_ASSET_LINK.sub(version_link, files["index.html"]).replace(VERSION_HOME_ASSETS, b"")
+    kept = NEWSLETTER_PAGE if market and market.get(_MARKET_KEEP) else None
     if market is not None:
         # Every page shares the new menu and stylesheet, so none may run on a cached older copy.
         def pin(match):
             data = files.get(match[2].decode("ascii"))
             return match[0] if data is None else match[1] + match[2] + b"?v=" + hashlib.sha256(data).hexdigest()[:16].encode("ascii") + b'"'
 
-        kept = NEWSLETTER_PAGE if market.get(_MARKET_KEEP) else None
         for rel in [rel for rel in files if rel.endswith(".html") and rel != kept]:
             files[rel] = _MARKET_ASSET.sub(pin, files[rel])
-    _add_address(files, template_dir)
+    _add_address(files, template_dir, kept)
     return files
 
 

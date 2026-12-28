@@ -371,6 +371,10 @@ class OwnerOffers(unittest.TestCase):
             self.assertNotIn("ops", store_special(fields, {"said": said, "today": today}))
         words = "milk 2 for $7 through Sunday"
         self.assertEqual(weekly.read(words, today), fields)
+        self.assertIsNone(weekly.read("New listing. Bought 50 for $2 each. Sell for $4 each.", today))
+        self.assertEqual(weekly.read("milk 2 for $7 each", today), weekly.ASK_ONE)
+        self.assertEqual(weekly.read("Bought 50 for $2 each. Deal milk $4 through Sunday", today),
+                         weekly.ASK_ONE)
         self.assertIn("reply", store_special({**fields, "end": None}, {"said": words, "today": today}))
         self.assertIn("reply", weekly.product("milk", [{"name": "Milk", "status": "held"}]))
         self.assertEqual(weekly.product("milk", [{"id": "milk", "name": "Whole milk", "status": "active"}]),

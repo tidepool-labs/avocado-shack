@@ -45,20 +45,22 @@ def mentioned_days(text, today):
 
 def read(text, today):
     """Return typed fields (possibly missing end), a clarification, or None for a different request."""
-    if not (re.search(r"\d +for +\$? *\d", text, re.I) or
-            "$" in text and re.search(r"\b(?:special|deal|sale|through|thru|until|ends?|ending|this week)\b", text, re.I)):
+    cue = re.search(r"\b(?:special|deal|sale|through|thru|until|ends?|ending|this week)\b", text, re.I)
+    if not (re.search(r"\d +for +\$? *\d", text, re.I) or "$" in text and cue):
+        return None
+    # A listing correction may include a quantity and purchase cost, e.g. "Bought 50 for $2 each".
+    # Leave it with the product handler. A simultaneous offer still needs clarification.
+    if not cue and re.search(r"\b(?:bought|paid|purchase[ds]?|listing|new product|new item)\b", text, re.I):
         return None
     match = _OFFER.fullmatch(text.strip())
     if not match or _PRIVATE.search(match["title"]) or not 3 <= len(match["title"]) <= 60:
         return ASK_ONE
     tail = match["tail"].strip(" ,!")
-    if match["week"] and tail not in ("", "."):
+    if (match["week"] and tail not in ("", ".")) or (match["unit"] and match["units"]):
         return ASK_ONE
     fields = {"action": "add", "title": match["title"], "deal": match["deal"]}
     if not match["week"] and tail in ("", "."):
         return fields
-    if match["unit"] and match["units"]:
-        return ASK_ONE
     boundary = _BOUNDARY.fullmatch(tail)
     when = match["week"] or (boundary[1] if boundary else tail)
     end = day(when, today)
@@ -103,6 +105,13 @@ def screen(before, after, ops, undo):
     if not isinstance(old, list) or not isinstance(new, list):
         raise TypeError("specials")
     added = [sp for sp in new if sp not in old and PRICE.fullmatch(sp["deal"])]
+    removed = [sp for sp in old if sp not in new and PRICE.fullmatch(sp["deal"])]
+    # The new permission is only for a bound append and its inverse. Removing or editing
+    # older priced offers by hand still needs the original private path.
+    if removed and not (undo and len(ops) == 1 and len(removed) == 1 and old == new + removed):
+        raise ValueError("unbound removal")
+    if added and undo:
+        raise ValueError("unbound restored price")
     if added and not undo:
         args = ops[0].get("args") or {}
         if (len(ops) != 1 or ops[0]["op"] != "specials.add" or len(added) != 1 or new != old + added

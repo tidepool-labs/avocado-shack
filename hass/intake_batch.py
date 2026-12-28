@@ -518,6 +518,9 @@ def run(looks, till, site, links, makers=()):
         elif say != "ask" and len(got) == 1 and not already and not maybe and not (views := picture_views(members, seen)):
             why += "; no draft until a photo shows the front without the barcode"
         elif say != "ask" and len(got) == 1 and not already and not maybe:
+            said = title.split()
+            if norm_name(" ".join(said[:len(brand.split())])) == norm_name(brand):   # the website shows the maker by itself
+                title = " ".join(said[len(brand.split()):]) or title
             draft = {"name": title, "maker": known.get(norm_name(brand or ""), brand),
                      "maker_known": norm_name(brand or "") in known, "size": label.get("size"), "category": label.get("category"),
                      "photo": views[0], "picture_photos": views, "check_front": False,   # the renderer still asks for it

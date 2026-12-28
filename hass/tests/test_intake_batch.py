@@ -143,6 +143,7 @@ class IntakeTests(unittest.TestCase):
         for photos in ({"f.jpg": ([], front), "r.jpg": rear}, {"r.jpg": rear, "x.jpg": ([], {}), "f.jpg": ([], front)}):
             row = self.run_(photos)["products"][0]
             self.assertEqual((sorted(row["photos"]), row["verdict"], row["draft"]["photo"]), (["f.jpg", "r.jpg"], "linked", "f.jpg"))
+            self.assertEqual((row["draft"]["maker"], row["draft"]["name"]), ("Linn's", "Boysenberry Preserves"))   # the website shows the maker by itself
         for other in ({**front, "name": "Linn's Fig Preserves"}, {**front, "size": "12 oz"}, {**front, "brand": "Linn"},
                       {**front, "name": "Boysenberry Preserves by Linn's"}, {**front, "name": "Linn's"}):
             with self.subTest(other=other):

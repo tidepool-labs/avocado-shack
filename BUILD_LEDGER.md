@@ -16,6 +16,13 @@ the signed-out and switched-off responses. The public build excludes the dashboa
 Installation, the private route and personal enrollment remain with the console operator
 and the owners.
 
+## AGE-10078 — Private order reads (December 28, 2026)
+
+The separate reader accepts one bounded order query. It drops customer, staff,
+card and free-text fields at the JSON boundary. Setup, a non-storing check and
+removal are manual owner actions. The tests use disposable local files and
+synthetic orders. No service, timer or permission is enabled here.
+
 ## AGE-4148 — Listing previews (December 15, 2026)
 
 The content check separates ordinary sentences about grinding beans at home from disguised email addresses.

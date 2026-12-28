@@ -2,7 +2,7 @@
 no key, no settings, no timer and no page use it yet.
 
 SalesClient can GET one path, /orders, with its own key (one that can't write). It asks for line items and refunds only: never customers,
-employees, payments or cards. `records` keeps the fields of sales_source.FIELDS and drops the rest of the answer unread.
+employees, payments or cards. The JSON reader projects each response before range processing.
 
 What Clover says, and what is done with it (docs.clover.com/dev/reference/ordergetorders):
 - Each line item is one piece, or `unitQty` thousandths of a unit; a unit without a quantity is an unknown amount, never one piece. `priceWithModifiers` less `priceWithModifiersAndItemAndOrderDiscounts` is
@@ -35,12 +35,89 @@ class Unreadable(ValueError):
     """An order this reader does not understand. The message is one fixed word, never a value from the order."""
 
 
+def _scalars(row, names):
+    """Only named scalar fields. A nested value in a scalar slot is malformed, never a missing quantity."""
+    result = {}
+    for name in names:
+        if name not in row:
+            continue
+        value = row[name]
+        if value is not None:
+            if name == "id":
+                valid = isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", value)
+            elif name == "unitName":
+                # A custom unit label is free text. Keep a neutral unit marker for an unfamiliar label.
+                valid = isinstance(value, str)
+                if valid and value.casefold() not in ("", "each", "lb", "lb.", "lbs", "pound", "oz", "ounce",
+                                                       "kg", "g", "gal", "l", "ml", "dozen", "bag", "box", "bunch"):
+                    value = "unit"
+            elif name == "paymentState":
+                valid = isinstance(value, str) and value in STATUS
+            elif name == "currency":
+                valid = isinstance(value, str) and re.fullmatch(r"[A-Z]{3}", value)
+            elif name in ("testMode", "isVat", "isRevenue", "exchanged", "voided"):
+                valid = type(value) is bool
+            else:
+                valid = type(value) is int
+            if not valid:
+                raise Unreadable(name)
+        result[name] = value
+    return result
+
+
+def _line(row):
+    line = _scalars(row, ("id", "unitQty", "unitName", "price", "priceWithModifiers",
+                         "priceWithModifiersAndItemAndOrderDiscounts", "discountAmount",
+                         "orderLevelDiscountAmount", "exchanged", "isRevenue"))
+    if row.get("item") is not None:
+        if not isinstance(row["item"], dict):
+            raise Unreadable("item")
+        line["item"] = _scalars(row["item"], ("id",))
+    return line
+
+
+def _refund(row):
+    refund = _scalars(row, ("id", "clientCreatedTime", "amount", "taxAmount", "tipAmount", "voided"))
+    if "lineItems" in row:
+        refund["lineItems"] = {"elements": [_scalars(line, ("id",)) for line in _rows(row, "lineItems")]}
+    return refund
+
+
+def _project(row):
+    order = _scalars(row, ("id", "clientCreatedTime", "modifiedTime", "paymentState", "isVat", "testMode", "currency"))
+    order["lineItems"] = {"elements": [_line(line) for line in _rows(row, "lineItems")]}
+    if "refunds" in row:
+        order["refunds"] = {"elements": [_refund(refund) for refund in _rows(row, "refunds")]}
+    return order
+
+
 class SalesClient(CloverClient):
     """Reads orders and nothing else. It has no write method and its key has no write box."""
     _paths = (re.compile(r"/orders"),)
 
     def __init__(self, *args, page_size=PAGE, **kwargs):
         super().__init__(*args, page_size=page_size, **kwargs)
+
+    def build(self, method, path, query):
+        # Even a direct call cannot ask for employee, customer, payment or card data.
+        if (method != "GET" or path != "/orders" or not isinstance(query, dict)
+                or set(query) != {"expand", "limit", "filter"} or query["expand"] != EXPAND
+                or type(query["limit"]) is not int or query["limit"] != self._page_size
+                or not isinstance(query["filter"], list) or len(query["filter"]) != 2
+                or not all(isinstance(f, str) for f in query["filter"])):
+            raise CloverRefused("sales query")
+        lower, upper = query["filter"]
+        for by in TIMES:
+            low = re.fullmatch(by + r">=([0-9]{1,16})", lower)
+            high = re.fullmatch(by + r"<([0-9]{1,16})", upper)
+            if low and high and 0 < int(high[1]) - int(low[1]) <= MAX_DAYS * DAY_MS:
+                return super().build(method, path, query)
+        raise CloverRefused("sales range")
+
+    @staticmethod
+    def _json(response):
+        rows = CloverClient._elements(CloverClient._json(response))
+        return {"elements": [_project(row) for row in rows]}
 
     def orders(self, start_ms, end_ms, by="clientCreatedTime"):
         """Every order whose time `by` is in [start, end), with its line items and refunds. Never by page number: a register that changes an

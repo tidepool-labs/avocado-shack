@@ -1,6 +1,7 @@
 """Private owner terminal only. No key arguments, settings edits, sync, retries on writes or data output."""
 from __future__ import annotations
 
+import fcntl
 import getpass
 import os
 from pathlib import Path
@@ -93,9 +94,6 @@ def run(action, transport=None):
     cfg, _ = cli._setup(str(home / ".local/state/hass/host/host.json"))
     if cfg.sales_token_file != str(directory / NAME):
         raise Refused("Dedicated sales path is not configured.")
-    if (cli._same_file(cfg.sales_token_file, cfg.token_file)
-            or cli._same_file(cfg.sales_token_file, cfg.effective_write_token_file)):
-        raise Refused("A separate sales file is required.")
     if directory.resolve(strict=True) != directory:
         raise Refused("Unsafe sales folder.")
     folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -103,6 +101,15 @@ def run(action, transport=None):
         info = os.fstat(folder)
         if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
             raise Refused("Sales folder must be private and owned by you.")
+        # All actions lock the stable parent, including the failed-save cleanup and directory sync.
+        # Locking the sales file itself would allow a new inode to appear under the same name.
+        try:
+            fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("Sales setup is busy. Try again.") from None
+        if (cli._same_file(cfg.sales_token_file, cfg.token_file)
+                or cli._same_file(cfg.sales_token_file, cfg.effective_write_token_file)):
+            raise Refused("A separate sales file is required.")
         current = _file(folder)
         if action == "save":
             if current:

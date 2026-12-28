@@ -7,6 +7,7 @@ import tempfile
 from unittest.mock import patch
 from uuid import uuid4
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 from hass.clover import client, sales_setup as setup
 from hass.clover.config import from_settings
@@ -106,3 +107,57 @@ class Terminal(NoNetwork):
         self.assertFalse(self.target.exists())
         self.assertEqual(self.invoke("save"), (0, "saved"))
         self.assertEqual(self.invoke("check"), (0, "works"))
+
+    def race(self, *actions):
+        """Other terminal commands on independent directory descriptors at an exact write boundary."""
+        def attempt(action):
+            try:
+                return setup.run(action, self.register)
+            except setup.Refused as exc:
+                return str(exc)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            return [executor.submit(attempt, action).result(timeout=3) for action in actions]
+
+    def test_remove_and_retry_during_save(self):
+        results = []
+        write = os.write
+
+        def writing(fd, data):
+            if not results:
+                results.append("saving")
+                results.extend(self.race("remove", "save", "check"))
+            return write(fd, data)
+
+        with patch.object(setup.os, "write", new=writing):
+            self.assertEqual(self.invoke("save"), (0, "saved"))
+        self.assertEqual(results, ["saving"] + ["Sales setup is busy. Try again."] * 3)
+        self.assertTrue(self.target.exists())
+        self.assertEqual(self.entered, 1)
+        self.assertEqual(self.invoke("check"), (0, "works"))
+        self.assertEqual(self.invoke("remove"), (0, "removed"))
+        self.assertFalse(self.target.exists())
+
+    def test_remove_and_save_during_partial_cleanup_or_explicit_remove(self):
+        unlink = os.unlink
+        for interrupted in (True, False):
+            results = []
+
+            def removing(path, **kwargs):
+                if not results:
+                    results.append("removing")
+                    results.extend(self.race("remove", "save"))
+                return unlink(path, **kwargs)
+
+            if not interrupted:
+                self.assertEqual(self.invoke("save"), (0, "saved"))
+            with patch.object(setup.os, "unlink", new=removing):
+                if interrupted:
+                    with patch.object(setup.os, "write", new=lambda fd, data: 0):
+                        self.assertEqual(self.invoke("save")[0], 1)
+                else:
+                    self.assertEqual(self.invoke("remove"), (0, "removed"))
+            self.assertEqual(results, ["removing"] + ["Sales setup is busy. Try again."] * 2)
+            self.assertFalse(self.target.exists())
+            self.assertEqual(self.invoke("save"), (0, "saved"))
+            self.assertEqual(self.invoke("check"), (0, "works"))
+            self.assertEqual(self.invoke("remove"), (0, "removed"))

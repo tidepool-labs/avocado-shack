@@ -381,6 +381,16 @@ unchanged. "Got more honey in" with a linked product asks "How many came in?" (a
 
 ## 6. Sync, cache, staleness, privacy
 
+The successful private sync summary also describes the coverage of the
+inventory response. `examined` counts distinct valid items after duplicate
+resolution. `costReported` includes an explicit zero. Only positive integer
+costs count toward `withCost`. `expiryField` counts items carrying a recognized
+expiry, sell-by or best-by field on the item or its selected stock record.
+`withExpiry` counts those with a readable date. A zero says what this response
+contained. Suppliers or packages may carry additional information. A failed
+read reports no coverage. The summary includes no values or item identifiers,
+and these fields never enter the cache.
+
 * **Pull, as designed** (read-only, the client in section 1): an incremental pull (`filter=modifiedTime>=` the last pull minus 2 minutes, `expand=itemStock,categories,tags`), plus a full pull nightly at 03:15 Pacific that replaces the
   cache (this catches items removed in the till). **On demand:** a question about one item re-reads that item first if the cache is over 5 minutes old; a write always re-reads the item live (at draft time and again at apply).
 * **Cache (HASS-CLOVER-2, built):** `<state>/clover/cache.sqlite3` (folder 0700, file 0600, owner the service user; `hass/clover/cache.py`). One sync replaces every row

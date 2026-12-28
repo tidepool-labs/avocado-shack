@@ -6,7 +6,6 @@ const DAY = 86400e3, MOST = 8192, WORDS = "2026-12-28";   // WORDS: the version 
 const MAILS = { day: 3, week: 6, all: 95, test: 20 };   // to one address in a day and in seven days; to everybody in a day (Resend's free plan stops at 100), and before the forms open
 const KEEP = { asked: 7, hike: 14 };   // days: a sign-up nobody confirmed, a place after its hike. README and the privacy words say the same
 const NOBODY = "delivered@resend.dev";   // resend.com/docs/dashboard/emails/send-test-emails
-const LATEST = 60;   // days after which a place goes even if the list of hikes can't be read
 const SHOP = "Avocado Shack, 2190 Main Street, Morro Bay, CA 93442", FROM = "Avocado Shack <hello@avoshack.com>";
 const TABLES = [
   "CREATE TABLE IF NOT EXISTS readers (email TEXT PRIMARY KEY, k TEXT NOT NULL UNIQUE, newsletter INTEGER NOT NULL DEFAULT 0, hikes INTEGER NOT NULL DEFAULT 0, ask_newsletter INTEGER NOT NULL, ask_hikes INTEGER NOT NULL, asked INTEGER NOT NULL, ask_words TEXT NOT NULL, confirmed INTEGER, words TEXT)",
@@ -128,7 +127,7 @@ async function place(env, data, home, test) {
   const row = await db.prepare("SELECT * FROM places WHERE hike = ? AND email = ?").bind(hike.id, to).first();
   if (!row) throw new Error("not saved");
   const sent = await mail(env, to, `Your place: ${row.title}`, [`You have a place on this hike, for ${row.party} ${row.party > 1 ? "people" : "person"}:`, row.title, when(starts(hike)), `Meet: ${hike.meetingPoint}`,
-    "", "Can't come? Open this link and press the button, so that somebody else can:", `${home}/place?k=${row.k}`, "", `We delete your name and address ${KEEP.hike} days after the hike.`]);
+    "", "Can't come? Open this link and press the button, so that somebody else can:", `${home}/place?k=${row.k}`, "", `We delete this sign-up, with your name and address, ${KEEP.hike} days after the hike.`]);
   // An address that had a place already keeps it as it was, and only its mail says so.
   return json({ saved: true, message: sent ? `You have a place. Our mail says for how many people, and has a link to cancel. ${NO_MAIL} ask us at the Shack.`
     : "You have a place, but our mail didn’t go out. If you can’t come, please tell us at the Shack." });
@@ -160,20 +159,20 @@ async function you(env, k, act) {
     db.prepare("UPDATE readers SET newsletter = newsletter AND NOT ?2, hikes = hikes AND NOT ?3, ask_newsletter = ask_newsletter AND NOT ?2, ask_hikes = ask_hikes AND NOT ?3 WHERE k = ?1").bind(k, ...no),
     db.prepare("DELETE FROM readers WHERE k = ? AND NOT (newsletter OR hikes OR ask_newsletter OR ask_hikes)").bind(k)]);
   const row = await db.prepare("SELECT * FROM readers WHERE k = ?").bind(k).first();   // the page says what is so now
-  if (!row) return page("You’re not on our list.", "<p>We keep no address under this link, and we won’t write to you. You are welcome to sign up again at any time.</p>");
+  if (!row) return page("You’re not on our list.", "<p>We keep no address under this link, and we won’t send you news. A place on a hike is kept apart: the link in its own mail cancels it. You are welcome to sign up again at any time.</p>");
   const ask = lists(row, "ask_"), on = lists(row), items = (l) => `<ul>${l.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
   return page(ask.length ? "One press, and you’re on the list." : "You’re on the list.",
     (ask.length ? `<p>You asked for:</p>${items(ask)}${button("/you", k, `join-${row.ask_newsletter}${row.ask_hikes}`, "Yes, write to me")}` : "")
     + (on.length ? `<p>You get:</p>${items(on)}<p>Changed your mind? One press is enough.</p>` : "<p>Not you, or changed your mind?</p>")
     + (on.length + ask.length > 1 ? (row.newsletter ? button("/you", k, "leave-newsletter", "Leave the newsletter", "q") : "") + (row.hikes ? button("/you", k, "leave-hikes", "Leave the hiking news", "q") : "") : "")
-    + button("/you", k, "leave-both", "Leave, and delete my address", "q"));
+    + button("/you", k, "leave-both", "Leave, and delete my address from the list", "q"));
 }
 
 async function mine(env, k, act) {
   const db = await store(env);
   if (act === "cancel") await db.prepare("DELETE FROM places WHERE k = ?").bind(k).run();
   const row = await db.prepare("SELECT title, starts, party FROM places WHERE k = ?").bind(k).first();
-  if (!row) return page("There’s no place under this link.", "<p>It was cancelled, or the hike is over. We keep no name or address for it. There is nothing more to do.</p>");
+  if (!row) return page("There’s no place under this link.", "<p>It was cancelled, or the hike is over. We keep no name or address for it. News by mail is kept apart: each of those mails has its own link to leave.</p>");
   return page("Your place on the hike", `<p><strong>${esc(row.title)}</strong><br>${esc(when(row.starts))}<br>For ${row.party} ${row.party > 1 ? "people" : "person"}</p>${button("/place", k, "cancel", "I can’t come. Cancel this")}`);
 }
 
@@ -261,11 +260,11 @@ export default {
     await db.batch([
       db.prepare("DELETE FROM readers WHERE NOT newsletter AND NOT hikes AND asked < ?").bind(now - KEEP.asked * DAY),
       db.prepare("UPDATE readers SET ask_newsletter = 0, ask_hikes = 0 WHERE asked < ?").bind(now - KEEP.asked * DAY),
-      db.prepare("DELETE FROM mails WHERE day <= ?").bind(new Date(now - 7 * DAY).toISOString().slice(0, 10)),
-      db.prepare("DELETE FROM places WHERE starts < ?").bind(now - LATEST * DAY)]);
-    // First the hikes' own days: one that was moved must not lose its guests. Without the list nothing more goes tonight.
-    const { events } = await club(env, false);
-    await db.batch([...events.filter((e) => starts(e)).map((e) => db.prepare("UPDATE places SET starts = ?, title = ? WHERE hike = ?").bind(starts(e), String(e.title), e.id)),
-      db.prepare("DELETE FROM places WHERE starts < ?").bind(now - KEEP.hike * DAY)]);
+      db.prepare("DELETE FROM mails WHERE day <= ?").bind(new Date(now - 7 * DAY).toISOString().slice(0, 10))]);
+    // First the hikes' own days: one that was moved must not lose its guests. Without the list the day we last read counts: 14 days are 14 days.
+    try {
+      const { events } = await club(env, false);
+      await db.batch(events.filter((e) => starts(e)).map((e) => db.prepare("UPDATE places SET starts = ?, title = ? WHERE hike = ?").bind(starts(e), String(e.title), e.id)));
+    } finally { await db.prepare("DELETE FROM places WHERE starts < ?").bind(now - KEEP.hike * DAY).run(); }   // and the night still counts as failed
   },
 };

@@ -372,7 +372,9 @@ class Previewer:
                                 "OUT": str(shot), "VIEWPORT": name,
                                 **{k: self.env[k] for k in PASS_THROUGH if self.env.get(k)}}
                     try:
-                        proc = subprocess.run([self.env.get("NODE") or "node", str(SCRIPT)], env=node_env, cwd=tmp, capture_output=True,
+                        letter = target.get("kind") == "store" and target.get("page") == sitegen.NEWSLETTER_PAGE
+                        script = SCRIPT.with_name("newsletter_screenshot.cjs") if letter else SCRIPT
+                        proc = subprocess.run([self.env.get("NODE") or "node", str(script)], env=node_env, cwd=tmp, capture_output=True,
                                               text=True, timeout=CAPTURE_TIMEOUT)
                         ran = not proc.returncode and shot.is_file()
                         data = shot.read_bytes() if ran else b""  # admitted once; these bytes are what gets copied

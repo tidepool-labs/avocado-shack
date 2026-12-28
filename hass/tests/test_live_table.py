@@ -229,6 +229,8 @@ class WebsiteSkillsOnRealDrafts(unittest.TestCase):
         return next(iter(json.loads((self.repo.wt / "hass/content/makers.json").read_text())["makers"]))
 
     def test_each_op_with_every_live_argument_passes_the_live_gate(self):
+        from hass.tests.test_writer_newsletter import add_archive
+        add_archive(self.repo.wt)
         notice = op("store.set_notice", text="We close at 3 today.", **{"from": "2026-11-08"}, until="2026-11-09")
         banner = op("store.set_banner", text="Fresh bread on Saturday", start="2026-11-08", end="2026-11-15", link="visit")
         faq = op("store.set_faq", question="Do you take cards?", answer="Yes, every card.")
@@ -239,6 +241,7 @@ class WebsiteSkillsOnRealDrafts(unittest.TestCase):
         key = self.maker_key()
         hide = op("maker.hide", key=key, withProducts=True)
         cases = (  # (op under test, apply it after the check so the next op has something to clear, remove, hide, reset or restore)
+            (op("store.add_newsletter", date="2026-11-08", paragraphs=["Hello, neighbours.", "Thank you for visiting."]), False),
             (op("store.set_hours", hours=["Monday–Friday 9am–6pm", "Saturday 9am–4pm · Closed Sunday"]), False),
             (notice, True), (op("store.clear_notice"), False),
             (banner, True), (op("store.clear_banner"), False),

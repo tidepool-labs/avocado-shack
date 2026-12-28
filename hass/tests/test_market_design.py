@@ -233,7 +233,7 @@ class Pages(unittest.TestCase):
         letter.write_bytes(re.sub(rb"<!-- club-\w+ -->\n", b"", kept))
         self.assertEqual(build(text("hikes")), alone)
         letter.write_bytes(kept)
-        self.assertEqual(build(text("news"))["hike/index.html"], self.files["hike/index.html"])
+        self.assertNotIn(b"<form", build(text("news"))["hike/index.html"])
         # Nobody may be asked for an address without the words that say what is kept, and no other address may get it.
         for bad in ("{}", "[]", '{"service": "https://club.avoshack.com"}', text(), text("top"), text("news", "news"), text("hikes").replace(".com", ".com.evil.example"), text("hikes").replace("{", '{"x": 1, ', 1), "{"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):

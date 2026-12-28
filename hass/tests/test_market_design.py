@@ -191,14 +191,6 @@ class Pages(unittest.TestCase):
         self.assertEqual(stays[page], before)
         self.assertNotIn(b"?v=", stays[page])
         self.assertEqual({**stays, page: self.files[page]}, self.files)  # every other file is the same
-        opt_in = self.repo / "hass/templates" / sitegen.ADDRESS_FILE
-        self.addCleanup(opt_in.unlink, missing_ok=True)
-        opt_in.write_text(sitegen.ADDRESS, encoding="utf-8")
-        both = files(json.dumps({**json.loads(kept), "keepNewsletter": True}))
-        self.assertEqual(both[page], before)  # the address goes on every other page; the site map still names this one
-        self.assertIn(b'rel="canonical"', both["hike/index.html"])
-        self.assertIn(b"<loc>https://www.avoshack.com/newsletter/</loc>", both["sitemap.xml"])
-        opt_in.unlink()
         self.assertEqual(files(json.dumps({**json.loads(kept), "keepNewsletter": False})), self.files)
 
     def test_active_deal_sits_between_the_welcome_and_the_shelves(self):

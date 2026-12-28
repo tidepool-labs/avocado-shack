@@ -102,6 +102,16 @@ site checkout and holds the saved release open. STOP during push cannot recall i
 An open release refuses every later change. Undo uses the same release path and
 is exempt from the daily cap, not from STOP or baseline checks.
 
+One exception, for the attended `baseline` only: Cloudflare Pages keeps serving a
+removed file at its exact old address for up to a week, per data centre, and a
+cache purge does not clear that copy. An `unconfirmed` release that waits for
+nothing else does not hold the next baseline. Required: its changed files are right
+at both addresses, each removed file is gone at the probe address, and the visitor
+address answers gone or exactly the old bytes. The preview names such releases in
+`kept_copies`. They stay open and reported until both addresses answer 404 or 410;
+after 72 hours that takes `resolve CHANGE_ID --as live`. A baseline that brings one
+of these files back is held. Changes from chat stay refused.
+
 ## Attended CLI
 
 Use `python3 -m hass.publish_live COMMAND --host /path/to/host.json` from the

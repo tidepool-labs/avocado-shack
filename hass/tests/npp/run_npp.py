@@ -557,6 +557,7 @@ def run_conversation(view, tapes, pinned=None, *, preview=False, recorder=None):
     from hass import conversation, media, npp, photo_polish, sandbox, sandbox_editor
     from hass import preview as renderer
     from hass.npp import research, stages
+    from hass import sitegen
     from hass.tests import test_npp_job as jf
     from hass.tests.test_conversation import CHAT, OWNER, T0
     from hass.tests.test_editor import git
@@ -901,7 +902,7 @@ def run_conversation(view, tapes, pinned=None, *, preview=False, recorder=None):
                     outcome = fx.conv.handle(msg, forwarded_at=arrival)
                 settle()
                 version = fx.version(fx.job()['current_version']) if fx.job() and fx.job()['current_version'] else None
-                posted = fx.conv.npp_posted(version['change_id']) if outcome == 'approved' and version and version['change_id'] else None
+                posted = fx.conv.npp_posted(version['change_id'], sitegen.ADDRESS) if outcome == 'approved' and version and version['change_id'] else None
                 observed.append(dict(turn=index, result=outcome, before=before, posted=posted, polish_ready=polish_ready,
                                      snapshot=snapshot))
                 if 'private_intake_saved' in view['expect']:

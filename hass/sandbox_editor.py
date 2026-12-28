@@ -2,7 +2,7 @@
 from pathlib import Path
 from datetime import datetime, timezone
 
-from hass import conversation, editor, release_journal, sandbox, sitegen
+from hass import conversation, editor, release_journal, sandbox
 from hass.ops import load_registry
 
 
@@ -47,12 +47,11 @@ class SiteEditor(conversation.Editor):
         try:
             source = self.gate.source()
             cfg = sandbox.policy(source)
-            live = 'site' in cfg['live'] and not cfg['hold'] and not cfg['lock']
-        except (ValueError, OSError):
+            live = 'site' in cfg['live'] and not cfg['hold'] and not cfg['lock'] and source['release']['liveUrl']
+        except (KeyError, ValueError, OSError):
             live = False
         if live:
-            url = (source.get('release') or {}).get('liveUrl', sitegen.ADDRESS)  # load_host requires and checks the block
-            settings['liveSite'] = url.removeprefix('https://')
+            settings['liveSite'] = live.removeprefix('https://')
         else:
             settings.pop('liveSite', None)
 

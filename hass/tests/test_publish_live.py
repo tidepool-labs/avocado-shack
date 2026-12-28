@@ -150,7 +150,7 @@ class ReleaseCase(unittest.TestCase):
         # Contract NPP-G S13: when the live check sees a listing job's change, the owner gets the conversation's own one-line
         # `Posted: <link>` (no picture); an ordinary change keeps "Your change is on the website now."
         # Bug: notify() always sent the ordinary line, so the S13 confirmation was never sent.
-        self.live.conv.npp_posted = lambda cid: 'Posted: https://example.test/?item=x#market (say undo to take it down)'
+        self.live.conv.npp_posted = lambda cid, site: 'Posted: https://example.test/?item=x#market (say undo to take it down)'
         self.assertEqual(self.apply()['result'], 'applied')
         self.settle()
         self.assertEqual(self.entry()['state'], 'live')
@@ -161,11 +161,11 @@ class ReleaseCase(unittest.TestCase):
         # so the line must reach the outbox with ids_ok; the outbox below runs the real voice guard, as Outbox.add does.
         # Bug: notify() added it without ids_ok, the guard saw "an id like photo-product-001" and sent voice.SAFE_LINE instead,
         # so after his yes the owner never learnt where his listing is.
-        posted = npp_reply.posted(conversation.npp_package.assets()[2], 'photo-product-042')
+        posted = npp_reply.posted(conversation.npp_package.assets()[2], 'photo-product-042', p.URL)
         self.assertNotEqual(voice.check(posted), [])  # the id in the link is what the guard refuses without ids_ok
         sent = []
         self.live.conv.outbox.add = lambda chat, text, attachments, **flags: sent.append((voice.guard(text, **flags)[0], attachments))
-        self.live.conv.npp_posted = lambda cid: posted
+        self.live.conv.npp_posted = lambda cid, site: posted
         self.assertEqual(self.apply()['result'], 'applied')
         self.settle()
         self.assertEqual(self.entry()['state'], 'live')
@@ -468,15 +468,19 @@ class ReleaseCase(unittest.TestCase):
         self.assertEqual(self.entry()['state'], 'live')
         self.assertEqual(self.live.operate('resolve', cid, resolution='live')['result'], 'wrong-state')
 
-    def test_the_live_check_reads_the_configured_address_and_no_other(self):
-        for url in p.LIVE_URLS:
+    def test_the_check_and_the_link_use_the_configured_address_and_no_other(self):
+        # The address may change between two messages, while the conversation still holds the settings of the last one.
+        self.live.conv.settings = {'liveSite': 'theavocadoman.com'}
+        self.live.conv.npp_posted = lambda cid, site: npp_reply.posted(conversation.npp_package.assets()[2], 'photo-product-042', site)
+        for url in (*p.LIVE_URLS, p.URL):
             with self.subTest(url=url):
                 seen, real = [], self.fetch
                 self.live.cfg['liveUrl'] = url
                 self.live.fetch = lambda target, base: (seen.append((target.startswith(url + '/'), base)), real(target, base))[1]
-                self.apply(self.draft([f'Fixture hours {len(url)}'])); self.settle()
+                self.apply(self.draft([f'Fixture hours {len(self.live.books.journals())}'])); self.settle()
                 self.assertEqual(self.entry()['state'], 'live')
                 self.assertEqual(set(seen), {(True, url)})
+                self.assertTrue(self.messages[-1][0].startswith(f'Posted: {url}/?item='), self.messages[-1][0])
                 self.now += timedelta(seconds=61)
 
     def test_the_site_map_may_change_with_the_shop_settings_and_with_nothing_else(self):

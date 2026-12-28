@@ -44,7 +44,7 @@ class PublishGate(unittest.TestCase):
         from types import SimpleNamespace
         from hass import relay, sandbox, sandbox_editor
         chat = self.chat(settings={'approvalNeedsCode': True, **(settings or {})})
-        cfg = {'approvals': 'private', 'live': ['site']}
+        cfg = {'approvals': 'private', 'live': ['site'], 'release': {'liveUrl': 'https://www.avoshack.com'}}
         ids = {('site', 'live'): 'fixture-release', ('site', 'sandbox'): 'fixture-writer'}
         chat.factory = mock.Mock(side_effect=self.ReachedLiveExecutor('a yes reached the live executor'))
         chat.conv.editor = sandbox_editor.SiteEditor(chat.kit.repo.state,

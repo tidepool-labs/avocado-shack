@@ -86,6 +86,9 @@ class LockedEditorTests(pl.ReleaseCase):
         self.mode['release'] = {'liveUrl': publish_live.URL}  # the one switch to the new address
         self.ed.sync_settings(settings)
         self.assertEqual(settings['liveSite'], 'www.avoshack.com')
+        del self.mode['release']  # nothing stands in for a missing address
+        self.ed.sync_settings(settings)
+        self.assertNotIn('liveSite', settings)
 
     def test_reconcile_is_skipped_under_the_lock_and_resumes_after(self):
         draft = self.hours()

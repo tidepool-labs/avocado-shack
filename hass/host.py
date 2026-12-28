@@ -136,7 +136,7 @@ def load_host(path, allow_port_zero=False) -> dict:
             if raw.get(name) is not True: bad.append(name)
         try:
             settings = conversation.load_settings(Path(raw["state"]))
-            # Names a shop address; which one is in use is `release.liveUrl` alone (SiteEditor.sync_settings), so one file switches it.
+            # Says that the website is live, by either shop address. The checks and links use `release.liveUrl` alone, so one file switches.
             if f"https://{settings.get('liveSite')}" not in LIVE_URLS: bad.append("liveSite")
             if settings.get("approvalNeedsCode") is not True: bad.append("approvalNeedsCode")
         except (conversation.ConfigError, KeyError, TypeError): bad.append("state")

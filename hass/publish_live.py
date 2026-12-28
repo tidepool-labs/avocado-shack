@@ -1428,7 +1428,8 @@ class LiveEditor(conversation.Editor):
         elif state == 'live':
             shot = self.conv.screenshot(j['change_id'])
             attachments = [shot] if shot else []
-            posted = getattr(self.conv, 'npp_posted', lambda cid: None)(j['change_id'])  # NPP-G S13: a listing's own live confirmation
+            # NPP-G S13: a listing's own live confirmation, with the address live_matches has just read
+            posted = getattr(self.conv, 'npp_posted', lambda cid, site: None)(j['change_id'], self.cfg['liveUrl'])
             # The item link carries the product id on purpose (reply.posted checks its form); without ids_ok the voice
             # check turns the whole confirmation into voice.SAFE_LINE, so the owner never sees where his listing is.
             if posted: text, attachments, flags = posted, [], {'ids_ok': True}

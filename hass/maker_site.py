@@ -59,7 +59,7 @@ from urllib.parse import urljoin, urlsplit
 
 from hass import claims, house_style as hs, live_policy
 
-USER_AGENT = "AvocadoShackHass/1.0 (+https://theavocadoman.com; reads a maker's own about page once for the shop owner)"
+USER_AGENT = "AvocadoShackHass/1.0 (+https://www.avoshack.com; reads a maker's own about page once for the shop owner)"
 DEADLINE = 8.0  # seconds for the WHOLE read: robots.txt, every redirect hop, the gaps between them and the page (SEC-3 M2)
 TIMEOUT = 5  # seconds one request may take at most; never more than what is left of DEADLINE
 MAX_BYTES = 600_000  # the page is cut here; the text read is only ever its first part

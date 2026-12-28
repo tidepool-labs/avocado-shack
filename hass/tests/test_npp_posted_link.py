@@ -183,7 +183,7 @@ class PostedLinkTests(unittest.TestCase):
         line = posted(replies, key)
         self.assertTrue(line.startswith('Posted: '))
         url = line.split()[1]
-        self.assertEqual(url, f'https://theavocadoman.com/?item={key}#market')
+        self.assertEqual(url, f'https://www.avoshack.com/?item={key}#market')
         return repo, change_id, key, url
 
     def _node22(self):

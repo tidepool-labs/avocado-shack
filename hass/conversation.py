@@ -1970,7 +1970,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         try:
             records = (self.editor.show(change_id).get("change") or {}).get("records") or []
             keys = [r["key"] for r in records if r.get("collection") == "products"]
-            return npp_reply.posted(self.npp.replies, keys[0]) if len(keys) == 1 else None
+            site = self.settings.get("liveSite")  # the address the live check just read
+            return npp_reply.posted(self.npp.replies, keys[0], f"https://{site}" if site else npp_reply.SITE) if len(keys) == 1 else None
         except (KeyError, TypeError, ValueError):
             return None
 

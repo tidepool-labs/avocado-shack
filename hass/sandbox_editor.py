@@ -2,7 +2,7 @@
 from pathlib import Path
 from datetime import datetime, timezone
 
-from hass import conversation, editor, release_journal, sandbox
+from hass import conversation, editor, release_journal, sandbox, sitegen
 from hass.ops import load_registry
 
 
@@ -45,12 +45,14 @@ class SiteEditor(conversation.Editor):
 
     def sync_settings(self, settings):
         try:
-            cfg = sandbox.policy(self.gate.source())
+            source = self.gate.source()
+            cfg = sandbox.policy(source)
             live = 'site' in cfg['live'] and not cfg['hold'] and not cfg['lock']
         except (ValueError, OSError):
             live = False
         if live:
-            settings['liveSite'] = 'theavocadoman.com'
+            url = (source.get('release') or {}).get('liveUrl', sitegen.ADDRESS)  # load_host requires and checks the block
+            settings['liveSite'] = url.removeprefix('https://')
         else:
             settings.pop('liveSite', None)
 

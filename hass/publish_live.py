@@ -49,11 +49,14 @@ from hass import held_challenge as held
 from hass.content_model import load_and_validate
 
 REMOTE = 'git@github-avocadoman:Grahammmm/theavocadoman-site.git'
-URL = 'https://theavocadoman.com'
+URL = sitegen.ADDRESS
+# The same Pages project also answers here. Accepted until G retires it, so the host's `liveUrl` can change after the install.
+FORMER_URL = 'https://theavocadoman.com'
+LIVE_URLS = (URL, FORMER_URL)
 # The live check names itself and says what it accepts: Cloudflare answers the default "Python-urllib/x" agent with 403 on
 # this site, and adds its analytics <script> to a page asked for without an Accept header (both seen 2026-11-28), so the
 # check would never see a published change byte for byte and every release would end unconfirmed.
-LIVE_CHECK_HEADERS = {'User-Agent': 'hass-live-check/1 (+https://theavocadoman.com)', 'Accept': '*/*'}
+LIVE_CHECK_HEADERS = {'User-Agent': f'hass-live-check/1 (+{URL})', 'Accept': '*/*'}
 # HASS-SITE-LOOK-1b: the published paths a design change may touch (design_check.DESIGN's storefront-mockup files and pages)
 DESIGN_SITE = frozenset(p.removeprefix(sitegen.SITE_PREFIX) for p in design_check.DESIGN if p.startswith(sitegen.SITE_PREFIX))
 PACIFIC = ZoneInfo('America/Los_Angeles')
@@ -133,7 +136,7 @@ def release_config(raw):
     for key, low, high in [('dailyCap', 1, 50), ('minIntervalSeconds', 60, 3600), ('verifyMinutes', 5, 60)]:
         if type(cfg[key]) is not int or not low <= cfg[key] <= high: raise ValueError(key)
     if cfg['siteRemote'] != REMOTE: raise ValueError('siteRemote')
-    if cfg['liveUrl'] != URL: raise ValueError('liveUrl')
+    if cfg['liveUrl'] not in LIVE_URLS: raise ValueError('liveUrl')
     for key in ('siteCheckout', 'stopFile', *(k for k in ('admitFile', 'launchIdentity') if k in cfg)):
         if not isinstance(cfg[key], str) or not Path(cfg[key]).is_absolute(): raise ValueError(key)
     return cfg
@@ -1205,7 +1208,7 @@ class LiveEditor(conversation.Editor):
                 collections = set() if design else {r['collection'] for r in record.get('records', [])}
                 allowed = set(DESIGN_SITE) if design else {'community.json'}
                 if collections & {'products', 'store'}: allowed |= {'index.html', 'catalog-products.js', 'hike/index.html'}
-                if 'store' in collections: allowed |= {'about/index.html', 'getting-here/index.html', 'policies/index.html', 'faq/index.html'}
+                if 'store' in collections: allowed |= {'about/index.html', 'getting-here/index.html', 'policies/index.html', 'faq/index.html', sitegen.SITEMAP}
                 if 'makers' in collections: allowed |= {'index.html', 'producers.js', 'catalog-products.js'}
                 if collections & {'events', 'routeIdeas', 'club'}: allowed |= {'index.html', 'hike/index.html'}
                 for touched in record.get('records', []):

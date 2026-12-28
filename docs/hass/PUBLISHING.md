@@ -13,10 +13,12 @@ No preview approval is inserted into the chat flow.
 ## Configuration
 
 `approvals: "live"` requires `previewer: true`, `pictures: true`, and writer
-settings `liveSite: "theavocadoman.com"`, `approvalNeedsCode: true`.
+settings `liveSite` (either shop address below) and `approvalNeedsCode: true`.
 The closed `release` object requires absolute `siteCheckout` and `stopFile`,
 `siteRemote: "git@github-avocadoman:Grahammmm/theavocadoman-site.git"`, and
-`liveUrl: "https://theavocadoman.com"`. Optional bounded settings are dailyCap
+`liveUrl: "https://www.avoshack.com"`. `https://theavocadoman.com` is accepted
+too until it is retired; both show the same Pages project. `liveUrl` alone says
+which address is checked and named in replies. Optional bounded settings are dailyCap
 (1–50, default 10), minIntervalSeconds (60–3600, default 120), verifyMinutes
 (5–60, default 15). Nothing here creates credentials or starts a service.
 
@@ -75,6 +77,24 @@ by `ls-remote` in the same context. `unadmit` closes the current generation
 generation's marker phase separately. Baseline, retry and revert-last are
 refused; one network attempt; reservation, the spend and the last check before
 the push each re-check the generation's namespace, markers, STOP and deadline.
+
+## The shop's address
+
+`hass/sitegen.py` holds it (`ADDRESS`). To move Hass from the former address:
+
+1. `https://www.avoshack.com` serves the same bytes as the former address.
+2. Install this runtime. It still accepts the old `liveUrl`; nothing changes yet.
+3. With no release open, change `release.liveUrl` in host.json to the new address.
+   The worker reads it again for every message and release, so nothing restarts
+   and a card that is waiting stays valid. Undo: the old value.
+4. Commit `hass/templates/home/address.txt` with that one address to the writer
+   and release it as a baseline. Every page then names its canonical address,
+   `sitemap.xml` appears, and `/hours`, `/about`, `/inventory`, `/gallery` and
+   `/coming-soon` of the former site lead to their new places. Undo: revert that
+   commit and release again.
+
+Undo runs the other way round: the website first, then `liveUrl`, then the
+runtime. An older runtime does not know the address file or the new `liveUrl`.
 
 ## Durable books and recovery
 

@@ -162,7 +162,7 @@ class ReplyLineTests(unittest.TestCase):
                 self.assertTrue(reply.one_line(reply.guard(REPLIES, key)))
                 self.assertNotIn("yes ", reply.guard(REPLIES, key))
         self.assertEqual(reply.posted(REPLIES, "photo-product-139"),
-                         "Posted: https://theavocadoman.com/?item=photo-product-139#market (say undo to take it down)")
+                         "Posted: https://www.avoshack.com/?item=photo-product-139#market (say undo to take it down)")
         with self.assertRaises(ValueError):
             reply.posted(REPLIES, "../x")
 
@@ -421,7 +421,9 @@ class EditLoopJobTests(unittest.TestCase):
         self.assertIsNone(self.conv.npp_posted(change))  # not published yet
         self.assertEqual(self.say(f"yes {self.job()['job_id']}"), "approved")
         key = [r["key"] for r in self.editor.show(change)["change"]["records"] if r["collection"] == "products"][0]
-        self.assertEqual(self.conv.npp_posted(change), f"Posted: https://theavocadoman.com/?item={key}#market (say undo to take it down)")
+        for site in ("theavocadoman.com", "www.avoshack.com"):  # the address in use, not a fixed one: the other may not serve yet
+            self.conv.settings["liveSite"] = site
+            self.assertEqual(self.conv.npp_posted(change), f"Posted: https://{site}/?item={key}#market (say undo to take it down)")
         self.assertIsNone(self.conv.npp_posted("0" * 16))
 
     def test_picture_request_is_one_line_and_no_new_card(self):

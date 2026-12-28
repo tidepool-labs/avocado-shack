@@ -11,11 +11,12 @@ and the card render are C/D/E/F work, passed in as ``start`` and ``render``.
 import json
 import re
 
+from hass import sitegen
 from hass.npp import edits
 from hass.npp.job import Plan
 from hass.skills import intake_simple
 
-SITE = "https://theavocadoman.com"
+SITE = sitegen.ADDRESS
 PRODUCT_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 SEEN = "_texts"  # how many request texts a version has consumed (job-private, never published)
 NAME_FROM_PHOTO = "nameFromPhoto"  # the listing kept the photo's name over a made-by name that disagreed with it

@@ -55,8 +55,10 @@ The first deploy makes the database and the DNS name; later ones find them by na
 
 - At most 95 mails a day in all (Resend's free plan stops at 100), and 20 before the opening. After that the news form says that it can't send, and a place is saved without a mail.
 - A place needs no confirmed address, so that it is certain at once. Somebody could take places with made-up addresses; the limit is ten forms a minute from one visitor.
+- An address that had its three or six mails gets no more, a confirmation or a cancel link included, and the page can't say so: it would tell a stranger that we know
+  the address. An empty mail goes to Resend's own test address instead, so that the answer is the same, and it counts in the day's 95.
 - The answer to a sign-up never says whether we know the address. But the places left are public: somebody who signs up a stranger's address for a hike and sees
-  the number stay the same knows that this person had a place already. That person gets a mail each time. So the number of guests is not published.
+  the number stay the same knows that this person had a place already. That person gets a mail about it, within the limits above. So the number of guests is not published.
 - When Mike cancels or moves a hike, nobody is written to by itself.
 
 Tests: `python3 -B -m unittest hass.tests.test_club_worker` (needs node 22, no network).

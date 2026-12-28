@@ -5,6 +5,7 @@
 const DAY = 86400e3, MOST = 8192, WORDS = "2026-12-28";   // WORDS: the version of the text on the form that he agreed to
 const MAILS = { day: 3, week: 6, all: 95, test: 20 };   // to one address in a day and in seven days; to everybody in a day (Resend's free plan stops at 100), and before the forms open
 const KEEP = { asked: 7, hike: 14 };   // days: a sign-up nobody confirmed, a place after its hike. README and the privacy words say the same
+const NOBODY = "delivered@resend.dev";   // resend.com/docs/dashboard/emails/send-test-emails
 const LATEST = 60;   // days after which a place goes even if the list of hikes can't be read
 const SHOP = "Avocado Shack, 2190 Main Street, Morro Bay, CA 93442", FROM = "Avocado Shack <hello@avoshack.com>";
 const TABLES = [
@@ -50,11 +51,15 @@ async function club(env, test) {
 
 async function mail(env, to, subject, lines) {
   // True only when Resend took it. The address is counted by its fingerprint, so that it is really gone when somebody leaves.
-  const db = await store(env), day = new Date().toISOString().slice(0, 10), one = await print(to);
-  if ((await db.prepare("SELECT SUM(n) AS n FROM mails WHERE who = ?").bind(one).first()).n >= MAILS.week) return false;
-  for (const [who, most] of [[one, MAILS.day], ["all", env.OPEN === "yes" ? MAILS.all : MAILS.test]]) {
-    if (!await db.prepare("INSERT INTO mails VALUES (?1, ?2, 1) ON CONFLICT DO UPDATE SET n = n + 1 WHERE n < ?3 RETURNING n").bind(day, who, most).first()) return false;
-  }
+  const db = await store(env), day = new Date().toISOString().slice(0, 10);
+  // Counted in the statement that writes, so that mails asked for at the same moment count too.
+  const count = (who, most, week) => db.prepare(`INSERT INTO mails SELECT ?1, ?2, 1 WHERE (SELECT COALESCE(SUM(n), 0) FROM mails WHERE who = ?2) < ?4
+    ON CONFLICT DO UPDATE SET n = n + 1 WHERE n < ?3 RETURNING n`).bind(day, who, most, week).first();
+  const all = env.OPEN === "yes" ? MAILS.all : MAILS.test;
+  if (!await count("all", all, 7 * all + 1)) return false;   // the same for every address
+  // An address that had its share gets nothing, and the visitor must not notice: it would tell him that we know the address. So the same call
+  // is made, as long and as likely to fail, with an empty mail to the address Resend keeps for tests.
+  if (!await count(await print(to), MAILS.day, MAILS.week)) [to, subject, lines] = [NOBODY, "Not sent: enough mails to one address", []];
   try {
     const got = await fetch("https://api.resend.com/emails", {
       method: "POST", signal: AbortSignal.timeout(10000), headers: { authorization: `Bearer ${env.RESEND_KEY}`, "content-type": "application/json" },
@@ -100,10 +105,12 @@ async function join(env, data, home) {
       `If it wasn't you, do nothing. You are not on any list by this mail, and the request is deleted after ${KEEP.asked} days.`]]
     : ["You are on our list already", ["This address already gets:", ...lists(row).map((l) => `- ${l}`), "", "To leave, open this link:", link]]));
   // The same answer whether or not we know the address: the page must not tell a stranger who is on the list.
-  if (!sent) throw new Told(503, "Our mail didn’t go out, so this sign-up isn’t done yet. If we wrote to you in the last days, please use that mail. If not, please try again tomorrow.");
-  return json({ saved: true, emailSent: true, message: "Almost done. We sent a mail to that address. Open the link in it to finish." });
+  if (!sent) throw new Told(503, "Our mail didn’t go out, so this sign-up isn’t done yet. Please try again tomorrow.");
+  return json({ saved: true, message: `Almost done. Open the link in our mail to finish. ${NO_MAIL} use an earlier one, or try again in a few days.` });
 }
 
+// True for everybody, also for an address that had its share.
+const NO_MAIL = "No mail? We send only a few to one address, so please";
 const lists = (row, ask = "") => [row[ask + "newsletter"] && "Michael's newsletter", row[ask + "hikes"] && "News of the North Coast Hiking Club"].filter(Boolean);
 
 async function place(env, data, home, test) {
@@ -124,7 +131,7 @@ async function place(env, data, home, test) {
   const sent = await mail(env, to, `Your place: ${row.title}`, [`You have a place on this hike, for ${row.party} ${row.party > 1 ? "people" : "person"}:`, row.title, when(starts(hike)), `Meet: ${hike.meetingPoint}`,
     "", "Can't come? Open this link and press the button, so that somebody else can:", `${home}/place?k=${row.k}`, "", `We delete your name and address ${KEEP.hike} days after the hike.`]);
   // An address that had a place already keeps it as it was, and only its mail says so.
-  return json({ saved: true, emailSent: sent, message: sent ? "You have a place. Our mail says for how many people, and has a link to cancel."
+  return json({ saved: true, message: sent ? `You have a place. Our mail says for how many people, and has a link to cancel. ${NO_MAIL} ask us at the Shack.`
     : "You have a place, but our mail didn’t go out. If you can’t come, please tell us at the Shack." });
 }
 

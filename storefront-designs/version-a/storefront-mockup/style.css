@@ -613,7 +613,6 @@ body.missing-page main .text-link{display:inline-flex;align-items:center;min-hei
  body.newsletter-page .letter-byline p{margin:0}
  body.newsletter-page .letter-byline p:not(.label) br{display:none}
  body.newsletter-page .letter-byline p span{margin-left:.6rem}
- body.newsletter-page .letter-byline .text-link{margin-left:16px}
  body.hike-page .hiking-club .club-intro{display:grid;grid-template-columns:1fr}
 }
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}

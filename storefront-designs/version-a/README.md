@@ -10,8 +10,6 @@ at run time.
 - `hass/templates/home/market.json` switches on the two shelves in `hass/sitegen.py`. It names the listings that open
   each shelf and the pictures (by SHA-256) that stay hidden until a better photo exists. A new picture of a listing
   has another digest, so it shows by itself. A source without this file builds exactly as before.
-  Two optional choices, off here: `withdrawHeld` also removes the files of held pictures, and `keepNewsletter` leaves the
-  asset links of the newsletter page alone, so a writer that keeps its own newsletter template keeps the published page.
 - `home/newsletter-nav.html`, `home/newsletter-footer.html`, `home/footer.html`, `home/hike-nav.html`,
   `home/hike-footer.html` and `newsletter.css` are unchanged copies from the writer, so the set is complete.
 - `shop.js` has two parts: Hass's private listing pictures (as before) and the public market.

@@ -568,6 +568,9 @@ _SHOP_WIDTHS = (640, 1200)
 # Optional: true also takes the files of held pictures off the website. Without it no page or list names them, but the files stay
 # public as they are, because a release that removes more than ten files stays open until a person resolves it, and so does its undo.
 _MARKET_WITHDRAW = "withdrawHeld"
+# Optional: true leaves the asset links of the newsletter page as its template has them. The publisher lets the shop's mailbox in
+# Michael's letter through only while that page is byte for byte the published one.
+_MARKET_KEEP = "keepNewsletter"
 _MARKET_FIELDS = ("id", "category", "name", "image", "imageAlt", "brand", "displayBrand", "description", "producerKey", "supplier")
 _MARKET_ASSET = re.compile(rb'((?:href|src)="/?)([\w.-]+\.(?:css|js))"')
 
@@ -580,9 +583,9 @@ def _market(template_dir: Path) -> dict | None:
     if not path.exists():
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or set(data) - {_MARKET_WITHDRAW, "photos"} != _MARKET_KEYS or not all(
-            isinstance(data[k], list) and all(isinstance(x, str) for x in data[k]) for k in _MARKET_KEYS) or type(
-            data.get(_MARKET_WITHDRAW, False)) is not bool:
+    if not isinstance(data, dict) or set(data) - {_MARKET_WITHDRAW, _MARKET_KEEP, "photos"} != _MARKET_KEYS or not all(
+            isinstance(data[k], list) and all(isinstance(x, str) for x in data[k]) for k in _MARKET_KEYS) or any(
+            type(data.get(k, False)) is not bool for k in (_MARKET_WITHDRAW, _MARKET_KEEP)):
         raise ValueError("publish: market choices do not read")
     photos = data.setdefault("photos", {})
     if not isinstance(photos, dict) or not all(
@@ -746,7 +749,8 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
             data = files.get(match[2].decode("ascii"))
             return match[0] if data is None else match[1] + match[2] + b"?v=" + hashlib.sha256(data).hexdigest()[:16].encode("ascii") + b'"'
 
-        for rel in [rel for rel in files if rel.endswith(".html")]:
+        kept = NEWSLETTER_PAGE if market.get(_MARKET_KEEP) else None
+        for rel in [rel for rel in files if rel.endswith(".html") and rel != kept]:
             files[rel] = _MARKET_ASSET.sub(pin, files[rel])
     return files
 

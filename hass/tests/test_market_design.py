@@ -201,6 +201,8 @@ class Pages(unittest.TestCase):
             page = opened[rel].decode()
             with self.subTest(rel=rel):
                 self.assertEqual([page.count(x) for x in (f'<form id="{form}">', f"connect-src 'self' {sitegen.CLUB_SERVICE};", f'<meta name="club-service" content="{sitegen.CLUB_SERVICE}">', "/community.js?v=", sitegen.NO_CLUB_SERVICE_MARKER)], [1, 1, 1, 1, 0])
+        self.assertIn('href="#newsletter"', opened["newsletter/index.html"].decode())   # the form is below a long letter
+        self.assertNotIn('href="#newsletter"', self.files["newsletter/index.html"].decode())
         self.assertIn(b"const clubOpen=true;", opened["script.js"])
         # Nobody may be asked for an address without the words that say what is kept, and no other address may get it.
         for bad in ("{}", "[]", '{"service": "https://club.avoshack.com.evil.example"}', '{"service": "https://club.avoshack.com", "x": 1}', "{"):

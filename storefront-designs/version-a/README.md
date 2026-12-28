@@ -14,7 +14,7 @@ at run time.
   `home/hike-footer.html` and `newsletter.css` are unchanged copies from the writer, so the set is complete.
 - `shop.js` has two parts: Hass's private listing pictures (as before) and the public market.
 
-- `home/club-news.html` and `home/club-hikes.html` are the sign-up forms (AGE-10269). They are on the pages only while the writer also has
+- `home/club-news.html` and `home/club-hikes.html` are the sign-up forms (AGE-10269), `home/club-top.html` the link to the first. They are on the pages only while the writer also has
   `home/club.json` with `{"service": "https://club.avoshack.com"}`. That one file opens them, together with the privacy words, and
   taking it away closes them. It is not in this folder, on purpose: it comes after Graham's test (deploy/club-worker/README.md).
 

@@ -13,6 +13,7 @@
 .letter-body a{text-decoration-thickness:1px;text-underline-offset:4px;overflow-wrap:anywhere}
 .letter-body .letter-signoff{font-style:italic;font-size:25px;margin:36px 0 0}
 .letter-signoff span{display:block;font:14px/1.7 Arial,sans-serif;margin-top:18px}
+.club-top{margin:14px 0 0}.club-top a{display:inline-flex;align-items:center;min-height:44px;font-size:17px}
 .newsletter-page .community-newsletter{margin-top:0;border-top:1px solid var(--line)}
 .newsletter-page nav a[aria-current="page"]{text-decoration:underline;text-underline-offset:7px;text-decoration-thickness:1px}
 @media(max-width:800px){

@@ -103,7 +103,7 @@ function spotsState(e,count){
  const c=count&&Number.isInteger(count.capacity)&&count.capacity>=1&&count.capacity<=1000&&count.capacity===cap&&Number.isInteger(count.remaining)&&count.remaining>=0&&count.remaining<=cap?count.remaining:null;
  if(c===null)return {kind:'unknown',text:`Limited to ${cap} people · availability unconfirmed; ask at the Shack`};
  if(c===0)return {kind:'full',full:true,text:'Full. Ask at the Shack to go on the waitlist.',compact:'Full'};
- return {kind:'left',text:`${c} spot${c===1?'':'s'} left`};
+ return {kind:'left',text:`${c} spot${c===1?'':'s'} left. Save your place below.`};
 }
 const spotsMarkup=s=>`<p class="club-small${s.full?' hike-full':''}">${esc(s.text)}</p>`;
 // The live API computes capacity and remaining together; the static community.json has no count (any stray one is ignored).

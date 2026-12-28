@@ -498,7 +498,7 @@ NO_CLUB_SERVICE_PAGES = ("index.html", "hike/index.html")
 # AGE-10269: this file in the release source opens the forms. Without it a page's form markers are taken out and nothing else changes.
 CLUB = "home/club.json"
 CLUB_SERVICE = "https://club.avoshack.com"   # deploy/club-worker; the only address a page may send a form to
-_CLUB_FORM = re.compile(r"<!-- club-(news|hikes) -->\n")
+_CLUB_FORM = re.compile(r"<!-- club-(news|hikes|top) -->\n")
 VERSION_HOME_ASSETS = b"<!-- version-home-assets -->"
 HOME_ASSET_LINK = re.compile(rb'(?P<link>(?:href|src)=")(?P<asset>style\.css|(?:catalog-products|producers|script|shop|community)\.js)"')
 

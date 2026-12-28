@@ -77,7 +77,8 @@ class Shelves(unittest.TestCase):
         self.assertIsNone(sitegen._market(root))
         for bad in ('{"opening": []}', '{"opening": "x", "produceOpening": [], "heldPictures": [], "shopPhotos": []}', "[]", "{",
                     '{"opening": [], "produceOpening": [], "heldPictures": [], "shopPhotos": [], "photos": {"../private": {"alt": "x", "height": 1, "shelf": ""}}}',
-                    '{"opening": [], "produceOpening": [], "heldPictures": [], "shopPhotos": [], "withdrawHeld": "yes"}'):
+                    '{"opening": [], "produceOpening": [], "heldPictures": [], "shopPhotos": [], "withdrawHeld": "yes"}',
+                    '{"opening": [], "produceOpening": [], "heldPictures": [], "shopPhotos": [], "keepNewsletter": 1}'):
             (root / sitegen.MARKET).write_text(bad)
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 sitegen._market(root)
@@ -174,6 +175,23 @@ class Pages(unittest.TestCase):
         self.assertFalse([rel for rel in same for data in gone.values() if rel.encode() in data])
         picture.write_bytes(b"a better photo")
         self.assertEqual(files(withdrawHeld=True)[products[0]["image"]], b"a better photo")
+
+    def test_newsletter_page_stays_as_published_only_when_the_choices_say_so(self):
+        choices = self.repo / "hass/templates" / sitegen.MARKET
+        kept = choices.read_text(encoding="utf-8")
+        self.addCleanup(choices.write_text, kept, encoding="utf-8")
+
+        def files(text):
+            choices.write_text(text, encoding="utf-8")
+            return sitegen.publish_files(self.content, self.repo, today=date(2026, 12, 28))
+
+        page = "newsletter/index.html"
+        before = sitegen._newsletter_page(self.content, self.repo / "hass/templates", date(2026, 12, 28))
+        stays = files(json.dumps({**json.loads(kept), "keepNewsletter": True}))
+        self.assertEqual(stays[page], before)
+        self.assertNotIn(b"?v=", stays[page])
+        self.assertEqual({**stays, page: self.files[page]}, self.files)  # every other file is the same
+        self.assertEqual(files(json.dumps({**json.loads(kept), "keepNewsletter": False})), self.files)
 
     def test_active_deal_sits_between_the_welcome_and_the_shelves(self):
         self.assertNotIn("weekly-specials", self.files["index.html"].decode())

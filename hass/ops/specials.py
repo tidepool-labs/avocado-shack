@@ -115,6 +115,8 @@ def _add(content, args, ctx):
         return refused
     specials = copy.deepcopy(_list(content))
     live = [sp for sp in specials if (iso_day(sp["end"]) or today) >= today]
+    if args.get("clearExpired") and len(specials) >= MAX_SPECIALS_STORED:
+        specials = live
     if len(specials) >= MAX_SPECIALS_STORED:
         return Refused(f"there are already {len(specials)} saved specials; clear the finished ones first")
     if any(_spaced(sp["title"]).casefold() == _spaced(title).casefold() and iso_day(sp["end"]) >= today for sp in live):
@@ -205,6 +207,7 @@ def _clear_expired(content, args, ctx):
 
 OPS = (
     Op("specials.add", {"title": Arg("text"), "deal": Arg("deal"), "end": Arg("date"), "start": Arg("date", required=False),
+                        "clearExpired": Arg("bool", required=False),
                         "product": Arg("id", required=False), "picture": Arg("bool", required=False),
                         "order": Arg("int", required=False, minimum=0)}, _add),
     Op("specials.edit", {"id": Arg("id"), "title": Arg("text", required=False), "deal": Arg("deal", required=False),

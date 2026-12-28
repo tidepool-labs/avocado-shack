@@ -714,7 +714,7 @@ class VoiceTests(unittest.TestCase):
 
 
 class LiveBoundaryTests(StoreTestCase):
-    """The deal line is the one place a price may appear, and the live boundary still stops it from going out from chat."""
+    """The priced deal exception is confined to the exact owner-approved change."""
 
     def draft(self, repo, *ops):
         out = repo.prepare(_req(*ops))
@@ -730,13 +730,24 @@ class LiveBoundaryTests(StoreTestCase):
         self.assertEqual(live_policy.check(self.draft(repo, *[(o["op"], o["args"]) for o in plain])), [])
         self.assertTrue(all(s.live_class == "private-only" for s in sp.SKILLS[:4]))  # a deal may carry a price: declared for all four
 
-    def test_taking_a_priced_special_off_or_clearing_it_is_private_only_too(self):
+    def test_taking_an_unsupported_price_off_keeps_the_private_boundary(self):
         repo = self.repo()
         today = shop_today()
-        repo.run(("specials.add", {"title": "Eggs", "deal": "2 for $5", "end": (today + timedelta(days=3)).isoformat()}))
+        repo.run(("specials.add", {"title": "Eggs", "deal": "2 for 5 dollars", "end": (today + timedelta(days=3)).isoformat()}))
         remove = sp.SPECIALS_REMOVE.plan({"special": "eggs"}, types.SimpleNamespace(today=today, content=types.SimpleNamespace(
             store=repo.store(), products=[])))
         self.assertIn("protected sentences: prices", live_policy.check(self.draft(repo, *[(o["op"], o["args"]) for o in remove])))
+
+    def test_a_bound_price_removal_cannot_take_a_neighbour_with_it(self):
+        repo = self.repo()
+        for title in ("Eggs", "Figs"):
+            repo.run(("specials.add", {"title": title, "deal": "2 for $5",
+                                       "end": (shop_today() + timedelta(days=3)).isoformat()}))
+        for sid in ("eggs", "figs"):
+            draft = self.draft(repo, ("specials.remove", {"id": sid}))
+            self.assertEqual(live_policy.check(draft), [])
+            draft["records"][0]["after"].pop("specials")
+            self.assertIn("protected sentences: prices", live_policy.check(draft))
 
     def test_the_editor_still_refuses_a_price_in_the_title_and_markup_in_the_deal(self):
         repo = self.repo()

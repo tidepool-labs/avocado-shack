@@ -467,6 +467,38 @@ class OwnerOffers(unittest.TestCase):
             with self.assertRaises(ValueError):
                 screen(before, after)
 
+    @unittest.skipUnless(os.environ.get("PLAYWRIGHT_MODULE"), "requires installed browser")
+    def test_preview_on_the_new_opening_reads_the_offer_and_last_day(self):
+        chat, _ = self.chat()
+        self.say(chat, "strawberries 2 for 7 through Friday")
+        card, = self.waiting(chat)
+        rendered = chat.conv.editor.render_draft(card["change_id"])
+        record = rendered["records"][0]
+        target = preview.target_for(record, today=shop_today(chat.now))
+        self.assertEqual(target.get("specialDays"), ["2026-11-13"])
+        mixed = {**record, "after": {**record["after"], "intro": "Another introduction."}}
+        self.assertNotIn("specialDays", preview.target_for(mixed, today=shop_today(chat.now)))
+        original = rendered["files"][INDEX]
+        opening = b'<section class="welcome-hero"><h1>Shop opening</h1></section>'
+        files = {**rendered["files"], INDEX: re.sub(rb'<section class="hero".*?</section>', opening, original, count=1, flags=re.S)}
+        self.assertIn(b'class="welcome-hero"', files[INDEX])
+        # The editor fixture has no stylesheet. Use the actual site's tracked assets under the draft overlay.
+        run = preview.Previewer(REPO_ROOT).capture
+        out = chat.kit.repo.state / "private.png"
+        result = run(files, target, out)
+        self.assertTrue(result["ok"], result)
+        for key in ("specialsShown", "specialDates", "specialPictures", "noPosts", "noHorizontalOverflow"):
+            self.assertTrue(result["checks"][key] and result["checks"]["desktop:" + key])
+        for change, check in (({**target, "specialDays": ["2026-11-12"]}, "specialDates"),
+                              ({**target, "specials": [{"title": "strawberries", "deal": "2 for 8"}]}, "specialsShown")):
+            result = run(files, change, out, viewports=("phone",))
+            self.assertFalse(result["ok"])
+            self.assertFalse(result["checks"][check])
+        empty = preview.target_for({**record, "before": record["after"], "after": record["before"]}, today=shop_today(chat.now))
+        self.assertEqual(empty["specialDays"], [])
+        self.assertFalse(run(files, empty, out, viewports=("phone",))["ok"])
+        self.assertTrue(run({}, empty, out, viewports=("phone",))["ok"])
+
 
 class OpTests(StoreTestCase):
     def test_add_edit_remove_and_undo_round_trip_returns_the_identical_page(self):

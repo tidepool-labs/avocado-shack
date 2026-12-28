@@ -7,19 +7,6 @@ Migration passed. Completion report and evidence: reports/hermes-handoff/.
 
 # Avocado Shack build ledger
 
-## AGE-10078 — Owner newsletters (December 28, 2026)
-
-The website letter uses the approved newsletter template, keeps earlier letters
-and leaves signup alone. Owner text and locally read pages share the same
-preview, approval, readback and undo. Uncertain words or an advert need a new
-copy. The local release fixture uses a throwaway site. Nothing sends mail.
-
-## AGE-10078 — Weekly offers (December 28, 2026)
-
-Owner chat previews one exact website offer and its last day. The shop calendar
-uses Pacific time. The existing approval, expiry and undo paths apply. Fixture
-checks cover both phone and desktop. Installation is separate.
-
 ## AGE-596 — Private shop dashboard (December 26, 2026)
 
 The [owner dashboard](docs/hass/OWNER-DASHBOARD.md) shows the source and time of a till

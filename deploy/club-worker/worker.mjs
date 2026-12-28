@@ -57,14 +57,18 @@ async function mail(env, to, subject, lines) {
   if (!await count("all", env.OPEN === "yes" ? MAILS.all : MAILS.test)) return false;   // the same for every address, and a limit of the day only
   // An address that had its share gets nothing, and the visitor must not notice: it would tell him that we know the address. So the same call
   // is made, as long and as likely to fail, with an empty mail to the address Resend keeps for tests.
-  if (!await count(await print(to), MAILS.day, MAILS.week)) [to, subject, lines] = [NOBODY, "Not sent: enough mails to one address", []];
+  const one = await print(to), counted = await count(one, MAILS.day, MAILS.week);
+  if (!counted) [to, subject, lines] = [NOBODY, "Not sent: enough mails to one address", []];
   try {
     const got = await fetch("https://api.resend.com/emails", {
       method: "POST", signal: AbortSignal.timeout(10000), headers: { authorization: `Bearer ${env.RESEND_KEY}`, "content-type": "application/json" },
       body: JSON.stringify({ from: FROM, reply_to: "hello@avoshack.com", to: [to], subject, text: [...lines, "", "--", SHOP].join("\n") }),
     });
-    return got.ok && typeof (await got.json()).id === "string";
-  } catch { return false; }
+    if (got.ok && typeof (await got.json()).id === "string") return true;
+  } catch { /* no answer is a no */ }
+  // A mail that didn't go is no share used up. Else the page would later speak of our mail, and there is none. The day's total keeps it.
+  if (counted) await db.prepare("UPDATE mails SET n = n - 1 WHERE day = ? AND who = ?").bind(day, one).run();
+  return false;
 }
 
 // ---- the forms
@@ -94,13 +98,13 @@ async function join(env, data, home) {
   const to = address(data.email), letter = +(data.newsletter === true), hikes = +(data.hikes === true);
   if (!letter && !hikes) throw new Told(400, "Choose at least one kind of update.");
   const row = await (await store(env)).prepare(`INSERT INTO readers (email, k, ask_newsletter, ask_hikes, asked, ask_words) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-    ON CONFLICT(email) DO UPDATE SET ask_newsletter = MAX(ask_newsletter, ?3) AND NOT newsletter, ask_hikes = MAX(ask_hikes, ?4) AND NOT hikes,
-      asked = CASE WHEN ask_newsletter OR ask_hikes THEN asked ELSE ?5 END, ask_words = ?6 RETURNING *`)   // to ask again doesn't start the seven days again
-    .bind(to, newKey(), letter, hikes, Date.now(), WORDS).first();
+    ON CONFLICT(email) DO UPDATE SET ask_newsletter = MAX(ask_newsletter AND asked >= ?7, ?3) AND NOT newsletter, ask_hikes = MAX(ask_hikes AND asked >= ?7, ?4) AND NOT hikes,
+      asked = CASE WHEN (ask_newsletter OR ask_hikes) AND asked >= ?7 THEN asked ELSE ?5 END, ask_words = ?6 RETURNING *`)   // to ask again doesn't start the seven days again; what is older is gone, also before the night
+    .bind(to, newKey(), letter, hikes, Date.now(), WORDS, Date.now() - KEEP.asked * DAY).first();
   const link = `${home}/you?k=${row.k}`;
   const sent = await mail(env, to, ...(row.ask_newsletter || row.ask_hikes
     ? ["Please confirm: news from the Avocado Shack", ["Somebody, we hope you, asked us to send this address:", ...lists(row, "ask_").map((l) => `- ${l}`), "", "To say yes, open this link and press the button:", link, "",
-      `If it wasn't you, do nothing. You are not on any list by this mail, and the request is deleted after ${KEEP.asked} days.`]]
+      `If it wasn't you, do nothing. You are not on any list by this mail, and we delete the request after ${when(row.asked + KEEP.asked * DAY)}.`]]
     : ["You are on our list already", ["This address already gets:", ...lists(row).map((l) => `- ${l}`), "", "To leave, open this link:", link]]));
   // The same answer whether or not we know the address: the page must not tell a stranger who is on the list.
   if (!sent) throw new Told(503, "Our mail didn’t go out, so this sign-up isn’t done yet. Please try again tomorrow.");

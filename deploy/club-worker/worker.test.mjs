@@ -198,6 +198,37 @@ test("an address that had its share of mails looks to a stranger like one we nev
   assert.doesNotMatch(JSON.stringify(s.sink), /ann@|k=/);
 });
 
+test("a mail service that was down uses up nobody's mails: when it is back, the mail comes", async () => {
+  for (const down of [false, "never answers"]) for (const [path, data] of [["subscriptions", { newsletter: true }], ["rsvps", { eventId: "bluff", name: "Ann", partySize: 1 }]]) {
+    const s = shop(), go = () => s.post(path, { email: "ann@example.com", ...data });
+    s.here.mailWorks = down;
+    for (let i = 0; i < 7; i++) assert.match(JSON.stringify(await go()), /didn’t go out/);
+    s.here.mailWorks = true;
+    for (let i = 0; i < 4; i++) assert.equal((await go()).status, 200);
+    assert.deepEqual([s.inbox.length, s.sink.length], [3, 1]);   // and the limit holds as before
+  }
+});
+
+test("asked again after the seven days and before the night: only what he asks for now, and his new link lives", async () => {
+  const s = shop(), ask = (days, what) => at(days, () => s.post("subscriptions", { email: "ann@example.com", ...what }));
+  await ask(0, { hikes: true });
+  await ask(7.05, { newsletter: true });
+  assert.doesNotMatch(s.inbox[1].text, /Hiking/);
+  await at(7.4, () => worker.scheduled({}, s.env));
+  await at(13, () => s.press(s.link(), "Yes"));
+  assert.deepEqual(on(s), [["ann@example.com", 1, 0]]);
+  await ask(20, { hikes: true });   // the same for a reader: his new wish isn't cleared with an old one
+  await ask(27.05, { hikes: true });
+  await at(27.4, () => worker.scheduled({}, s.env));
+  assert.equal(s.rows("readers")[0].ask_hikes, 1);
+  // The mail names the day, so that a second one late in the week doesn't promise seven more.
+  const t = shop();
+  await t.post("subscriptions", { email: "bob@example.com", newsletter: true });
+  await at(6, () => t.post("subscriptions", { email: "bob@example.com", newsletter: true }));
+  const until = t.inbox.map((m) => /delete the request after (.+)\./.exec(m.text)[1]);
+  assert.equal(until[0], until[1]);
+});
+
 test("mails asked for at the same moment count too", async () => {
   const s = shop(), news = () => s.post("subscriptions", { email: "ann@example.com", newsletter: true }), prepare = s.env.DB.prepare;
   for (const d of [0, 1]) await at(d, async () => { for (let i = 0; i < 3 - d; i++) await news(); });

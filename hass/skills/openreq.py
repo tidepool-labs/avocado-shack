@@ -23,6 +23,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from hass import nl_prep
+from hass.ops import catalog
 
 TABLE = """CREATE TABLE IF NOT EXISTS open_requests(request_id INTEGER PRIMARY KEY AUTOINCREMENT, provider_id TEXT NOT NULL,
   owner TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('open','drafted','closed','expired','cancelled','superseded')),
@@ -364,7 +365,7 @@ def _tokens(text) -> list:
     return [w for w in nl_prep.tokens(text or "") if w not in FILLER]
 
 
-def pick_candidate(text: str, ask: dict):
+def pick_candidate(text: str, ask: dict, *, product_parts=None):
     """A choice from the options we listed: its number ("2", "the second one") or its name ("the big sur one"). The id of the
     one option the words name, else None (no match, or more than one). ``ask`` = {"ids": [...], "names": [...]}."""
     ids, names = ask.get("ids") or [], ask.get("names") or []
@@ -376,6 +377,15 @@ def pick_candidate(text: str, ask: dict):
         word = choice.group(1)
         n = int(word) if word.isdigit() else ORDINALS[word]
         return ids[n - 1] if 1 <= n <= len(ids) else None
+    if product_parts and product_parts[1]:
+        rest, measures = product_parts
+        wanted = set(_tokens(rest))
+        hits = []
+        for ident, name in zip(ids, names):
+            label, sizes = catalog.product_measure_parts(name)
+            if measures <= sizes and wanted <= set(_tokens(label)):
+                hits.append(ident)
+        return hits[0] if len(hits) == 1 else None
     wanted = _tokens(text)
     if not wanted:
         return None
@@ -394,13 +404,23 @@ def cheap_answer(slot, text: str, *, ask=None, content=None, aliases=None, today
     if not 1 <= len(words) <= CHEAP_WORDS or EXTRA & set(re.findall(r"[a-z']+", text.lower())):
         return False, None  # long, or it says more than the answer ("... and call it ..."): the model reads it
     if slot.kind.endswith("_ref"):
-        chosen = pick_candidate(text, ask or {})
+        ask = ask or {}
+        parts = catalog.product_measure_parts(text) if slot.kind == "product_ref" else None
+        chosen = pick_candidate(text, ask, product_parts=parts)
         if chosen is not None:
             return True, chosen
         if content is None:
             return False, None
         resolver = kinds.RESOLVERS[slot.kind]
         res = resolver(content, text, aliases) if slot.kind in ("product_ref", "maker_ref") else resolver(content, text)
+        if parts and parts[1] and ask.get("ids") and res.status == "one" and not res.via:
+            # A size reply to a list may not jump to a pack the list did not offer.
+            offer_ids, labels = ask["ids"], ask.get("names") or []
+            if len(offer_ids) != len(labels) or not any(
+                res.value == ident and parts[1] <= catalog.product_measure_parts(label)[1]
+                for ident, label in zip(offer_ids, labels)
+            ):
+                return False, None
     elif slot.kind == "day":
         if today is None:
             return False, None

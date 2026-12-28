@@ -255,6 +255,18 @@ test("closed: the forms say so and keep nothing, the links in old mails still wo
   assert.equal((await s.post("subscriptions", { email: "eve@example.com", newsletter: true })).status, 503);
 });
 
+test("each link deletes what its page says, and only that", async () => {
+  const s = shop();
+  await s.post("subscriptions", { email: "ann@example.com", newsletter: true });
+  await s.post("rsvps", { eventId: "bluff", email: "ann@example.com", name: "Ann", partySize: 1 });
+  const [news, hike] = [s.link(0), s.link(1)];
+  assert.match((await s.press(news, "delete my address from the list")).text, /A place on a hike is kept apart/);
+  assert.deepEqual([s.rows("readers").length, s.rows("places").length], [0, 1]);
+  await s.post("subscriptions", { email: "ann@example.com", newsletter: true });
+  assert.match((await s.press(hike, "Cancel this")).text, /News by mail is kept apart/);
+  assert.deepEqual([s.rows("readers").length, s.rows("places").length], [1, 0]);
+});
+
 test("every night: unconfirmed after 7 days, places 14 days after the hike, and a moved hike keeps its guests", async () => {
   const s = shop(), night = (days) => at(days, () => worker.scheduled({}, s.env));
   const soon = new Date(Date.now() + DAY).toISOString().slice(0, 19) + "Z";
@@ -271,9 +283,9 @@ test("every night: unconfirmed after 7 days, places 14 days after the hike, and 
   assert.deepEqual([on(s), s.rows("readers")[0].ask_hikes, s.rows("places").length, s.rows("mails").length], [[["yes@example.com", 1, 0]], 0, 1, 0]);
   s.here.hikes = null;
   const hike = (Date.parse(HIKE.startsAt) - Date.now()) / DAY;
-  await assert.rejects(night(hike + 20));   // no list of hikes: his hike may have been moved, so he stays
+  await assert.rejects(night(hike + 13));   // no list of hikes: the night fails, but what we promised is kept, by the day we last read
   assert.equal(s.rows("places").length, 1);
-  await assert.rejects(night(hike + 61));   // but not for ever
+  await assert.rejects(night(hike + 15));
   assert.equal(s.rows("places").length, 0);
   s.here.hikes = [HIKE];
   await s.post("rsvps", { eventId: "bluff", email: "ann@example.com", name: "Ann", partySize: 1 });

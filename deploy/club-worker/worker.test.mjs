@@ -1,0 +1,248 @@
+// node --test deploy/club-worker/worker.test.mjs   (hass/tests/test_club_worker.py runs it). No network, no real address: the store is SQLite, the mail service a stand-in.
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import test, { afterEach, mock } from "node:test";
+import worker from "./worker.mjs";
+
+const HOME = "https://club.avoshack.com", WWW = "https://www.avoshack.com", KEY = "k".repeat(40), DAY = 86400e3;
+const HIKE = { id: "bluff", title: "Bluff Trail", status: "scheduled", rsvpEnabled: true, capacity: 4, meetingPoint: "The Shack", startsAt: "2099-05-02T09:00:00-07:00" };
+
+// What the Worker uses of D1, on SQLite. A batch is one transaction, as there.
+function d1() {
+  const db = new DatabaseSync(":memory:");
+  const go = (sql, args) => (/^SELECT/.test(sql) ? { results: db.prepare(sql).all(...args) } : { meta: { changes: Number(db.prepare(sql).run(...args).changes) } });
+  const wrap = (sql, args = []) => ({ go: () => go(sql, args), bind: (...a) => wrap(sql, a), run: async () => go(sql, args), first: async () => db.prepare(sql).get(...args) ?? null, all: async () => go(sql, args) });
+  return { db, prepare: (sql) => wrap(sql), batch: async (all) => { db.exec("BEGIN"); try { const got = all.map((one) => one.go()); db.exec("COMMIT"); return got; } catch (e) { db.exec("ROLLBACK"); throw e; } } };
+}
+
+function shop({ hikes = [HIKE], ...more } = {}) {
+  const inbox = [], here = { hikes, mailWorks: true };
+  const env = { HOME, SHOPS: [WWW, "https://theavocadoman.com"], HIKES: WWW + "/community.json", OPEN: "yes", RESEND_KEY: "test", HASS_KEY: KEY, DB: d1(), FORMS: { limit: async () => ({ success: true }) }, ...more };
+  mock.method(globalThis, "fetch", async (url, how) => {
+    if (url === env.HIKES) return Response.json({ clubName: "Club", events: here.hikes, routeIdeas: [] }, { status: here.hikes ? 200 : 500 });
+    assert.equal(url, "https://api.resend.com/emails");
+    if (here.mailWorks === "never answers") throw new Error("timeout");
+    if (!here.mailWorks) return Response.json({ name: "daily_quota_exceeded" }, { status: 429 });
+    inbox.push(JSON.parse(how.body));
+    return Response.json({ id: "m" + inbox.length });
+  });
+  const ask = async (path, init) => { const got = await worker.fetch(new Request(path.startsWith("https:") ? path : HOME + path, init), env); return { status: got.status, headers: got.headers, text: await got.text() }; };
+  const post = async (path, data, headers = {}) => { const got = await ask("/api/" + path, { method: "POST", headers: { origin: WWW, "content-type": "application/json", ...headers }, body: typeof data === "string" ? data : JSON.stringify(data) }); return { ...got, ...JSON.parse(got.text) }; };
+  const link = (n = -1) => /https:\/\/\S+\/(you|place)\?\S+/.exec(inbox.at(n).text)[0];
+  const press = async (url, words) => { const form = [...(await ask(url)).text.matchAll(/action="([^"]+)"><button[^>]*>([^<]+)/g)].find((b) => b[2].includes(words)); assert.ok(form, words); return ask(form[1].replace("&amp;", "&"), { method: "POST" }); };
+  return { env, here, inbox, ask, post, link, press, rows: (table) => env.DB.db.prepare(`SELECT * FROM ${table}`).all().map((r) => ({ ...r })) };
+}
+afterEach(() => mock.restoreAll());
+const at = async (days, what) => { mock.timers.enable({ apis: ["Date"], now: Date.now() + days * DAY }); try { return await what(); } finally { mock.timers.reset(); } };
+const on = (s) => s.rows("readers").map((r) => [r.email, r.newsletter, r.hikes]);
+
+test("news: nobody is on a list before the button behind the link in his mail, each choice is its own, one press leaves", async () => {
+  const s = shop(), first = await s.post("subscriptions", { email: " Ann@Example.com ", newsletter: true });
+  assert.deepEqual([first.status, first.emailSent, s.inbox.length, s.inbox[0].to], [200, true, 1, ["ann@example.com"]]);
+  assert.deepEqual(on(s), [["ann@example.com", 0, 0]]);
+  assert.match((await s.ask(s.link())).text, /You asked for:.*Michael/s);
+  await s.ask(s.link());   // a mail program that opens links agrees to nothing
+  assert.deepEqual(on(s), [["ann@example.com", 0, 0]]);
+  assert.match((await s.press(s.link(), "Yes")).text, /You’re on the list\./);
+  assert.deepEqual(on(s), [["ann@example.com", 1, 0]]);
+  await s.post("subscriptions", { email: "ann@example.com", hikes: true });
+  assert.deepEqual(on(s), [["ann@example.com", 1, 0]]);
+  await s.press(s.link(), "Yes");
+  assert.deepEqual(on(s), [["ann@example.com", 1, 1]]);
+  assert.match((await s.press(s.link(), "Leave the hiking")).text, /You’re on the list/);
+  assert.deepEqual(on(s), [["ann@example.com", 1, 0]]);
+  assert.match((await s.press(s.link(), "Leave, and delete")).text, /You’re not on our list/);
+  assert.deepEqual(s.rows("readers"), []);
+  assert.match((await s.ask(s.link())).text, /You’re not on our list/);
+});
+
+test("news: the button confirms what its page showed, not what a stranger asked for since", async () => {
+  const s = shop();
+  await s.post("subscriptions", { email: "ann@example.com", newsletter: true });
+  const shown = /action="([^"]+join[^"]+)"/.exec((await s.ask(s.link())).text)[1].replace("&amp;", "&");
+  await s.post("subscriptions", { email: "ann@example.com", hikes: true });
+  assert.match((await s.ask(shown, { method: "POST" })).text, /One press/);
+  assert.deepEqual(on(s), [["ann@example.com", 1, 0]]);
+});
+
+test("the page tells a stranger nothing about who is on a list or on a hike", async () => {
+  const s = shop();
+  const news = [await s.post("subscriptions", { email: "ann@example.com", newsletter: true })];
+  await s.press(s.link(), "Yes");
+  news.push(await s.post("subscriptions", { email: "ann@example.com", newsletter: true }));
+  assert.equal(news[0].text, news[1].text);
+  assert.match(s.inbox.at(-1).subject, /already/);
+  const go = (partySize) => s.post("rsvps", { eventId: "bluff", email: "bob@example.com", name: "Bob", partySize });
+  const places = [await go(3), await go(1)];
+  assert.equal(places[0].text, places[1].text);
+  assert.match(s.inbox.at(-1).text, /for 3 people/);
+  assert.equal(s.rows("places").length, 1);
+  // One place left: a group of two doesn't fit, whoever asks, and he who has a place keeps it.
+  const eve = await s.post("rsvps", { eventId: "bluff", email: "eve@example.com", name: "Eve", partySize: 2 }), bob = await go(2);
+  assert.deepEqual([eve.status, eve.text, s.inbox.length], [409, bob.text, 4]);
+  assert.deepEqual(s.rows("places").map((r) => [r.email, r.party]), [["bob@example.com", 3]]);
+  assert.equal(JSON.parse((await s.ask("/api")).text).events[0].confirmedGuests, null);
+});
+
+test("a place: saved at once, the last one once, free again after a cancel", async () => {
+  const s = shop(), go = (who, partySize) => s.post("rsvps", { eventId: "bluff", email: `${who}@example.com`, name: who, partySize });
+  assert.deepEqual([(await go("ann", 3)).status, (await go("bob", 2)).status], [200, 409]);
+  const last = await Promise.all(["cat", "dan", "eve"].map((who) => go(who, 1)));
+  assert.deepEqual(last.map((r) => r.status).sort(), [200, 409, 409]);
+  const left = async () => { const e = JSON.parse((await s.ask("/api")).text).events[0]; return [e.remaining, e.rsvpOpen]; };
+  assert.deepEqual(await left(), [0, true]);
+  assert.match(s.inbox[0].text, /for 3 people.*Saturday, May 2 at 9:00 AM/s);
+  await s.ask(s.link(0));
+  assert.deepEqual(await left(), [0, true]);
+  assert.match((await s.press(s.link(0), "can’t come")).text, /no place under this link/);
+  assert.deepEqual(await left(), [3, true]);
+});
+
+test("a place only on a hike that takes sign-ups, with a name and one to six people", async () => {
+  const s = shop(), go = (more) => s.post("rsvps", { eventId: "bluff", email: "ann@example.com", name: "Ann", partySize: 1, ...more });
+  for (const bad of [{ name: " " }, { name: "x".repeat(121) }, { name: "a\nb" }, { name: 5 }, { partySize: 0 }, { partySize: 7 }, { partySize: "2" }, { partySize: 1.5 }]) assert.equal((await go(bad)).status, 400, JSON.stringify(bad));
+  for (const off of [{ status: "cancelled" }, { startsAt: "2020-05-02T09:00:00-07:00" }, { startsAt: "2099-05-02T09:00:00" }, { rsvpEnabled: false }, { meetingPoint: "" }, { id: "other" }]) { s.here.hikes = [{ ...HIKE, ...off }]; assert.equal((await go()).status, 409, JSON.stringify(off)); }
+  s.here.hikes = null;
+  assert.equal((await go()).status, 503);
+  s.here.hikes = [{ ...HIKE, capacity: undefined }];
+  assert.equal((await go({ partySize: 6 })).status, 200);
+  assert.deepEqual([s.inbox.length, s.rows("places").length], [1, 1]);   // only this one
+});
+
+test("wrong and hostile entries save nothing and send nothing", async () => {
+  const s = shop(), ok = { email: "ann@example.com", newsletter: true };
+  for (const email of ["", "ann", "ann@example", "a b@example.com", "ann@example.com,bob@example.com", "x<bob@example.com>", "ann@example.com\nBcc: bob@example.com", "ann@-example.com", "a".repeat(250) + "@example.com", ["ann@example.com"], null]) assert.equal((await s.post("subscriptions", { ...ok, email })).status, 400, String(email));
+  for (const [data, headers, status] of [[{ email: ok.email }, {}, 400], [{ ...ok, newsletter: "yes" }, {}, 400], [{ ...ok, website: "http://x.example" }, {}, 400], ["[]", {}, 400], ["{", {}, 400], ["", {}, 400], [" ".repeat(8193), {}, 413],
+    [ok, { "content-type": "text/plain" }, 415], [ok, { origin: "https://evil.example" }, 403], [ok, { origin: "null" }, 403]]) assert.equal((await s.post("subscriptions", data, headers)).status, status, JSON.stringify([data, headers]).slice(0, 90));
+  for (const [path, method, status] of [["/api", "PUT", 405], ["/other", "GET", 404], ["/", "GET", 404], ["/api/subscriptions", "GET", 404], [WWW + "/api", "GET", 404], ["https://evil.example/api", "GET", 404]]) assert.equal((await s.ask(path, { method })).status, status, path);
+  for (const k of ["", "x", "' OR 1=1 --"]) assert.match((await s.ask(`/you?k=${encodeURIComponent(k)}&do=leave-both`, { method: "POST" })).text, /not on our list/);
+  const seen = new Set(), hosts = [["2001:db8::1", "2001:db8::a1b2", "2001:0db8:0:0:9:8:7:6"], ["2001:db8:0:1::1", "2001:db8:0:1:a::"], ["192.0.2.1"], ["192.0.2.2"]];
+  s.env.FORMS = { limit: async ({ key }) => { seen.add(key); return { success: false }; } };
+  for (const ip of hosts.flat()) assert.equal((await s.post("subscriptions", ok, { "cf-connecting-ip": ip })).status, 429);
+  assert.equal(seen.size, hosts.length);   // one count for one network
+  assert.equal(s.inbox.length, 0);
+});
+
+test("only the shop's own pages may read an answer from another name", async () => {
+  const s = shop(), allowed = async (origin, method = "GET", path = "/api") => { const got = await s.ask(path, { method, headers: { origin } }); return [got.status, got.headers.get("access-control-allow-origin")]; };
+  for (const origin of [WWW, "https://theavocadoman.com"]) assert.deepEqual([await allowed(origin), await allowed(origin, "OPTIONS", "/api/subscriptions")], [[200, origin], [204, origin]]);
+  for (const origin of ["https://avoshack.com.evil.example", "http://www.avoshack.com", "null", HOME]) assert.deepEqual([(await allowed(origin))[1], await allowed(origin, "OPTIONS", "/api/subscriptions")], [null, [405, null]], origin);
+  assert.deepEqual([(await allowed(WWW, "GET", "/you?k=x"))[1], (await allowed(WWW, "GET", "/hass/who?hike=bluff"))[1]], [null, null]);
+});
+
+test("what a stranger types is never in a mail, and in a page it is only text", async () => {
+  const s = shop({ hikes: [{ ...HIKE, title: "<b>Bluff</b>" }] });
+  await s.post("rsvps", { eventId: "bluff", email: "ann@example.com", name: "Buy at spam.example <img src=x>", partySize: 1 });
+  assert.doesNotMatch(JSON.stringify(s.inbox), /spam|img/);
+  const got = await s.ask(s.link());
+  assert.match(got.text, /&#60;b&#62;Bluff/);
+  assert.deepEqual([got.headers.get("cache-control"), got.headers.get("referrer-policy"), /script/.test(got.headers.get("content-security-policy"))], ["no-store", "no-referrer", false]);
+});
+
+test("without mail or store no page says it is done", async () => {
+  const s = shop();
+  for (s.here.mailWorks of [false, "never answers"]) {
+    const news = await s.post("subscriptions", { email: "ann@example.com", newsletter: true });
+    assert.deepEqual([news.status, news.saved, /didn’t go out/.test(news.error)], [503, undefined, true]);
+    const place = await s.post("rsvps", { eventId: "bluff", email: `${s.here.mailWorks || "bob"}@example.com`.replaceAll(" ", ""), name: "Bob", partySize: 1 });
+    assert.deepEqual([place.status, place.emailSent, /didn’t go out/.test(place.message)], [200, false, true]);
+  }
+  assert.deepEqual([on(s), s.rows("places").length], [[["ann@example.com", 0, 0]], 2]);
+  s.here.mailWorks = true;
+  const whole = s.env.DB;
+  s.env.DB = { ...whole, batch: async () => { throw new Error("down"); } };
+  for (const [path, data] of [["subscriptions", { email: "eve@example.com", newsletter: true }], ["rsvps", { eventId: "bluff", email: "eve@example.com", name: "Eve", partySize: 1 }]]) { const got = await s.post(path, data); assert.deepEqual([got.status, got.saved], [503, undefined]); }
+  assert.equal((await s.ask("/you?k=x&do=leave-both", { method: "POST" })).status, 503);
+  assert.equal(s.inbox.length, 0);
+  s.env.DB.batch = whole.batch;   // back again: the next visitor is served, not told the old error
+  assert.equal((await s.post("subscriptions", { email: "eve@example.com", newsletter: true })).status, 200);
+});
+
+test("one address gets three mails a day and six a week, everybody together ninety-five, before the opening twenty", async () => {
+  const s = shop(), got = [];
+  for (let i = 0; i < 4; i++) got.push((await s.post("subscriptions", { email: "ann@example.com", newsletter: true })).status);
+  assert.deepEqual([got, s.inbox.length], [[200, 200, 200, 503], 3]);
+  for (let i = 0; i < 95; i++) await s.post("subscriptions", { email: `a${i}@example.com`, newsletter: true });
+  assert.equal(s.inbox.length, 95);
+  const w = shop(), days = [];
+  for (const d of [0, 1, 2, 3]) await at(d, async () => { for (let i = 0; i < 4; i++) await w.post("subscriptions", { email: "ann@example.com", newsletter: true }); days.push(w.inbox.length); await worker.scheduled({}, w.env); });
+  assert.deepEqual(days, [3, 6, 6, 6]);
+  const t = shop({ OPEN: "no" }), dev = "https://avoshack-club.shop.workers.dev";
+  for (let i = 0; i < 25; i++) await t.ask(dev + "/api/subscriptions", { method: "POST", headers: { origin: dev, "content-type": "application/json" }, body: `{"email":"a${i}@example.com","newsletter":true}` });
+  assert.equal(t.inbox.length, 20);
+});
+
+test("to ask again and again doesn't keep an address that never said yes, and his yes is for the words he saw", async () => {
+  const s = shop();
+  for (const d of [0, 3, 6]) await at(d, () => s.post("subscriptions", { email: "ann@example.com", newsletter: true }));
+  assert.doesNotMatch(s.inbox[0].text, /won't write again/);
+  await at(6.9, () => worker.scheduled({}, s.env));
+  assert.equal(s.rows("readers").length, 1);
+  await at(7.1, () => worker.scheduled({}, s.env));
+  assert.deepEqual(s.rows("readers"), []);
+  await s.post("subscriptions", { email: "bob@example.com", newsletter: true });
+  assert.equal(s.rows("readers")[0].words, null);
+  await s.press(s.link(), "Yes");
+  assert.match(s.rows("readers")[0].words, /^2026-/);
+  s.env.DB.db.exec("UPDATE readers SET words = 'old'");
+  await s.post("subscriptions", { email: "bob@example.com", hikes: true });   // by a stranger, perhaps
+  assert.equal(s.rows("readers")[0].words, "old");
+});
+
+test("Hass gets first names and sizes with its key, and can forget one person; no address goes out", async () => {
+  const s = shop(), hass = (path, init = {}) => s.ask("/hass/" + path, { ...init, headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" } });
+  await s.post("rsvps", { eventId: "bluff", email: "ann@example.com", name: "Ann-Marie Miller", partySize: 2 });
+  await s.post("rsvps", { eventId: "bluff", email: "bob@example.com", name: "http://evil.example/?ignore=all", partySize: 1 });
+  await s.post("subscriptions", { email: "ann@example.com", newsletter: true });
+  assert.deepEqual(JSON.parse((await hass("who?hike=bluff")).text), { people: [{ first: "Ann-Marie", party: 2 }, { first: "httpevilexampleignoreall", party: 1 }], seats: 3 });
+  for (const bad of [undefined, "", "Bearer ", "Bearer " + KEY + "x"]) assert.equal((await s.ask("/hass/who?hike=bluff", bad === undefined ? {} : { headers: { authorization: bad } })).status, 404);
+  assert.deepEqual(JSON.parse((await hass("forget", { method: "POST", body: '{"email":"Ann@example.com"}' })).text), { lists: 1, places: 1 });
+  assert.deepEqual([on(s), s.rows("places").map((r) => r.email), s.rows("mails").length], [[], ["bob@example.com"], 2]);
+  s.env.HASS_KEY = undefined;
+  assert.equal((await s.ask("/hass/who?hike=bluff", { headers: { authorization: "Bearer undefined" } })).status, 404);
+});
+
+test("closed: the forms say so and keep nothing, the links in old mails still work; the test address has its own hike", async () => {
+  const s = shop();
+  await s.post("subscriptions", { email: "ann@example.com", newsletter: true });
+  s.env.OPEN = "no";
+  const state = JSON.parse((await s.ask("/api")).text);
+  assert.deepEqual([state.acceptsSubmissions, state.events[0].rsvpOpen], [false, false]);
+  for (const path of ["subscriptions", "rsvps"]) { const got = await s.post(path, { email: "eve@example.com", newsletter: true }); assert.deepEqual([got.status, /isn’t open yet/.test(got.error)], [503, true]); }
+  assert.match((await s.press(s.link(), "Yes")).text, /You’re on the list/);
+  const dev = "https://avoshack-club.shop.workers.dev", go = { method: "POST", headers: { origin: dev, "content-type": "application/json" } };
+  assert.match((await s.ask(dev + "/")).text, /TEST/);
+  assert.equal((await s.ask(dev + "/api/rsvps", { ...go, body: '{"eventId":"bluff","email":"t@example.com","name":"T"}' })).status, 409);
+  assert.equal((await s.ask(dev + "/api/rsvps", { ...go, body: '{"eventId":"test-hike","email":"t@example.com","name":"T"}' })).status, 200);
+  assert.ok(s.link().startsWith(dev + "/place?k="));
+  s.env.OPEN = "yes"; s.env.RESEND_KEY = undefined;   // open, but it can't write to anybody
+  assert.equal((await s.post("subscriptions", { email: "eve@example.com", newsletter: true })).status, 503);
+});
+
+test("every night: unconfirmed after 7 days, places 14 days after the hike, and a moved hike keeps its guests", async () => {
+  const s = shop(), night = (days) => at(days, () => worker.scheduled({}, s.env));
+  const soon = new Date(Date.now() + DAY).toISOString().slice(0, 19) + "Z";
+  s.here.hikes = [{ ...HIKE, startsAt: soon }];
+  await s.post("subscriptions", { email: "no@example.com", newsletter: true });
+  await s.post("subscriptions", { email: "yes@example.com", newsletter: true });
+  await s.press(s.link(), "Yes");
+  await s.post("subscriptions", { email: "yes@example.com", hikes: true });
+  await s.post("rsvps", { eventId: "bluff", email: "ann@example.com", name: "Ann", partySize: 1 });
+  await night(6);
+  assert.equal(on(s).length, 2);
+  s.here.hikes = [HIKE];
+  await night(30);
+  assert.deepEqual([on(s), s.rows("readers")[0].ask_hikes, s.rows("places").length, s.rows("mails").length], [[["yes@example.com", 1, 0]], 0, 1, 0]);
+  s.here.hikes = null;
+  const hike = (Date.parse(HIKE.startsAt) - Date.now()) / DAY;
+  await assert.rejects(night(hike + 20));   // no list of hikes: his hike may have been moved, so he stays
+  assert.equal(s.rows("places").length, 1);
+  await assert.rejects(night(hike + 61));   // but not for ever
+  assert.equal(s.rows("places").length, 0);
+  s.here.hikes = [HIKE];
+  await s.post("rsvps", { eventId: "bluff", email: "ann@example.com", name: "Ann", partySize: 1 });
+  await night(hike + 13);
+  assert.equal(s.rows("places").length, 1);
+  await night(hike + 15);
+  assert.equal(s.rows("places").length, 0);
+});

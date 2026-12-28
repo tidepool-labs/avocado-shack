@@ -86,6 +86,36 @@ class OwnerIdeas(unittest.TestCase):
         self.assertFalse(source.read(self.c.conv, self.c.now))
         self.private()
 
+    def test_conversation_about_prices_or_receipts_is_not_a_note(self):
+        """Do not eat another request, save a fragment or let a model turn the private amount into an offer."""
+        messages = ("Avocados cost $2 each, put them on special for $3",
+                    "Set the sale price of figs at $6 until Friday",
+                    "Milk received yesterday, can you show me the listing?",
+                    "Pears $4 until Friday, can you show me the listing?",
+                    "Do we have $5 bags this week?")
+        for words in messages:
+            with self.subTest(words=words):
+                self.brain.raws = [owner.act("ask_owner", say="Which listing do you mean?")]
+                before = len(self.brain.calls)
+                self.send(words, "question")
+                self.assertEqual([p["message"]["text"] for p, _ in self.brain.calls[before:]], [words])
+        self.brain.raws = [owner.act(playbook="special", action="add", title="Avocados",
+                                     deal="$2 each", end="2027-01-03")]
+        self.assertIn("one deal at a time", self.send(messages[0], "simple-reply"))
+        self.assertEqual(self.brain.calls[-1][0]["message"]["text"], messages[0])
+        self.assertFalse(source.read(self.c.conv, self.c.now))
+        self.assertFalse(self.c.drafts())
+        self.assertFalse(self.c.commits())
+
+    def test_private_cost_connectives_and_two_complete_deals(self):
+        for word, amount in (("is", "2"), ("me", "3"), ("was", "4")):
+            with self.subTest(word=word):
+                self.send(f"Milk cost {word} ${amount} each", "deal-note")
+                self.assertIn(f"${amount}.00", self.send(ASK))
+        for join in (" and ", "\n"):
+            self.send("Pears $4 through Friday" + join + "Apples $5 through Sunday", "question")
+        self.private()
+
     def test_owner_only_and_safe_replay(self):
         for index, (sender, text, echo, kind) in enumerate((
                 ("someone else", ASK, False, "new"), ("someone else", "milk cost $2", False, "new"),
@@ -287,7 +317,7 @@ class Evidence(unittest.TestCase):
         self.assertNotIn("Reply yes", chat.replies()[0])
         self.assertEqual(len(chat.till.seen), reads)
         self.assertFalse(chat.journal())
-        self.assertEqual(chat.say("Hass avocado costs us $0.90 each"), "till-draft")
+        self.assertEqual(chat.say("Hass avocado costs us 0.90"), "till-draft")
         self.assertIn("Reply yes", chat.replies()[0])
         self.assertTrue(all(r.method == "GET" for r in chat.till.seen))
         self.assertEqual([f.cost.pack for f in source.read(chat.conv, chat.now).values() if f.cost], ["0.75"])

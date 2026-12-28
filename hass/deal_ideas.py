@@ -14,11 +14,10 @@ from hass.skills import item_intake
 
 IDEAS = re.compile(r"(?:any |show (?:me )?|suggest )?(?:weekly )?(?:deal|special) ideas[?!.]?", re.I)
 NAME = r"[^\W\d_][^\W_]*(?:[ '’\-]+[^\W_]+)*?"
-# A complete "costs us" sentence belongs to the till. Cost corrections with me/is/was belong to intake.
-NOTE = re.compile(rf"(?P<name>{NAME}) +(?P<kind>expires?|best by|received|costs?(?!\s+(?:us|me|is|was)\b))\b"
-                  r"(?P<value>.*)", re.I)
+NOTE = re.compile(rf"(?P<name>{NAME}) +(?P<kind>expires?|best by|received|costs?)\b(?P<value>.*)", re.I)
 CLEAR = re.compile(rf"clear +(?P<name>{NAME}) +(?P<kind>expiry|received|cost)", re.I)
-COST = re.compile(r"\$?((?:0|[1-9][0-9]{0,5})(?:\.[0-9]{1,2})?)(?: +(?:each|for +([1-9][0-9]{0,5})))?", re.I)
+COST = re.compile(r"(?:(?:me|is|was) +)?\$?((?:0|[1-9][0-9]{0,5})(?:\.[0-9]{1,2})?)"
+                  r"(?: +(?:each|for +([1-9][0-9]{0,5})))?", re.I)
 EXAMPLE = "Try “milk expires Jan 4” or “milk cost $2.40 each”."
 NEEDED = "Send the date, for example “milk expires Jan 4”, and the cost per item or pack."
 UNREADABLE = "I can't check the private deal notes right now. No deal was made."
@@ -28,6 +27,18 @@ TABLE = """CREATE TABLE IF NOT EXISTS deal_notes(
 
 def _fold(name):
     return " ".join(name.casefold().split())
+
+
+def _note_value(note):
+    """Keep malformed numbers and dates on the clarification path, but never take a clause from prose."""
+    raw = note["value"].casefold()
+    if re.search(r"(?:\band\b|\bor\b|[,;])\s+.+?\s+(?:costs?|expires?|best by|received)\b", raw):
+        return True  # two notes in one message, ask for just one
+    if note["kind"].casefold().startswith("cost"):
+        # "costs us" is a separate, existing till sentence. Never save part of it as a private note.
+        words = set(re.findall(r"[^\W\d_]+", raw))
+        return words <= {"me", "is", "was", "each", "for", "per", "item", "pack", "lb", "pound", "or", "and"}
+    return weekly.date_fragment(raw)
 
 
 def calendar_day(day):
@@ -216,6 +227,7 @@ def take(conv, msg, now):
     note = clear or NOTE.fullmatch(text)
     if not IDEAS.fullmatch(text):
         if (not note or read_memory(text) or len(note["name"]) > 80 or weekly._PRIVATE.search(note["name"])
+                or not clear and not _note_value(note)
                 or re.search(r"\b(?:it|that|this|they|listing|add|new|what|how|website|please|set|update|till)\b",
                              note["name"], re.I)):
             return None

@@ -1,9 +1,9 @@
 // The club service at club.avoshack.com: newsletter and hike news sign-up, hike places, and the two links in our mails (AGE-10269, README.md).
 // The rules for a sign-up and a place are those of storefront-mockup/community-server.py. What the page may say comes only from what was read back or answered.
-// Nothing a visitor typed is ever put in a mail or logged. A link's key is the only way to a person's own entry; it was sent to that address alone.
+// Nothing a visitor typed is ever put in a mail or logged. An issue goes out only when Hass asks for it with its key, once to each reader who said yes. A link's key is the only way to a person's own entry; it was sent to that address alone.
 
 const DAY = 86400e3, MOST = 8192, WORDS = "2026-12-28";   // WORDS: the version of the text on the form that he agreed to
-const MAILS = { day: 3, week: 6, all: 95, test: 20 };   // to one address in a day and in seven days; to everybody in a day (Resend's free plan stops at 100), and before the forms open
+const MAILS = { day: 3, week: 6, all: 95, news: 75, test: 20 };   // to one address in a day and in seven days; to everybody in a day (Resend's free plan stops at 100); up to where an issue may fill the day, so that sign-ups still get their mail; and before the forms open
 const KEEP = { asked: 7, hike: 14 };   // days: a sign-up nobody confirmed, a place after its hike. README and the privacy words say the same
 const NOBODY = "delivered@resend.dev";   // resend.com/docs/dashboard/emails/send-test-emails
 const SHOP = "Avocado Shack, 2190 Main Street, Morro Bay, CA 93442", FROM = "Avocado Shack <hello@avoshack.com>";
@@ -11,6 +11,8 @@ const TABLES = [
   "CREATE TABLE IF NOT EXISTS readers (email TEXT PRIMARY KEY, k TEXT NOT NULL UNIQUE, newsletter INTEGER NOT NULL DEFAULT 0, hikes INTEGER NOT NULL DEFAULT 0, ask_newsletter INTEGER NOT NULL, ask_hikes INTEGER NOT NULL, asked INTEGER NOT NULL, ask_words TEXT NOT NULL, confirmed INTEGER, words TEXT)",
   "CREATE TABLE IF NOT EXISTS places (hike TEXT NOT NULL, email TEXT NOT NULL, k TEXT NOT NULL UNIQUE, name TEXT NOT NULL, party INTEGER NOT NULL CHECK(party BETWEEN 1 AND 6), title TEXT NOT NULL, starts INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (hike, email))",
   "CREATE TABLE IF NOT EXISTS mails (day TEXT NOT NULL, who TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, who))",
+  "CREATE TABLE IF NOT EXISTS issues (list TEXT NOT NULL, id TEXT NOT NULL, words TEXT NOT NULL, PRIMARY KEY (list, id))",
+  "CREATE TABLE IF NOT EXISTS had (k TEXT NOT NULL, list TEXT NOT NULL, id TEXT NOT NULL, batch TEXT NOT NULL, at INTEGER NOT NULL, again INTEGER NOT NULL, sure INTEGER NOT NULL, PRIMARY KEY (k, list))",   // the last issue each reader got
 ];
 const SAFE = { "cache-control": "no-store", "x-content-type-options": "nosniff", "x-robots-tag": "noindex, nofollow", "referrer-policy": "no-referrer" };
 const NOT_SURE = "We can’t tell whether that was saved. Please try again in a few minutes.";
@@ -73,12 +75,12 @@ async function mail(env, to, subject, lines) {
 
 // ---- the forms
 
-async function form(request) {
+async function form(request, most = MOST) {
   if ((request.headers.get("content-type") || "").split(";")[0].trim().toLowerCase() !== "application/json") throw new Told(415, "Please use the form on the page.");
   const reader = request.body?.getReader(), text = new TextDecoder();
   let all = "", size = 0;
   for (let part; reader && !(part = await reader.read()).done;) {   // counted, not believed: a length can be missing or wrong
-    if ((size += part.value.byteLength) > MOST) { reader.cancel().catch(() => {}); throw new Told(413, "Please use the form on the page."); }
+    if ((size += part.value.byteLength) > most) { reader.cancel().catch(() => {}); throw new Told(413, "Please use the form on the page."); }
     all += text.decode(part.value, { stream: true });
   }
   let data = null;
@@ -187,6 +189,57 @@ async function same(a, b) {
   return x === y;
 }
 
+const LISTS = { newsletter: "Michael's newsletter", hikes: "news of the North Coast Hiking Club" };
+
+async function issue(env, { list, id, subject, text }) {
+  // One call sends one batch, and Hass calls again until nobody is left. Twice the same call never sends twice.
+  if (env.OPEN !== "yes" || !env.RESEND_KEY) throw new Told(503, "The club service isn't open. Nothing was sent.");
+  if (!Object.hasOwn(LISTS, list) || typeof subject !== "string" || !subject.trim() || subject.length > 150 || /[\x00-\x1f\x7f]/.test(subject) || typeof text !== "string" || !text.trim()) throw new Told(400, "An issue needs a list, its date, a subject in one line and a text. Nothing was sent.");
+  const now = Date.now(), day = new Date(now).toISOString().slice(0, 10), age = /^\d{4}-\d\d-\d\d$/.test(id) ? (Date.parse(day) - Date.parse(id)) / DAY : NaN;
+  if (!(age >= -1 && age <= 14)) throw new Told(400, "An issue goes out within 14 days of its date. Nothing was sent.");
+  const db = await store(env), words = await print(JSON.stringify([subject, text]));
+  await db.prepare("INSERT INTO issues VALUES (?, ?, ?) ON CONFLICT DO NOTHING").bind(list, id, words).run();
+  if ((await db.prepare("SELECT words FROM issues WHERE list = ? AND id = ?").bind(list, id).first()).words !== words) throw new Told(409, "This issue began to go out with other words. Nothing was sent now.");
+  if (await db.prepare("SELECT 1 AS newer FROM issues WHERE list = ? AND id > ?").bind(list, id).first()) throw new Told(409, "A newer issue has begun to go out. Nothing was sent now.");
+  // A batch without a clear answer is tried again first, under its own key: Resend sends one key once within 24 hours. After that it counts as sent, for once is better than twice.
+  await db.prepare("UPDATE had SET sure = 1 WHERE at < ?").bind(now - 23 * DAY / 24).run();
+  let { batch } = await db.prepare("SELECT batch FROM had WHERE list = ? AND id = ? AND NOT sure").bind(list, id).first() || {};
+  if (batch) await db.prepare("UPDATE had SET again = 1 WHERE batch = ?").bind(batch).run();
+  else {
+    batch = newKey();   // the readers are taken and counted in one transaction, before anything goes out
+    await db.batch([db.prepare(`INSERT INTO had SELECT k, ?1, ?2, ?3, ?4, 0, 0 FROM readers WHERE ${list} AND k NOT IN (SELECT k FROM had WHERE list = ?1 AND id = ?2)
+      LIMIT MAX(0, ?5 - COALESCE((SELECT n FROM mails WHERE day = ?6 AND who = 'all'), 0)) ON CONFLICT(k, list) DO UPDATE SET id = ?2, batch = ?3, at = ?4, again = 0, sure = 0`).bind(list, id, batch, now, MAILS.news, day),
+    db.prepare("INSERT INTO mails SELECT ?1, 'all', (SELECT COUNT(*) FROM had WHERE batch = ?2) WHERE true ON CONFLICT DO UPDATE SET n = n + excluded.n").bind(day, batch)]);
+  }
+  const { results: to } = await db.prepare(`SELECT email, readers.k FROM had JOIN readers ON readers.k = had.k WHERE batch = ? AND ${list} ORDER BY readers.k`).bind(batch).all();
+  let stopped = null;
+  if (to.length) {
+    let got = null, said = null;
+    try {
+      got = await fetch("https://api.resend.com/emails/batch", {
+        method: "POST", signal: AbortSignal.timeout(20000), headers: { authorization: `Bearer ${env.RESEND_KEY}`, "content-type": "application/json", "idempotency-key": "issue/" + batch },
+        body: JSON.stringify(to.map(({ email, k }) => {
+          const leave = `${env.HOME}/you?k=${k}`;
+          return { from: FROM, reply_to: "hello@avoshack.com", to: [email], subject, headers: { "List-Unsubscribe": `<${leave}&do=leave-${list}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" },
+            text: [text.trim(), "", "--", `You get this because you said yes to ${LISTS[list]}. To leave, open this link and press the button:`, leave, "", SHOP].join("\n") };
+        })),
+      });
+      said = await got.json();
+    } catch { /* no clear answer: the batch stays open */ }
+    // The same key with other words means that the first try went out, and somebody has left since.
+    if ((got?.ok && Array.isArray(said?.data)) || said?.name === "invalid_idempotent_request") await db.prepare("UPDATE had SET sure = 1 WHERE batch = ?").bind(batch).run();
+    else {
+      stopped = typeof said?.name === "string" ? said.name.slice(0, 60) : "no clear answer";
+      if (got && got.status >= 400 && got.status < 500 && got.status !== 409) await db.batch([   // a clear no to the only try: nothing went out, so these readers are free again. After a second try it proves nothing about the first
+        db.prepare("UPDATE mails SET n = n - (SELECT COUNT(*) FROM had WHERE batch = ?1 AND NOT again) WHERE who = 'all' AND day = (SELECT date(MAX(at) / 1000, 'unixepoch') FROM had WHERE batch = ?1)").bind(batch),
+        db.prepare("DELETE FROM had WHERE batch = ? AND NOT again").bind(batch)]);
+    }
+  } else await db.prepare("UPDATE had SET sure = 1 WHERE batch = ?").bind(batch).run();   // all of them left before it was tried again
+  const n = await db.prepare(`SELECT COUNT(CASE WHEN sure THEN 1 END) AS sent, COUNT(CASE WHEN NOT sure THEN 1 END) AS unsure, COUNT(CASE WHEN sure IS NULL THEN 1 END) AS waiting
+    FROM readers LEFT JOIN had ON had.k = readers.k AND had.list = ?1 AND had.id = ?2 WHERE ${list}`).bind(list, id).first();
+  return json({ ...n, stopped });
+}
+
 async function hass(request, env, url) {
   if ((env.HASS_KEY || "").length < 32 || !await same(request.headers.get("authorization") || "", `Bearer ${env.HASS_KEY}`)) return json({ error: "Not found." }, 404);
   const db = await store(env);
@@ -195,6 +248,7 @@ async function hass(request, env, url) {
     // Letters only: a name is typed by a stranger and is read by a program and by Mike.
     return json({ people: results.map((r) => ({ first: r.name.split(/\s+/)[0].replace(/[^\p{L}\p{M}'’-]/gu, "").slice(0, 40) || "Guest", party: r.party })), seats: results.reduce((n, r) => n + r.party, 0) });
   }
+  if (url.pathname === "/hass/issue" && request.method === "POST") return await issue(env, await form(request, 8 * MOST));
   if (url.pathname === "/hass/forget" && request.method === "POST") {
     const who = address((await form(request)).email);
     const gone = await db.batch([["readers", "email", who], ["places", "email", who], ["mails", "who", await print(who)]].map(([t, c, v]) => db.prepare(`DELETE FROM ${t} WHERE ${c} = ?`).bind(v)));
@@ -264,6 +318,7 @@ export default {
     await db.batch([
       db.prepare("DELETE FROM readers WHERE NOT newsletter AND NOT hikes AND asked < ?").bind(now - KEEP.asked * DAY),
       db.prepare("UPDATE readers SET ask_newsletter = 0, ask_hikes = 0 WHERE asked < ?").bind(now - KEEP.asked * DAY),
+      db.prepare("DELETE FROM had WHERE k NOT IN (SELECT k FROM readers)"),
       db.prepare("DELETE FROM mails WHERE day <= ?").bind(new Date(now - 7 * DAY).toISOString().slice(0, 10))]);
     // First the hikes' own days: one that was moved must not lose its guests. Without the list the day we last read counts: 14 days are 14 days.
     let events = [], failed = null;

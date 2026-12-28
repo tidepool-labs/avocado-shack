@@ -13,6 +13,7 @@ It replaces the local [community-server.py](../../storefront-mockup/community-se
 | `/you?k=...` | The link in a news mail: say yes, leave one list, or leave and be deleted from the list. Only a button changes anything |
 | `/place?k=...` | The link in a hike mail: see the place, cancel it |
 | `GET /hass/who?hike=ID` | For Hass, with its key: first names and group sizes of one hike. Never an address |
+| `POST /hass/issue` | For Hass, with its key, after Mike's yes: `{"list": "newsletter" or "hikes", "id": "2027-01-10", "subject", "text"}`. Sends one batch and says `sent`, `waiting`, `unsure`, `stopped` |
 | `POST /hass/forget` | For Hass, with its key: deletes one person everywhere |
 | `/` | Only on the `workers.dev` address: a test page with its own made-up hike |
 
@@ -21,6 +22,7 @@ It replaces the local [community-server.py](../../storefront-mockup/community-se
 | What | Why | How long |
 | --- | --- | --- |
 | Address and chosen lists | To send what was asked for | Until the person leaves. If never confirmed, 7 days |
+| Which issue a reader had last | So that no issue comes twice | Until the person leaves |
 | Name, address and group size for a hike | To keep the place and know who comes | 14 days after the hike. If the list of hikes can't be read, after the day we last read for it |
 | A fingerprint (SHA-256) of the address and a number | At most three of our mails a day and six a week to one address | Seven days |
 
@@ -35,6 +37,16 @@ DELETE FROM places WHERE email = '...';
 ```
 
 By hand the fingerprint stays, for seven days at most. `POST /hass/forget` deletes that too.
+
+## Sending an issue
+
+Hass repeats the same call until `waiting` and `unsure` are 0. Each reader who said yes to that list gets it once, with the shop's address, a link to leave, and the button to leave that mail programs show.
+
+- **Free plan:** an issue fills a day up to 75 mails, so that sign-ups still get theirs. The rest waits: call again the next day (Resend's day starts at midnight UTC). An issue can go out until 14 days after its date, about 1,000 readers. On Resend's paid plan raise `MAILS`.
+- **`stopped`** is Resend's own word for a no, for example `daily_quota_exceeded`. After the first try of a batch nobody in it got it, and they are `waiting` again; after a second try they stay `unsure`.
+- **`unsure`:** no clear answer came. Call again within 23 hours: Resend doesn't send the same batch twice. Later it counts as sent, so somebody may miss an issue, but nobody gets it twice.
+- **Once begun, the words are fixed.** Another text under the same date is refused, and so is an older issue.
+- This service can't know that Mike said yes. Hass must hold his yes to exactly these words before it calls.
 
 ## Deploying
 

@@ -9,7 +9,8 @@ import tempfile
 import unittest
 
 HELPER = Path(__file__).resolve().parents[2] / "tools" / "retain_hass_reports.py"
-REPORTS = runpy.run_path(str(HELPER))["REPORTS"]
+KEPT = runpy.run_path(str(HELPER))["KEPT"]
+REPORTS = ("reports/a page.md", "reports/hass/cards/one.png", "reports/hermes-handoff/old.json")
 
 
 class RetainHassReportsTests(unittest.TestCase):
@@ -28,7 +29,10 @@ class RetainHassReportsTests(unittest.TestCase):
             report = self.repo / name
             report.parent.mkdir(parents=True, exist_ok=True)
             report.write_bytes(content)
-        self.git("add", "--", *REPORTS)
+        for name in KEPT:
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / name).write_text("stays tracked\n")
+        self.git("add", "--", *REPORTS, *KEPT)
         self.git("commit", "-qm", "tracked synthetic reports")
 
     def git(self, *args):
@@ -43,7 +47,8 @@ class RetainHassReportsTests(unittest.TestCase):
         self.git("switch", "-qc", "report-removal")
         self.git("rm", "-q", "--", *REPORTS)
         (self.repo / ".gitignore").write_text("\n".join(REPORTS) + "\n")
-        self.git("add", ".gitignore")
+        (self.repo / KEPT[0]).write_text("stays tracked, newer\n")  # an ordinary change, needs no archive
+        self.git("add", ".gitignore", KEPT[0])
         self.git("commit", "-qm", "stop tracking synthetic reports")
         target = self.git("rev-parse", "HEAD").decode().strip()
         self.git("switch", "-qc", "existing-clean-checkout", base)
@@ -58,7 +63,7 @@ class RetainHassReportsTests(unittest.TestCase):
             "python3": sys.executable,
             "PRIVATE_DIR/retain_hass_reports.py": str(HELPER),
             "CHECKOUT_ROOT": str(self.repo),
-            "PRIVATE_DIR/reports-before-996": str(self.backup),
+            "PRIVATE_DIR/reports-archive": str(self.backup),
             "APPROVED_TARGET_SHA": target,
         }
         return subprocess.run([substitutions.get(arg, arg) for arg in args], capture_output=True, text=True)
@@ -99,6 +104,8 @@ class RetainHassReportsTests(unittest.TestCase):
         self.assertIn(f"verifying {len(REPORTS)} affected", result.stdout)
         self.assertEqual(self.git("rev-parse", "HEAD").decode().strip(), target)
         self.assertEqual(self.git("ls-files", "--", *REPORTS), b"")
+        self.assertEqual(self.git("ls-files", "--", "reports").decode().split(), sorted(KEPT))
+        self.assertEqual((self.repo / KEPT[0]).read_text(), "stays tracked, newer\n")
         self.assertTrue((self.backup / "COMPLETE").is_file())
         for name, content in self.data.items():
             with self.subTest(name=name):
@@ -153,6 +160,10 @@ class RetainHassReportsTests(unittest.TestCase):
         self.assertFalse(self.backup.exists())
         source.symlink_to(self.repo / REPORTS[0])
         self.assertNotEqual(self.retain().returncode, 0)
+        self.assertFalse(self.backup.exists())
+        source.unlink()
+        self.git("rm", "-q", "--cached", "--", REPORTS[-1])  # a removal that is not committed yet: reconcile first
+        self.assertIn("reconcile", self.retain().stderr)
         self.assertFalse(self.backup.exists())
 
 

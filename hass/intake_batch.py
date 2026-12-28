@@ -13,8 +13,8 @@ is busy. Try later. A complete or partial report has a matching digest in progre
 Rules, in this order:
   1. Photos belong together when they show the same barcode, or the same maker, name and size, all three read. Nothing else joins them: a
      photo with only a barcode, or only a front, is asked about with its neighbours in the folder, never joined by guess. When the barcode
-     is on exactly one till item and one front in the folder says exactly that item, they are asked about together, as one row, in any
-     order; that never links or drafts, because a barcode can be saved on the wrong till item. The same maker
+     is on exactly one till item and one front in the folder says exactly that item, or fits that one better than any other, they are asked
+     about together, as one row, in any order; that never links or drafts, because a barcode can be saved on the wrong till item. The same maker
      and name with a size that was not read, or the same words in another order (12 x 6 oz and 6 x 12 oz, milk chocolate and chocolate
      milk), may be one product or two: that is asked. One exception: two nearly identical
      pictures (a burst) with the same words and nothing that speaks against it are one product.
@@ -192,6 +192,21 @@ UNITS = {"fl": ("fluid", False, 1), "ml": ("fluid", True, 1), "l": ("fluid", Tru
 PLAIN = frozenset("net wt weight vol volume contents e jar bottle bag box can".split())   # what may stand beside a size and leave it clear
 
 
+def best_fits(label, till):
+    """The till items a front speaks for when none has exactly its words: the maker, a word of the product, no other size, and no item that fits better."""
+    who, own = tokens(label.get("brand")), words(label.get("name")) - words(label.get("brand"))
+    return [t for t in till if who and who[0] in tokens(t.name) and own & words(t.name)
+            and same_size(label, t.name) is not False and not fits_better(label, t, till)]
+
+
+def may_be_one(one, two):
+    """Could two sides of one pack say this? The back often names the company (Linn's, Linn's Fruit Bin) and the kind (jam, preserves).
+    A line that wasn't read says nothing. Good for asking, never as proof."""
+    a, b = tokens(one.get("brand")), tokens(two.get("brand"))
+    mine, theirs = (words(x.get("name")) - words(one.get("brand"), two.get("brand")) for x in (one, two))
+    return (not a or not b or a[:len(b)] == b or b[:len(a)] == a) and (not mine or not theirs or bool(mine & theirs))
+
+
 def pair_up(groups, seen, till):
     """(groups, {first photo: (verdict, reason, [till item])}): a front without a barcode and a barcode side without a whole label, put in one
     row when each of them alone points at the same single till item, and there is one of each. Only a question: the till may be wrong."""
@@ -203,7 +218,7 @@ def pair_up(groups, seen, till):
             hits = [t for t in till if t.code and check_digit(t.code) and key(t.code) in codes]
             side = backs
         elif not codes and whole and not any(seen[n]["has_barcode"] for n in members):
-            hits = [t for t in till if same_name(whole[0], t.name) and same_size(whole[0], t.name)]
+            hits = [t for t in till if same_name(whole[0], t.name) and same_size(whole[0], t.name)] or best_fits(whole[0], till)
             side = fronts
         else:
             continue
@@ -214,11 +229,13 @@ def pair_up(groups, seen, till):
         if len(fronts[item]) > 1 or len(backs[item]) > 1:
             continue
         (front, one, hit), (back, two, _) = fronts[item][0], backs[item][0]
-        if not one_size(one + two) or any(disagree(a, b) for a in one for b in two):
+        if not one_size(one + two) or not all(may_be_one(a, b) for a in one for b in two):
             continue
         both = [n for n in seen if n in front or n in back]
         joined.update({front[0]: both, back[0]: both})
-        asked[both[0]] = ("ask", f"the barcode photo ({', '.join(back)}) and the front ({', '.join(front)}) both point to {hit.name}; are they the same product?", [hit])
+        label = next(lab for lab in one if all(lab.get(k) for k in ("brand", "name", "size")))
+        says = "" if same_name(label, hit.name) else f", which says {label['brand']} {label['name']},"
+        asked[both[0]] = ("ask", f"the barcode photo ({', '.join(back)}) and the front ({', '.join(front)}){says} both point to {hit.name}; are they the same product?", [hit])
     out = []
     for members in groups:
         both = joined.get(members[0], members)
@@ -459,7 +476,7 @@ def run(looks, till, site, links, makers=()):
         got = set().union(*(seen[n]["codes"] for n in members))
         labels = [seen[n]["label"] for n in members]
         sizes = size_words(labels)
-        apart = next(((a, b) for i, a in enumerate(members) for b in members[:i] if disagree(seen[a]["label"], seen[b]["label"])), None)
+        apart = None if members[0] in asked else next(((a, b) for i, a in enumerate(members) for b in members[:i] if disagree(seen[a]["label"], seen[b]["label"])), None)
         clash = len(sizes) > 1 or not one_size(labels)
         earlier = [seen[n]["earlier_label"] or lab for n, lab in zip(members, labels)]
         # Discarded text can keep an old conflict on hold, but can never support a match or appear in the report.

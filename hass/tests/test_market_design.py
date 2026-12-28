@@ -75,7 +75,8 @@ class Shelves(unittest.TestCase):
         (root / "home").mkdir(parents=True)
         self.assertIsNone(sitegen._market(root))
         for bad in ('{"opening": []}', '{"opening": "x", "produceOpening": [], "heldPictures": [], "shopPhotos": []}', "[]", "{",
-                    '{"opening": [], "produceOpening": [], "heldPictures": [], "shopPhotos": [], "photos": {"../private": {"alt": "x", "height": 1, "shelf": ""}}}'):
+                    '{"opening": [], "produceOpening": [], "heldPictures": [], "shopPhotos": [], "photos": {"../private": {"alt": "x", "height": 1, "shelf": ""}}}',
+                    '{"opening": [], "produceOpening": [], "heldPictures": [], "shopPhotos": [], "withdrawHeld": "yes"}'):
             (root / sitegen.MARKET).write_text(bad)
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 sitegen._market(root)
@@ -129,7 +130,7 @@ class Pages(unittest.TestCase):
         for rel in published:
             data = self.files[rel.decode()]
             self.assertEqual((data[:4], data[8:12]), (b"RIFF", b"WEBP"))
-            self.assertFalse([tag for tag in (b"EXIF", b"XMP ", b"Exif", b"GPS") if tag in data], rel)
+            self.assertFalse([tag for tag in (b"EXIF", b"XMP ", b"Exif", b"GPS", b"ICCP") if tag in data], rel)
 
     def test_an_unknown_shop_photo_stops_the_build(self):
         template = self.repo / "hass/templates/home/visit.html"
@@ -138,6 +139,35 @@ class Pages(unittest.TestCase):
         template.write_text(kept.replace("shop-photo entrance", "shop-photo entrence"), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "names a shop photo"):
             sitegen.publish_files(self.content, self.repo, today=date(2026, 12, 28))
+        template.write_text(kept, encoding="utf-8")  # a known photo, but no choices at all
+        choices = self.repo / "hass/templates" / sitegen.MARKET
+        self.addCleanup(choices.write_bytes, choices.read_bytes())
+        choices.unlink()
+        with self.assertRaisesRegex(ValueError, "names a shop photo"):
+            sitegen.publish_files(self.content, self.repo, today=date(2026, 12, 28))
+
+    def test_held_picture_files_leave_the_website_only_when_the_choices_say_so(self):
+        choices = self.repo / "hass/templates" / sitegen.MARKET
+        kept = choices.read_text(encoding="utf-8")
+        self.addCleanup(choices.write_text, kept, encoding="utf-8")
+        products = [p for p in self.content.active_products() if p["image"] != (self.content.store.get("homeImage") or {}).get("image")]
+        picture = self.repo / "storefront-mockup" / products[0]["image"]
+        original = picture.read_bytes()
+        self.addCleanup(picture.write_bytes, original)
+        held = {**json.loads(kept), "heldPictures": [hashlib.sha256(original).hexdigest()]}
+
+        def files(**more):
+            choices.write_text(json.dumps({**held, **more}), encoding="utf-8")
+            return sitegen.publish_files(self.content, self.repo, today=date(2026, 12, 28))
+
+        stays, gone = files(), files(withdrawHeld=True)
+        same = {p["image"] for p in products if stays[p["image"]] == original}
+        self.assertEqual(stays[products[0]["image"]], original)
+        self.assertEqual(stays, {**gone, **dict.fromkeys(same, original)})  # nothing else changes, so no page or list named them
+        self.assertEqual(stays.keys() - gone.keys(), same)
+        self.assertFalse([rel for rel in same for data in gone.values() if rel.encode() in data])
+        picture.write_bytes(b"a better photo")
+        self.assertEqual(files(withdrawHeld=True)[products[0]["image"]], b"a better photo")
 
     def test_active_deal_sits_between_the_welcome_and_the_shelves(self):
         self.assertNotIn("weekly-specials", self.files["index.html"].decode())

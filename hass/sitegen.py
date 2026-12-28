@@ -564,6 +564,9 @@ MARKET = "home/market.json"
 _MARKET_KEYS = {"opening", "produceOpening", "heldPictures", "shopPhotos"}
 _SHOP_PHOTO = re.compile(r"<!-- shop-photo ([a-z]+) -->")  # goes in at publish time; "photos" in the choices names each one
 _SHOP_WIDTHS = (640, 1200)
+# Optional: true also takes the files of held pictures off the website. Without it no page or list names them, but the files stay
+# public as they are, because a release that removes more than ten files stays open until a person resolves it, and so does its undo.
+_MARKET_WITHDRAW = "withdrawHeld"
 _MARKET_FIELDS = ("id", "category", "name", "image", "imageAlt", "brand", "displayBrand", "description", "producerKey", "supplier")
 _MARKET_ASSET = re.compile(rb'((?:href|src)="/?)([\w.-]+\.(?:css|js))"')
 
@@ -576,8 +579,9 @@ def _market(template_dir: Path) -> dict | None:
     if not path.exists():
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or set(data) - {"photos"} != _MARKET_KEYS or not all(
-            isinstance(data[k], list) and all(isinstance(x, str) for x in data[k]) for k in _MARKET_KEYS):
+    if not isinstance(data, dict) or set(data) - {_MARKET_WITHDRAW, "photos"} != _MARKET_KEYS or not all(
+            isinstance(data[k], list) and all(isinstance(x, str) for x in data[k]) for k in _MARKET_KEYS) or type(
+            data.get(_MARKET_WITHDRAW, False)) is not bool:
         raise ValueError("publish: market choices do not read")
     photos = data.setdefault("photos", {})
     if not isinstance(photos, dict) or not all(
@@ -708,20 +712,24 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
     home = content.store.get("homeImage")
     images = sorted({p["image"] for p in content.active_products()} | ({home["image"]} if home else set()))
     layout = {} if preserve_counter else counter_card_layout(site)
-    if market is not None:
-        page = files["index.html"].decode("utf-8")
-        used = _SHOP_PHOTO.findall(page)
-        if set(used) - set(market["photos"]):
-            raise ValueError("publish: a page names a shop photo the market choices do not have")
+    page = files["index.html"].decode("utf-8")
+    used = _SHOP_PHOTO.findall(page)
+    if set(used) - set((market or {}).get("photos", ())):
+        raise ValueError("publish: a page names a shop photo the market choices do not have")
+    if used:
         files["index.html"] = _SHOP_PHOTO.sub(lambda m: _shop_photo(m[1], market["photos"][m[1]]), page).encode("utf-8")
         images += [f"assets/shop/{name}-{w}.webp" for name in used for w in _SHOP_WIDTHS]
+    withdrawn = set(market["heldPictures"]) if market and market.get(_MARKET_WITHDRAW) else set()
     for rel in PUBLISH_STATIC + PUBLISH_ASSETS + tuple(images):
         if rel in layout:
             files[rel] = layout[rel]
             continue
         if _linked(site, rel) or not (site / rel).is_file():
             raise OSError(errno.ENOENT, f"publish source missing or a symlink: {rel}")
-        files[rel] = (site / rel).read_bytes()
+        data = (site / rel).read_bytes()
+        if rel.startswith("assets/products/") and not (home and rel == home["image"]) and hashlib.sha256(data).hexdigest() in withdrawn:
+            continue
+        files[rel] = data
     if VERSION_HOME_ASSETS in files["index.html"]:
         # Opt-in preserves exact rebuilds of old releases. Use the public bytes
         # so every version bypasses browser caches holding pre-release assets.

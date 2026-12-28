@@ -141,9 +141,7 @@ def screen(before, after, ops, undo, created_at=None):
                 raise ValueError("unbound expiry cleanup")
         elif name == "specials.add":
             from hass.content_model import MAX_SPECIALS_STORED
-            if args.get("clearExpired") and len(old) != MAX_SPECIALS_STORED:
-                raise ValueError("unbound cleanup")
-            kept = current(old) if args.get("clearExpired") is True else old
+            kept = current(old) if len(old) == MAX_SPECIALS_STORED else old
             if (len(added) != 1 or new != kept + added
                     or any(args.get(k) != added[0].get(k) for k in ("title", "deal", "end", "product", "picture"))
                     or _PRIVATE.search(added[0]["title"])):

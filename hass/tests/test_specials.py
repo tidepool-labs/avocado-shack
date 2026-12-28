@@ -451,6 +451,22 @@ class OwnerOffers(unittest.TestCase):
         self.say(chat, "yes " + chat.drafts()[-1]["code"])
         self.assertEqual(json.loads(saved.read_text())["specials"], rows)
 
+    def test_rollover_is_not_an_operation_argument_and_cannot_drop_today(self):
+        from hass import weekly
+        args = dict(title="milk", deal="2 for 7", end="2026-11-10")
+        self.assertNotIn("clearExpired", load_registry()["specials.add"].args)
+        old = [dict(id=f"previous-{n}", order=n, title=f"Fruit {n}", deal="2 for 5",
+                    start="2026-11-01", end="2026-11-08" if n == 1 else "2026-11-07") for n in range(20)]
+        offer = dict(args, id="milk", order=2, start="2026-11-08")
+        ops = [{"op": "specials.add", "args": args}]
+        def screen(before, after):
+            return weekly.screen(before, after, ops, False, "2026-11-08T17:00:00+00:00")
+        screen(old, [old[1], offer])
+        screen(old[:-1], [*old[:-1], offer])
+        for before, after in ((old, [offer]), (old[:-1], [old[1], offer])):
+            with self.assertRaises(ValueError):
+                screen(before, after)
+
 
 class OpTests(StoreTestCase):
     def test_add_edit_remove_and_undo_round_trip_returns_the_identical_page(self):

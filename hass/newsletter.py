@@ -50,13 +50,7 @@ def changed(record):
         (record.get("before") or {}).get("newsletters") != (record.get("after") or {}).get("newsletters"))
 
 
-def insert(template, letters):
-    """Keep the approved archive and signup markup. The existing skip link goes to the newest article."""
-    if not letters:
-        return template
-    anchors = list(_LETTER.finditer(template))
-    if len(anchors) != 1 or not valid(letters):
-        raise ValueError("newsletter archive or source missing")
+def _articles(letters):
     articles = []
     for index, item in enumerate(letters):
         day = date.fromisoformat(item["date"])
@@ -69,6 +63,46 @@ def insert(template, letters):
             f'<div class="letter-body">{paragraphs}</div></article>\n')
         if not index:
             articles.append('<h2 class="newsletter-archive">Earlier letters</h2>\n')
+    return "".join(articles)
+
+
+def insert(template, letters):
+    """Keep the approved archive and signup markup. The existing skip link goes to the newest article."""
+    if not letters:
+        return template
+    anchors = list(_LETTER.finditer(template))
+    if len(anchors) != 1 or not valid(letters):
+        raise ValueError("newsletter archive or source missing")
     legacy = anchors[0]
-    return (template[:legacy.start()] + "".join(articles)
+    return (template[:legacy.start()] + _articles(letters)
             + legacy[0].replace('id="letter"', 'id="original-letter"') + template[legacy.end():])
+
+
+def same_archive(published, proposed, record):
+    """Prove both pages have the identical original source, apart from one exact edition or its undo.
+
+    No new edition can contain a mailbox. This proof is specific to the original, already published contact.
+    An unrelated byte change, including a move of the existing address, fails the proof.
+    """
+    if not published or not proposed or not record:
+        return False
+    try:
+        before, after = record["before"], record["after"]
+        if (record["collection"] != "store" or
+                {k: v for k, v in before.items() if k != "newsletters"} !=
+                {k: v for k, v in after.items() if k != "newsletters"}):
+            return False
+        old, new = before.get("newsletters", []), after.get("newsletters", [])
+        if not valid(old) or not valid(new) or not ((new and new[1:] == old) or (old and old[1:] == new)):
+            return False
+        original = published.decode("utf-8")
+        if old:
+            block = _articles(old)
+            if original.count(block) != 1:
+                return False
+            head, _, tail = original.partition(block)
+            original = head + tail.replace('id="original-letter"', 'id="letter"', 1)
+        return (insert(original, old).encode("utf-8") == published
+                and insert(original, new).encode("utf-8") == proposed)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False

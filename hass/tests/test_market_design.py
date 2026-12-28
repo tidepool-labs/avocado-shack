@@ -216,7 +216,9 @@ class Pages(unittest.TestCase):
         words, worker = (DESIGN / "storefront-mockup/script.js").read_text("utf-8"), (REPO_ROOT / "deploy/club-worker/worker.mjs").read_text("utf-8")
         dialog = (DESIGN / "storefront-mockup/community.js").read_text("utf-8")
         asked, hike = re.search(r"KEEP = \{ asked: (\d+), hike: (\d+) \}", worker).groups()
-        self.assertIn(f"after {asked} days if you never confirm", words)
+        self.assertIn(f"If you never confirm, we delete it after {asked} days.", words)
+        self.assertNotIn("everything deleted, use the link", words)   # no link deletes both the news and a place
+        self.assertNotIn("LATEST", worker)   # no second, longer term beside these two
         self.assertIn(f"{hike} days after the hike", words)
         self.assertIn(f"{hike} days after the hike", dialog)
         shops = json.loads(re.search(r'"SHOPS": (\[.*?\])', (REPO_ROOT / "deploy/club-worker/wrangler.jsonc").read_text("utf-8"))[1])

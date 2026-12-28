@@ -262,9 +262,10 @@ export default {
       db.prepare("UPDATE readers SET ask_newsletter = 0, ask_hikes = 0 WHERE asked < ?").bind(now - KEEP.asked * DAY),
       db.prepare("DELETE FROM mails WHERE day <= ?").bind(new Date(now - 7 * DAY).toISOString().slice(0, 10))]);
     // First the hikes' own days: one that was moved must not lose its guests. Without the list the day we last read counts: 14 days are 14 days.
-    try {
-      const { events } = await club(env, false);
-      await db.batch(events.filter((e) => starts(e)).map((e) => db.prepare("UPDATE places SET starts = ?, title = ? WHERE hike = ?").bind(starts(e), String(e.title), e.id)));
-    } finally { await db.prepare("DELETE FROM places WHERE starts < ?").bind(now - KEEP.hike * DAY).run(); }   // and the night still counts as failed
+    let events = [], failed = null;
+    try { ({ events } = await club(env, false)); } catch (e) { failed = e; }
+    await db.batch([...events.filter((e) => starts(e)).map((e) => db.prepare("UPDATE places SET starts = ?, title = ? WHERE hike = ?").bind(starts(e), String(e.title), e.id)),
+      db.prepare("DELETE FROM places WHERE starts < ?").bind(now - KEEP.hike * DAY)]);
+    if (failed) throw failed;   // Cloudflare shows a night without the list as failed
   },
 };

@@ -10,7 +10,7 @@ It replaces the local [community-server.py](../../storefront-mockup/community-se
 | `GET /api` | The hikes from the published `community.json`, with the places left. No names |
 | `POST /api/subscriptions` | Notes what somebody asked for and sends one mail with a link. Nobody is on a list yet |
 | `POST /api/rsvps` | Saves the place at once, if there is room, and sends a mail with a link to cancel |
-| `/you?k=...` | The link in a news mail: say yes, leave one list, or leave and be deleted. Only a button changes anything |
+| `/you?k=...` | The link in a news mail: say yes, leave one list, or leave and be deleted from the list. Only a button changes anything |
 | `/place?k=...` | The link in a hike mail: see the place, cancel it |
 | `GET /hass/who?hike=ID` | For Hass, with its key: first names and group sizes of one hike. Never an address |
 | `POST /hass/forget` | For Hass, with its key: deletes one person everywhere |
@@ -33,6 +33,8 @@ Nobody's network address is stored, and nothing typed is logged or put in a mail
 DELETE FROM readers WHERE email = '...';
 DELETE FROM places WHERE email = '...';
 ```
+
+By hand the fingerprint stays, for seven days at most. `POST /hass/forget` deletes that too.
 
 ## Deploying
 

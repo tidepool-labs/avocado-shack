@@ -1,4 +1,4 @@
-// The club service at avoshack.com/club/*: newsletter and hike news sign-up, hike places, and the two links in our mails (AGE-10269, README.md).
+// The club service at club.avoshack.com: newsletter and hike news sign-up, hike places, and the two links in our mails (AGE-10269, README.md).
 // The rules for a sign-up and a place are those of storefront-mockup/community-server.py. What the page may say comes only from what was read back or answered.
 // Nothing a visitor typed is ever put in a mail or logged. A link's key is the only way to a person's own entry; it was sent to that address alone.
 
@@ -91,7 +91,7 @@ async function join(env, data, home) {
   const row = await (await store(env)).prepare(`INSERT INTO readers (email, k, ask_newsletter, ask_hikes, asked, words) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
     ON CONFLICT(email) DO UPDATE SET ask_newsletter = MAX(ask_newsletter, ?3) AND NOT newsletter, ask_hikes = MAX(ask_hikes, ?4) AND NOT hikes, asked = ?5, words = ?6 RETURNING *`)
     .bind(to, newKey(), letter, hikes, Date.now(), WORDS).first();
-  const link = `${home}/club/you?k=${row.k}`;
+  const link = `${home}/you?k=${row.k}`;
   const sent = await mail(env, to, ...(row.ask_newsletter || row.ask_hikes
     ? ["Please confirm: news from the Avocado Shack", ["Somebody, we hope you, asked us to send this address:", ...lists(row, "ask_").map((l) => `- ${l}`), "", "To say yes, open this link and press the button:", link, "",
       `If it wasn't you, do nothing. We won't write again, and we delete the address after ${KEEP.asked} days.`]]
@@ -117,7 +117,7 @@ async function place(env, data, home, test) {
   const row = await db.prepare("SELECT * FROM places WHERE hike = ? AND email = ?").bind(hike.id, to).first();
   if (!row) throw new Told(409, "There aren’t enough places left for that group. Please choose a smaller group.");
   const sent = await mail(env, to, `Your place: ${row.title}`, [`You have a place on this hike, for ${row.party} ${row.party > 1 ? "people" : "person"}:`, row.title, when(starts(hike)), `Meet: ${hike.meetingPoint}`,
-    "", "Can't come? Open this link and press the button, so that somebody else can:", `${home}/club/place?k=${row.k}`, "", `We delete your name and address ${KEEP.hike} days after the hike.`]);
+    "", "Can't come? Open this link and press the button, so that somebody else can:", `${home}/place?k=${row.k}`, "", `We delete your name and address ${KEEP.hike} days after the hike.`]);
   // An address that had a place already keeps it as it was, and only its mail says so.
   return json({ saved: true, emailSent: sent, message: sent ? "You have a place. Our mail says for how many people, and has a link to cancel."
     : "You have a place, but our mail didn’t go out. If you can’t come, please tell us at the Shack." });
@@ -134,7 +134,7 @@ async function state(env, open, test) {
 
 const page = (title, body, status = 200, script = "") => new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Avocado Shack</title>
 <style>body{margin:0;background:#fbf8ef;color:#24331f;font:18px/1.5 Georgia,serif}main{max-width:32rem;margin:0 auto;padding:2.5rem 1.25rem}h1{font-size:1.7rem;line-height:1.2}button{font:inherit;font-weight:700;min-height:48px;padding:.6rem 1.2rem;margin:.4rem 0;border:2px solid #2f5130;border-radius:6px;background:#2f5130;color:#fff;cursor:pointer}button.quiet{background:none;color:#2f5130}button:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid #b8571b;outline-offset:3px}label{display:block;margin:.8rem 0}input:not([type=checkbox]){display:block;box-sizing:border-box;width:100%;font:inherit;padding:.6rem;border:1px solid #6b7564;border-radius:6px}.test{background:#ffe08a;padding:.6rem 1.25rem;font-weight:700}.hp{position:absolute;left:-999rem}a{color:#2f5130}</style></head>
-<body><main><h1>${esc(title)}</h1>${body}<p><a href="/">Avocado Shack</a><br>2190 Main Street, Morro Bay</p></main>${script}</body></html>`,
+<body><main><h1>${esc(title)}</h1>${body}<p><a href="https://www.avoshack.com/">Avocado Shack</a><br>2190 Main Street, Morro Bay</p></main>${script}</body></html>`,
 { status, headers: { ...SAFE, "content-type": "text/html; charset=utf-8", "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; ${script ? "script-src 'self'; connect-src 'self'; " : ""}form-action 'self'; base-uri 'none'; frame-ancestors 'none'` } });
 const button = (path, k, act, words, quiet = "") => `<form method="post" action="${path}?k=${encodeURIComponent(k)}&amp;do=${act}"><button${quiet && ' class="quiet"'}>${words}</button></form>`;
 
@@ -151,10 +151,10 @@ async function you(env, k, act) {
   if (!row) return page("You’re not on our list.", "<p>We keep no address under this link, and we won’t write to you. You are welcome to sign up again at any time.</p>");
   const ask = lists(row, "ask_"), on = lists(row), items = (l) => `<ul>${l.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
   return page(ask.length ? "One press, and you’re on the list." : "You’re on the list.",
-    (ask.length ? `<p>You asked for:</p>${items(ask)}${button("/club/you", k, `join-${row.ask_newsletter}${row.ask_hikes}`, "Yes, write to me")}` : "")
+    (ask.length ? `<p>You asked for:</p>${items(ask)}${button("/you", k, `join-${row.ask_newsletter}${row.ask_hikes}`, "Yes, write to me")}` : "")
     + (on.length ? `<p>You get:</p>${items(on)}<p>Changed your mind? One press is enough.</p>` : "<p>Not you, or changed your mind?</p>")
-    + (on.length + ask.length > 1 ? (row.newsletter ? button("/club/you", k, "leave-newsletter", "Leave the newsletter", "q") : "") + (row.hikes ? button("/club/you", k, "leave-hikes", "Leave the hiking news", "q") : "") : "")
-    + button("/club/you", k, "leave-both", "Leave, and delete my address", "q"));
+    + (on.length + ask.length > 1 ? (row.newsletter ? button("/you", k, "leave-newsletter", "Leave the newsletter", "q") : "") + (row.hikes ? button("/you", k, "leave-hikes", "Leave the hiking news", "q") : "") : "")
+    + button("/you", k, "leave-both", "Leave, and delete my address", "q"));
 }
 
 async function mine(env, k, act) {
@@ -162,7 +162,7 @@ async function mine(env, k, act) {
   if (act === "cancel") await db.prepare("DELETE FROM places WHERE k = ?").bind(k).run();
   const row = await db.prepare("SELECT title, starts, party FROM places WHERE k = ?").bind(k).first();
   if (!row) return page("There’s no place under this link.", "<p>It was cancelled, or the hike is over. We keep no name or address for it. There is nothing more to do.</p>");
-  return page("Your place on the hike", `<p><strong>${esc(row.title)}</strong><br>${esc(when(row.starts))}<br>For ${row.party} ${row.party > 1 ? "people" : "person"}</p>${button("/club/place", k, "cancel", "I can’t come. Cancel this")}`);
+  return page("Your place on the hike", `<p><strong>${esc(row.title)}</strong><br>${esc(when(row.starts))}<br>For ${row.party} ${row.party > 1 ? "people" : "person"}</p>${button("/place", k, "cancel", "I can’t come. Cancel this")}`);
 }
 
 // ---- for Hass: who comes to one hike, by first name and group size; and to forget one person. No address ever goes out here.
@@ -175,12 +175,12 @@ async function same(a, b) {
 async function hass(request, env, url) {
   if ((env.HASS_KEY || "").length < 32 || !await same(request.headers.get("authorization") || "", `Bearer ${env.HASS_KEY}`)) return json({ error: "Not found." }, 404);
   const db = await store(env);
-  if (url.pathname === "/club/hass/who" && request.method === "GET") {
+  if (url.pathname === "/hass/who" && request.method === "GET") {
     const { results } = await db.prepare("SELECT name, party FROM places WHERE hike = ? ORDER BY at").bind(url.searchParams.get("hike") || "").all();
     // Letters only: a name is typed by a stranger and is read by a program and by Mike.
     return json({ people: results.map((r) => ({ first: r.name.split(/\s+/)[0].replace(/[^\p{L}\p{M}'’-]/gu, "").slice(0, 40) || "Guest", party: r.party })), seats: results.reduce((n, r) => n + r.party, 0) });
   }
-  if (url.pathname === "/club/hass/forget" && request.method === "POST") {
+  if (url.pathname === "/hass/forget" && request.method === "POST") {
     const who = address((await form(request)).email);
     const gone = await db.batch([["readers", "email"], ["places", "email"], ["mails", "who"]].map(([t, c]) => db.prepare(`DELETE FROM ${t} WHERE ${c} = ?`).bind(who)));
     return json({ lists: gone[0].meta.changes, places: gone[1].meta.changes });
@@ -192,40 +192,49 @@ async function hass(request, env, url) {
 
 const field = (name, type, words) => `<label>${words}<input name="${name}" type="${type}" ${type === "checkbox" ? "" : "required"}></label>`;
 const TEST = `<p class="test">TEST. This is not the shop’s website. Use only your own address.</p>
-<form data-to="/club/api/subscriptions"><h2>News</h2>${field("email", "email", "Your email address")}${field("newsletter", "checkbox", "Michael’s newsletter ")}${field("hikes", "checkbox", "Hiking club news ")}<input class="hp" name="website" tabindex="-1" autocomplete="off" aria-hidden="true"><button>Sign me up</button><p role="status"></p></form>
-<form data-to="/club/api/rsvps"><h2>Test hike, 3 places</h2>${field("name", "text", "Your name")}${field("email", "email", "Your email address")}${field("partySize", "number", "How many people")}<button>Save my place</button><p role="status"></p></form>`;
+<form data-to="/api/subscriptions"><h2>News</h2>${field("email", "email", "Your email address")}${field("newsletter", "checkbox", "Michael’s newsletter ")}${field("hikes", "checkbox", "Hiking club news ")}<input class="hp" name="website" tabindex="-1" autocomplete="off" aria-hidden="true"><button>Sign me up</button><p role="status"></p></form>
+<form data-to="/api/rsvps"><h2>Test hike, 3 places</h2>${field("name", "text", "Your name")}${field("email", "email", "Your email address")}${field("partySize", "number", "How many people")}<button>Save my place</button><p role="status"></p></form>`;
 const TEST_JS = `for (const f of document.querySelectorAll("form")) f.onsubmit = async (e) => { e.preventDefault(); const d = Object.fromEntries(new FormData(f)), out = f.querySelector("[role=status]");
   for (const c of f.querySelectorAll("[type=checkbox]")) d[c.name] = c.checked; if (d.partySize) { d.partySize = Number(d.partySize); d.eventId = "test-hike"; } out.textContent = "One moment…";
   try { const r = await (await fetch(f.dataset.to, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(d) })).json(); out.textContent = r.message || r.error; } catch { out.textContent = "No answer. Please try again."; } };`;
 
+async function answer(request, env, url, test, ours) {
+  const path = url.pathname, sends = request.method === "POST", open = test || env.OPEN === "yes", home = test ? url.origin : env.HOME;
+  try {
+    if (url.protocol !== "https:" || !test && url.origin !== env.HOME) return json({ error: "Not found." }, 404);
+    if (path.startsWith("/hass/")) return await hass(request, env, url);
+    if (!sends && request.method !== "GET") return json({ error: "Not allowed." }, 405);
+    if (path === "/you" || path === "/place") return await (path === "/you" ? you : mine)(env, url.searchParams.get("k") || "", sends ? url.searchParams.get("do") || "" : "");
+    if (!sends) {
+      if (path === "/api") return await state(env, open, test);
+      if (test && path === "/") return page("Sign-up test", TEST, 200, '<script src="/test.js"></script>');
+      if (test && path === "/test.js") return new Response(TEST_JS, { headers: { ...SAFE, "content-type": "text/javascript; charset=utf-8" } });
+    } else if (path === "/api/subscriptions" || path === "/api/rsvps") {
+      if (!ours) throw new Told(403, "Please use the form on the page.");
+      if (!open || !env.RESEND_KEY) throw new Told(503, NOT_OPEN);
+      // By the address Cloudflare saw, an IPv6 one by its network. Used for this count only, not kept. When it can't count, he may go on.
+      const who = (request.headers.get("cf-connecting-ip") || "").split(":").slice(0, 4).join(":");
+      if (!(await env.FORMS.limit({ key: who }).catch(() => ({ success: true }))).success) throw new Told(429, "That was a lot at once. Please wait a minute.");
+      const data = await form(request);
+      if (data.website) throw new Told(400, "Please use the form on the page.");   // a field no person sees
+      return await (path === "/api/rsvps" ? place : join)(env, data, home, test);
+    }
+    return json({ error: "Not found." }, 404);
+  } catch (e) {
+    if (e instanceof Told) return json({ error: e.message }, e.status);
+    return path.startsWith("/api") || path.startsWith("/hass/") ? json({ error: NOT_SURE }, 503) : page("Please try again.", `<p>${NOT_SURE}</p>`, 503);
+  }
+}
+
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url), path = url.pathname, sends = request.method === "POST", test = url.hostname.endsWith(".workers.dev");
-    const open = test || env.OPEN === "yes", home = test ? url.origin : env.SITE;
-    try {
-      if (url.protocol !== "https:" || !test && url.origin !== env.SITE) return json({ error: "Not found." }, 404);
-      if (path.startsWith("/club/hass/")) return await hass(request, env, url);
-      if (!sends && request.method !== "GET") return json({ error: "Not allowed." }, 405);
-      if (path === "/club/you" || path === "/club/place") return await (path === "/club/you" ? you : mine)(env, url.searchParams.get("k") || "", sends ? url.searchParams.get("do") || "" : "");
-      if (!sends) {
-        if (path === "/club/api") return await state(env, open, test);
-        if (test && path === "/club/") return page("Sign-up test", TEST, 200, '<script src="/club/test.js"></script>');
-        if (test && path === "/club/test.js") return new Response(TEST_JS, { headers: { ...SAFE, "content-type": "text/javascript; charset=utf-8" } });
-      } else if (path === "/club/api/subscriptions" || path === "/club/api/rsvps") {
-        if (request.headers.get("origin") !== url.origin) throw new Told(403, "Please use the form on the page.");
-        if (!open || !env.RESEND_KEY) throw new Told(503, NOT_OPEN);
-        // By the address Cloudflare saw, an IPv6 one by its network. Used for this count only, not kept. When it can't count, he may go on.
-        const who = (request.headers.get("cf-connecting-ip") || "").split(":").slice(0, 4).join(":");
-        if (!(await env.FORMS.limit({ key: who }).catch(() => ({ success: true }))).success) throw new Told(429, "That was a lot at once. Please wait a minute.");
-        const data = await form(request);
-        if (data.website) throw new Told(400, "Please use the form on the page.");   // a field no person sees
-        return await (path === "/club/api/rsvps" ? place : join)(env, data, home, test);
-      }
-      return json({ error: "Not found." }, 404);
-    } catch (e) {
-      if (e instanceof Told) return json({ error: e.message }, e.status);
-      return path.startsWith("/club/api") || path.startsWith("/club/hass/") ? json({ error: NOT_SURE }, 503) : page("Please try again.", `<p>${NOT_SURE}</p>`, 503);
-    }
+    const url = new URL(request.url), test = url.hostname.endsWith(".workers.dev"), api = url.pathname.startsWith("/api"), from = request.headers.get("origin");
+    const shop = env.SHOPS.includes(from), asks = api && shop && request.method === "OPTIONS";   // a browser asks first, before it sends a form to another name
+    const got = asks ? new Response(null, { status: 204, headers: SAFE }) : await answer(request, env, url, test, shop || (test && from === url.origin));
+    if (api) got.headers.set("vary", "origin");
+    // Only the shop's own pages may read an answer from another name. The links in our mails need none of this.
+    if (api && shop) for (const [what, value] of [["origin", from], ["methods", "GET, POST"], ["headers", "content-type"]]) got.headers.set("access-control-allow-" + what, value);
+    return got;
   },
 
   // Once a night: what we said we would delete.

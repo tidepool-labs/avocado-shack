@@ -1,19 +1,20 @@
 # The club service: newsletter, hike news, hike places
 
-One small Cloudflare Worker at `avoshack.com/club/*` with one D1 database (AGE-10269). The shop's pages stay static files.
+One small Cloudflare Worker at `club.avoshack.com` with one D1 database (AGE-10269), in the Cloudflare account that holds avoshack.com.
+The shop's pages stay static files in another account, at `www.avoshack.com`; only they (and the old name, until it goes) may use the forms.
 It replaces the local [community-server.py](../../storefront-mockup/community-server.py) on the public site and keeps its rules.
 **The forms are closed** until `OPEN` in [wrangler.jsonc](wrangler.jsonc) says `"yes"`.
 
 | Address | What it does |
 | --- | --- |
-| `GET /club/api` | The hikes from the published `community.json`, with the places left. No names |
-| `POST /club/api/subscriptions` | Notes what somebody asked for and sends one mail with a link. Nobody is on a list yet |
-| `POST /club/api/rsvps` | Saves the place at once, if there is room, and sends a mail with a link to cancel |
-| `/club/you?k=...` | The link in a news mail: say yes, leave one list, or leave and be deleted. Only a button changes anything |
-| `/club/place?k=...` | The link in a hike mail: see the place, cancel it |
-| `GET /club/hass/who?hike=ID` | For Hass, with its key: first names and group sizes of one hike. Never an address |
-| `POST /club/hass/forget` | For Hass, with its key: deletes one person everywhere |
-| `/club/` | Only on the `workers.dev` address: a test page with its own made-up hike |
+| `GET /api` | The hikes from the published `community.json`, with the places left. No names |
+| `POST /api/subscriptions` | Notes what somebody asked for and sends one mail with a link. Nobody is on a list yet |
+| `POST /api/rsvps` | Saves the place at once, if there is room, and sends a mail with a link to cancel |
+| `/you?k=...` | The link in a news mail: say yes, leave one list, or leave and be deleted. Only a button changes anything |
+| `/place?k=...` | The link in a hike mail: see the place, cancel it |
+| `GET /hass/who?hike=ID` | For Hass, with its key: first names and group sizes of one hike. Never an address |
+| `POST /hass/forget` | For Hass, with its key: deletes one person everywhere |
+| `/` | Only on the `workers.dev` address: a test page with its own made-up hike |
 
 ## What is kept
 
@@ -36,12 +37,20 @@ DELETE FROM mails WHERE who = '...';
 
 ## Deploying
 
-Graham connects this folder once (Workers & Pages, root directory `deploy/club-worker`, deploy command `npx wrangler@4.177.0 deploy`, only `main`). From then on a merge deploys it.
-The first deploy makes the database. `RESEND_KEY` (may only send, only for avoshack.com) and `HASS_KEY` (40 random characters) are secrets that he types in the dashboard.
+By Graham, on his own computer, signed in to the account that holds avoshack.com. GitHub is not connected to that account, on purpose. From the reviewed commit:
 
-**Undo:** revert the merge, or in the dashboard take off the route. The pages then say that sign-up isn't open. The data stays.
+```sh
+cd deploy/club-worker
+npx wrangler@4.177.0 login && npx wrangler@4.177.0 whoami
+CLOUDFLARE_ACCOUNT_ID=... npx wrangler@4.177.0 deploy
+npx wrangler@4.177.0 logout
+```
 
-**Opening**, in one change, after a real entry went all the way at the test address: `"OPEN": "yes"`, `"workers_dev": false`, `HIKES` at avoshack.com, the marker in the pages, and the privacy words.
+The first deploy makes the database and the DNS name; later ones find them by name. `RESEND_KEY` (may only send, only for avoshack.com) and `HASS_KEY` (40 random characters) are secrets that he types in the dashboard himself.
+
+**Undo:** in the dashboard, Deployments, Rollback; or take off the domain `club.avoshack.com`. The pages then say that sign-up isn't open. The data stays.
+
+**Opening**, in one change, after a real entry went all the way at the test address: `"OPEN": "yes"`, `"workers_dev": false`, `HIKES` at www.avoshack.com, the marker and the content policy in the pages, and the privacy words.
 
 ## Known limits
 

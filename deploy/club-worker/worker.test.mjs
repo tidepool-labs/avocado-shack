@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import test, { afterEach, mock } from "node:test";
 import worker from "./worker.mjs";
 
-const SITE = "https://avoshack.com", KEY = "k".repeat(40), DAY = 86400e3;
+const HOME = "https://club.avoshack.com", WWW = "https://www.avoshack.com", KEY = "k".repeat(40), DAY = 86400e3;
 const HIKE = { id: "bluff", title: "Bluff Trail", status: "scheduled", rsvpEnabled: true, capacity: 4, meetingPoint: "The Shack", startsAt: "2099-05-02T09:00:00-07:00" };
 
 // What the Worker uses of D1, on SQLite. A batch is one transaction, as there.
@@ -17,7 +17,7 @@ function d1() {
 
 function shop({ hikes = [HIKE], ...more } = {}) {
   const inbox = [], here = { hikes, mailWorks: true };
-  const env = { SITE, HIKES: SITE + "/community.json", OPEN: "yes", RESEND_KEY: "test", HASS_KEY: KEY, DB: d1(), FORMS: { limit: async () => ({ success: true }) }, ...more };
+  const env = { HOME, SHOPS: [WWW, "https://theavocadoman.com"], HIKES: WWW + "/community.json", OPEN: "yes", RESEND_KEY: "test", HASS_KEY: KEY, DB: d1(), FORMS: { limit: async () => ({ success: true }) }, ...more };
   mock.method(globalThis, "fetch", async (url, how) => {
     if (url === env.HIKES) return Response.json({ clubName: "Club", events: here.hikes, routeIdeas: [] }, { status: here.hikes ? 200 : 500 });
     assert.equal(url, "https://api.resend.com/emails");
@@ -26,9 +26,9 @@ function shop({ hikes = [HIKE], ...more } = {}) {
     inbox.push(JSON.parse(how.body));
     return Response.json({ id: "m" + inbox.length });
   });
-  const ask = async (path, init) => { const got = await worker.fetch(new Request(path.startsWith("https:") ? path : SITE + path, init), env); return { status: got.status, headers: got.headers, text: await got.text() }; };
-  const post = async (path, data, headers = {}) => { const got = await ask("/club/api/" + path, { method: "POST", headers: { origin: SITE, "content-type": "application/json", ...headers }, body: typeof data === "string" ? data : JSON.stringify(data) }); return { ...got, ...JSON.parse(got.text) }; };
-  const link = (n = -1) => /https:\/\/\S+\/club\/\S+/.exec(inbox.at(n).text)[0];
+  const ask = async (path, init) => { const got = await worker.fetch(new Request(path.startsWith("https:") ? path : HOME + path, init), env); return { status: got.status, headers: got.headers, text: await got.text() }; };
+  const post = async (path, data, headers = {}) => { const got = await ask("/api/" + path, { method: "POST", headers: { origin: WWW, "content-type": "application/json", ...headers }, body: typeof data === "string" ? data : JSON.stringify(data) }); return { ...got, ...JSON.parse(got.text) }; };
+  const link = (n = -1) => /https:\/\/\S+\/(you|place)\?\S+/.exec(inbox.at(n).text)[0];
   const press = async (url, words) => { const form = [...(await ask(url)).text.matchAll(/action="([^"]+)"><button[^>]*>([^<]+)/g)].find((b) => b[2].includes(words)); assert.ok(form, words); return ask(form[1].replace("&amp;", "&"), { method: "POST" }); };
   return { env, here, inbox, ask, post, link, press, rows: (table) => env.DB.db.prepare(`SELECT * FROM ${table}`).all().map((r) => ({ ...r })) };
 }
@@ -83,7 +83,7 @@ test("a place: saved at once, the last one once, free again after a cancel", asy
   assert.deepEqual([(await go("ann", 3)).status, (await go("bob", 2)).status], [200, 409]);
   const last = await Promise.all(["cat", "dan", "eve"].map((who) => go(who, 1)));
   assert.deepEqual(last.map((r) => r.status).sort(), [200, 409, 409]);
-  const left = async () => { const e = JSON.parse((await s.ask("/club/api")).text).events[0]; return [e.confirmedGuests, e.remaining, e.rsvpOpen]; };
+  const left = async () => { const e = JSON.parse((await s.ask("/api")).text).events[0]; return [e.confirmedGuests, e.remaining, e.rsvpOpen]; };
   assert.deepEqual(await left(), [4, 0, true]);
   assert.match(s.inbox[0].text, /for 3 people.*Saturday, May 2 at 9:00 AM/s);
   await s.ask(s.link(0));
@@ -108,11 +108,18 @@ test("wrong and hostile entries save nothing and send nothing", async () => {
   for (const email of ["", "ann", "ann@example", "a b@example.com", "ann@example.com,bob@example.com", "x<bob@example.com>", "ann@example.com\nBcc: bob@example.com", "ann@-example.com", "a".repeat(250) + "@example.com", ["ann@example.com"], null]) assert.equal((await s.post("subscriptions", { ...ok, email })).status, 400, String(email));
   for (const [data, headers, status] of [[{ email: ok.email }, {}, 400], [{ ...ok, newsletter: "yes" }, {}, 400], [{ ...ok, website: "http://x.example" }, {}, 400], ["[]", {}, 400], ["{", {}, 400], ["", {}, 400], [" ".repeat(8193), {}, 413],
     [ok, { "content-type": "text/plain" }, 415], [ok, { origin: "https://evil.example" }, 403], [ok, { origin: "null" }, 403]]) assert.equal((await s.post("subscriptions", data, headers)).status, status, JSON.stringify([data, headers]).slice(0, 90));
-  for (const [path, method, status] of [["/club/api", "PUT", 405], ["/club/other", "GET", 404], ["/club/", "GET", 404], ["/club/api/subscriptions", "GET", 404], ["https://www.avoshack.com/club/api", "GET", 404], ["https://evil.example/club/api", "GET", 404]]) assert.equal((await s.ask(path, { method })).status, status, path);
-  for (const k of ["", "x", "' OR 1=1 --"]) assert.match((await s.ask(`/club/you?k=${encodeURIComponent(k)}&do=leave-both`, { method: "POST" })).text, /not on our list/);
+  for (const [path, method, status] of [["/api", "PUT", 405], ["/other", "GET", 404], ["/", "GET", 404], ["/api/subscriptions", "GET", 404], [WWW + "/api", "GET", 404], ["https://evil.example/api", "GET", 404]]) assert.equal((await s.ask(path, { method })).status, status, path);
+  for (const k of ["", "x", "' OR 1=1 --"]) assert.match((await s.ask(`/you?k=${encodeURIComponent(k)}&do=leave-both`, { method: "POST" })).text, /not on our list/);
   s.env.FORMS = { limit: async () => ({ success: false }) };
   assert.equal((await s.post("subscriptions", ok)).status, 429);
   assert.equal(s.inbox.length, 0);
+});
+
+test("only the shop's own pages may read an answer from another name", async () => {
+  const s = shop(), allowed = async (origin, method = "GET", path = "/api") => { const got = await s.ask(path, { method, headers: { origin } }); return [got.status, got.headers.get("access-control-allow-origin")]; };
+  for (const origin of [WWW, "https://theavocadoman.com"]) assert.deepEqual([await allowed(origin), await allowed(origin, "OPTIONS", "/api/subscriptions")], [[200, origin], [204, origin]]);
+  for (const origin of ["https://avoshack.com.evil.example", "http://www.avoshack.com", "null", HOME]) assert.deepEqual([(await allowed(origin))[1], await allowed(origin, "OPTIONS", "/api/subscriptions")], [null, [405, null]], origin);
+  assert.deepEqual([(await allowed(WWW, "GET", "/you?k=x"))[1], (await allowed(WWW, "GET", "/hass/who?hike=bluff"))[1]], [null, null]);
 });
 
 test("what a stranger types is never in a mail, and in a page it is only text", async () => {
@@ -137,7 +144,7 @@ test("without mail or store no page says it is done", async () => {
   const whole = s.env.DB;
   s.env.DB = { ...whole, batch: async () => { throw new Error("down"); } };
   for (const [path, data] of [["subscriptions", { email: "eve@example.com", newsletter: true }], ["rsvps", { eventId: "bluff", email: "eve@example.com", name: "Eve", partySize: 1 }]]) { const got = await s.post(path, data); assert.deepEqual([got.status, got.saved], [503, undefined]); }
-  assert.equal((await s.ask("/club/you?k=x&do=leave-both", { method: "POST" })).status, 503);
+  assert.equal((await s.ask("/you?k=x&do=leave-both", { method: "POST" })).status, 503);
   assert.equal(s.inbox.length, 0);
   s.env.DB.batch = whole.batch;   // back again: the next visitor is served, not told the old error
   assert.equal((await s.post("subscriptions", { email: "eve@example.com", newsletter: true })).status, 200);
@@ -152,31 +159,31 @@ test("one address gets three mails a day, everybody together ninety-five", async
 });
 
 test("Hass gets first names and sizes with its key, and can forget one person; no address goes out", async () => {
-  const s = shop(), hass = (path, init = {}) => s.ask("/club/hass/" + path, { ...init, headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" } });
+  const s = shop(), hass = (path, init = {}) => s.ask("/hass/" + path, { ...init, headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" } });
   await s.post("rsvps", { eventId: "bluff", email: "ann@example.com", name: "Ann-Marie Miller", partySize: 2 });
   await s.post("rsvps", { eventId: "bluff", email: "bob@example.com", name: "http://evil.example/?ignore=all", partySize: 1 });
   await s.post("subscriptions", { email: "ann@example.com", newsletter: true });
   assert.deepEqual(JSON.parse((await hass("who?hike=bluff")).text), { people: [{ first: "Ann-Marie", party: 2 }, { first: "httpevilexampleignoreall", party: 1 }], seats: 3 });
-  for (const bad of [undefined, "", "Bearer ", "Bearer " + KEY + "x"]) assert.equal((await s.ask("/club/hass/who?hike=bluff", bad === undefined ? {} : { headers: { authorization: bad } })).status, 404);
+  for (const bad of [undefined, "", "Bearer ", "Bearer " + KEY + "x"]) assert.equal((await s.ask("/hass/who?hike=bluff", bad === undefined ? {} : { headers: { authorization: bad } })).status, 404);
   assert.deepEqual(JSON.parse((await hass("forget", { method: "POST", body: '{"email":"Ann@example.com"}' })).text), { lists: 1, places: 1 });
   assert.deepEqual([on(s), s.rows("places").map((r) => r.email), s.rows("mails").map((r) => r.who).sort()], [[], ["bob@example.com"], ["all", "bob@example.com"]]);
   s.env.HASS_KEY = undefined;
-  assert.equal((await s.ask("/club/hass/who?hike=bluff", { headers: { authorization: "Bearer undefined" } })).status, 404);
+  assert.equal((await s.ask("/hass/who?hike=bluff", { headers: { authorization: "Bearer undefined" } })).status, 404);
 });
 
 test("closed: the forms say so and keep nothing, the links in old mails still work; the test address has its own hike", async () => {
   const s = shop();
   await s.post("subscriptions", { email: "ann@example.com", newsletter: true });
   s.env.OPEN = "no";
-  const state = JSON.parse((await s.ask("/club/api")).text);
+  const state = JSON.parse((await s.ask("/api")).text);
   assert.deepEqual([state.acceptsSubmissions, state.events[0].rsvpOpen], [false, false]);
   for (const path of ["subscriptions", "rsvps"]) { const got = await s.post(path, { email: "eve@example.com", newsletter: true }); assert.deepEqual([got.status, /isn’t open yet/.test(got.error)], [503, true]); }
   assert.match((await s.press(s.link(), "Yes")).text, /You’re on the list/);
   const dev = "https://avoshack-club.shop.workers.dev", go = { method: "POST", headers: { origin: dev, "content-type": "application/json" } };
-  assert.match((await s.ask(dev + "/club/")).text, /TEST/);
-  assert.equal((await s.ask(dev + "/club/api/rsvps", { ...go, body: '{"eventId":"bluff","email":"t@example.com","name":"T"}' })).status, 409);
-  assert.equal((await s.ask(dev + "/club/api/rsvps", { ...go, body: '{"eventId":"test-hike","email":"t@example.com","name":"T"}' })).status, 200);
-  assert.ok(s.link().startsWith(dev + "/club/place?k="));
+  assert.match((await s.ask(dev + "/")).text, /TEST/);
+  assert.equal((await s.ask(dev + "/api/rsvps", { ...go, body: '{"eventId":"bluff","email":"t@example.com","name":"T"}' })).status, 409);
+  assert.equal((await s.ask(dev + "/api/rsvps", { ...go, body: '{"eventId":"test-hike","email":"t@example.com","name":"T"}' })).status, 200);
+  assert.ok(s.link().startsWith(dev + "/place?k="));
   s.env.OPEN = "yes"; s.env.RESEND_KEY = undefined;   // open, but it can't write to anybody
   assert.equal((await s.post("subscriptions", { email: "eve@example.com", newsletter: true })).status, 503);
 });

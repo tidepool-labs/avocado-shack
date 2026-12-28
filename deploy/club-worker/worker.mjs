@@ -3,11 +3,12 @@
 // Nothing a visitor typed is ever put in a mail or logged. A link's key is the only way to a person's own entry; it was sent to that address alone.
 
 const DAY = 86400e3, MOST = 8192, WORDS = "2026-12-28";   // WORDS: the version of the text on the form that he agreed to
-const MAILS = { one: 3, all: 95 };   // a day: to one address, and in all. Resend's free plan stops at 100
+const MAILS = { day: 3, week: 6, all: 95, test: 20 };   // to one address in a day and in seven days; to everybody in a day (Resend's free plan stops at 100), and before the forms open
 const KEEP = { asked: 7, hike: 14 };   // days: a sign-up nobody confirmed, a place after its hike. README and the privacy words say the same
+const LATEST = 60;   // days after which a place goes even if the list of hikes can't be read
 const SHOP = "Avocado Shack, 2190 Main Street, Morro Bay, CA 93442", FROM = "Avocado Shack <hello@avoshack.com>";
 const TABLES = [
-  "CREATE TABLE IF NOT EXISTS readers (email TEXT PRIMARY KEY, k TEXT NOT NULL UNIQUE, newsletter INTEGER NOT NULL DEFAULT 0, hikes INTEGER NOT NULL DEFAULT 0, ask_newsletter INTEGER NOT NULL, ask_hikes INTEGER NOT NULL, asked INTEGER NOT NULL, confirmed INTEGER, words TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS readers (email TEXT PRIMARY KEY, k TEXT NOT NULL UNIQUE, newsletter INTEGER NOT NULL DEFAULT 0, hikes INTEGER NOT NULL DEFAULT 0, ask_newsletter INTEGER NOT NULL, ask_hikes INTEGER NOT NULL, asked INTEGER NOT NULL, ask_words TEXT NOT NULL, confirmed INTEGER, words TEXT)",
   "CREATE TABLE IF NOT EXISTS places (hike TEXT NOT NULL, email TEXT NOT NULL, k TEXT NOT NULL UNIQUE, name TEXT NOT NULL, party INTEGER NOT NULL CHECK(party BETWEEN 1 AND 6), title TEXT NOT NULL, starts INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (hike, email))",
   "CREATE TABLE IF NOT EXISTS mails (day TEXT NOT NULL, who TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, who))",
 ];
@@ -20,6 +21,7 @@ class Told extends Error { constructor(status, words) { super(words); this.statu
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { ...SAFE, "content-type": "application/json; charset=utf-8" } });
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const newKey = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replace(/[+/=]/g, (c) => ({ "+": "-", "/": "_", "=": "" })[c]);
+const print = async (s) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)))].map((b) => b.toString(16).padStart(2, "0")).join("");
 const when = (ms) => new Date(ms).toLocaleString("en-US", { timeZone: "America/Los_Angeles", weekday: "long", month: "long", day: "numeric", hour: "numeric", minute: "2-digit" });
 
 const made = new WeakMap();
@@ -47,11 +49,11 @@ async function club(env, test) {
 // ---- mail
 
 async function mail(env, to, subject, lines) {
-  // True only when Resend took it. Every try counts, also one that failed.
-  const db = await store(env), day = new Date().toISOString().slice(0, 10);
-  for (const [who, most] of [[to, MAILS.one], ["all", MAILS.all]]) {
-    const { n } = await db.prepare("INSERT INTO mails VALUES (?, ?, 1) ON CONFLICT DO UPDATE SET n = n + 1 RETURNING n").bind(day, who).first();
-    if (n > most) return false;
+  // True only when Resend took it. The address is counted by its fingerprint, so that it is really gone when somebody leaves.
+  const db = await store(env), day = new Date().toISOString().slice(0, 10), one = await print(to);
+  if ((await db.prepare("SELECT SUM(n) AS n FROM mails WHERE who = ?").bind(one).first()).n >= MAILS.week) return false;
+  for (const [who, most] of [[one, MAILS.day], ["all", env.OPEN === "yes" ? MAILS.all : MAILS.test]]) {
+    if (!await db.prepare("INSERT INTO mails VALUES (?1, ?2, 1) ON CONFLICT DO UPDATE SET n = n + 1 WHERE n < ?3 RETURNING n").bind(day, who, most).first()) return false;
   }
   try {
     const got = await fetch("https://api.resend.com/emails", {
@@ -88,16 +90,17 @@ function address(value) {
 async function join(env, data, home) {
   const to = address(data.email), letter = +(data.newsletter === true), hikes = +(data.hikes === true);
   if (!letter && !hikes) throw new Told(400, "Choose at least one kind of update.");
-  const row = await (await store(env)).prepare(`INSERT INTO readers (email, k, ask_newsletter, ask_hikes, asked, words) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-    ON CONFLICT(email) DO UPDATE SET ask_newsletter = MAX(ask_newsletter, ?3) AND NOT newsletter, ask_hikes = MAX(ask_hikes, ?4) AND NOT hikes, asked = ?5, words = ?6 RETURNING *`)
+  const row = await (await store(env)).prepare(`INSERT INTO readers (email, k, ask_newsletter, ask_hikes, asked, ask_words) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+    ON CONFLICT(email) DO UPDATE SET ask_newsletter = MAX(ask_newsletter, ?3) AND NOT newsletter, ask_hikes = MAX(ask_hikes, ?4) AND NOT hikes,
+      asked = CASE WHEN ask_newsletter OR ask_hikes THEN asked ELSE ?5 END, ask_words = ?6 RETURNING *`)   // to ask again doesn't start the seven days again
     .bind(to, newKey(), letter, hikes, Date.now(), WORDS).first();
   const link = `${home}/you?k=${row.k}`;
   const sent = await mail(env, to, ...(row.ask_newsletter || row.ask_hikes
     ? ["Please confirm: news from the Avocado Shack", ["Somebody, we hope you, asked us to send this address:", ...lists(row, "ask_").map((l) => `- ${l}`), "", "To say yes, open this link and press the button:", link, "",
-      `If it wasn't you, do nothing. We won't write again, and we delete the address after ${KEEP.asked} days.`]]
+      `If it wasn't you, do nothing. You are not on any list by this mail, and the request is deleted after ${KEEP.asked} days.`]]
     : ["You are on our list already", ["This address already gets:", ...lists(row).map((l) => `- ${l}`), "", "To leave, open this link:", link]]));
   // The same answer whether or not we know the address: the page must not tell a stranger who is on the list.
-  if (!sent) throw new Told(503, "Our mail didn’t go out, so nothing has changed yet. If we wrote to you today already, please use that mail. If not, please try again tomorrow.");
+  if (!sent) throw new Told(503, "Our mail didn’t go out, so this sign-up isn’t done yet. If we wrote to you in the last days, please use that mail. If not, please try again tomorrow.");
   return json({ saved: true, emailSent: true, message: "Almost done. We sent a mail to that address. Open the link in it to finish." });
 }
 
@@ -110,12 +113,14 @@ async function place(env, data, home, test) {
   if (!name || name.length > 120 || /[\x00-\x1f\x7f]/.test(name)) throw new Told(400, "Please enter your name (up to 120 characters).");
   if (!Number.isInteger(party) || party < 1 || party > 6) throw new Told(400, "Choose between one and six people.");
   const db = await store(env);
-  // One statement, so two people can't both get the last place.
-  await db.prepare(`INSERT INTO places SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+  // One statement gives the place, so two people can't both get the last one. The answer hangs only on whether the group fits, never on whether this
+  // address has a place already: that would tell a stranger who will be on the hike.
+  const [{ results: [{ n: taken }] }] = await db.batch([db.prepare("SELECT COALESCE(SUM(party), 0) AS n FROM places WHERE hike = ?").bind(hike.id), db.prepare(`INSERT INTO places SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
     WHERE ?9 IS NULL OR (SELECT COALESCE(SUM(party), 0) FROM places WHERE hike = ?1) + ?5 <= ?9 ON CONFLICT(hike, email) DO NOTHING`)
-    .bind(hike.id, to, newKey(), name, party, String(hike.title), starts(hike), Date.now(), limit(hike)).run();
+    .bind(hike.id, to, newKey(), name, party, String(hike.title), starts(hike), Date.now(), limit(hike))]);
+  if (limit(hike) !== null && taken + party > limit(hike)) throw new Told(409, "There aren’t enough places left for that group. If you signed up before, your place is safe: look for our mail.");
   const row = await db.prepare("SELECT * FROM places WHERE hike = ? AND email = ?").bind(hike.id, to).first();
-  if (!row) throw new Told(409, "There aren’t enough places left for that group. Please choose a smaller group.");
+  if (!row) throw new Error("not saved");
   const sent = await mail(env, to, `Your place: ${row.title}`, [`You have a place on this hike, for ${row.party} ${row.party > 1 ? "people" : "person"}:`, row.title, when(starts(hike)), `Meet: ${hike.meetingPoint}`,
     "", "Can't come? Open this link and press the button, so that somebody else can:", `${home}/place?k=${row.k}`, "", `We delete your name and address ${KEEP.hike} days after the hike.`]);
   // An address that had a place already keeps it as it was, and only its mail says so.
@@ -124,9 +129,10 @@ async function place(env, data, home, test) {
 }
 
 async function state(env, open, test) {
+  // The places left, and not how many people come: README, "Known limits".
   const data = await club(env, test), { results } = await (await store(env)).prepare("SELECT hike, SUM(party) AS n FROM places GROUP BY hike").all();
   const taken = new Map(results.map((r) => [r.hike, r.n]));
-  return json({ ...data, emailConnected: true, acceptsSubmissions: open, events: data.events.map((e) => ({ ...e, confirmedGuests: taken.get(e.id) || 0,
+  return json({ ...data, emailConnected: true, acceptsSubmissions: open, events: data.events.map((e) => ({ ...e, confirmedGuests: null,
     remaining: limit(e) === null ? null : Math.max(0, limit(e) - (taken.get(e.id) || 0)), rsvpOpen: open && bookable(e) })) });
 }
 
@@ -142,7 +148,7 @@ async function you(env, k, act) {
   const db = await store(env);
   // "join-10" confirms only what the page showed when he pressed, not what somebody may have asked for since.
   const yes = /^join-([01])([01])$/.exec(act), no = { "leave-newsletter": [1, 0], "leave-hikes": [0, 1], "leave-both": [1, 1] }[act];
-  if (yes) await db.prepare("UPDATE readers SET newsletter = MAX(newsletter, ask_newsletter AND ?2), hikes = MAX(hikes, ask_hikes AND ?3), ask_newsletter = ask_newsletter AND NOT ?2, ask_hikes = ask_hikes AND NOT ?3, confirmed = ?4 WHERE k = ?1 AND (ask_newsletter AND ?2 OR ask_hikes AND ?3)")
+  if (yes) await db.prepare("UPDATE readers SET newsletter = MAX(newsletter, ask_newsletter AND ?2), hikes = MAX(hikes, ask_hikes AND ?3), ask_newsletter = ask_newsletter AND NOT ?2, ask_hikes = ask_hikes AND NOT ?3, confirmed = ?4, words = ask_words WHERE k = ?1 AND (ask_newsletter AND ?2 OR ask_hikes AND ?3)")
     .bind(k, +yes[1], +yes[2], Date.now()).run();
   if (no) await db.batch([
     db.prepare("UPDATE readers SET newsletter = newsletter AND NOT ?2, hikes = hikes AND NOT ?3, ask_newsletter = ask_newsletter AND NOT ?2, ask_hikes = ask_hikes AND NOT ?3 WHERE k = ?1").bind(k, ...no),
@@ -168,8 +174,8 @@ async function mine(env, k, act) {
 // ---- for Hass: who comes to one hike, by first name and group size; and to forget one person. No address ever goes out here.
 
 async function same(a, b) {
-  const [x, y] = await Promise.all([a, b].map(async (s) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)))));
-  return x.reduce((d, v, i) => d | (v ^ y[i]), 0) === 0;
+  const [x, y] = await Promise.all([a, b].map(print));   // equal length, and where they first differ says nothing about the key
+  return x === y;
 }
 
 async function hass(request, env, url) {
@@ -182,10 +188,17 @@ async function hass(request, env, url) {
   }
   if (url.pathname === "/hass/forget" && request.method === "POST") {
     const who = address((await form(request)).email);
-    const gone = await db.batch([["readers", "email"], ["places", "email"], ["mails", "who"]].map(([t, c]) => db.prepare(`DELETE FROM ${t} WHERE ${c} = ?`).bind(who)));
+    const gone = await db.batch([["readers", "email", who], ["places", "email", who], ["mails", "who", await print(who)]].map(([t, c, v]) => db.prepare(`DELETE FROM ${t} WHERE ${c} = ?`).bind(v)));
     return json({ lists: gone[0].meta.changes, places: gone[1].meta.changes });
   }
   return json({ error: "Not found." }, 404);
+}
+
+function network(ip) {
+  // An IPv6 visitor can change the last half of his address at will, so he counts by the first half, written out: 2001:db8::1 is 2001:db8:0:0.
+  if (!ip.includes(":")) return ip;
+  const [a, b] = ip.split("::").map((s) => (s ? s.split(":") : []));
+  return (b ? [...a, ...Array(Math.max(0, 8 - a.length - b.length)).fill("0"), ...b] : a).slice(0, 4).map((g) => parseInt(g, 16)).join(":");
 }
 
 // ---- the test address, before the forms open
@@ -212,9 +225,8 @@ async function answer(request, env, url, test, ours) {
     } else if (path === "/api/subscriptions" || path === "/api/rsvps") {
       if (!ours) throw new Told(403, "Please use the form on the page.");
       if (!open || !env.RESEND_KEY) throw new Told(503, NOT_OPEN);
-      // By the address Cloudflare saw, an IPv6 one by its network. Used for this count only, not kept. When it can't count, he may go on.
-      const who = (request.headers.get("cf-connecting-ip") || "").split(":").slice(0, 4).join(":");
-      if (!(await env.FORMS.limit({ key: who }).catch(() => ({ success: true }))).success) throw new Told(429, "That was a lot at once. Please wait a minute.");
+      // By the address Cloudflare saw. Used for this count only, not kept. When it can't count, he may go on.
+      if (!(await env.FORMS.limit({ key: network(request.headers.get("cf-connecting-ip") || "") }).catch(() => ({ success: true }))).success) throw new Told(429, "That was a lot at once. Please wait a minute.");
       const data = await form(request);
       if (data.website) throw new Told(400, "Please use the form on the page.");   // a field no person sees
       return await (path === "/api/rsvps" ? place : join)(env, data, home, test);
@@ -243,8 +255,9 @@ export default {
     await db.batch([
       db.prepare("DELETE FROM readers WHERE NOT newsletter AND NOT hikes AND asked < ?").bind(now - KEEP.asked * DAY),
       db.prepare("UPDATE readers SET ask_newsletter = 0, ask_hikes = 0 WHERE asked < ?").bind(now - KEEP.asked * DAY),
-      db.prepare("DELETE FROM mails WHERE day < ?").bind(new Date(now - DAY).toISOString().slice(0, 10))]);
-    // First the hikes' own days: one that was moved must not lose its guests. Without the list nothing goes tonight.
+      db.prepare("DELETE FROM mails WHERE day <= ?").bind(new Date(now - 7 * DAY).toISOString().slice(0, 10)),
+      db.prepare("DELETE FROM places WHERE starts < ?").bind(now - LATEST * DAY)]);
+    // First the hikes' own days: one that was moved must not lose its guests. Without the list nothing more goes tonight.
     const { events } = await club(env, false);
     await db.batch([...events.filter((e) => starts(e)).map((e) => db.prepare("UPDATE places SET starts = ?, title = ? WHERE hike = ?").bind(starts(e), String(e.title), e.id)),
       db.prepare("DELETE FROM places WHERE starts < ?").bind(now - KEEP.hike * DAY)]);

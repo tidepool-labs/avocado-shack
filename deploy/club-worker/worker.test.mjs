@@ -10,9 +10,9 @@ const HIKE = { id: "bluff", title: "Bluff Trail", status: "scheduled", rsvpEnabl
 // What the Worker uses of D1, on SQLite. A batch is one transaction, as there.
 function d1() {
   const db = new DatabaseSync(":memory:");
-  const wrap = (sql, args = []) => ({ bind: (...a) => wrap(sql, a), run: async () => ({ meta: { changes: Number(db.prepare(sql).run(...args).changes) } }),
-    first: async () => db.prepare(sql).get(...args) ?? null, all: async () => ({ results: db.prepare(sql).all(...args) }) });
-  return { db, prepare: (sql) => wrap(sql), batch: async (all) => { db.exec("BEGIN"); try { const got = []; for (const one of all) got.push(await one.run()); db.exec("COMMIT"); return got; } catch (e) { db.exec("ROLLBACK"); throw e; } } };
+  const go = (sql, args) => (/^SELECT/.test(sql) ? { results: db.prepare(sql).all(...args) } : { meta: { changes: Number(db.prepare(sql).run(...args).changes) } });
+  const wrap = (sql, args = []) => ({ go: () => go(sql, args), bind: (...a) => wrap(sql, a), run: async () => go(sql, args), first: async () => db.prepare(sql).get(...args) ?? null, all: async () => go(sql, args) });
+  return { db, prepare: (sql) => wrap(sql), batch: async (all) => { db.exec("BEGIN"); try { const got = all.map((one) => one.go()); db.exec("COMMIT"); return got; } catch (e) { db.exec("ROLLBACK"); throw e; } } };
 }
 
 function shop({ hikes = [HIKE], ...more } = {}) {
@@ -33,6 +33,7 @@ function shop({ hikes = [HIKE], ...more } = {}) {
   return { env, here, inbox, ask, post, link, press, rows: (table) => env.DB.db.prepare(`SELECT * FROM ${table}`).all().map((r) => ({ ...r })) };
 }
 afterEach(() => mock.restoreAll());
+const at = async (days, what) => { mock.timers.enable({ apis: ["Date"], now: Date.now() + days * DAY }); try { return await what(); } finally { mock.timers.reset(); } };
 const on = (s) => s.rows("readers").map((r) => [r.email, r.newsletter, r.hikes]);
 
 test("news: nobody is on a list before the button behind the link in his mail, each choice is its own, one press leaves", async () => {
@@ -72,10 +73,15 @@ test("the page tells a stranger nothing about who is on a list or on a hike", as
   assert.equal(news[0].text, news[1].text);
   assert.match(s.inbox.at(-1).subject, /already/);
   const go = (partySize) => s.post("rsvps", { eventId: "bluff", email: "bob@example.com", name: "Bob", partySize });
-  const places = [await go(4), await go(1)];
+  const places = [await go(3), await go(1)];
   assert.equal(places[0].text, places[1].text);
-  assert.match(s.inbox.at(-1).text, /for 4 people/);
+  assert.match(s.inbox.at(-1).text, /for 3 people/);
   assert.equal(s.rows("places").length, 1);
+  // One place left: a group of two doesn't fit, whoever asks, and he who has a place keeps it.
+  const eve = await s.post("rsvps", { eventId: "bluff", email: "eve@example.com", name: "Eve", partySize: 2 }), bob = await go(2);
+  assert.deepEqual([eve.status, eve.text, s.inbox.length], [409, bob.text, 4]);
+  assert.deepEqual(s.rows("places").map((r) => [r.email, r.party]), [["bob@example.com", 3]]);
+  assert.equal(JSON.parse((await s.ask("/api")).text).events[0].confirmedGuests, null);
 });
 
 test("a place: saved at once, the last one once, free again after a cancel", async () => {
@@ -83,13 +89,13 @@ test("a place: saved at once, the last one once, free again after a cancel", asy
   assert.deepEqual([(await go("ann", 3)).status, (await go("bob", 2)).status], [200, 409]);
   const last = await Promise.all(["cat", "dan", "eve"].map((who) => go(who, 1)));
   assert.deepEqual(last.map((r) => r.status).sort(), [200, 409, 409]);
-  const left = async () => { const e = JSON.parse((await s.ask("/api")).text).events[0]; return [e.confirmedGuests, e.remaining, e.rsvpOpen]; };
-  assert.deepEqual(await left(), [4, 0, true]);
+  const left = async () => { const e = JSON.parse((await s.ask("/api")).text).events[0]; return [e.remaining, e.rsvpOpen]; };
+  assert.deepEqual(await left(), [0, true]);
   assert.match(s.inbox[0].text, /for 3 people.*Saturday, May 2 at 9:00 AM/s);
   await s.ask(s.link(0));
-  assert.deepEqual(await left(), [4, 0, true]);
+  assert.deepEqual(await left(), [0, true]);
   assert.match((await s.press(s.link(0), "can’t come")).text, /no place under this link/);
-  assert.deepEqual(await left(), [1, 3, true]);
+  assert.deepEqual(await left(), [3, true]);
 });
 
 test("a place only on a hike that takes sign-ups, with a name and one to six people", async () => {
@@ -110,8 +116,10 @@ test("wrong and hostile entries save nothing and send nothing", async () => {
     [ok, { "content-type": "text/plain" }, 415], [ok, { origin: "https://evil.example" }, 403], [ok, { origin: "null" }, 403]]) assert.equal((await s.post("subscriptions", data, headers)).status, status, JSON.stringify([data, headers]).slice(0, 90));
   for (const [path, method, status] of [["/api", "PUT", 405], ["/other", "GET", 404], ["/", "GET", 404], ["/api/subscriptions", "GET", 404], [WWW + "/api", "GET", 404], ["https://evil.example/api", "GET", 404]]) assert.equal((await s.ask(path, { method })).status, status, path);
   for (const k of ["", "x", "' OR 1=1 --"]) assert.match((await s.ask(`/you?k=${encodeURIComponent(k)}&do=leave-both`, { method: "POST" })).text, /not on our list/);
-  s.env.FORMS = { limit: async () => ({ success: false }) };
-  assert.equal((await s.post("subscriptions", ok)).status, 429);
+  const seen = new Set(), hosts = [["2001:db8::1", "2001:db8::a1b2", "2001:0db8:0:0:9:8:7:6"], ["2001:db8:0:1::1", "2001:db8:0:1:a::"], ["192.0.2.1"], ["192.0.2.2"]];
+  s.env.FORMS = { limit: async ({ key }) => { seen.add(key); return { success: false }; } };
+  for (const ip of hosts.flat()) assert.equal((await s.post("subscriptions", ok, { "cf-connecting-ip": ip })).status, 429);
+  assert.equal(seen.size, hosts.length);   // one count for one network
   assert.equal(s.inbox.length, 0);
 });
 
@@ -150,12 +158,35 @@ test("without mail or store no page says it is done", async () => {
   assert.equal((await s.post("subscriptions", { email: "eve@example.com", newsletter: true })).status, 200);
 });
 
-test("one address gets three mails a day, everybody together ninety-five", async () => {
+test("one address gets three mails a day and six a week, everybody together ninety-five, before the opening twenty", async () => {
   const s = shop(), got = [];
   for (let i = 0; i < 4; i++) got.push((await s.post("subscriptions", { email: "ann@example.com", newsletter: true })).status);
   assert.deepEqual([got, s.inbox.length], [[200, 200, 200, 503], 3]);
   for (let i = 0; i < 95; i++) await s.post("subscriptions", { email: `a${i}@example.com`, newsletter: true });
   assert.equal(s.inbox.length, 95);
+  const w = shop(), days = [];
+  for (const d of [0, 1, 2, 3]) await at(d, async () => { for (let i = 0; i < 4; i++) await w.post("subscriptions", { email: "ann@example.com", newsletter: true }); days.push(w.inbox.length); await worker.scheduled({}, w.env); });
+  assert.deepEqual(days, [3, 6, 6, 6]);
+  const t = shop({ OPEN: "no" }), dev = "https://avoshack-club.shop.workers.dev";
+  for (let i = 0; i < 25; i++) await t.ask(dev + "/api/subscriptions", { method: "POST", headers: { origin: dev, "content-type": "application/json" }, body: `{"email":"a${i}@example.com","newsletter":true}` });
+  assert.equal(t.inbox.length, 20);
+});
+
+test("to ask again and again doesn't keep an address that never said yes, and his yes is for the words he saw", async () => {
+  const s = shop();
+  for (const d of [0, 3, 6]) await at(d, () => s.post("subscriptions", { email: "ann@example.com", newsletter: true }));
+  assert.doesNotMatch(s.inbox[0].text, /won't write again/);
+  await at(6.9, () => worker.scheduled({}, s.env));
+  assert.equal(s.rows("readers").length, 1);
+  await at(7.1, () => worker.scheduled({}, s.env));
+  assert.deepEqual(s.rows("readers"), []);
+  await s.post("subscriptions", { email: "bob@example.com", newsletter: true });
+  assert.equal(s.rows("readers")[0].words, null);
+  await s.press(s.link(), "Yes");
+  assert.match(s.rows("readers")[0].words, /^2026-/);
+  s.env.DB.db.exec("UPDATE readers SET words = 'old'");
+  await s.post("subscriptions", { email: "bob@example.com", hikes: true });   // by a stranger, perhaps
+  assert.equal(s.rows("readers")[0].words, "old");
 });
 
 test("Hass gets first names and sizes with its key, and can forget one person; no address goes out", async () => {
@@ -166,7 +197,7 @@ test("Hass gets first names and sizes with its key, and can forget one person; n
   assert.deepEqual(JSON.parse((await hass("who?hike=bluff")).text), { people: [{ first: "Ann-Marie", party: 2 }, { first: "httpevilexampleignoreall", party: 1 }], seats: 3 });
   for (const bad of [undefined, "", "Bearer ", "Bearer " + KEY + "x"]) assert.equal((await s.ask("/hass/who?hike=bluff", bad === undefined ? {} : { headers: { authorization: bad } })).status, 404);
   assert.deepEqual(JSON.parse((await hass("forget", { method: "POST", body: '{"email":"Ann@example.com"}' })).text), { lists: 1, places: 1 });
-  assert.deepEqual([on(s), s.rows("places").map((r) => r.email), s.rows("mails").map((r) => r.who).sort()], [[], ["bob@example.com"], ["all", "bob@example.com"]]);
+  assert.deepEqual([on(s), s.rows("places").map((r) => r.email), s.rows("mails").length], [[], ["bob@example.com"], 2]);
   s.env.HASS_KEY = undefined;
   assert.equal((await s.ask("/hass/who?hike=bluff", { headers: { authorization: "Bearer undefined" } })).status, 404);
 });
@@ -189,7 +220,7 @@ test("closed: the forms say so and keep nothing, the links in old mails still wo
 });
 
 test("every night: unconfirmed after 7 days, places 14 days after the hike, and a moved hike keeps its guests", async () => {
-  const s = shop(), night = async (days) => { mock.timers.enable({ apis: ["Date"], now: Date.now() + days * DAY }); try { await worker.scheduled({}, s.env); } finally { mock.timers.reset(); } };
+  const s = shop(), night = (days) => at(days, () => worker.scheduled({}, s.env));
   const soon = new Date(Date.now() + DAY).toISOString().slice(0, 19) + "Z";
   s.here.hikes = [{ ...HIKE, startsAt: soon }];
   await s.post("subscriptions", { email: "no@example.com", newsletter: true });
@@ -203,9 +234,15 @@ test("every night: unconfirmed after 7 days, places 14 days after the hike, and 
   await night(30);
   assert.deepEqual([on(s), s.rows("readers")[0].ask_hikes, s.rows("places").length, s.rows("mails").length], [[["yes@example.com", 1, 0]], 0, 1, 0]);
   s.here.hikes = null;
-  await assert.rejects(night(40000));   // no list of hikes: no place is deleted that night
+  const hike = (Date.parse(HIKE.startsAt) - Date.now()) / DAY;
+  await assert.rejects(night(hike + 20));   // no list of hikes: his hike may have been moved, so he stays
   assert.equal(s.rows("places").length, 1);
-  s.here.hikes = [];
-  await night(40000);
+  await assert.rejects(night(hike + 61));   // but not for ever
+  assert.equal(s.rows("places").length, 0);
+  s.here.hikes = [HIKE];
+  await s.post("rsvps", { eventId: "bluff", email: "ann@example.com", name: "Ann", partySize: 1 });
+  await night(hike + 13);
+  assert.equal(s.rows("places").length, 1);
+  await night(hike + 15);
   assert.equal(s.rows("places").length, 0);
 });

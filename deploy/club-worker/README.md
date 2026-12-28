@@ -21,8 +21,8 @@ It replaces the local [community-server.py](../../storefront-mockup/community-se
 | What | Why | How long |
 | --- | --- | --- |
 | Address and chosen lists | To send what was asked for | Until the person leaves. If never confirmed, 7 days |
-| Name, address and group size for a hike | To keep the place and know who comes | 14 days after the hike |
-| Address and a number | At most three of our mails to one address a day | Two days |
+| Name, address and group size for a hike | To keep the place and know who comes | 14 days after the hike. 60 days if the list of hikes can't be read |
+| A fingerprint (SHA-256) of the address and a number | At most three of our mails a day and six a week to one address | Seven days |
 
 Nobody's network address is stored, and nothing typed is logged or put in a mail. Mail goes out through Resend, which sees the address and the text.
 
@@ -32,7 +32,6 @@ Nobody's network address is stored, and nothing typed is logged or put in a mail
 ```sql
 DELETE FROM readers WHERE email = '...';
 DELETE FROM places WHERE email = '...';
-DELETE FROM mails WHERE who = '...';
 ```
 
 ## Deploying
@@ -54,8 +53,10 @@ The first deploy makes the database and the DNS name; later ones find them by na
 
 ## Known limits
 
-- At most 95 mails a day in all (Resend's free plan stops at 100). After that the news form says that it can't send, and a place is saved without a mail.
+- At most 95 mails a day in all (Resend's free plan stops at 100), and 20 before the opening. After that the news form says that it can't send, and a place is saved without a mail.
 - A place needs no confirmed address, so that it is certain at once. Somebody could take places with made-up addresses; the limit is ten forms a minute from one visitor.
+- The answer to a sign-up never says whether we know the address. But the places left are public: somebody who signs up a stranger's address for a hike and sees
+  the number stay the same knows that this person had a place already. That person gets a mail each time. So the number of guests is not published.
 - When Mike cancels or moves a hike, nobody is written to by itself.
 
 Tests: `python3 -B -m unittest hass.tests.test_club_worker` (needs node 22, no network).

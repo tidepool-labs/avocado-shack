@@ -100,14 +100,43 @@ class WriterNewsletter(unittest.TestCase):
         self.assertIn('owner', scan({PAGE: mixed}, {PAGE: mixed}, 'listing', forbidden))
         self.assertIn('owner', scan({PAGE: approved}, {PAGE: approved}, MAILBOX, forbidden))
 
+    def test_contact_retained_only_for_a_byte_exact_edition_and_its_inverse(self):
+        original = f'<article class="newsletter-letter" id="letter"><p>{MAILBOX}</p></article>'
+        one = dict(date="2026-12-26", paragraphs=["Hello friends."])
+        two = dict(date="2026-12-27", paragraphs=["And welcome back."])
+        owner_marker = "PRIVATE-FIXTURE-MARKER"
+        forbidden = (MAILBOX, owner_marker)
 
-def add_archive(wt):
+        def check(old, new, *, tamper=lambda b: b, extra=None, message="edition", claim=None):
+            record = dict(collection="store", key="store", before={"newsletters": old}, after={"newsletters": new})
+            prior = {PAGE: newsletter.insert(original, old).encode()}
+            output = {PAGE: tamper(newsletter.insert(original, new).encode()), **(extra or {})}
+            return publish_live.privacy(output, prior, message, forbidden, letter_change=claim or record)
+
+        for old, new in (([], [one]), ([one], [two, one]), ([two, one], [one]), ([one], [])):
+            self.assertEqual(check(old, new), [])
+            for change in (lambda b: b + b" ", lambda b: b + MAILBOX.encode(),
+                           lambda b: b.replace(b"<p>" + MAILBOX.encode(), b"<aside>" + MAILBOX.encode()),
+                           lambda b: b.replace(b"friends", b"everyone") + b"<!-- drift -->"):
+                self.assertIn("owner", check(old, new, tamper=change))
+            self.assertIn("owner", check(old, new, extra={"other.html": MAILBOX.encode()}))
+            self.assertIn("owner", check(old, new, message=MAILBOX))
+            self.assertIn("owner", check(old, new, claim={"collection":"store", "before": {}, "after": {}}))
+            self.assertIn("owner", check(old, new, claim={"collection":"store",
+                          "before": {"newsletters": old}, "after": {"newsletters": new, "phone": "changed"}}))
+        self.assertIn("owner", check([], [two, one]))  # never apply two editions at once
+        self.assertIn("owner", check([one], [two]))  # never drop the preceding edition
+        self.assertIn("owner", check([], [dict(one, paragraphs=[owner_marker])]))
+        self.assertIn("owner", check([], [one], tamper=lambda b: b.replace(b"Hello friends.", MAILBOX.encode())))
+
+
+def add_archive(wt, contact=""):
     templates = wt / "hass/templates"
     (templates / PAGE).parent.mkdir()
     (templates / PAGE).write_text(
         '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
         '<link rel="stylesheet" href="/newsletter.css"></head><body><main><h1>Our newsletter</h1>'
-        '<article class="newsletter-letter" id="letter"><h2>Previous letter</h2><p>Our first letter.</p></article>'
+        f'<article class="newsletter-letter" id="letter"><h2>Previous letter</h2><p>Our first letter.</p>{contact}</article>'
         '{{newsletter.signupHtml}}</main></body></html>')
     for part in ("nav", "footer"):
         (templates / f"home/newsletter-{part}.html").write_text("<span>Shop</span>")
@@ -232,7 +261,7 @@ class OwnerLetters(unittest.TestCase):
 
         def build(commit, today, cid, label, checks=False):
             if cid == "seed":
-                add_archive(case.repo.wt)
+                add_archive(case.repo.wt, f'<a href="mailto:{MAILBOX}">{MAILBOX}</a>')
             content = SimpleNamespace(store=json.loads(git(case.repo.wt, "show", commit + ":hass/content/store.json")))
             return {"index.html": b"Fixture home", "community.json": b"{}", CSS: b"body{}",
                     PAGE: sitegen._newsletter_page(content, case.repo.wt / "hass/templates",
@@ -240,6 +269,8 @@ class OwnerLetters(unittest.TestCase):
 
         case.fixture_build = build
         case.setUp()
+        original_needles = case.live.private_values
+        case.live.private_values = lambda: (*original_needles(), MAILBOX)
         case.live.registry[newsletter.OP] = load_registry()[newsletter.OP]
 
         def release(op, args):
@@ -262,6 +293,7 @@ class OwnerLetters(unittest.TestCase):
         latest = release(newsletter.OP, {"date": today.isoformat(), "paragraphs": ["Welcome to the garden."]})
         self.assertLess(latest.index("Welcome to the garden"), latest.index("Greetings, friends."))
         self.assertLess(latest.index("Greetings, friends."), latest.index("Our first letter"))
+        self.assertEqual(latest.count(MAILBOX), 2)
         self.assertEqual(release("history.revert", {"changeId": case.entry()["change_id"]}), previous)
 
     @unittest.skipUnless(os.environ.get("PLAYWRIGHT_MODULE"), "requires installed browser")

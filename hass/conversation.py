@@ -2704,6 +2704,11 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             self._reply(self._plain(reason))
             return "not-drafted"
         draft = out["draft"]
+        if self.settings.get("liveSite") and any(c["op"].startswith("specials.") for c in draft["ops"]):
+            from hass import weekly
+            if not weekly.as_typed(draft["ops"], msg.text, shop_today(now)):
+                self._reply(weekly.ASK_ONE)
+                return "question"
         if hits := claims.unstated(draft, " ".join([*earlier, msg.text]), self._makers(), self._routes(), self._sources()):  # NB-AV-05: an unstated claim asks, never drafts; HASS-HIKE-FLOW-1: the owner's earlier texts of this request count as stated
             self._reply(claims.question(hits))  # no row; a waiting draft named by revises is left as it was
             return "claim-question"

@@ -103,6 +103,7 @@ class RealDrafts(unittest.TestCase):
             "edit category": [op("product.edit", id=PRODUCT, category="pantry")],
             "stock word": [op("store.confirm_selection"), op("product.set_availability", id=PRODUCT, available="limited")],
             "special without a price": [op("specials.add", title="Sample Saturday", deal="Free sample Saturday", end="2026-11-15")],
+            "weekly deal with its price": [op("specials.add", title="Berries", deal="2 for $5", end="2026-11-15")],
             "hike, sign-up off": [op("hike.create", title="Mill Creek walk", date="2026-11-14", time="08:00",
                                      meetingPoint="Mill Creek trailhead", rsvpEnabled=False)],
         }.items():
@@ -177,7 +178,7 @@ class RealDrafts(unittest.TestCase):
             "hike with trail": [op("hike.create", title="Walk", date="2026-11-14", time="08:00", meetingPoint="Trailhead",
                                    rsvpEnabled=False, trailId="idea-fiscalini-bluff")],
             "hike sign-up on": [op("hike.create", title="Walk", date="2026-11-14", time="08:00", meetingPoint="Trailhead", rsvpEnabled=True, capacity=8)],
-            "special with a price": [op("specials.add", title="Berries", deal="2 for $5", end="2026-11-15")],
+            "price mixed with prose": [op("specials.add", title="Berries", deal="2 for $5 or $3", end="2026-11-15")],
         }
         for label, ops in cases.items():
             with self.subTest(label=label):

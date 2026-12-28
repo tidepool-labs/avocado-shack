@@ -8,7 +8,9 @@ a standard set of procedures so that routine work always runs the same way.
 1. **Rails first, in code.** Exact words never reach the model, and the classic code answers them the same way every
    time. These are `yes <code>`, `no`, `cancel`, `stop`, `resume changes`, `undo`, `status`, `help`, till codes and unknown
    codes. Duplicates, other senders, edits and echoes are settled before this point.
-2. **Photos** are fetched, checked and stored exactly as on the classic photo path.
+2. A complete weekly offer such as “strawberries 2 for 7 through Sunday” goes straight to the special
+   playbook. The owner supplies the exact price and last day. Only that deal line may show an offer.
+   The preview and approval apply to the website alone. **Photos** use the classic photo checks.
 3. **One brain call** (`hass/simple/brain.py`) is made on the host's cloud route (`interpreter`: Claude Sonnet through the
    Hermes profile, or Codex). It gets the text, every photo, the open request, a summary of the shop (products with ids,
    hours, notice, specials, FAQ, today's date) and every playbook. It returns ONE action:
@@ -62,6 +64,5 @@ Known gaps:
 
 - changing the website price or the name of a product that is already listed. There is no live operation for these yet,
   so Hass says so plainly.
-- a special whose deal names a price stays off the live site from chat (G's live table). Hass says so plainly.
 - a new maker profile for a new brand.
 - the brain call runs inside the conversation's write transaction, as the classic listing brain does.

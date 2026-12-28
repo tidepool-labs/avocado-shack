@@ -503,6 +503,12 @@ def check(draft) -> list[str]:
             if collection == "events" and any(isinstance(v, dict) and v.get("rsvpEnabled") is True for v in (before, after)):
                 reasons.add("sign-up is on")
             for field, b, a in _changes(before, after):
+                if collection == "store" and field == "specials":
+                    from hass.weekly import screen
+                    try:
+                        b, a = screen(b, a, ops, undo)
+                    except ValueError:
+                        reasons.add("protected sentences: prices")
                 if collection == "products" and field in {"labelSource", "ownerSource"}:
                     from hass.product_claims import valid_source
                     if a is not None and not valid_source(a, 'label' if field == 'labelSource' else 'owner'):

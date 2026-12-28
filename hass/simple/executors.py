@@ -100,6 +100,7 @@ def store_notice(f, ctx):
 
 
 def store_special(f, ctx):
+    from hass import weekly
     if f["action"] == "remove":
         if not f.get("special"):
             return {"reply": "Which special should I take down?"}
@@ -107,7 +108,22 @@ def store_special(f, ctx):
     if not (f.get("title") and f.get("deal")):
         return {"reply": "What is the special? For example: avocados, 3 for $5, until Sunday."}
     today = ctx["today"]
-    args = {"title": f["title"], "deal": f["deal"], "end": f.get("end") or (today + timedelta(days=7)).isoformat()}
+    if not f.get("end"):
+        return {"reply": weekly.ASK_END}
+    args = {"title": f["title"], "deal": f["deal"], "end": f["end"]}
+    said = ctx.get("said", "")
+    if weekly.PRICE.fullmatch(f["deal"]) or re.search(r"\$|\d +for\b", said, re.I):
+        typed = weekly.read(said, today)
+        if not isinstance(typed, dict) or any(typed.get(k) != v for k, v in args.items()):
+            return {"reply": weekly.ASK_ONE}
+        link = weekly.product(f["title"], ctx["content"].products) or {}
+        if "reply" in link:
+            return link
+        return {"ops": [{"op": "specials.add", "args": {**args, **link}}]}
+    if f["deal"] not in said or f["title"].casefold() not in said.casefold():
+        return {"reply": weekly.ASK_ONE}
+    if f["end"] not in weekly.mentioned_days(said, today):
+        return {"reply": weekly.ASK_END}
     if f.get("start") and f["start"] > today.isoformat():
         args["start"] = f["start"]
     if f.get("product"):

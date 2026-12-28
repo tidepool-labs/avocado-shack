@@ -35,7 +35,9 @@ def _card(sp: dict, products: dict) -> str:
     link = (f'<a class="text-link special-link" href="?item={html.escape(sp["product"], quote=True)}#market">See it below</a>'
             if shown else "")
     return (f'<li data-start="{sp["start"]}" data-end="{sp["end"]}">{picture}<div><h3>{html.escape(sp["title"], quote=False)}</h3>'
-            f'<p class="special-deal">{html.escape(sp["deal"], quote=False)}</p>{link}</div></li>')
+            f'<p class="special-deal">{html.escape(sp["deal"], quote=False)}</p>'
+            f'<p class="special-end">Through <time datetime="{sp["end"]}">{date.fromisoformat(sp["end"]):%B %-d}</time></p>'
+            f'{link}</div></li>')
 
 
 def slots(store: dict, products: list, today: date) -> dict[str, str]:

@@ -145,7 +145,7 @@ async function state(env, open, test) {
 
 const page = (title, body, status = 200, script = "") => new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Avocado Shack</title>
 <style>body{margin:0;background:#fbf8ef;color:#24331f;font:18px/1.5 Georgia,serif}main{max-width:32rem;margin:0 auto;padding:2.5rem 1.25rem}h1{font-size:1.7rem;line-height:1.2}button{font:inherit;font-weight:700;min-height:48px;padding:.6rem 1.2rem;margin:.4rem 0;border:2px solid #2f5130;border-radius:6px;background:#2f5130;color:#fff;cursor:pointer}button.quiet{background:none;color:#2f5130}button:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid #b8571b;outline-offset:3px}label{display:block;margin:.8rem 0}input:not([type=checkbox]){display:block;box-sizing:border-box;width:100%;font:inherit;padding:.6rem;border:1px solid #6b7564;border-radius:6px}.test{background:#ffe08a;padding:.6rem 1.25rem;font-weight:700}.hp{position:absolute;left:-999rem}a{color:#2f5130}</style></head>
-<body><main><h1>${esc(title)}</h1>${body}<p><a href="https://www.avoshack.com/">Avocado Shack</a><br>2190 Main Street, Morro Bay</p></main>${script}</body></html>`,
+<body><main><p><strong>Avocado Shack</strong>, Morro Bay</p><h1>${esc(title)}</h1>${body}<p><a href="https://www.avoshack.com/">Avocado Shack</a><br>2190 Main Street, Morro Bay</p></main>${script}</body></html>`,
 { status, headers: { ...SAFE, "content-type": "text/html; charset=utf-8", "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; ${script ? "script-src 'self'; connect-src 'self'; " : ""}form-action 'self'; base-uri 'none'; frame-ancestors 'none'` } });
 const button = (path, k, act, words, quiet = "") => `<form method="post" action="${path}?k=${encodeURIComponent(k)}&amp;do=${act}"><button${quiet && ' class="quiet"'}>${words}</button></form>`;
 
@@ -162,8 +162,8 @@ async function you(env, k, act) {
   if (!row) return page("You’re not on our list.", "<p>We keep no address under this link, and we won’t send you news. A place on a hike is kept apart: the link in its own mail cancels it. You are welcome to sign up again at any time.</p>");
   const ask = lists(row, "ask_"), on = lists(row), items = (l) => `<ul>${l.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
   return page(ask.length ? "One press, and you’re on the list." : "You’re on the list.",
-    (ask.length ? `<p>You asked for:</p>${items(ask)}${button("/you", k, `join-${row.ask_newsletter}${row.ask_hikes}`, "Yes, write to me")}` : "")
-    + (on.length ? `<p>You get:</p>${items(on)}<p>Changed your mind? One press is enough.</p>` : "<p>Not you, or changed your mind?</p>")
+    (ask.length ? `<p>You asked for:</p>${items(ask)}${button("/you", k, `join-${row.ask_newsletter}${row.ask_hikes}`, ask.length > 1 ? "Yes, send me both" : "Yes, send it to me")}` : "")
+    + (on.length ? `<p>You get:</p>${items(on)}<p>Changed your mind? One press is enough.</p>` : "<p>Not you, or changed your mind? Do nothing, and we send you nothing.</p>")
     + (on.length + ask.length > 1 ? (row.newsletter ? button("/you", k, "leave-newsletter", "Leave the newsletter", "q") : "") + (row.hikes ? button("/you", k, "leave-hikes", "Leave the hiking news", "q") : "") : "")
     + button("/you", k, "leave-both", "Leave, and delete my address from the list", "q"));
 }

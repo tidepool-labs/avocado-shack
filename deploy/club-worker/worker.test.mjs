@@ -41,7 +41,7 @@ test("news: nobody is on a list before the button behind the link in his mail, e
   const s = shop(), first = await s.post("subscriptions", { email: " Ann@Example.com ", newsletter: true });
   assert.deepEqual([first.status, first.saved, s.inbox.length, s.inbox[0].to], [200, true, 1, ["ann@example.com"]]);
   assert.deepEqual(on(s), [["ann@example.com", 0, 0]]);
-  assert.match((await s.ask(s.link())).text, /You asked for:.*Michael/s);
+  assert.match((await s.ask(s.link())).text, /Avocado Shack<\/strong>, Morro Bay.*You asked for:.*Michael.*Yes, send it to me.*Do nothing, and we send you nothing/s);
   await s.ask(s.link());   // a mail program that opens links agrees to nothing
   assert.deepEqual(on(s), [["ann@example.com", 0, 0]]);
   assert.match((await s.press(s.link(), "Yes")).text, /You’re on the list\./);

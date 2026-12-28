@@ -34,13 +34,6 @@ then sets those photos aside without repeating the earlier preview or removing t
 A revised listing description gets a fresh approval code. The earlier code can no longer approve a card.
 The photo, maker and sale stay with the item, and the verified purchase details stay private.
 
-## AGE-10078 — Inventory coverage (December 28, 2026)
-
-The normal private inventory sync now counts how many retained items have a
-positive purchase cost or a dated shelf-life field. This uses the existing
-response and exposes only totals to the operator. The fixture checks cover
-duplicates, omitted data, zero values and a failed read.
-
 ## AGE-4148 — New item photos (December 14, 2026)
 
 The listing uses the product front and keeps other views with the private intake. A cleanup failure can be retried

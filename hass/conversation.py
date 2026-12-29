@@ -20,7 +20,7 @@ from hass.ops import catalog, hikes, load_registry  # noqa: E402
 from hass.interpreter_prompt import DESIGN_UNSUPPORTED  # noqa: E402
 from hass.social_message import classify_social  # noqa: E402
 from hass import audit as audit_mod, corrlog, hike_chat, hike_lookup, live_policy, nl_prep, voice  # noqa: E402
-from hass import capabilities, console_words, photo_polish, stagelog, transcript  # noqa: E402
+from hass import capabilities, club, console_words, photo_polish, stagelog, transcript  # noqa: E402
 from hass.stagelog import short as _short  # noqa: E402
 from hass.skills import dispatch as dispatch_mod, intake_llm, intake_simple, item_intake, openreq  # noqa: E402
 from hass.simple import route as simple_route  # noqa: E402  AGE-2036: the simple, playbook-driven owner path
@@ -339,6 +339,8 @@ class Outbox:
                         continue
                     if went is None: break  # the sign-in file is in use; only console texts are left now
                     if not went: continue
+                elif club.has_names(self.db, row["id"]):
+                    club.send(self.db, adapter, row, head + words)
                 elif self.job_dispatch is None:
                     adapter.send(row["chat"], head + words, json.loads(row["attachments"]))
                 elif not self.job_dispatch(adapter, row, head + words):
@@ -351,7 +353,7 @@ class Outbox:
                 self.db.execute("DELETE FROM outbox WHERE id = ?", (row["id"],))
                 if self.log: self.log.record("error", "g-reply-not-sent")
                 continue
-            console_words.went(self.db, row["id"], _iso(self._now()))
+            if not club.went(self.db, row["id"], _iso(self._now())): console_words.went(self.db, row["id"], _iso(self._now()))
             self._slow(row)
             sent += 1
         if card_error is not None:
@@ -1416,6 +1418,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
 
     _proof = None  # R4: sha256 of the challenge in the reply being handled (`yes <card> <challenge>`), for its approvals row
     _pages: dict = {}  # HASS-SEC-3 (M2): the maker websites read for the message being handled, BEFORE its write transaction
+    _coming = None  # AGE-10269: what the club service said for the message being handled
     early_flush = None  # HASS-INTAKE-2: fn() that sends the queued replies now (host.Worker sets it); None = they go out after the message
     answer_reader = None  # HASS-INTAKE-2: an answer_reader.AnswerReader for an intake answer fixed code cannot read; None = ask again
 
@@ -1513,6 +1516,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             self.npp.refresh_receipts()  # receipt ordering is filtered at inbox acceptance, not at this pickup
         self._intake_fields = self._read_intake(msg)
         self._pages = self._read_sites(msg)  # HASS-SEC-3 (M2): any website read happens now, never inside the transaction
+        self._coming = club.read(self, msg)  # AGE-10269: `who is coming?`, the same; None for every other text and while it is off
         # Intake waits for the label read, then sends one complete preview, not an early interview question.
         self._till_job = None  # HASS-CLOVER-4: the till code an owner's yes approved; the till is called only after this message is saved
         try:
@@ -1595,6 +1599,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         if self.db.execute("SELECT 1 FROM messages WHERE provider_id = ?", (msg.provider_id,)).fetchone():
             return "duplicate", None
         if (done := console_words.take(self, msg)) is not None: return done, None  # AGE-8149: `console`, `sign out everywhere`; off without its settings
+        if self._coming is not None: return club.take(self, msg, self._coming), None
         if (g := self._for_g(msg)) is not None: return g, None
         owner = self._is_owner(msg)
         if owner and not msg.from_me and msg.kind in ("edited", "reaction"):  # AV1737-03: never read, never approves

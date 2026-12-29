@@ -44,10 +44,11 @@ class ShelfReleaseTests(pl.ReleaseCase):
         live.registry = load_registry()
         return live
 
-    def fixture_build(self, commit, today, cid, label, checks=False):
+    def fixture_build(self, commit, today, cid, label, checks=False, writes=None):
         with tempfile.TemporaryDirectory() as folder:
             for name in ("store", "products", "makers", "community"):
-                (Path(folder) / f"{name}.json").write_text(git(self.repo.wt, "show", f"{commit}:hass/content/{name}.json"), encoding="utf-8")
+                rel = f"hass/content/{name}.json"
+                (Path(folder) / f"{name}.json").write_bytes((writes or {}).get(rel) or git(self.repo.wt, "show", f"{commit}:{rel}").encode())
             content = load_and_validate(Path(folder), self.source / "storefront-mockup")
         return sitegen.publish_files(content, self.source, today=date.fromisoformat(today))
 
@@ -158,19 +159,19 @@ class ShelfReleaseTests(pl.ReleaseCase):
         many = max(foods, key=lambda key: len(foods[key]))
         with mock.patch.object(p, "PROOF_FILES", len(foods[many])):  # its pages and producers.js are one more than that
             self.stopped("maker.edit", key=many, story="Another fixture story.")
-            with mock.patch.object(p.LiveEditor, "many_pages", return_value=False):  # pipeline counts for itself
+            with mock.patch.object(p.LiveEditor, "stop_reason", return_value=None):  # pipeline counts for itself
                 pushes = self.push_calls
                 self.assertEqual(self.send("maker.edit", key=many, story="Another fixture story.")[0], "not-published")
                 self.assertEqual(self.push_calls, pushes)
 
-    def stopped(self, *ops, **args):
+    def stopped(self, *ops, words="many pages at once", **args):
         """Refused in plain words before anything is saved, so the next change can go."""
         ops = ops if args == {} else ((ops[0], args),)
         draft = p.editor.prepare(_req(*ops), state=str(self.repo.state), registry=self.live.registry)["draft"]
         writer, entries = self.repo.head(), len(self.live.books.journals())
         out = self.apply(draft)
         self.assertEqual((out["result"], self.repo.head(), len(self.live.books.journals())), ("refused", writer, entries), out)
-        self.assertIn("many pages at once", out["reason"])
+        self.assertIn(words, out["reason"])
 
     def test_a_banner_on_every_page_is_stopped_before_it_is_saved_and_blocks_nothing(self):
         day = sitegen.shop_today().isoformat()
@@ -189,16 +190,34 @@ class ShelfReleaseTests(pl.ReleaseCase):
         with mock.patch.object(p, "PROOF_FILES", 8):
             self.assertEqual(self.release(*back)[0], "live")
 
+    def test_several_new_pictures_go_out_only_while_the_live_check_can_prove_every_old_one_gone(self):
+        rows, image = [self.food(FOOD), self.food(OTHER)], self.food("photo-product-019")["image"]
+        for row in rows:
+            self.cut(row)
+
+        def pictures(content):
+            for row in rows:
+                next(r for r in content.products if r["id"] == row["id"])["image"] = image
+            return [Touched("products", row["id"], row, {**row, "image": image}) for row in rows]
+        self.live.registry = {**self.live.registry, "test.put": Op("test.put", {}, lambda content, args, ctx: pictures(content))}
+        with mock.patch.object(live_policy, "check", return_value=[]):
+            with mock.patch.object(p, "PROOF_FILES", 5):  # two old pictures with two cuts each
+                self.stopped(("test.put", {}))
+            with mock.patch.object(p, "PROOF_FILES", 6):
+                self.assertEqual(self.release(("test.put", {}))[::2], ("live", {f for row in rows for f in (row["image"], *self.cuts(row))}))
+
     def refuse(self, path):
         """A change of one food whose build also changes `path` is not published."""
         real = self.live.build
-        self.live.build = lambda commit, *a, **kw: {**(files := real(commit, *a, **kw)), path: files.get(path, b"") + commit.encode()}
+        self.live.build = lambda commit, *a, **kw: {**(files := real(commit, *a, **kw)), path: files.get(path, b"") + repr((commit, sorted(kw.get("writes") or ()))).encode()}
         p.sitegen.write_files(self.live.build(self.repo.head(), self.live.day(), "seed", "base"), self.site)
         git(self.site, "add", "-A"); git(self.site, "commit", "-q", "-m", "seed"); git(self.site, "push", "-q", "origin", "main")
         self.anchor()
-        pushes = self.push_calls
-        self.assertEqual(self.send("product.edit", id=FOOD, description="Sweet navel oranges.")[0], "not-published")
-        self.assertEqual(self.push_calls, pushes)
+        self.stopped("product.edit", words="more of the website than it should", id=FOOD, description="Sweet navel oranges.")
+        with mock.patch.object(p.LiveEditor, "stop_reason", return_value=None):
+            pushes = self.push_calls
+            self.assertEqual(self.send("product.edit", id=FOOD, description="Sweet navel oranges.")[0], "not-published")
+            self.assertEqual(self.push_calls, pushes)
 
     def test_the_page_of_another_food_may_not_ride_along(self): self.refuse(self.page(self.food(OTHER)))
 

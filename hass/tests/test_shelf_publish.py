@@ -64,11 +64,22 @@ class ShelfPublishTests(unittest.TestCase):
         held = [hashlib.sha256((self.site / r["image"]).read_bytes()).hexdigest() for r in (self.food, self.hidden)]
         path = self.templates / sitegen.MARKET
         self.write(path, json.dumps({**json.loads(path.read_text()), "heldPictures": held}).encode())
-        self.assertEqual(missing(), set())  # the older look still lists them by name
+        self.assertEqual(missing(), (set(), set()))  # the older look still lists them by name
         self.enable_shelf()
-        self.assertEqual(missing(), {self.food["id"]})
+        self.assertEqual(missing(), ({self.food["id"]}, set()))
+
+        other = self.site / self.produce["image"]  # one lost picture says nothing about the other foods
+        kept = other.read_bytes()
+        other.unlink()
+        self.assertEqual(missing(), ({self.food["id"]}, {self.produce["id"]}))
+        other.write_bytes(kept)
+        good = path.read_bytes()
+        path.write_bytes(b"{")
+        self.assertEqual(missing(), (set(), {r["id"] for r in self.content.active_products()}))
+        path.write_bytes(good)
+
         (self.site / self.food["image"]).write_bytes(b"a better photo")
-        self.assertEqual(missing(), set())
+        self.assertEqual(missing(), (set(), set()))
 
     def test_older_writer_ignores_shelf_assets_and_keeps_every_byte(self):
         legacy = self.build()

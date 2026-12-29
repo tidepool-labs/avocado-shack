@@ -26,6 +26,7 @@ SOON, LATER = timedelta(minutes=1), timedelta(hours=1)
 DAYS = 14   # the service takes a letter until then
 TABLE = ("CREATE TABLE IF NOT EXISTS club_letter(date TEXT PRIMARY KEY, chat TEXT NOT NULL, body TEXT NOT NULL, code TEXT NOT NULL, until TEXT NOT NULL,"
          " state TEXT NOT NULL, next_at TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0, told INTEGER NOT NULL DEFAULT 0)")
+ONE = "CREATE UNIQUE INDEX IF NOT EXISTS club_letter_one ON club_letter(state) WHERE state='going'"   # one letter at a time; stop and tick count on it
 
 
 def _block(conv):
@@ -71,6 +72,11 @@ def take(conv, msg):
     return "club-letter"
 
 
+def _busy(conv):
+    going = _row(conv, "state='going'")
+    return going and f"The letter of {_day(date.fromisoformat(going['date']))} is still going out. {_people(going['sent']).capitalize()} so far."
+
+
 def _offer(conv, msg):
     now, found = conv._now(), _letter(conv)
     if found is None:
@@ -78,12 +84,13 @@ def _offer(conv, msg):
     day, body = found
     if not 0 <= (shop_today(now) - day).days <= DAYS:
         return f"The newest letter is from {_day(day)}. I only mail a letter within {DAYS} days."
-    if going := _row(conv, "state='going'"):
-        return f"The letter of {_day(date.fromisoformat(going['date']))} is still going out. {_people(going['sent']).capitalize()} so far."
+    if busy := _busy(conv):
+        return busy
     if (row := _row(conv, "date=? AND state='done'", day.isoformat())):
         return f"The letter of {_day(day)} already went to {_people(row['sent'])}."
     code = f"{secrets.randbelow(9000) + 1000}"
     conv.db.execute(TABLE)
+    conv.db.execute(ONE)
     conv.db.execute("INSERT INTO club_letter(date, chat, body, code, until, state, next_at) VALUES(?,?,?,?,?,'asked',?) ON CONFLICT(date) DO UPDATE SET"
                     " chat=excluded.chat, body=excluded.body, code=excluded.code, until=excluded.until, state='asked', told=0",
                     (day.isoformat(), msg.chat, body, code, (now + timedelta(seconds=conv.settings["approvalTtlSeconds"])).isoformat(), now.isoformat()))
@@ -96,6 +103,8 @@ def _approve(conv, msg, code):
     row, now = _row(conv, "state='asked' AND code=? AND chat=?", code, msg.chat), conv._now()
     if row is None or datetime.fromisoformat(row["until"]) < now:
         return "That code isn't open any more. Nothing was mailed. Say “mail the newsletter” to start again."
+    if busy := _busy(conv):   # approved after this one was offered
+        return busy
     if conv._paused():
         return "Changes are paused, so nothing was mailed. Say “resume changes” first."
     if (_letter(conv) or (None, None))[1] != row["body"]:

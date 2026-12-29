@@ -6,6 +6,7 @@ rest still going out after an undo, a stop or a pause; "everybody has it" when r
 """
 import json
 import re
+import sqlite3
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
@@ -155,6 +156,24 @@ class MailTheLetter(ConversationTestCase):
         self.assertEqual([self.round(hours=2), len(self.http.seen)], [[], 2])
         self.approved()
         self.assertIn("went to 89 readers", self.round()[0])
+
+    def test_one_letter_at_a_time(self):
+        """Two are asked for before either is approved: the second yes has to wait, and a stop leaves nothing that starts again."""
+        def code(): return re.search(r"mail (\d{4})", self.text("mail the newsletter")[1])[1]
+        yesterday = (self.now.date() - timedelta(days=1)).isoformat()
+        self.letter("The old one.", day=yesterday)
+        old = code()
+        self.letter("The new one.")
+        new = code()
+        self.letter("The old one.", day=yesterday)
+        self.assertIn("going out now", self.text(f"mail {old}")[1])
+        self.letter("The new one.")
+        self.assertIn("still going out", self.text(f"mail {new}")[1])
+        self.assertEqual([r[0] for r in self.conv.db.execute("SELECT date FROM club_letter WHERE state='going'")], [yesterday])
+        with self.assertRaises(sqlite3.IntegrityError): self.conv.db.execute("UPDATE club_letter SET state='going'")
+        self.assertIn("Stopped", self.text("stop mailing")[1])
+        self.letter("The old one.", day=yesterday)
+        self.assertEqual([self.round(hours=2), self.http.seen], [[], []])
 
     def test_a_service_that_is_down_refuses_or_talks_nonsense(self):
         self.approved()

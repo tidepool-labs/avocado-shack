@@ -139,32 +139,64 @@ def weeks(now):
     return tuple(datetime.combine(today - timedelta(days=n), time.min, SHOP_TZ) for n in (14, 7, 0))
 
 
+_SALES_FIELDS = frozenset({"source", "event", "version", "at", "status", "currency", "kind", "order", "item",
+                           "unit", "units", "merchandise_cents", "discount_cents", "refund_cents", "original"})
+
+
+def _valid_sales_event(record, source):
+    """Validate the Clover store's projected event before it can support a suggestion."""
+    if not isinstance(record, dict) or set(record) - _SALES_FIELDS:
+        return False
+    at, version = record.get("at"), record.get("version")
+    if (record.get("source") != source or record.get("currency") != "USD"
+            or record.get("status") not in ("final", "void", "test", "open")
+            or type(version) is not int or version < 0 or not isinstance(at, datetime) or at.utcoffset() is None):
+        return False
+    for key in ("event", "item", "order", "unit", "original"):
+        value = record.get(key)
+        if key == "event" or value is not None:
+            if not isinstance(value, str) or not 0 < len(value) <= 200:
+                return False
+    for key in ("merchandise_cents", "discount_cents", "refund_cents"):
+        amount = record.get(key)
+        if amount is not None and (type(amount) is not int or amount < 0):
+            return False
+    units = record.get("units")
+    if units is not None and (type(units) not in (int, Decimal) or not Decimal(units).is_finite()
+                              or units < 0 or record.get("unit") is None):
+        return False
+    if record.get("kind") == "completed-sale":
+        return record.get("order") is not None and record.get("refund_cents") is None and record.get("original") is None
+    return record.get("kind") == "merchandise-refund" and all(
+        record.get(key) is None for key in ("order", "merchandise_cents", "discount_cents"))
+
+
 def activity(stored, items, links, now):
     """Compare observed itemized sales only. No stock delta, inferred link, free amount or partial week."""
     from hass.clover import sales
-    from hass.owner_dashboard import sales_source as src
     start, split, end = weeks(now)
     if (not stored or not stored.span[0] <= start < end <= stored.span[1] <= stored.as_of
             or not timedelta() <= now - stored.as_of <= timedelta(hours=2)):
         return {}
-    # Normalize revisions and ignore open, test and void events. This grants no dashboard metrics.
-    batch = src.normalize(stored.records, src.Qualification(sales.SOURCE, "USD", as_of=stored.as_of))
-    if batch.refused or batch.conflicts:
-        return {}
-    counts, active, unproven = defaultdict(lambda: [0, 0]), set(), set()
-    for event in batch.events:
-        if not start <= event.at < end:
-            continue
-        if not event.item:  # a manual amount could be this very item
+    counts, active, unproven, seen = defaultdict(lambda: [0, 0]), set(), set(), set()
+    for event in stored.records:
+        # The store has one row per event. A duplicate or malformed row invalidates its sales evidence.
+        if not _valid_sales_event(event, sales.SOURCE) or event["event"] in seen:
             return {}
-        if (event.kind != "completed-sale" or event.unit != "each" or not event.units or event.units <= 0
-                or event.merchandise_cents is None or event.discount_cents is None
-                or event.merchandise_cents <= event.discount_cents):
-            unproven.add(event.item)
+        seen.add(event["event"])
+        if event["status"] != "final" or not start <= event["at"] < end:
             continue
-        interval = int(event.at >= split)
+        item = event.get("item")
+        if item is None:  # a manual amount could be this very item
+            return {}
+        units, gross, discount = (event.get(key) for key in ("units", "merchandise_cents", "discount_cents"))
+        if (event["kind"] != "completed-sale" or event.get("unit") != "each" or not units
+                or gross is None or discount is None or gross <= discount):
+            unproven.add(item)
+            continue
+        interval = int(event["at"] >= split)
         active.add(interval)
-        counts[event.item][interval] += event.units
+        counts[item][interval] += units
     if len(active) != 2:
         return {}
     ids = {item.id for item in items if item.available and not item.hidden and item.price_type == "FIXED"}

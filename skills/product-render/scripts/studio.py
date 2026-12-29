@@ -26,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import checks  # noqa: E402
 import matte  # noqa: E402
+import release  # noqa: E402
 import render  # noqa: E402
 
 STYLE = HERE.parent / "studio.json"
@@ -265,8 +266,18 @@ def main(argv=None):
         print("nothing made; not the locked master: " + ", ".join(sorted(wrong)) if wrong else f"outline model missing: {args.model}", file=sys.stderr)
         return 2
     cv2.setNumThreads(1)      # the same sums in the same order every time
-    st, out, held = load_style(), Path(args.out), 0
+    out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    try:
+        with release.only_writer(out):
+            return write(args, products, names, masters, out)
+    except BlockingIOError:
+        print(f"another run is writing to {out}; nothing made", file=sys.stderr)
+        return 2
+
+
+def write(args, products, names, masters, out):
+    st, held = load_style(), 0
     for n in names:
         try:
             webp, note = finish(masters[n], st, args.model, args.cache, products[n].get("size", 1.0), products[n].get("loose", False), products[n].get("width", 1.0), products[n].get("clear", False))
@@ -277,8 +288,8 @@ def main(argv=None):
             held += 1
             target.unlink(missing_ok=True)
         else:
-            target.write_bytes(webp)
-        (out / f"{n}.json").write_text(json.dumps(note, indent=1, sort_keys=True) + "\n")
+            release.put(out, target.name, webp)
+        release.put(out, f"{n}.json", (json.dumps(note, indent=1, sort_keys=True) + "\n").encode())
         print(f"{'held' if note['fails'] else 'pass'} {n} {'; '.join(note['fails'])}".rstrip(), flush=True)
     return 1 if held else 0
 

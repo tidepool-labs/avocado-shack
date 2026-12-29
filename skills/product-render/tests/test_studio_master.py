@@ -123,5 +123,21 @@ class Master(unittest.TestCase):
             self.make()
 
 
+    def test_a_second_run_for_the_same_product_is_refused_while_the_first_draws(self):
+        """Two runs that both see no record would each keep a master of their own."""
+        second = []
+
+        def picture():
+            if not second:
+                second.append("tried")
+                with self.assertRaises(BlockingIOError):
+                    self.make()
+            return drawn()
+        r = self.make(picture=picture)
+        self.assertEqual((second, r["result"]), (["tried"], "kept"))
+        self.assertEqual(sm.sha((self.dir / "work/jam/master.png").read_bytes()), r["lock"]["master_sha256"])
+        self.assertEqual(self.make(), r)      # afterwards the kept one, nothing drawn
+
+
 if __name__ == "__main__":
     unittest.main()

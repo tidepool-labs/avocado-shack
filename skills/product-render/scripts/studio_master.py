@@ -6,7 +6,8 @@ make(job, draw, read, work) does the work. It calls no model itself; the caller 
     read(question, pictures, schema) -> dict                   a fresh reader each time, never the maker; schema: JSON schema of the answer
 job: {"name", "product", "photo": path of the original, "box": [left, top, right, bottom] of the pack as shares of the upright photo,
       "turn": quarter turns clockwise (0), "goods": plain words for loose goods without a pack (none), "round": true for a jar, tub or bottle (its width is not measured), "proof": [paths of sharper photos of the same print]}
-Everything lies in work/<name>/, so a new start goes on where the last one ended. A kept master is never made again.
+Everything lies in work/<name>/, so a new start goes on where the last one ended. A kept master is never made again. One run per product at a
+time: a second one gets BlockingIOError.
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ from PIL import Image, ImageOps
 
 import checks
 import matte
+import release
 import render
 import studio
 
@@ -84,10 +86,15 @@ def enlarged(pack, places, proof):
     return out
 
 
+def keep(path, data):
+    """The whole file or none; anything but bytes is written as JSON."""
+    release.put(path.parent, path.name, data if isinstance(data, bytes) else (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode())
+
+
 def once(path, work):
     """Each answer is asked for once and kept."""
     if not path.exists():
-        path.write_text(json.dumps(work(), indent=1, ensure_ascii=False) + "\n")
+        keep(path, work())
     return json.loads(path.read_text("utf-8"))
 
 
@@ -141,6 +148,11 @@ def make(job, draw, read, work, model=matte.MODEL, cache=matte.CACHE, tries=TRIE
     """The record of this product. record["result"]: "kept" (master.png is the master, record["lock"] its line for the lock), "held" (record["why"])."""
     D = Path(work) / job["name"]
     D.mkdir(parents=True, exist_ok=True)
+    with release.only_writer(D):      # from the look for a kept master to the last write
+        return _make(D, job, draw, read, model, cache, tries)
+
+
+def _make(D, job, draw, read, model, cache, tries):
     master, done = D / "master.png", D / "record.json"
     source = Path(job["photo"]).read_bytes()
     order = {"photo_sha256": sha(source), "recipe": RECIPE} | {k: job.get(k) for k in ("product", "box", "turn", "goods", "round")}
@@ -156,7 +168,7 @@ def make(job, draw, read, work, model=matte.MODEL, cache=matte.CACHE, tries=TRIE
 
     def end(result, **more):
         r = order | {"name": job["name"], "result": result} | more
-        done.write_text(json.dumps(r, indent=1, ensure_ascii=False) + "\n")
+        keep(done, r)
         return r
 
     whole = ImageOps.exif_transpose(Image.open(io.BytesIO(source))).convert("RGB")
@@ -199,7 +211,7 @@ def make(job, draw, read, work, model=matte.MODEL, cache=matte.CACHE, tries=TRIE
         raw = D / f"try-{n}.png"
         if not raw.exists():
             faults = log[-1]["faults"][:6] if log else []
-            raw.write_bytes(png(Image.open(io.BytesIO(draw(text + ("\n\nThe last try was refused, avoid: " + "; ".join(faults) if faults else ""), [near, aid], form))).convert("RGB")))
+            keep(raw, png(Image.open(io.BytesIO(draw(text + ("\n\nThe last try was refused, avoid: " + "; ".join(faults) if faults else ""), [near, aid], form))).convert("RGB")))
         data, k = raw.read_bytes(), 1.0
         seen, note = finished(data)
         stretch = None if goods or job.get("round") or seen is None else print_width(smaller(whole, 4300), seen, f35, job["box"])
@@ -221,7 +233,7 @@ def make(job, draw, read, work, model=matte.MODEL, cache=matte.CACHE, tries=TRIE
             good, faults = not new, ["print that no photo shows, leave it soft: " + q for q in new] + faults
         log.append({"try": n, "mark": v["mark"], "faults": faults})
         if good:
-            master.write_bytes(data)
+            keep(master, data)
             return end("kept", tries=log, width_measured=stretch is not None,
                        lock={"master": str(master), "master_sha256": sha(data), "size": 1.0, "loose": bool(goods), "width": k})
     return end("held", why=f"{tries} tries, none good enough", tries=log)

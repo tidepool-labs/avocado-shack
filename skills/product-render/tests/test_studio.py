@@ -124,6 +124,8 @@ class Studio(unittest.TestCase):
             run = lambda out: studio.main(["--out", str(t / out), "--lock", str(t / "lock.json"), "--model", str(t / "m.png")])  # noqa: E731
             self.assertEqual((run("a"), run("b")), (0, 0))
             self.assertEqual((t / "a/pack.webp").read_bytes(), (t / "b/pack.webp").read_bytes())
+            with studio.release.only_writer(t / "a"):      # another run is writing there
+                self.assertEqual(run("a"), 2)
             (t / "m.png").write_bytes(master(BAR))
             self.assertEqual(run("c"), 2)
             self.assertFalse((t / "c").exists())

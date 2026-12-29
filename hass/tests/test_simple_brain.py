@@ -18,7 +18,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -2151,6 +2151,28 @@ class NewItemPhotos(unittest.TestCase):
         card, record = self.assert_one_card(chat, brain, said, front, panel)
         self.assertNotIn("5.10", card["ops_json"])  # the public product never carries the purchase figure
         self.assertEqual(record["answers"].get("cost"), "5.10")  # kept privately beside the card
+
+
+class NoticeYearTests(unittest.TestCase):
+    """At the end of December the model wrote 2026-01-05 for the coming January 5, and Hass said the notice was already up."""
+
+    def ops(self, today, **fields):
+        plan = executors.store_notice({"action": "set", "text": "Fresh figs are in", **fields}, {"today": date.fromisoformat(today)})
+        return plan["ops"][0]["args"]
+
+    def test_the_old_year_over_new_year_means_the_coming_day(self):
+        self.assertEqual(self.ops("2026-12-29", until="2026-01-05"), {"text": "Fresh figs are in", "until": "2027-01-05"})
+        self.assertEqual(self.ops("2026-12-29", start="2026-01-02", until="2026-01-05"),
+                         {"text": "Fresh figs are in", "from": "2027-01-02", "until": "2027-01-05"})
+        self.assertEqual(self.ops("2026-12-29", kind="banner", start="2026-01-02", until="2026-01-05"),
+                         {"text": "Fresh figs are in", "start": "2027-01-02", "end": "2027-01-05"})
+
+    def test_every_other_day_stays_as_given(self):
+        for today, until in (("2026-12-29", "2026-12-29"), ("2026-12-29", "2027-01-05"), ("2026-12-29", "2026-12-28"),
+                             ("2026-12-29", "2026-03-15"), ("2026-12-29", "2025-01-05"), ("2027-07-10", "2027-07-09"), ("2027-12-31", "2028-02-29")):
+            with self.subTest(today=today, until=until):
+                self.assertEqual(self.ops(today, until=until)["until"], until)
+        self.assertEqual(self.ops("2028-12-31", until="2028-02-29")["until"], "2028-02-29")  # no such day in 2029
 
 
 if __name__ == "__main__":

@@ -12,7 +12,9 @@ Executors never write, approve or publish anything.
 from __future__ import annotations
 
 import re
-from datetime import timedelta
+from datetime import date, timedelta
+
+from hass.content_model import MAX_NOTICE_DAYS
 
 PLACEHOLDER = "Producer not identified"
 NO_PRICE_EDIT = ("I can't change the website price of a product that is already listed yet, so nothing changed. "
@@ -83,6 +85,15 @@ def store_hours(f, ctx):
     return {"ops": [{"op": "store.set_hours", "args": {"hours": f["hours"]}}]}
 
 
+def _coming(day, today):
+    """A day the model put in the old year, over New Year: January 5 written on December 29 is the coming one."""
+    try:
+        later = date.fromisoformat(day).replace(year=today.year + 1)
+    except (TypeError, ValueError):  # no day given, or February 29
+        return day
+    return later.isoformat() if day[:4] == str(today.year) and day < today.isoformat() and (later - today).days <= MAX_NOTICE_DAYS else day
+
+
 def store_notice(f, ctx):
     banner = f.get("kind") == "banner"
     if f["action"] == "clear":
@@ -90,12 +101,12 @@ def store_notice(f, ctx):
     if not f.get("text"):
         return {"reply": "What should the notice say?"}
     today = ctx["today"]
-    until = f.get("until") or (today + timedelta(days=7)).isoformat()
+    start, until = _coming(f.get("start"), today), _coming(f.get("until"), today) or (today + timedelta(days=7)).isoformat()
     if banner:
-        return {"ops": [{"op": "store.set_banner", "args": {"text": f["text"], "start": f.get("start") or today.isoformat(), "end": until}}]}
+        return {"ops": [{"op": "store.set_banner", "args": {"text": f["text"], "start": start or today.isoformat(), "end": until}}]}
     args = {"text": f["text"], "until": until}
-    if f.get("start") and f["start"] > today.isoformat():
-        args["from"] = f["start"]
+    if start and start > today.isoformat():
+        args["from"] = start
     return {"ops": [{"op": "store.set_notice", "args": args}]}
 
 

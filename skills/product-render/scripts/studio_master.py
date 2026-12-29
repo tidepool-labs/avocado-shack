@@ -42,7 +42,7 @@ GOODS = """Turn picture 1 into a studio product photo of {goods}, exactly the on
 FORM = {"portrait": "Upright picture, 2 wide to 3 high.", "landscape": "Wide picture, 3 wide to 2 high.", "square": "Square picture."}
 
 WORDS = """Picture 1 is a shop photo of one package, picture 2 the whole photo. Product: {product}. Enlarge. "lines": every printed line of its front, letter by letter, top to bottom, capital and small letters exactly (oz is not OZ: compare the height with the digits beside it); never guess. "unreadable": what is printed there but cannot be read, with its place. "quantity": the line with the net weight, volume or count, empty when the front prints none. "quantity_clear": true when each digit and unit of it can be read for certain, or none is printed. "small": up to five places of picture 1 that are hard to copy at a small size, the hardest first (seals and shields with letters, web addresses, the smallest lines), each as [left, top, right, bottom], shares 0 to 1 of picture 1. Leave out dates, lot codes and price stickers."""
-CHECK = """You did not make this picture and you are hard to please. Picture 1 is a finished shop picture, picture 2 the true photo of the pack, the others the whole photo and sharper photos of the same print. Product: {product}. Enlarge all. "words_true": every word, number, capital letter and seal that can be read in picture 1 is the same as in the photo, weights and web addresses first (OZ for oz is wrong); a date, lot code or price that is gone is right; print too small to read may be soft, not wrong. "same_product": same package or goods, number of pieces, shape, colours, content. "whole": once, nothing cut off or missing. "upright": straight. "mark" 0 to 10 like a picky customer of a first-class food shop: 8 means nothing disturbs, real, no plastic look, no hard edge, no leftover of the shelf. Its size and height in the square are the same rule for every product and no fault. "faults": each fault with its place, the worst first."""
+CHECK = """You did not make this picture and you are hard to please. Picture 1 is a finished shop picture, picture 2 the true photo of the pack, the others the whole photo and sharper photos of the same print. Product: {product}. Enlarge all. "words_true": every word, number, capital letter and seal that can be read in picture 1 is the same as in the photo, weights and web addresses first (OZ for oz is wrong); a date, lot code or price that is gone is right; print too small to read may be soft, not wrong. "same_product": same package or goods, number of pieces, shape, colours, content. "content_true": the food that shows through a window, glass or clear box: as many pieces, leaves and bare stems as in the photo, the same gaps and the same empty top; compare above, left, right and below the label one after the other; false when it looks fuller or emptier, brighter light alone is no fault; true when no food shows. "whole": once, nothing cut off or missing. "upright": straight. "mark" 0 to 10 like a picky customer of a first-class food shop: 8 means nothing disturbs, real, no plastic look, no hard edge, no leftover of the shelf. Its size and height in the square are the same rule for every product and no fault. "faults": each fault with its place, the worst first."""
 UNSEEN = """You check one thing only. Picture 1 is a finished shop picture, the others are photos of the same product: {product}. In the photo another reader could not read: {places}. Enlarge those places and every other small print or seal in picture 1. "invented": each letter, number, word or sign that can be read in picture 1 and that no photo shows, with its place. Print as soft or as cut off as in the photo is right and is not listed."""
 
 
@@ -52,7 +52,7 @@ def schema(**kinds):
 
 
 WORDS_FORM = schema(lines="a", unreadable="a", quantity="s", quantity_clear="b", small="p")
-CHECK_FORM = schema(words_true="b", same_product="b", whole="b", upright="b", mark="n", faults="a")
+CHECK_FORM = schema(words_true="b", same_product="b", content_true="b", whole="b", upright="b", mark="n", faults="a")
 UNSEEN_FORM = schema(invented="a")
 RECIPE = sha("\0".join((PACK, GOODS, *FORM.values(), WORDS, CHECK, UNSEEN)).encode())
 
@@ -227,7 +227,7 @@ def _make(D, job, draw, read, model, cache, tries):
         shot = png(seen)
         v = once(D / f"check-{n}.json", lambda: read(CHECK.format(product=job["product"]), [shot, near, wide, *proof], CHECK_FORM))
         faults = v["faults"]
-        good = v["words_true"] and v["same_product"] and v["whole"] and v["upright"] and v["mark"] >= PASS
+        good = v["words_true"] and v["same_product"] and v["content_true"] and v["whole"] and v["upright"] and v["mark"] >= PASS
         if good and not goods:
             new = once(D / f"unseen-{n}.json", lambda: read(UNSEEN.format(product=job["product"], places=places), [shot, near, wide, *proof], UNSEEN_FORM))["invented"]
             good, faults = not new, ["print that no photo shows, leave it soft: " + q for q in new] + faults

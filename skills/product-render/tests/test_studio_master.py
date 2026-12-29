@@ -19,7 +19,7 @@ import studio_master as sm  # noqa: E402
 
 BOX = (560, 260, 1240, 1600)
 WORDS = {"lines": ["LINN'S", "NET WT 10 oz"], "unreadable": ["the line under the seal"], "quantity": "NET WT 10 oz", "quantity_clear": True, "small": [[.2, .3, .5, .35]]}
-FINE = {"words_true": True, "same_product": True, "whole": True, "upright": True, "mark": 8.5, "faults": []}
+FINE = {"words_true": True, "same_product": True, "content_true": True, "whole": True, "upright": True, "mark": 8.5, "faults": []}
 
 
 def label(w, h):
@@ -97,6 +97,13 @@ class Master(unittest.TestCase):
         self.assertEqual(sm.sha(before), r["lock"]["master_sha256"])
         self.assertEqual(self.make()["lock"], r["lock"])
         self.assertEqual((len(self.prompts), (self.dir / "work/jam/master.png").read_bytes()), (2, before))
+
+    def test_a_pack_that_looks_fuller_than_in_the_photo_is_refused_whatever_the_mark(self):
+        """A clear box of greens: the image model fills the gaps between the stems, all else is right."""
+        r = self.make(check=lambda n: FINE | {"content_true": False, "faults": ["more leaves left of the label"]}, tries=2)
+        self.assertEqual((r["result"], len(r["tries"])), ("held", 2))
+        self.assertIn("more leaves left of the label", self.prompts[1])
+        self.assertFalse((self.dir / "work/jam/master.png").exists())
 
     def test_print_no_photo_shows_is_refused_whatever_the_mark(self):
         r = self.make(unseen=lambda n: ["CALIFORNIA under the seal"], tries=2)

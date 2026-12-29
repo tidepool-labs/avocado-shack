@@ -410,7 +410,7 @@ test("a newer issue waits while a batch of an earlier one is on its way or witho
   s = shop(); await s.ask("/api"); readers(s, 3);   // no clear answer: until the earlier one was tried again, or nobody can try it any more
   s.here.batch = "is down"; await send(s, older); s.here.batch = "";
   assert.deepEqual([await send(s, newer), order(s)], [WAITS, ""]);
-  assert.deepEqual([await at((23 * 60 + 2) / 1440, () => send(s, newer)), order(s)], [WAITS, ""]);   // a last try can have begun just before the 23 hours were over
+  assert.deepEqual([await at((24 * 60 - 1) / 1440, () => send(s, newer)), order(s)], [WAITS, ""]);   // a last try can have begun just before the 23 hours were over
   assert.equal((await send(s, older)).sent, 3);
   assert.deepEqual([(await send(s, newer)).sent, order(s)], [3, "old,old,old,new,new,new"]);
 
@@ -424,7 +424,7 @@ test("a newer issue waits while a batch of an earlier one is on its way or witho
   s.here.batch = "is down"; await send(s, older); s.here.batch = "";
   const whole = s.env.DB, held = (one, sql) => ({ ...one, bind: (...x) => held(one.bind(...x), sql), all: async () => {
     const got = await one.all();
-    if (sql.startsWith("SELECT email")) { s.env.DB = whole; mock.timers.setTime(Date.now() + 7 * 60e3); await send(s, newer); }
+    if (sql.startsWith("SELECT email")) { s.env.DB = whole; mock.timers.setTime(Date.now() + 62 * 60e3); await send(s, newer); }
     return got;
   } });
   s.env.DB = { ...whole, prepare: (sql) => held(whole.prepare(sql), sql) };
@@ -433,7 +433,7 @@ test("a newer issue waits while a batch of an earlier one is on its way or witho
 
   s = shop(); await s.ask("/api"); readers(s, 3);
   s.here.batch = "is down"; await send(s, older); s.here.batch = "";
-  assert.deepEqual([(await at((23 * 60 + 6) / 1440, () => send(s, newer))).sent, order(s)], [3, "new,new,new"]);
+  assert.deepEqual([(await at((24 * 60 + 1) / 1440, () => send(s, newer))).sent, order(s)], [3, "new,new,new"]);
 });
 
 test("an issue on the paid plan goes in batches of a hundred, the most Resend takes at once", async () => {

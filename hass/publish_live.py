@@ -1249,6 +1249,7 @@ class LiveEditor(conversation.Editor):
         head, today = self.git('rev-parse', 'HEAD', cwd=self.wt), self.day()
         before = current if built == today else self.build(head, today, change_id, 'before')
         files = self.build(head, today, change_id, 'new', writes=out['writes'])
+        if files == before: return 'the website does not show that, so nothing would change there'
         try: self.explained({'records': out['records']}, before, files, head)
         except ValueError:
             many = sum(before.get(f) != files.get(f) for f in before.keys() | files.keys()) > PROOF_FILES

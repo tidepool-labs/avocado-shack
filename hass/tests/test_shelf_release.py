@@ -178,6 +178,17 @@ class ShelfReleaseTests(pl.ReleaseCase):
         self.stopped("store.set_banner", text="Avocado week", start=day, end=day)
         self.assertEqual(self.send("product.edit", id=FOOD, description="Sweet navel oranges.")[0], "live")
 
+    def test_a_change_the_website_does_not_show_is_stopped_before_it_is_saved_and_blocks_nothing(self):
+        def sold_out(content, args, ctx):
+            row = next(r for r in content.products if r["id"] == FOOD)
+            before = dict(row)
+            row["available"] = "no"
+            return [Touched("products", FOOD, before, dict(row))]
+        self.live.registry = {**self.live.registry, "test.put": Op("test.put", {}, sold_out)}
+        with mock.patch.object(live_policy, "check", return_value=[]):
+            self.stopped(("test.put", {}), words="the website does not show that")
+        self.assertEqual(self.send("product.edit", id=FOOD, description="Sweet navel oranges.")[0], "live")
+
     def test_several_foods_leave_and_come_back_together_only_while_the_live_check_can_prove_it(self):
         both = [("product.hide", {"id": key}) for key in (FOOD, OTHER)]  # two pages and two pictures
         with mock.patch.object(p, "PROOF_FILES", 3):

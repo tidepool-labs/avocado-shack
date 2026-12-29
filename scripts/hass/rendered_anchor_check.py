@@ -19,7 +19,7 @@ from hass import content_model, sitegen  # noqa: E402
 PRINTABLE_FRAGMENT = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
 URL_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 # Match hass.npp.reply.posted's public URL and product-ID grammar literally.
-ITEM_LINK = re.compile(r"https://theavocadoman\.com/\?item=[a-z0-9][a-z0-9-]{0,63}#market")
+ITEM_LINK = re.compile(r"https://(?:www\.avoshack|theavocadoman)\.com/\?item=[a-z0-9][a-z0-9-]{0,63}#market")
 
 
 class PageAnchors(HTMLParser):

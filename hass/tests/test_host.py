@@ -173,6 +173,20 @@ class ConfigTests(HostCase):
             with self.subTest(field=field), self.assertRaises(host.HostConfigError) as ctx:
                 host.load_host(self.host_json(**over))
             self.assertIn(field, ctx.exception.fields)
+        def fields(site, url):
+            cfg['settings']['liveSite'] = site
+            editor._write_json(self.repo.state / 'config.json', cfg)
+            try: host.load_host(self.host_json(approvals='live', release={**release, 'liveUrl': url}, pictures=True, previewer=True))
+            except host.HostConfigError as exc: return exc.fields
+            return []
+        old, new = 'theavocadoman.com', 'www.avoshack.com'
+        for site, url in ((old, old), (old, new), (new, new)):  # before, during and after the change of address
+            with self.subTest(site=site, url=url): self.assertEqual(list(fields(site, 'https://' + url)), [])
+        for bad in ('avoshack.com', 'www.theavocadoman.com', 'www.avoshack.com.evil.example'):  # one only forwards, two are not the shop's
+            with self.subTest(bad=bad):
+                self.assertEqual(list(fields(bad, 'https://' + new)), ['liveSite'])
+                self.assertEqual(list(fields(new, 'https://' + bad)), ['liveUrl'])
+        fields(old, 'https://' + old)
         self.assertEqual(host.load_host(self.host_json(approvals='live', release=release, pictures=True, previewer=True))['release']['dailyCap'], 10)
 
     def test_runtime_identity(self):

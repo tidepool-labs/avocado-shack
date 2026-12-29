@@ -13,7 +13,7 @@ from hass.tests import test_publish_live as pl
 from hass.tests.test_editor import HOURS, NEW_HOURS, git
 from hass.tests.test_host import HostCase
 
-LIVE, ACT = {'approvals': 'live', 'live': ['site']}, 'a' * 32
+LIVE, ACT = {'approvals': 'live', 'live': ['site'], 'release': {'liveUrl': publish_live.FORMER_URL}}, 'a' * 32
 
 
 def locked(mode, on=True):
@@ -83,6 +83,12 @@ class LockedEditorTests(pl.ReleaseCase):
         self.assertEqual((self.push_calls, self.site_calls), (0, []))
         self.ed.sync_settings(settings)
         self.assertEqual(settings['liveSite'], 'theavocadoman.com')
+        self.mode['release'] = {'liveUrl': publish_live.URL}  # the one switch to the new address
+        self.ed.sync_settings(settings)
+        self.assertEqual(settings['liveSite'], 'www.avoshack.com')
+        del self.mode['release']  # nothing stands in for a missing address
+        self.ed.sync_settings(settings)
+        self.assertNotIn('liveSite', settings)
 
     def test_reconcile_is_skipped_under_the_lock_and_resumes_after(self):
         draft = self.hours()

@@ -1968,10 +1968,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         price_attempt = result.price_span is not None or bool(re.search(r"\b(?:sell|selling|price|retail)\b", text, re.I))
         return result, price_attempt
 
-    def npp_posted(self, change_id):
+    def npp_posted(self, change_id, site):
         """S13: the one-line `Posted: <item link>` confirmation for a published listing job's change, or None when the change
         is not one (the live release engine then says its ordinary line). It is only asked once the live check has seen the
-        change, never at apply."""
+        change, never at apply. `site` is the address that check has just read."""
         if self.npp is None:
             return None
         job = self.db.execute("SELECT j.job_id FROM npp_jobs j JOIN drafts d ON d.row_id = j.approval_row "
@@ -1981,7 +1981,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         try:
             records = (self.editor.show(change_id).get("change") or {}).get("records") or []
             keys = [r["key"] for r in records if r.get("collection") == "products"]
-            return npp_reply.posted(self.npp.replies, keys[0]) if len(keys) == 1 else None
+            return npp_reply.posted(self.npp.replies, keys[0], site) if len(keys) == 1 else None
         except (KeyError, TypeError, ValueError):
             return None
 

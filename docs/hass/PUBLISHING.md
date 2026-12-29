@@ -13,10 +13,12 @@ No preview approval is inserted into the chat flow.
 ## Configuration
 
 `approvals: "live"` requires `previewer: true`, `pictures: true`, and writer
-settings `liveSite: "theavocadoman.com"`, `approvalNeedsCode: true`.
+settings `liveSite` (either shop address below) and `approvalNeedsCode: true`.
 The closed `release` object requires absolute `siteCheckout` and `stopFile`,
 `siteRemote: "git@github-avocadoman:Grahammmm/theavocadoman-site.git"`, and
-`liveUrl: "https://theavocadoman.com"`. Optional bounded settings are dailyCap
+`liveUrl: "https://www.avoshack.com"`. `https://theavocadoman.com` is accepted
+too until it is retired; both show the same Pages project. `liveUrl` alone says
+which address is checked and named in replies. Optional bounded settings are dailyCap
 (1–50, default 10), minIntervalSeconds (60–3600, default 120), verifyMinutes
 (5–60, default 15). Nothing here creates credentials or starts a service.
 
@@ -76,6 +78,24 @@ generation's marker phase separately. Baseline, retry and revert-last are
 refused; one network attempt; reservation, the spend and the last check before
 the push each re-check the generation's namespace, markers, STOP and deadline.
 
+## The shop's address
+
+`hass/sitegen.py` holds it (`ADDRESS`). To move Hass from the former address:
+
+1. `https://www.avoshack.com` serves the same bytes as the former address.
+2. Install this runtime. It still accepts the old `liveUrl`; nothing changes yet.
+3. With no release open, change `release.liveUrl` in host.json to the new address.
+   The worker reads it again for every message and release, so nothing restarts
+   and a card that is waiting stays valid. Undo: the old value.
+4. Commit `hass/templates/home/address.txt` with that one address to the writer
+   and release it as a baseline. Every page then names its canonical address,
+   `sitemap.xml` appears, and `/hours`, `/about`, `/inventory`, `/gallery` and
+   `/coming-soon` of the former site lead to their new places. Undo: revert that
+   commit and release again.
+
+Undo runs the other way round: the website first, then `liveUrl`, then the
+runtime. An older runtime does not know the address file or the new `liveUrl`.
+
 ## Durable books and recovery
 
 The host directory holds 0600 `publish.json` (adoption anchor only), a 0700
@@ -101,6 +121,20 @@ immediately before each push attempt. STOP before push resets only the local
 site checkout and holds the saved release open. STOP during push cannot recall it.
 An open release refuses every later change. Undo uses the same release path and
 is exempt from the daily cap, not from STOP or baseline checks.
+
+One exception, for the attended `baseline` only: Cloudflare Pages keeps serving a
+removed file at its exact old address for up to a week, per data centre, and a
+cache purge does not clear that copy. An `unconfirmed` release that waits for
+nothing else does not hold the next baseline. Required: its changed files are right
+at both addresses, each removed file is gone at the probe address, and the visitor
+address answers gone or exactly the old bytes. `status` and the preview name such
+releases in `kept_copies`, each with the removed files that are still served. They
+stay open and reported until both addresses answer 404 or 410;
+after 72 hours that takes `resolve CHANGE_ID --as live`. Every changed file
+stays in the proof until then: one that a later release replaced is checked with the
+newest released bytes, one that a later release removed must be gone, both at both
+addresses, and that later release must be `live` first. A baseline that brings a
+removed file back is held. Changes from chat stay refused.
 
 ## Attended CLI
 

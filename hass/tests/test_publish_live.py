@@ -150,7 +150,7 @@ class ReleaseCase(unittest.TestCase):
         # Contract NPP-G S13: when the live check sees a listing job's change, the owner gets the conversation's own one-line
         # `Posted: <link>` (no picture); an ordinary change keeps "Your change is on the website now."
         # Bug: notify() always sent the ordinary line, so the S13 confirmation was never sent.
-        self.live.conv.npp_posted = lambda cid: 'Posted: https://example.test/?item=x#market (say undo to take it down)'
+        self.live.conv.npp_posted = lambda cid, site: 'Posted: https://example.test/?item=x#market (say undo to take it down)'
         self.assertEqual(self.apply()['result'], 'applied')
         self.settle()
         self.assertEqual(self.entry()['state'], 'live')
@@ -161,11 +161,11 @@ class ReleaseCase(unittest.TestCase):
         # so the line must reach the outbox with ids_ok; the outbox below runs the real voice guard, as Outbox.add does.
         # Bug: notify() added it without ids_ok, the guard saw "an id like photo-product-001" and sent voice.SAFE_LINE instead,
         # so after his yes the owner never learnt where his listing is.
-        posted = npp_reply.posted(conversation.npp_package.assets()[2], 'photo-product-042')
+        posted = npp_reply.posted(conversation.npp_package.assets()[2], 'photo-product-042', p.URL)
         self.assertNotEqual(voice.check(posted), [])  # the id in the link is what the guard refuses without ids_ok
         sent = []
         self.live.conv.outbox.add = lambda chat, text, attachments, **flags: sent.append((voice.guard(text, **flags)[0], attachments))
-        self.live.conv.npp_posted = lambda cid: posted
+        self.live.conv.npp_posted = lambda cid, site: posted
         self.assertEqual(self.apply()['result'], 'applied')
         self.settle()
         self.assertEqual(self.entry()['state'], 'live')
@@ -467,6 +467,35 @@ class ReleaseCase(unittest.TestCase):
         self.settle()
         self.assertEqual(self.entry()['state'], 'live')
         self.assertEqual(self.live.operate('resolve', cid, resolution='live')['result'], 'wrong-state')
+
+    def test_the_check_and_the_link_use_the_configured_address_and_no_other(self):
+        # The address may change between two messages, while the conversation still holds the settings of the last one.
+        self.live.conv.settings = {'liveSite': 'theavocadoman.com'}
+        self.live.conv.npp_posted = lambda cid, site: npp_reply.posted(conversation.npp_package.assets()[2], 'photo-product-042', site)
+        for url in (*p.LIVE_URLS, p.URL):
+            with self.subTest(url=url):
+                seen, real = [], self.fetch
+                self.live.cfg['liveUrl'] = url
+                self.live.fetch = lambda target, base: (seen.append((target.startswith(url + '/'), base)), real(target, base))[1]
+                self.apply(self.draft([f'Fixture hours {len(self.live.books.journals())}'])); self.settle()
+                self.assertEqual(self.entry()['state'], 'live')
+                self.assertEqual(set(seen), {(True, url)})
+                self.assertTrue(self.messages[-1][0].startswith(f'Posted: {url}/?item='), self.messages[-1][0])
+                self.now += timedelta(seconds=61)
+
+    def test_the_site_map_may_change_with_the_shop_settings_and_with_nothing_else(self):
+        # Showing an information page (a shop setting) adds it to the site map; a product change that touches the map is refused.
+        real = self.live.build  # here every writer commit gives another map
+        self.live.build = lambda commit, *a, **kw: {**real(commit, *a, **kw), p.sitegen.SITEMAP: commit.encode()}
+        p.sitegen.write_files({p.sitegen.SITEMAP: self.repo.head().encode()}, self.site)
+        git(self.site, 'add', '-A'); git(self.site, 'commit', '-q', '-m', 'site map'); git(self.site, 'push', '-q', 'origin', 'main')
+        r.atomic(self.hostdir / 'publish.json', dict(anchor_site_commit=git(self.site, 'rev-parse', 'HEAD'),
+            anchor_build_today=self.live.day(), anchor_seq=0, anchor_at=self.now.isoformat()))
+        self.apply(); self.settle()
+        self.assertEqual((self.entry()['state'], self.push_calls), ('live', 1))
+        self.now += timedelta(seconds=61)
+        self.apply(self.repo.prepare(_req((DESC, {'id': 'photo-product-001', 'description': 'Ripe and creamy.'})))['draft'])
+        self.assertEqual((self.entry()['state'], self.push_calls), ('not-published', 1))
 
     def test_live_check_requests_pages_urls_without_redirect(self):
         seen = []
@@ -2473,14 +2502,15 @@ class PureTests(unittest.TestCase):
             self.assertEqual(p.fetch_live(p.URL + '/x?hass=chg-0', p.URL), b'page')
         [(request,), _kw] = opener.open.call_args
         self.assertEqual(request.full_url, p.URL + '/x?hass=chg-0')
-        self.assertEqual(request.get_header('User-agent'), 'hass-live-check/1 (+https://theavocadoman.com)')
+        self.assertEqual(request.get_header('User-agent'), 'hass-live-check/1 (+https://www.avoshack.com)')
         self.assertEqual(request.get_header('Accept'), '*/*')
 
     def test_release_config_is_closed_and_bounded(self):
         cfg = dict(siteCheckout='/fixture/site', siteRemote=p.REMOTE, liveUrl=p.URL, stopFile='/fixture/STOP')
         self.assertEqual(p.release_config(cfg)['dailyCap'], 10)
         for over in ({'extra': True}, {'dailyCap': True}, {'dailyCap': 51}, {'minIntervalSeconds': 59},
-                     {'verifyMinutes': 61}, {'siteRemote': 'other'}, {'liveUrl': 'http://theavocadoman.com'}, {'stopFile': 'relative'}):
+                     {'verifyMinutes': 61}, {'siteRemote': 'other'}, {'liveUrl': 'http://theavocadoman.com'}, {'liveUrl': 'https://avoshack.com'},
+                     {'liveUrl': 'https://www.avoshack.com/'}, {'stopFile': 'relative'}):
             with self.subTest(over=over), self.assertRaises(ValueError): p.release_config({**cfg, **over})
 
 

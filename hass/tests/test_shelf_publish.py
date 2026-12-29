@@ -1,5 +1,6 @@
 """The writer's item template alone opts into the public shelf build."""
 
+import hashlib
 import json
 import shutil
 import tempfile
@@ -55,6 +56,19 @@ class ShelfPublishTests(unittest.TestCase):
                    b'</head><body>[[item.stage]]<h1>[[item.title]]</h1>{{store.addressLine}}</body></html>')
         for rel in sitegen.SHELF_ASSETS:
             self.write(self.site / rel, b"shelf fixture")
+
+    def test_foods_the_shelf_leaves_out_for_want_of_a_picture(self):
+        def missing():
+            return sitegen.without_picture(self.content.products, self.repo)
+
+        held = [hashlib.sha256((self.site / r["image"]).read_bytes()).hexdigest() for r in (self.food, self.hidden)]
+        path = self.templates / sitegen.MARKET
+        self.write(path, json.dumps({**json.loads(path.read_text()), "heldPictures": held}).encode())
+        self.assertEqual(missing(), set())  # the older look still lists them by name
+        self.enable_shelf()
+        self.assertEqual(missing(), {self.food["id"]})
+        (self.site / self.food["image"]).write_bytes(b"a better photo")
+        self.assertEqual(missing(), set())
 
     def test_older_writer_ignores_shelf_assets_and_keeps_every_byte(self):
         legacy = self.build()

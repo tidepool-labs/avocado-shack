@@ -1423,6 +1423,23 @@ class Simple(unittest.TestCase):
                 self.assertFalse(any(s in line for s in ("?", "\n", "milk", "37", "$1")))
                 self.assertEqual((chat.drafts(), chat.commits()), (old, 0))
 
+    def test_a_food_without_a_picture_is_not_called_visible(self):
+        pid = "photo-product-011"
+        chat, brain = self.chat(MILK, act(playbook="change_price", product=pid, price="3.00"))
+        with mock.patch("hass.sitegen.without_picture", return_value={pid}):
+            self.say(chat, TWO, base.JAR)
+            result, (line,) = self.say(chat, "I just bought 37 of these at a dollar each and will sell them at three dollars", base.BAG)
+        self.assertEqual(result, "simple-reply", line)
+        self.assertIn("Sweet Hickory BBQ sauce has no picture yet, so the website does not show it", line)
+        self.assertIn('"new photo for Sweet Hickory BBQ sauce"', line)
+        marked = [p["id"] for p in brain.calls[-1][0]["shop"]["products"] if "not_on_website" in p]
+        self.assertEqual(marked, [pid])
+
+    def test_an_unreadable_website_file_never_stops_the_conversation(self):
+        chat, _ = self.chat(MILK)
+        with mock.patch("hass.sitegen.without_picture", side_effect=OSError):
+            self.assertEqual(self.say(chat, TWO, base.JAR)[0], "proposed")
+
     def test_a_purchase_needs_a_target_only_without_a_new_picture(self):
         chat, brain = self.chat(MILK)
         self.say(chat, TWO, base.JAR)

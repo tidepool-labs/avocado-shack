@@ -229,12 +229,22 @@ def _web(conv, sha):
 
 
 # -- what the model sees -----------------------------------------------------------------------------------------------
+def _not_shown(content, root) -> set:
+    """Listed products without a picture on the website. Unreadable files never stop a conversation."""
+    from hass import sitegen
+    try:
+        return sitegen.without_picture(content.products, root)
+    except (OSError, ValueError, KeyError):
+        return set()
+
+
 def shop(conv, now) -> tuple:
     """(summary for the model, Content). Only public website facts plus product ids; no cost, stock counts or contacts."""
     from hass import editor as editor_mod
-    content = load_content(editor_mod._load(str(conv.sdir))[2] / "hass" / "content")
+    root = editor_mod._load(str(conv.sdir))[2]
+    content = load_content(root / "hass" / "content")
     today = shop_today(now)
-    products = []
+    products, unseen = [], _not_shown(content, root)
     for p in content.products:
         if p.get("status") not in ("active", "hidden") or not isinstance(p.get("name"), str):
             continue
@@ -243,6 +253,8 @@ def shop(conv, now) -> tuple:
             row["brand"] = p["brand"]
         if p.get("status") == "hidden":
             row["hidden"] = True
+        elif p["id"] in unseen:
+            row["not_on_website"] = "customers see it only once it has a picture"
         if p.get("available"):
             row["available"] = p["available"]
         if p.get("sellingPrice"):
@@ -1123,7 +1135,12 @@ def _act(conv, msg, now, action, state, content, *, originals, earlier_batch=())
         if sale and words != ctx["said"]:
             retry_caption = words
         if (sale or PHOTO_TURN.fullmatch(ctx["said"])) and (listed := _listed_product(action, content.products)):
-            conv._reply(f'{listed["name"]} is already on the site. I can help with its till price or stock.')
+            from hass import editor as editor_mod
+            if listed["id"] in _not_shown(content, editor_mod._load(str(conv.sdir))[2]):
+                conv._reply(f'{listed["name"]} has no picture yet, so the website does not show it. '
+                            f'Send its photo with the words "new photo for {listed["name"]}" and I\'ll make a preview.')
+            else:
+                conv._reply(f'{listed["name"]} is already on the site. I can help with its till price or stock.')
             return "simple-reply"
         if sale and action["action"] == "playbook":
             prior = state.get("fields") or {}

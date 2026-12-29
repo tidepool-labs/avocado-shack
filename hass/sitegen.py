@@ -723,6 +723,17 @@ def _market_shelf(products: list, opening: list, market: dict, site: Path) -> li
     return [row for *_, row in sorted(rows, key=lambda r: r[:3])]
 
 
+def without_picture(products: list, root: Path) -> set[str]:
+    """Ids of the active products the shop page leaves out until they have a picture (SHOP-NOPIC-1229).
+    Only the shelf with a page for each food does that; an older look lists them by name."""
+    templates = root / "hass/templates"
+    if not (templates / shelf.ITEM).is_file() or not (market := _market(templates)):
+        return set()
+    held, site = set(market["heldPictures"]), root / "storefront-mockup"
+    return {p["id"] for p in products if p.get("status") == "active"
+            and hashlib.sha256((site / p["image"]).read_bytes()).hexdigest() in held}
+
+
 def _public_catalog(page: bytes, card_template: str, content: Content, market=None, site=None) -> tuple[bytes, bytes]:
     """Render the public grid and the browser data together; the compact counter has narrower shelf rules."""
     products = content.active_products()

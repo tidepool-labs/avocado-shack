@@ -109,7 +109,8 @@ def from_settings(raw):
     if cfg.single_key_testitem and (not cfg.writes_allowed or "writeTokenFile" in raw):
         raise ConfigProblem(["singleKeyTestitem"])
     write_key = cfg.effective_write_token_file   # the shared key in singleKeyTestitem mode
-    if cfg.sales_token_file and write_key and _spelled(cfg.sales_token_file) == _spelled(write_key):
+    if cfg.sales_token_file and any(_spelled(cfg.sales_token_file) == _spelled(k)
+                                    for k in (cfg.token_file, write_key) if k):
         raise ConfigProblem(["salesTokenFile"])
     if cfg.write_mode == "live" and not cfg.writes_allowed:
         raise ConfigProblem(["writeMode"])

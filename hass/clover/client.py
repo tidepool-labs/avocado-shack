@@ -2,7 +2,8 @@
 
 READ ONLY: the client has no write method. It can only GET the paths in READ_PATHS: the merchant's basic record, items, item stocks,
 categories, item labels and sets of choices (nothing about sales, orders, payments, customers or employees); any other path, method or host is refused before a request
-exists. The HTTP layer is a callable `transport(Request) -> Response` that is passed in; tests pass recorded fixtures.
+exists. The separate sales.SalesClient allows only a bounded order GET with its own read credential. The HTTP layer
+is a callable `transport(Request) -> Response` that is passed in. Tests pass recorded fixtures.
 
 Errors carry a status number or a fixed phrase, never a header, a body, a URL query or the token. Nothing here logs a header.
 Rate limits (docs.clover.com/dev/docs/api-usage-rate-limits): 16 requests/s and 5 concurrent per token. This client is

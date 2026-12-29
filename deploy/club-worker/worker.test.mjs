@@ -1,5 +1,6 @@
 // node --test deploy/club-worker/worker.test.mjs   (hass/tests/test_club_worker.py runs it). No network, no real address: the store is SQLite, the mail service a stand-in.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import test, { afterEach, mock } from "node:test";
 import worker from "./worker.mjs";
@@ -16,10 +17,23 @@ function d1() {
 }
 
 function shop({ hikes = [HIKE], ...more } = {}) {
-  const inbox = [], sink = [], here = { hikes, mailWorks: true };
+  const inbox = [], sink = [], issues = [], keys = new Map(), here = { hikes, mailWorks: true };
   const env = { HOME, SHOPS: [WWW, "https://theavocadoman.com"], HIKES: WWW + "/community.json", OPEN: "yes", RESEND_KEY: "test", HASS_KEY: KEY, DB: d1(), FORMS: { limit: async () => ({ success: true }) }, ...more };
   mock.method(globalThis, "fetch", async (url, how) => {
     if (url === env.HIKES) return Response.json({ clubName: "Club", events: here.hikes, routeIdeas: [] }, { status: here.hikes ? 200 : 500 });
+    if (url === "https://api.resend.com/emails/batch") {   // as Resend's pages say: one key, one sending, and the same key with other words is refused
+      const key = how.headers["idempotency-key"], all = JSON.parse(how.body);
+      here.tries = (here.tries || 0) + 1;
+      const mode = Array.isArray(here.batch) ? here.batch.shift() : here.batch;   // a list: one for each try
+      if (typeof mode === "function") await mode();   // something else happens while the batch is on its way
+      if (mode === "refuses") return Response.json({ name: "daily_quota_exceeded" }, { status: 429 });
+      if (mode === "is down") return new Response("<html>", { status: 503 });
+      if (keys.has(key) && keys.get(key) !== how.body) return Response.json({ name: "invalid_idempotent_request" }, { status: 409 });
+      if (!keys.has(key)) { keys.set(key, how.body); issues.push(...all); }
+      if (mode === "slowly") await new Promise((ok) => setTimeout(ok, 20));
+      if (mode === "answer lost") throw new Error("timeout");
+      return Response.json({ data: all.map((_, i) => ({ id: "b" + i })) });
+    }
     assert.equal(url, "https://api.resend.com/emails");
     if (here.mailWorks === "never answers") throw new Error("timeout");
     if (!here.mailWorks) return Response.json({ name: "daily_quota_exceeded" }, { status: 429 });
@@ -31,7 +45,7 @@ function shop({ hikes = [HIKE], ...more } = {}) {
   const post = async (path, data, headers = {}) => { const got = await ask("/api/" + path, { method: "POST", headers: { origin: WWW, "content-type": "application/json", ...headers }, body: typeof data === "string" ? data : JSON.stringify(data) }); return { ...got, ...JSON.parse(got.text) }; };
   const link = (n = -1) => /https:\/\/\S+\/(you|place)\?\S+/.exec(inbox.at(n).text)[0];
   const press = async (url, words) => { const form = [...(await ask(url)).text.matchAll(/action="([^"]+)"><button[^>]*>([^<]+)/g)].find((b) => b[2].includes(words)); assert.ok(form, words); return ask(form[1].replace("&amp;", "&"), { method: "POST" }); };
-  return { env, here, inbox, sink, ask, post, link, press, rows: (table) => env.DB.db.prepare(`SELECT * FROM ${table}`).all().map((r) => ({ ...r })) };
+  return { env, here, inbox, sink, issues, ask, post, link, press, rows: (table) => env.DB.db.prepare(`SELECT * FROM ${table}`).all().map((r) => ({ ...r })) };
 }
 afterEach(() => mock.restoreAll());
 const at = async (days, what) => { mock.timers.enable({ apis: ["Date"], now: Date.now() + days * DAY }); try { return await what(); } finally { mock.timers.reset(); } };
@@ -267,6 +281,166 @@ test("Hass gets first names and sizes with its key, and can forget one person; n
   assert.deepEqual([on(s), s.rows("places").map((r) => r.email), s.rows("mails").length], [[], ["bob@example.com"], 2]);
   s.env.HASS_KEY = undefined;
   assert.equal((await s.ask("/hass/who?hike=bluff", { headers: { authorization: "Bearer undefined" } })).status, 404);
+});
+
+const LETTER = { list: "newsletter", id: new Date().toISOString().slice(0, 10), subject: "The December letter", text: "Good evening from Cambria.\n\nMichael" };
+function readers(s, n, list = "newsletter", from = 0) {
+  s.env.DB.db.exec("CREATE TABLE IF NOT EXISTS mails (day TEXT NOT NULL, who TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, who))");
+  for (let i = from; i < from + n; i++) s.env.DB.db.prepare(`INSERT INTO readers (email, k, ${list}, ask_newsletter, ask_hikes, asked, ask_words) VALUES (?, ?, 1, 0, 0, 0, 'x')`).run(`r${i}@example.com`, "key" + String(i).padStart(4, "0"));
+}
+const send = async (s, more = {}, key = KEY) => { const got = await s.ask("/hass/issue", { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: JSON.stringify({ ...LETTER, ...more }) }); return { status: got.status, ...JSON.parse(got.text) }; };
+const once = (s) => { const to = s.issues.map((m) => m.to[0]); assert.equal(new Set(to).size, to.length, "somebody got it twice"); return to.length; };
+
+test("an issue goes once to each reader who said yes to that list, with the shop's address and a way out that works", async () => {
+  const s = shop();
+  await s.post("subscriptions", { email: "ann@example.com", newsletter: true });
+  await s.press(s.link(), "Yes");
+  await s.post("subscriptions", { email: "not-yet@example.com", newsletter: true });
+  readers(s, 1, "hikes");
+  assert.deepEqual(await send(s), { status: 200, sent: 1, unsure: 0, waiting: 0, stopped: null });
+  assert.deepEqual(await send(s), { status: 200, sent: 1, unsure: 0, waiting: 0, stopped: null });
+  assert.deepEqual([s.issues.length, s.here.tries, s.issues[0].to, s.issues[0].subject], [1, 1, ["ann@example.com"], LETTER.subject]);
+  assert.deepEqual([s.rows("had").length, s.rows("mails").find((r) => r.who === "all").n], [1, 3]);   // taken and counted: only she, beside the two mails of the forms
+  assert.match(s.issues[0].text, /^Good evening from Cambria\.\n\nMichael\n\n--\nYou get this because.*2190 Main Street, Morro Bay, CA 93442$/s);
+  // The button of a mail program: a POST without a page. The link in the text: a page, and nothing happens before the button.
+  const { "List-Unsubscribe": out, "List-Unsubscribe-Post": how } = s.issues[0].headers;
+  assert.equal(how, "List-Unsubscribe=One-Click");
+  await s.ask(/https:\S+/.exec(s.issues[0].text)[0]);
+  assert.equal(on(s).filter((r) => r[1]).length, 1);
+  assert.equal((await s.ask(out.slice(1, -1), { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: how })).status, 200);
+  assert.equal(on(s).filter((r) => r[1]).length, 0);
+  assert.equal((await send(s, { list: "hikes" })).sent, 1);
+  assert.deepEqual(s.issues[1].to, ["r0@example.com"]);
+});
+
+test("an issue: only with the key, open, with fixed words, in its time; a wrong one sends nothing", async () => {
+  const s = shop(), day = (d) => new Date(Date.now() + d * DAY).toISOString().slice(0, 10);
+  await s.ask("/api"); readers(s, 2);
+  assert.equal((await send(s, {}, "x".repeat(40))).status, 404);
+  for (const bad of [{ list: "readers" }, { list: "constructor" }, { list: undefined }, { subject: "" }, { subject: "a\nBcc: x@example.com" }, { subject: "x".repeat(151) }, { text: " " }, { text: 5 }, { id: "2026-13-45" }, { id: day(2) }, { id: day(-15) }, { id: 5 }]) assert.equal((await send(s, bad)).status, 400, JSON.stringify(bad));
+  assert.equal((await send(s, { text: "x".repeat(70000) })).status, 413);
+  s.env.OPEN = "no"; assert.equal((await send(s)).status, 503); s.env.OPEN = "yes";
+  assert.equal(s.here.tries, undefined);
+  assert.equal((await send(s)).sent, 2);
+  assert.deepEqual([(await send(s, { text: "Other words" })).status, (await send(s, { id: day(-3) })).status, once(s)], [409, 409, 2]);
+});
+
+test("an issue leaves room for sign-ups, goes on the next day, and two calls at once send nobody two", async () => {
+  const s = shop();
+  await s.post("subscriptions", { email: "ann@example.com", newsletter: true });   // one mail of the day is used
+  readers(s, 100);
+  const both = await Promise.all([send(s), send(s)]);
+  assert.deepEqual([once(s), both.map((r) => r.status)], [74, [200, 200]]);
+  assert.deepEqual(await send(s), { status: 200, sent: 74, unsure: 0, waiting: 26, stopped: null });
+  assert.equal((await s.post("subscriptions", { email: "bob@example.com", newsletter: true })).status, 200);
+  await at(1, () => send(s));
+  assert.equal(once(s), 100);
+  await at(8, async () => { await worker.scheduled({}, s.env); await send(s, { id: new Date().toISOString().slice(0, 10), text: "The next one" }); });
+  assert.equal(s.issues.length, 175);   // the next issue starts again with everybody
+});
+
+test("an issue and a mail service that refuses, is down, or loses its answer: nobody left out, nobody twice, and it is said", async () => {
+  const s = shop(), used = () => s.rows("mails").find((r) => r.who === "all").n;
+  await s.ask("/api"); readers(s, 3);
+  s.here.batch = "refuses";
+  assert.deepEqual([await send(s), used()], [{ status: 200, sent: 0, unsure: 0, waiting: 3, stopped: "daily_quota_exceeded" }, 0]);
+  s.here.batch = "is down";
+  assert.deepEqual(await send(s), { status: 200, sent: 0, unsure: 3, waiting: 0, stopped: "no clear answer" });
+  s.here.batch = "answer lost";
+  assert.equal((await send(s)).unsure, 3);   // it went out, but we don't know
+  assert.equal(once(s), 3);
+  await s.ask("/you?k=key0001&do=leave-both", { method: "POST" });
+  s.here.batch = "";
+  assert.deepEqual([await send(s), once(s), used()], [{ status: 200, sent: 2, unsure: 0, waiting: 0, stopped: null }, 3, 3]);
+  readers(s, 1, "newsletter", 9);   // lost again, and nobody asks before the key is forgotten: once is better than twice
+  s.here.batch = "answer lost";
+  await send(s);
+  s.here.batch = "";
+  const tries = s.here.tries;
+  assert.deepEqual([(await at(1.1, () => send(s))).unsure, s.here.tries, once(s)], [0, tries, 4]);
+});
+
+test("an issue: a no to the second try says nothing about the first, one after the other and at the same moment", async () => {
+  for (const [modes, calls] of [[["answer lost", "refuses"], async (s) => { await send(s); await send(s); }], [["slowly", "refuses"], (s) => Promise.all([send(s), send(s)])], [["refuses", "slowly"], (s) => Promise.all([send(s), send(s)])]]) {
+    const s = shop();
+    await s.ask("/api"); readers(s, 3);
+    s.here.batch = modes;
+    await calls(s);
+    s.here.batch = "";
+    const end = await send(s);
+    assert.deepEqual([once(s), end.sent, end.waiting, end.unsure, s.rows("mails").find((r) => r.who === "all").n], [3, 3, 0, 0, 3], String(modes));
+  }
+});
+
+test("yesterday's issue and today's at the same moment: nobody gets one twice, or the old one after the new one", async () => {
+  // The older call is held before each of its steps in turn, and the newer one runs in full in between.
+  const older = new Date(Date.now() - DAY).toISOString().slice(0, 10);
+  let held = 0;
+  for (let step = 0; step < 14; step++) {
+    const s = shop();
+    await s.ask("/api"); readers(s, 3);
+    const whole = s.env.DB;
+    let n = 0;
+    const wait = async () => { if (n++ === step) { held++; s.env.DB = whole; await send(s, { text: "The new one" }); } };
+    const slow = (one) => ({ ...one, bind: (...x) => slow(one.bind(...x)), first: async () => { await wait(); return one.first(); }, run: async () => { await wait(); return one.run(); }, all: async () => { await wait(); return one.all(); } });
+    s.env.DB = { ...whole, prepare: (sql) => slow(whole.prepare(sql)), batch: async (all) => { await wait(); return whole.batch(all); } };
+    const old = await send(s, { id: older, text: "The old one" });
+    s.env.DB = whole;
+    await send(s, { text: "The new one" });
+    const got = {};
+    for (const m of s.issues) (got[m.to[0]] ||= []).push(/The (old|new) one/.exec(m.text)[1]);
+    for (const [who, all] of Object.entries(got)) assert.ok(["new", "old,new"].includes(all.join()), `step ${step}: ${who} got ${all}`);
+    assert.equal(Object.keys(got).length, 3);
+    if (!s.issues.some((m) => m.text.includes("old"))) assert.equal(old.status, 409, `step ${step}`);
+  }
+  assert.ok(held >= 6, "the calls must meet: " + held);
+});
+
+test("a newer issue waits while a batch of an earlier one is on its way or without a clear answer", async () => {
+  const older = { id: new Date(Date.now() - DAY).toISOString().slice(0, 10), text: "The old one" }, newer = { text: "The new one" };
+  const WAITS = { status: 200, sent: 0, unsure: 0, waiting: 3, stopped: "an earlier issue is still going out" };
+  const order = (s) => s.issues.map((m) => /The (old|new) one/.exec(m.text)[1]).join();
+  let s = shop(), meanwhile;
+  await s.ask("/api"); readers(s, 3);
+  s.here.batch = [async () => { meanwhile = await send(s, newer); }];
+  assert.equal((await send(s, older)).sent, 3);
+  assert.deepEqual([meanwhile, order(s)], [WAITS, "old,old,old"]);
+  assert.deepEqual([(await send(s, newer)).sent, order(s)], [3, "old,old,old,new,new,new"]);
+
+  s = shop(); await s.ask("/api"); readers(s, 3);   // no clear answer: until the earlier one was tried again, or nobody can try it any more
+  s.here.batch = "is down"; await send(s, older); s.here.batch = "";
+  assert.deepEqual([await send(s, newer), order(s)], [WAITS, ""]);
+  assert.deepEqual([await at((24 * 60 - 1) / 1440, () => send(s, newer)), order(s)], [WAITS, ""]);   // a last try can have begun just before the 23 hours were over
+  assert.equal((await send(s, older)).sent, 3);
+  assert.deepEqual([(await send(s, newer)).sent, order(s)], [3, "old,old,old,new,new,new"]);
+
+  s = shop(); await s.ask("/api"); readers(s, 3);   // the last try is on its way when the 23 hours end, and both issues are called meanwhile
+  s.here.batch = ["is down", async () => { mock.timers.setTime(Date.now() + 3 * 60e3); meanwhile = [await send(s, older), await send(s, newer)]; }];
+  await send(s, older);
+  await at((23 * 60 - 1) / 1440, () => send(s, older));
+  assert.deepEqual([meanwhile, order(s), s.here.tries], [[{ ...WAITS, unsure: 3, waiting: 0, stopped: null }, WAITS], "old,old,old", 2]);
+
+  s = shop(); await s.ask("/api"); readers(s, 3);   // the last try has read its readers and stops there until the newer issue went out: then it sends nothing any more
+  s.here.batch = "is down"; await send(s, older); s.here.batch = "";
+  const whole = s.env.DB, held = (one, sql) => ({ ...one, bind: (...x) => held(one.bind(...x), sql), all: async () => {
+    const got = await one.all();
+    if (sql.startsWith("SELECT email")) { s.env.DB = whole; mock.timers.setTime(Date.now() + 62 * 60e3); await send(s, newer); }
+    return got;
+  } });
+  s.env.DB = { ...whole, prepare: (sql) => held(whole.prepare(sql), sql) };
+  await at((23 * 60 - 1) / 1440, () => send(s, older));
+  assert.deepEqual([order(s), s.here.tries], ["new,new,new", 2]);
+
+  s = shop(); await s.ask("/api"); readers(s, 3);
+  s.here.batch = "is down"; await send(s, older); s.here.batch = "";
+  assert.deepEqual([(await at((24 * 60 + 1) / 1440, () => send(s, newer))).sent, order(s)], [3, "new,new,new"]);
+});
+
+test("an issue on the paid plan goes in batches of a hundred, the most Resend takes at once", async () => {
+  const { default: paid } = await import("data:text/javascript," + encodeURIComponent(readFileSync(new URL("./worker.mjs", import.meta.url), "utf8").replace("news: 75", "news: 2000")));
+  const s = shop(), call = async () => JSON.parse(await (await paid.fetch(new Request(HOME + "/hass/issue", { method: "POST", headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" }, body: JSON.stringify(LETTER) }), s.env)).text());
+  await s.ask("/api"); readers(s, 250);
+  assert.deepEqual([(await call()).waiting, (await call()).waiting, (await call()).waiting, once(s)], [150, 50, 0, 250]);
 });
 
 test("closed: the forms say so and keep nothing, the links in old mails still work; the test address has its own hike", async () => {

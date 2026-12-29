@@ -293,9 +293,11 @@ def went(db, row_id, at):
 
 
 def clean_copy(path):
-    """Takes every link and code out of a copy of the conversation file (hass/statebackup.py); whether that worked."""
+    """Takes every link and code, and the names of hikers, out of a copy of the conversation file (hass/statebackup.py); whether that worked."""
+    from hass import club   # lazy: it imports this module
     try:
         with closing(sqlite3.connect(path)) as db, db:
+            club.clean_copy(db)
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='console_text'").fetchone():
                 db.execute("PRAGMA secure_delete=ON")
                 db.execute("UPDATE outbox SET text=? WHERE id IN (SELECT outbox_id FROM console_text WHERE until<>'')", (SENT,))

@@ -455,7 +455,7 @@ def _create_locked(sdir, cfg, dest_root, mroot, nroot, now, retention_fd):
                     if rel in LOCKS and os.path.lexists(sdir / (rel + JOURNAL_SUFFIX)):  # appeared after the scan, no writer holds the lock
                         return {"result": "refused", "problems": [f"unknown entry: {rel + JOURNAL_SUFFIX}"]}
                     (_snapshot if rel in STORES else _copy)(src, dest / rel)
-                    if rel == DB and not console_words.clean_copy(dest / rel):  # AGE-8149: no way into the console in a backup
+                    if rel == DB and not console_words.clean_copy(dest / rel):  # AGE-8149, AGE-10269: no way into the console and no hiker's name in a backup
                         return {"result": "unsettled", "problems": [f"not cleaned: {rel}"]}
                     if rel == REHEARSAL and not _expire_rehearsal_copy(dest / rel):
                         return {'result': 'unsettled', 'problems': ['invalid rehearsal snapshot']}

@@ -510,6 +510,11 @@ def _weekly_offer(conv, msg, now, text, state):
     if isinstance(fields, str):
         conv._reply(fields)
         return "question"
+    if fields.get("end"):
+        from hass import deal_guard
+        if problem := deal_guard.problem(conv, fields, now):
+            conv._reply(problem)
+            return "question"
     if fields["action"] == "add" and not fields.get("end"):
         _save(conv, msg.chat, {**state, "special_waiting": text.rstrip(".! ")}, now)
         conv._reply(weekly.ASK_END)

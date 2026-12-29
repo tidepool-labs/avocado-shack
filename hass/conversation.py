@@ -1044,6 +1044,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                     self._queue_preview_retry(row)
         undo = _is_undo(row)
         coded = self._named(row) or row["reason"] == SHELF_CODE_REASON or (undo and self.settings.get("approvalNeedsCode", False))
+        from hass import deal_guard
+        prefix = deal_guard.preview(self, row, draft) + prefix
         text = prefix + proposal_text(row["code"], draft, row["expires_at"], coded, head=head, undo=undo,
                                       live_site=self.settings.get("liveSite") if draft.get("environment", {}).get("env") != "sandbox" else None,
                                       now=self._now(), notes=notes, routes=self._routes(), reasons=reasons) + tail
@@ -1616,6 +1618,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             self._record(msg, "attachment-unsupported")
             return "attachment-unsupported", None
         now, command = self._now(), None if msg.attachments > 0 else read_command(msg.text, listing_names=True)
+        from hass import deal_ideas
+        if not command and not msg.attachments and (private := deal_ideas.take(self, msg, now)) is not None:
+            self._record(msg, private)
+            return private, None
         if (simple := simple_route.take(self, msg, now, command, last_try)) is not None:
             self._record(msg, simple)
             return simple, None
@@ -1813,6 +1819,11 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             self._outcome(target, problem, now)
             self._record(msg, "env-changed")
             return "env-changed", None
+        from hass import deal_guard
+        if why := deal_guard.refusal(self, target, now):
+            self._reply(why)
+            self._record(msg, "no-target")
+            return "no-target", None
         if self.settings.get("liveSite") and (reasons := self._live_reasons(self.editor.show(target["change_id"]).get("draft"))):
             self._save_private(target, reasons)  # HASS-LIVE-PLAN-1: refused for the website, kept for Graham, never lost
             self._audit("refused", target, "policy")  # AVB-10: the draft stays waiting; the live gate said no

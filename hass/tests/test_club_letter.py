@@ -99,7 +99,7 @@ class MailTheLetter(ConversationTestCase):
         self.assertRegex(body["subject"], r"^A letter from Michael, [A-Z][a-z]+ \d+, \d{4}$")
         self.assertEqual(self.http.seen, [("/hass/issue", f"Bearer {KEY}", body)] * 4)
         self.assertIn("already went to 105 readers", self.text("mail the newsletter")[1])
-        self.assertIn("isn't open any more", self.text(f"mail {code}")[1])
+        self.assertIn("already went to 105 readers", self.text(f"mail {code}")[1])   # the used code tells the same
         self.assertEqual([self.round(hours=1), len(self.http.seen)], [[], 4])
 
     def test_nobody_else_no_old_code_and_not_the_yes_for_the_website(self):
@@ -139,7 +139,7 @@ class MailTheLetter(ConversationTestCase):
         self.approved()
         self.http.says = [(200, {"sent": 75, "waiting": 5, "unsure": 0, "stopped": None})] * 2
         self.round()
-        self.assertIn("still going out", self.text("mail the newsletter")[1])
+        self.assertIn("isn't finished yet", self.text("mail the newsletter")[1])
         self.text("pause changes")
         self.assertEqual([self.round(hours=2), len(self.http.seen)], [[], 1])
         self.text("resume changes")
@@ -157,10 +157,34 @@ class MailTheLetter(ConversationTestCase):
             self.assertFalse(self.conv.db.in_transaction)
             self.text("stop mailing")
             return call(*args)
-        with mock.patch.object(club_letter, "_call", meanwhile): self.assertEqual(self.round(), [])
+        with mock.patch.object(club_letter, "_call", meanwhile): self.assertIn("went to 80 readers", self.round()[0])   # what was on its way is told too
         self.assertEqual([self.round(hours=2), len(self.http.seen)], [[], 2])
+        self.assertIn("had gone to 80 readers", self.stopped_again())
         self.approved()
+        self.http.says = [(200, {"sent": 89, "waiting": 0, "unsure": 0})]
         self.assertIn("went to 89 readers", self.round()[0])
+
+    def stopped_again(self):
+        self.approved()
+        return self.text("stop mailing")[1]
+
+    def test_a_used_code_and_an_empty_list(self):
+        code = self.approved()
+        self.assertIn("isn't finished yet", self.text(f"mail {code}")[1])
+        self.http.says = [(200, {"sent": 0, "waiting": 0, "unsure": 0})]
+        self.assertIn("Nobody is on the newsletter list", self.round()[0])
+        code = self.approved()   # somebody may have signed up since
+        self.assertIn("went to 3 readers", self.round()[0])
+        self.letter("Another.", day=(self.now.date() + timedelta(days=1)).isoformat())
+        self.now += timedelta(days=1)
+        code = self.approved()
+        self.http.says = [(200, {"sent": 75, "waiting": 5, "unsure": 0})]
+        self.round()
+        self.text("stop mailing")
+        said = self.text(f"mail {code}")[1]
+        self.assertIn("isn't open any more", said)
+        self.assertNotIn("othing was mailed", said)   # 75 have it
+        self.assertEqual([self.round(hours=2), len(self.http.seen)], [[], 3])
 
     def test_a_stop_counts_also_while_it_is_switched_off(self):
         self.approved()
@@ -222,7 +246,7 @@ class MailTheLetter(ConversationTestCase):
         self.letter("The old one.", day=yesterday)
         self.assertIn("going out now", self.text(f"mail {old}")[1])
         self.letter("The new one.")
-        self.assertIn("still going out", self.text(f"mail {new}")[1])
+        self.assertIn("isn't finished yet", self.text(f"mail {new}")[1])
         self.assertEqual([r[0] for r in self.conv.db.execute("SELECT date FROM club_letter WHERE state='going'")], [yesterday])
         with self.assertRaises(sqlite3.IntegrityError): self.conv.db.execute("UPDATE club_letter SET state='going'")
         self.assertIn("Stopped", self.text("stop mailing")[1])

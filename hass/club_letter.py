@@ -77,7 +77,11 @@ def take(conv, msg):
 
 def _busy(conv):
     going = _row(conv, "state='going'")
-    return going and f"The letter of {_day(date.fromisoformat(going['date']))} is still going out. {_people(going['sent']).capitalize()} so far."
+    return going and f"The letter of {_day(date.fromisoformat(going['date']))} isn't finished yet. So far it went to {_people(going['sent'], going['doubt'])}."
+
+
+def _went(row):
+    return f"The letter of {_day(date.fromisoformat(row['date']))} already went to {_people(row['sent'], row['doubt'])}."
 
 
 def _offer(conv, msg):
@@ -89,8 +93,8 @@ def _offer(conv, msg):
         return f"The newest letter is from {_day(day)}. I only mail a letter within {DAYS} days."
     if busy := _busy(conv):
         return busy
-    if (row := _row(conv, "date=? AND state='done'", day.isoformat())):
-        return f"The letter of {_day(day)} already went to {_people(row['sent'], row['doubt'])}."
+    if (row := _row(conv, "date=? AND state='done' AND sent>0", day.isoformat())):
+        return _went(row)
     code = f"{secrets.randbelow(9000) + 1000}"
     conv.db.execute(TABLE)
     conv.db.execute(ONE)
@@ -103,16 +107,19 @@ def _offer(conv, msg):
 
 
 def _approve(conv, msg, code):
-    row, now = _row(conv, "state='asked' AND code=? AND chat=?", code, msg.chat), conv._now()
-    if row is None or datetime.fromisoformat(row["until"]) < now:
-        return "That code isn't open any more. Nothing was mailed. Say “mail the newsletter” to start again."
-    if busy := _busy(conv):   # approved after this one was offered
+    # No answer here may say that nothing was mailed: a part can have gone before he stopped it.
+    if busy := _busy(conv):   # this letter, or another that was approved after this one was offered
         return busy
+    row, now = _row(conv, "code=? AND chat=?", code, msg.chat), conv._now()
+    if row is not None and row["state"] == "done" and row["sent"]:
+        return _went(row)
+    if row is None or row["state"] != "asked" or datetime.fromisoformat(row["until"]) < now:
+        return "That code isn't open any more, so I didn't start. Say “mail the newsletter” to see the letter again."
     if conv._paused():
-        return "Changes are paused, so nothing was mailed. Say “resume changes” first."
+        return "Changes are paused, so I didn't start. Say “resume changes” first."
     if (_letter(conv) or (None, None))[1] != row["body"]:
-        return "The letter on the website has changed since then. Nothing was mailed. Say “mail the newsletter” to see the new one."
-    conv.db.execute("UPDATE club_letter SET state='going', next_at=? WHERE date=?", (now.isoformat(), row["date"]))
+        return "The letter on the website has changed since then, so I didn't start. Say “mail the newsletter” to see the new one."
+    conv.db.execute("UPDATE club_letter SET state='going', next_at=? WHERE date=? AND state='asked'", (now.isoformat(), row["date"]))
     return "The letter is going out now. I'll tell you when everybody has it. “Stop mailing” holds back what hasn't gone."
 
 
@@ -172,6 +179,9 @@ def tick(conv):
     if state == "going":
         now += pause
     with conv._tx(), conv._answer_to(row["chat"]):
-        # He may have stopped it meanwhile, or approved other words for the same day: then this answer is about neither.
-        if conv.db.execute("UPDATE club_letter SET sent=?, state=?, next_at=?, told=?, doubt=? WHERE date=? AND body=? AND state='going'", (sent, state, now.isoformat(), told, doubt, row["date"], row["body"])).rowcount and words:
-            conv._reply(words, long_ok=True)
+        # The counts are facts about these words, also when he stopped them meanwhile. The rest holds only while they still go out.
+        kept = conv.db.execute("UPDATE club_letter SET sent=?, doubt=? WHERE date=? AND body=?", (sent, doubt, row["date"], row["body"])).rowcount
+        if conv.db.execute("UPDATE club_letter SET state=?, next_at=?, told=? WHERE date=? AND body=? AND state='going'", (state, now.isoformat(), told, row["date"], row["body"])).rowcount:
+            if words: conv._reply(words, long_ok=True)
+        elif kept and sent > row["sent"] and _row(conv, "date=? AND state='stopped'", row["date"]):
+            conv._reply(f"One batch was already on its way when you stopped the letter. In all it went to {_people(sent, doubt)}.", long_ok=True)

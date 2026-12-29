@@ -44,7 +44,7 @@ from zoneinfo import ZoneInfo
 
 if __package__ in (None, ''): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # `python3 hass/publish_live.py` (runbook form)
 
-from hass import conversation, design_check, editor, live_policy, migration_check, owner_answers, release_journal as journal, sitegen
+from hass import conversation, design_check, editor, live_policy, migration_check, owner_answers, release_journal as journal, shelf, sitegen
 from hass import held_challenge as held
 from hass.content_model import load_and_validate
 
@@ -1172,6 +1172,8 @@ class LiveEditor(conversation.Editor):
             except (ValueError, subprocess.SubprocessError, OSError):
                 self.alert('baseline')
                 return self.refuse("the website and Hass's copy differ; G must check")
+            if self.many_pages(draft.get('records', []), current):
+                return self.refuse('that changes many pages at once, so it has to be published by hand')
             # Re-read at the last moment (expiry and G's yes included) and reserve it before the release record exists: used once.
             if not self.reserve_admission(change_id, draft_hash, chat): return self.refuse(NOT_ADMITTED)
             j = dict(change_id=change_id, code=self._code(change_id), kind='undo' if undo else 'change',
@@ -1192,6 +1194,47 @@ class LiveEditor(conversation.Editor):
     def message(self, j):
         suffix = f" undo of {j['orig']}" if j['kind'] == 'undo' else ''
         return f"hass live: {j['change_id']} ({j['code']}){suffix}" if j['kind'] != 'baseline' else f"hass baseline: {j['writer_after']}"
+
+    def shelf_files(self, records, commit, trees):
+        """The files of the public shelf (hass/shelf.py) a chat change may touch: for a food its own pages, its picture's cuts, the
+        list and the site map; for the shop (its hours) the list; for a maker the list and the pages of its foods."""
+        kinds = {r['collection'] for r in records}
+        rows = [row for r in records if r['collection'] == 'products' for row in (r.get('before'), r.get('after')) if row]
+        allowed = {'wares.js'} if kinds & {'products', 'store', 'makers'} else set()
+        if rows: allowed.add(sitegen.SITEMAP)
+        for row in rows: allowed |= self.food_files(row, trees)
+        if 'makers' in kinds:
+            makers = {r['key'] for r in records if r['collection'] == 'makers'}
+            products = json.loads(self.git('show', f'{commit}:hass/content/products.json', cwd=self.wt))['products']
+            allowed |= {self.food_page(row) for row in products if row.get('producerKey') in makers}
+        return allowed
+
+    @staticmethod
+    def food_page(row): return shelf.address(row).lstrip('/') + 'index.html'
+
+    def food_files(self, row, trees):
+        pictures = {tree[row['image']] for tree in trees if row.get('image') in tree}
+        return {self.food_page(row), *(f'assets/shelf/{sha(data)[:16]}-{width}.webp' for data in pictures for width in (shelf.ON_SHELF, shelf.ALONE))}
+
+    def many_pages(self, records, current):
+        """Would this change touch more of the shelf than the live check reads? Asked before anything is saved: such a release would
+        go out and stay open, and one stopped after the save holds every later change too. pipeline counts the real files again."""
+        if 'wares.js' not in current: return False
+        frame = ('banner', 'homeImage', 'streetAddress', 'town')  # these stand on every page, or on every page without a picture
+        gone, coming, site = set(), set(), Path(self.wt) / sitegen.SITE_PREFIX
+        for r in records:
+            before, after = r.get('before') or {}, r.get('after') or {}
+            if r['collection'] == 'store' and any(before.get(k) != after.get(k) for k in frame): return True
+            if r['collection'] != 'products': continue
+            if before.get('status') == 'active' != after.get('status'):
+                gone |= {before.get('image'), *self.food_files(before, (current,))} & current.keys()
+            if after.get('status') == 'active' != before.get('status'):
+                image = after.get('image', '')
+                saved = {image: (site / image).read_bytes()} if image and (site / image).is_file() else {}
+                coming |= {self.food_page(after), image, *(f for f in self.food_files(after, (saved,)) if (site / f).is_file())}
+        pages = {f for f in self.shelf_files(records, 'HEAD', (current,)) & current.keys() if f.startswith('food/')} - gone
+        lists = 4 if gone or coming else 1  # the start page, both product lists and the site map; a changed page brings at least one
+        return max(len(gone), len(coming) + len(pages) + lists) > PROOF_FILES
 
     def pipeline(self, j):
         guard = getattr(self, 'environment_guard', None)
@@ -1222,6 +1265,8 @@ class LiveEditor(conversation.Editor):
                             image = value.get('image') or (value.get('homeImage') or {}).get('image')
                             if image: allowed.add(image)
                 changed = {p for p in before.keys() | files.keys() if before.get(p) != files.get(p)}
+                if 'wares.js' in files and max(len(changed & files.keys()), len(changed - files.keys())) <= PROOF_FILES:
+                    allowed |= self.shelf_files(record.get('records', []), j['writer_after'], (before, files))
                 if letter and (len(record['records']) != 1 or design or changed != {sitegen.NEWSLETTER_PAGE}):
                     raise ValueError('mixed newsletter change')
                 if any(p not in allowed and (design or not (p.startswith('assets/products/photo-') and p not in before)) for p in changed):

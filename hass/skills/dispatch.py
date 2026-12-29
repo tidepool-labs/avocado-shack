@@ -567,7 +567,7 @@ class Dispatcher:
         trusted = [*texts, *simple.public_sources(slots)]
         # Simple intake drafts ordinary product prose for owner review. Identity,
         # maker and origin still need their own provenance; the plan sanitizes
-        # unsupported claim clauses before either image generation or preview.
+        # unsupported claim clauses before preview.
         copy_skill = dataclasses.replace(skill, slots=tuple(
             dataclasses.replace(slot, owner_words=False) if slot.name == "description" else slot
             for slot in skill.slots))
@@ -607,18 +607,6 @@ class Dispatcher:
             except ValueError as exc:
                 conv._reply(str(exc))
                 return "not-drafted"
-        if (slots.get('name') and slots['intake'].get('price') and not slots.get('photo')
-                and not slots['intake'].get('needs_replacement')):
-            from hass import photo_polish
-            if not slots['intake'].get('generation_error'):
-                sha, error = photo_polish.generate_product(conv.settings['mediaRoot'], slots, conv.polish_transport)
-                if sha:
-                    slots['photo'] = sha
-                    slots['image_alt'] = slots['name'] + ' (illustration)'
-                    slots['intake']['generated_picture'] = True
-                    attachments = [sha]
-                else:
-                    slots['intake']['generation_error'] = error
         if slots.get('photo') and slots.get('name'):
             from hass import product_claims
             product_claims.remember_owner(conv.settings['mediaRoot'], slots['photo'], texts)
@@ -630,12 +618,8 @@ class Dispatcher:
             slots["intake"]["asked_required"] = needed
             question = {"name": "Send the product photo or its name.", "photo": "Send a product photo for this listing.",
                         "price": "What price should it sell for?"}[needed]
-            if needed == 'photo' and slots['intake'].get('generation_error'):
-                from hass import photo_polish
-                question = "I couldn't make the product picture (" + photo_polish.plain_reason(slots['intake']['generation_error']) + "). Please send a photo."
-
             if already: question = "Tell me what to change, or send the missing " + needed + "."
-            if brain and not (needed == "photo" and slots["intake"].get("generation_error")):
+            if brain:
                 question = intake_llm.question_for(needed, again=already)  # one specific question, never the same loop
             if slots["intake"].get("needs_replacement") and not attachments:
                 needed, question = "photo", REPLACEMENT_PHOTO
@@ -718,6 +702,9 @@ class Dispatcher:
             public = item_intake.without_unresolved_finance(item_intake.caption_answers(msg.text)[0])
             updated = {**req, "slots": intake_llm.remember(req["slots"], msg.text)}
             return self._simple_advance(dataclasses.replace(msg, text=public), now, updated, {})
+        if asked == "photo" and not msg.attachments and words in req["texts"]:
+            # A repeated opener isn't a wording edit. The typed figures were already kept by intake_text.
+            return self._simple_advance(dataclasses.replace(msg, text=""), now, req, {})
         slots, public, question = simple.edit(req["slots"], msg.text, asked)
         if question:
             if question == simple.SUPPLIER_QUESTION:

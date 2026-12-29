@@ -967,39 +967,32 @@ class PublishGate(unittest.TestCase):
         self.assertEqual(result['result'], 'ok', result)
         self.assertEqual((restored / rel).read_bytes(), data)
 
-    def test_text_only_persimmons_generate_illustration_without_private_finances(self):
+    def test_old_generation_error_request_asks_for_a_photo(self):
         chat = self.chat()
-        from types import SimpleNamespace
-        prompts = []
-        def generate(prompt, out, timeout):
-            prompts.append(prompt)
-            from PIL import Image, ImageOps
-            with Image.open(REPO_ROOT / base.JAR) as image:
-                ImageOps.pad(image.convert('RGB'), (800, 800), color='ivory').save(out, 'JPEG')
-            return {'ok': True, 'code': 'ok'}
-        chat.conv.polish_transport = SimpleNamespace(generate=generate)
-        text = 'add Fuyu persimmons'
-        chat.script(text, base.reply(name='Fuyu persimmons', shelf='fruit',
-                                    description='Fuyu persimmons are crisp and sweet. Slice and eat while firm.'))
-        disposition, said = chat.say(text + '; bought 40 at $1.75, sell for $3.50')
-        self.assertEqual(disposition, 'proposed', said)
-        self.assertTrue(chat.live()['slots']['intake']['generated_picture'])
-        self.assertEqual(len(prompts), 1)
-        self.assertNotIn('1.75', prompts[0])
-        self.assertNotIn('40', prompts[0])
-        self.assertIn('generated illustration', said[0])
-        self.assertTrue(chat.out.sent[-1]['attachments'])
-        self.assertIn('yes ' + chat.live()['draft_code'], said[0])
-        self.assertEqual(live_policy.check(self.product(chat)[1]), [])
-
-    def test_text_only_generation_failure_offers_photo_without_confirmation(self):
-        chat = self.chat()
-        chat.script('add persimmons', base.reply(name='Persimmons', shelf='fruit'))
-        disposition, said = chat.say('add persimmons; sell for $3.50')
+        chat.conv.requests.put(testkit.CHAT, 'older-request', chat.now, skill='item.add',
+                               texts=['add persimmons'], slots={'name': 'Persimmons', 'shelf': 'fruit',
+                               'intake': {'price': '3.50', 'sold_by': 'pound', 'generation_error': 'auth', 'simple': True}})
+        disposition, (said,) = chat.say('next')
         self.assertEqual(disposition, 'question', said)
-        self.assertIn('Please send a photo', said[0])
-        self.assertNotIn('yes ', said[0])
+        self.assertIn('Send a product photo for this listing.', said)
+        self.assertNotIn('sign-in unavailable', said)
+        self.assertNotIn('yes ', said)
         self.assertEqual(chat.drafts(), [])
+
+    def test_old_generated_picture_draft_can_still_be_read(self):
+        chat = self.chat()
+        chat.say(GLUE_CAPTION, base.JAR)
+        request = chat.live()
+        slots = request['slots']
+        slots['intake']['generated_picture'] = True  # simulate a saved draft from before the change
+        chat.conv.requests.put(testkit.CHAT, 'older-draft', chat.now, request_id=request['request_id'], state='drafted',
+                               skill='item.add', slots=slots, texts=request['texts'], attachments=request['attachments'],
+                               draft_code=request['draft_code'])
+        disposition, (said,) = chat.say('next')
+        self.assertEqual(disposition, 'proposed', said)
+        self.assertIn('yes ' + request['draft_code'], said)
+        self.assertEqual(len(chat.drafts()), 1)
+        self.assertEqual(chat.commits(), 0)
 
     def test_only_owner_typed_origin_or_organic_is_accepted_not_a_different_origin(self):
         owner = {'source': 'owner', 'photo': 'a' * 64, 'text': ['Organic', 'Made in USA']}
@@ -1009,32 +1002,28 @@ class PublishGate(unittest.TestCase):
         self.assertTrue(product_claims.protected('Cures cancer.', product)[1])
         self.assertTrue(product_claims.protected('Organic.', {'category': 'fruit'})[1])
 
-    def test_exact_text_only_persimmon_units_generate_render_and_publish_frozen_picture(self):
-        from types import SimpleNamespace
+    def test_exact_persimmon_units_wait_for_photo_then_render_and_publish_frozen_picture(self):
         from PIL import Image
         for unit, shown in (('lb', 'per lb'), ('each', 'each')):
             with self.subTest(unit=unit):
-                chat = self.chat()
+                chat = self.chat({'name': 'Persimmons', 'category': 'fruit'})
                 self.real_previewer(chat)
-                prompts = []
-                def generate(prompt, out, timeout):
-                    prompts.append(prompt)
-                    # Offline transport fixture only; actual Codex route has a separate receipt.
-                    Image.new('RGB', (800, 800), '#eab04a').save(out, 'JPEG')
-                    return {'ok': True, 'code': 'ok'}
-                chat.conv.polish_transport = SimpleNamespace(generate=generate)
                 chat.script('add persimmons; Fuyu', base.reply(name='Persimmons', shelf='fruit',
                     description='Fuyu persimmons are sweet and crisp. Eat firm or let soften. Store in a cool place.'))
                 disposition, said = chat.say('add persimmons, Fuyu, $3.50/' + unit + ', 40 lb in stock, cost $1.75')
+                self.assertEqual(disposition, 'question', said)
+                self.assertIn('Send a product photo for this listing.', said[0])
+                self.assertEqual(chat.drafts(), [])
+                request_id = chat.live()['request_id']
+                disposition, said = chat.say('', 'hass/tests/chaos/photos/persimmons.jpg')
                 self.assertEqual(disposition, 'proposed', said)
+                self.assertEqual(chat.live()['request_id'], request_id)
+                self.assertEqual(chat.commits(), 0)
                 code = chat.live()['draft_code']
                 self.assertEqual(said, [item_card_caption(chat, code)])
                 self.assertIn('$3.50 ' + shown, chat.rendered_preview['cardText'])
                 with Image.open(chat.out.sent[-1]['attachments'][0]) as image:
                     self.assertEqual(image.format, 'PNG')
-                self.assertEqual(len(prompts), 1)
-                self.assertNotIn('1.75', prompts[0])
-                self.assertNotIn('40', prompts[0])
                 product, draft = self.product(chat)
                 self.assertEqual(product['description'], 'Fuyu persimmons are sweet and crisp. Eat firm or let soften. Store in a cool place.')
                 self.assertIn(product['description'], chat.rendered_preview['cardText'])

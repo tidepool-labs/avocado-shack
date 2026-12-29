@@ -189,11 +189,6 @@ class Cutout(unittest.TestCase):
                 self.assertEqual(cutter(self.dir / "p.jpg", self.dir / "o", 5)["code"], "no-cutout")
             run.assert_not_called()
 
-    def test_an_item_without_a_photo_still_asks_the_image_model(self):
-        with mock.patch.object(photo_polish.HermesTransport, "generate", return_value={"ok": False, "code": "auth"}) as asked:
-            self.assertEqual(self.cutter().generate("p", self.dir / "o", 5)["code"], "auth")
-        asked.assert_called_once()
-
     def test_the_setting_is_off_by_default_and_checked(self):
         good = {"python": "/v/python3", "model": "/m.onnx", "cache": "/c"}
         self.assertIsNone(photo_polish.cutout_problem(None, False))

@@ -96,6 +96,53 @@ class IntakeTests(unittest.TestCase):
         honey = intake.verdict({JAM}, {"brand": "Big Sur", "name": "Honey 5.6 oz"}, [T("T1", "Big Sur Honey 11.3 Oz", JAM)], {})
         self.assertIn("differ", honey[1])      # the size was read into the name
 
+    def test_equivalent_package_units_do_not_stop_a_match_or_draft(self):
+        for size, ounces in (("20 oz (1 lb. 4 oz) (567 g)", "20 oz"),
+                             ("18 oz (1 lb 2 oz) (510 g)", "18 oz"),
+                             ("24 oz (1 lb 8 oz)", "24 oz")):
+            with self.subTest(size=size):
+                # An older or partial view may give just the ounces, or no size at all.
+                looks = [{"photo": n, "sha": n, "codes": c, "label": label} for n, c, label in (
+                    ("front.jpg", [], {**FRONT, "size": size}), ("back.jpg", [JAM], {**FRONT, "size": size}),
+                    ("detail.jpg", [JAM], {"size": ounces}), ("partial.jpg", [JAM], {}))]
+                till = [T("T1", "Linns Boysenberry Preserves " + ounces, JAM)]
+                for items, verdict in ((till, "linked"), ([], "not on the till")):
+                    row, = intake.run(looks, items, [], {})["products"]
+                    self.assertEqual(row["verdict"], verdict, row["why"])
+                    self.assertEqual(row["draft"]["size"], size)
+                self.assertIs(intake.same_size({**FRONT, "size": ounces}, "Linns Boysenberry Preserves " + size), True)
+
+    def test_declared_volume_and_weight_are_not_converted_to_each_other(self):
+        size = "12 fl. oz. (354 g)"
+        label = {**FRONT, "size": size}
+        looks = [{"photo": n, "sha": n, "codes": c, "label": label} for n, c in (("front.jpg", []), ("back.jpg", [JAM]))]
+        row, = intake.run(looks, [], [], {})["products"]
+        self.assertEqual(row["verdict"], "not on the till", row["why"])
+        self.assertEqual(row["draft"]["size"], size)
+        for till_size, verdict in (("12 fl oz", "linked"), ("354 g", "linked"),
+                                   ("400 ml", "ask"), ("354 ml 400 g", "ask"),
+                                   ("12 fl oz 350 g", "ask"), ("12 oz", "ask")):
+            with self.subTest(till_size=till_size):
+                till = [T("T1", "Linns Boysenberry Preserves " + till_size, JAM)]
+                got, why, _ = intake.verdict({JAM}, label, till, {})
+                self.assertEqual(got, verdict, why)
+        self.assertIsNone(intake.same_size({**FRONT, "size": "12 fl. oz."}, "354 g"))
+
+    def test_equivalent_units_do_not_hide_real_size_or_count_conflicts(self):
+        for front, back, why in (
+                ({**FRONT, "size": "24 oz (1 lb 8 oz) 630 g"}, {}, "conflicting package sizes"),
+                ({**FRONT, "size": "18 oz (1 lb 2 oz) (506 g)"}, {}, "conflicting package sizes"),
+                (FRONT, {"size": "18 oz"}, "conflicting package sizes"),
+                (FRONT, {"size": "1 bar"}, "conflicting package sizes"),
+                ({**FRONT, "size": "20 oz (1 lb. 4 oz) (567 g)", "count": "1"},
+                 {"size": "20 oz", "count": "2"}, "disagree on how many")):
+            with self.subTest(front=front, back=back):
+                looks = [{"photo": n, "sha": n, "codes": c, "label": label} for n, c, label in (
+                    ("front.jpg", [], front), ("back.jpg", [JAM], front), ("detail.jpg", [JAM], back))]
+                row, = intake.run(looks, [], [], {})["products"]
+                self.assertEqual((row["verdict"], row["draft"]), ("ask", None))
+                self.assertIn(why, row["why"])
+
     def test_front_and_back_of_one_product_make_one_row(self):
         out = self.run_({"1.jpg": ([], FRONT), "2.jpg": ([JAM], FRONT), "3.jpg": ([JAM], {}), "4.jpg": ([], {"name": "Lemons"}),
                          "5.jpg": (["0" + JAM], {**FRONT, "size": " 10OZ "})})
@@ -180,6 +227,20 @@ class IntakeTests(unittest.TestCase):
                     self.assertEqual((row["verdict"], row["size"], row["till"], row["on_site"], row["draft"]), ("ask", None, [], None, None))
                     self.assertIn("10 oz", row["why"])
                     self.assertIn("5 oz", row["why"])
+
+    def test_shared_barcode_with_fluid_and_plain_ounces_needs_review(self):
+        fluid = {**FRONT, "size": "10 fl oz"}
+        front = {"photo": "front.jpg", "sha": "front", "codes": [JAM], "label": FRONT}
+        back = {"photo": "back.jpg", "sha": "back", "codes": [JAM], "label": fluid}
+        saved_back = {**back, "label": FRONT, "earlier_label": fluid}
+        for panel, reason in ((back, "conflicting package sizes: 10 fl oz / 10 oz"),
+                              (saved_back, "the saved label readings may disagree")):
+            for looks in ([front, panel], [panel, front]):
+                with self.subTest(saved=panel is saved_back, first=looks[0]["photo"]):
+                    row, = intake.run(looks, TILL, [], {})["products"]
+                    self.assertEqual(row["photos"], [look["photo"] for look in looks])
+                    self.assertEqual((row["verdict"], row["till"], row["draft"]), ("ask", [], None), row["why"])
+                    self.assertIn(reason, row["why"])
 
     def test_a_size_in_any_view_has_to_agree(self):
         """Bug: only the chosen view's size was compared, so "Boysenberry preserves 16 oz" on the back went along with a 10 oz front."""

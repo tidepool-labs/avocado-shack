@@ -179,6 +179,8 @@ def group(seen):
 
 UNIT = r"(fl\.?\s*oz|fluid ounces?|oz|ounces?|lbs?|pounds?|kg|g|grams?|ml|l|lit(?:er|re)s?)\b"
 SIZE = re.compile(r"(\d+(?:\.\d+)?|\.\d+)\s*-?\s*" + UNIT)
+# An explicit parenthesized pounds-and-ounces declaration is one weight, not two sizes.
+PACKAGE_AMOUNT = re.compile(r"\(\s*(\d+)\s*lbs?\.?\s+([0-9]|1[0-5])\s*oz\.?\s*\)|" + SIZE.pattern)
 # The whole number before a unit, with its fraction: [whole] number [/ under] unit. SIZE alone reads "0/3 g" as 3 g.
 MEASURE = re.compile(r"(?<![0-9.,])(?:([0-9]+)[ -]+(?=[0-9]+\s*/))?([0-9]*[.,]?[0-9]+)(?:\s*/\s*([0-9]+))?\s*-?\s*(?:mg\b|" + UNIT + ")")
 COUNT_WORDS = dict(zip("one two three four five six seven eight nine ten eleven twelve".split(), map(str, range(1, 13))))
@@ -250,7 +252,18 @@ def lower(text):
 
 def amounts(text):
     """[(kind, metric?, ounces or grams or millilitres)] of the sizes in a text; the kind is "oz" when it doesn't say whether fluid or by weight."""
-    return [(UNITS[unit[:2]][0], UNITS[unit[:2]][1], float(n) * UNITS[unit[:2]][2]) for n, unit in SIZE.findall(lower(text))]
+    found = []
+    for pounds, ounces, n, unit in PACKAGE_AMOUNT.findall(lower(text)):
+        if pounds:
+            found.append(("dry", False, float(pounds) * 16 + int(ounces)))
+        else:
+            kind, metric, scale = UNITS[unit[:2]]
+            found.append((kind, metric, float(n) * scale))
+    kinds = {kind for kind, _, _ in found} - {"oz"}
+    if len(kinds) == 1:
+        kind, = kinds
+        return [(kind if k == "oz" else k, metric, n) for k, metric, n in found]
+    return found
 
 
 def impossible(text):
@@ -269,6 +282,12 @@ def same_amount(a, b):
     return abs(ounces[2] * (29.5735 if metric[0] == "fluid" else 28.3495) - metric[2]) <= max(1, metric[2] * 0.005)
 
 
+def compare_amounts(one, two):
+    """Compare like with like. An explicit weight says nothing about an explicit volume or vice versa."""
+    checks = {same_amount(a, b) for a in one for b in two} - {None}
+    return all(checks) if checks else None
+
+
 def stated(label):
     """The sizes a label gives in its size field and in its name. None: the size field holds something that is not one clear size."""
     if set(tokens(SIZE.sub(" ", lower(label.get("size"))))) - PLAIN:
@@ -278,11 +297,23 @@ def stated(label):
 
 def one_size(labels):
     """Can all sizes that the views of one product give be the same? A view without a size says nothing."""
+    raw_clash = len(size_words(labels)) > 1
     given = [stated(lab) for lab in labels]
-    if None in given and any(given):
+    if None in given and (any(given) or raw_clash):
         return False
-    every = [a for one in given for a in one or ()]
-    return all(same_amount(a, b) for a in every for b in every)
+    if raw_clash and any(lab.get("size") and not amounts(lab["size"]) for lab in labels):
+        return False
+    measured = [one for one in given if one]
+    for i, one in enumerate(measured):
+        if compare_amounts(one, one) is not True:
+            return False
+        for other in measured[:i]:
+            # Across photos, a bare ounce does not establish a fluid measure.
+            if any({a[0], b[0]} == {"oz", "fluid"} for a in one for b in other):
+                return False
+            if compare_amounts(one, other) is not True:
+                return False
+    return True
 
 
 def same_size(label, name):
@@ -290,10 +321,9 @@ def same_size(label, name):
     mine, theirs = stated(label), amounts(name)
     if not mine or not theirs or any(map(impossible, (label.get("size"), label.get("name"), name))):
         return None
-    if not all(same_amount(a, b) for side in (mine, theirs) for a in side for b in side):
+    if any(compare_amounts(side, side) is False for side in (mine, theirs)):
         return None
-    across = [same_amount(a, b) for a in mine for b in theirs]
-    return None if None in across else all(across)
+    return compare_amounts(mine, theirs)
 
 
 def count_number(match):
@@ -472,10 +502,10 @@ def run(looks, till, site, links, makers=()):
         labels = [seen[n]["label"] for n in members]
         sizes = size_words(labels)
         apart = None if members[0] in asked else next(((a, b) for i, a in enumerate(members) for b in members[:i] if disagree(seen[a]["label"], seen[b]["label"])), None)
-        clash = len(sizes) > 1 or not one_size(labels)
+        clash = not one_size(labels)
         earlier = [seen[n]["earlier_label"] or lab for n, lab in zip(members, labels)]
         # Discarded text can keep an old conflict on hold, but can never support a match or appear in the report.
-        earlier_clash = earlier != labels and (len(size_words(earlier)) > 1 or not one_size(earlier)
+        earlier_clash = earlier != labels and (not one_size(earlier)
                                                or any(disagree(a, b) for i, a in enumerate(earlier) for b in earlier[:i]))
         if clash or apart or earlier_clash:
             if clash:

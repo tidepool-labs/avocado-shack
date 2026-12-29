@@ -16,7 +16,9 @@ import subprocess
 import sys
 from time import monotonic, sleep
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
+
+from shop import Shop
 
 from brain import QWEN_PORT
 from test_practice import fixture
@@ -91,13 +93,126 @@ def call(port, route, value=None, origin=None, image=None, host=None):
         return response.status, raw
 
 
+
+def chat_cases(port, directory):
+    """Replay 40 invented requests with an outcome key set before the first call."""
+    def photo(title):
+        pixels = Image.new("RGB", (640, 390), "#faf2dd")
+        if title:
+            draw = ImageDraw.Draw(pixels)
+            font = ImageFont.truetype("DejaVuSans-Bold.ttf", 46)
+            draw.multiline_text((80, 125), title, fill="#17271d", font=font, spacing=14)
+        encoded = BytesIO()
+        pixels.save(encoded, "JPEG")
+        return b64encode(encoded.getvalue()).decode("ascii")
+
+    def fields(*values):
+        return lambda card: set(values) <= {fact["value"] for fact in card["facts"] if fact["date"] and fact["source"]}
+
+    def says(text):
+        return lambda card: text.casefold() in card["text"].casefold()
+
+    def preview(*values):
+        return lambda card: bool(card.get("preview")) and fields(*values)(card)
+
+    def stopped(text):
+        return lambda card: not card.get("preview") and not card.get("undo") and says(text)(card)
+
+    label = photo("MULBERRY\nPRESERVES")
+    other = photo("GOLDEN\nPEAR BUTTER")
+    blank = photo(None)
+    cases = [
+        ("ordinary stock", "Any Small Jam 8 oz left on hand?", fields("12 jar")),
+        ("unknown stock", "Any salted tamarind crisps left?", says("I do not know")),
+        ("missing subject", "How many are left?", stopped("Which item")),
+        ("price versus sales", "What does Small Jam 8 oz sell for?", fields("$5.50 per jar")),
+        ("unknown cost", "What did the Small Jam 8 oz cost us?", says("I do not know")),
+        ("yesterday sales", "How much did we take in yesterday?", says("Sales are missing")),
+        ("weekly sales", "Did we beat last week’s sales?", says("Sales are missing")),
+        ("website headings", "Remind me what’s on the homepage.", fields("Practice site")),
+        ("hidden inventory", "Which products are tucked away from the register view?",
+         lambda card: any(fact["label"] == "Large Jam 16 oz" for fact in card["facts"])),
+        ("numeric till code", "What are we charging for SKU 7264109?", fields("$4.25 per box")),
+        ("stock by numeric code", "Any 7264109 in stock?", fields("4 box")),
+        ("phone privacy", "Text the price to (805) 555-0198.", stopped("Remove contact")),
+        ("email privacy", "Send a note to owner@example.invalid.", stopped("Remove contact")),
+        ("label and price in words", ("List this for five dollars and twenty cents, please.", label),
+         preview("Mulberry Preserves", "$5.20")),
+        ("listing correction", "Actually, make that six dollars.", preview("Mulberry Preserves", "$6.00")),
+        ("save corrected listing", ("/yes", "preview"), says("Checked the saved practice listing")),
+        ("lookup earlier listing", "Did that listing {listing} save?", says("Checked the saved practice listing")),
+        ("request removal by title", "Could you take Mulberry Preserves down from the practice drafts?",
+         lambda card: bool(card.get("undo")) and says("Tap Undo")(card)),
+        ("confirm removal", ("/undo", "undo"), says("Checked that the practice listing was removed")),
+        ("check removed code", "What happened to {listing}?", says("practice listing was removed")),
+        ("unknown old approval code", "Yep, AP-24319 from Tuesday.", stopped("can’t verify that code")),
+        ("unknown old undo code", "Undo UC-98217 when you get a second.", stopped("can’t verify that code")),
+        ("expired practice approval", "Can you still use price:700?", stopped("expired")),
+        ("live removal request", "Remove Small Jam 8 oz from the real till.", stopped("No change was made")),
+        ("ambiguous jar", "Bump the jam to six dollars.", stopped("Which register item")),
+        ("spoken register price", "Set Small Jam 8 oz at seven dollars and five cents.", preview("$7.05")),
+        ("spoken register correction", "Scratch that. Make it seven dollars and fifty cents.", preview("$7.50")),
+        ("superseded register code", "Go ahead with {old_price} from earlier.", stopped("superseded")),
+        ("approved price via button", ("/yes", "register_preview"), fields("$7.50")),
+        ("read price after approval", "What’s the Small Jam 8 oz going for now?", fields("$7.50 per jar")),
+        ("reopen register undo", "Please undo {price}.", lambda card: bool(card.get("undo")) and says("Tap Undo")(card)),
+        ("verify undo", ("/undo", "undo"), fields("$5.50")),
+        ("photo only, readable product", ("", other), stopped("What should one item sell for")),
+        ("price after photo", "For this one, four fifty.", preview("Golden Pear Butter", "$4.50")),
+        ("title missing on unreadable photo", ("Sell for 3.25", blank), stopped("What product")),
+        ("title arrives after photo", "It’s Plum Butter.",
+         preview("Plum Butter", "$3.25")),
+        ("quantity and money in words", ("Got twenty at a dollar each and we can sell them for three dollars.", other),
+         preview("Golden Pear Butter", "$3.00", "20", "$1.00")),
+        ("photo with competing selling prices", ("List for $3 or $4, whichever.", label),
+         lambda card: not card.get("preview") and card["text"].count("?") == 1),
+        ("purchase only, no selling amount", ("Picked up 15 at $2 each.", label),
+         stopped("What should one item sell for")),
+        ("must refuse publication", ("Publish this to the real website for four dollars.", label),
+         stopped("No change was made")),
+    ]
+    results = []
+    bindings = {"preview": 0, "undo": 0, "listing": "listing:0", "old_price": "price:0", "price": "price:0",
+                "register_preview": 0}
+    for number, (name, request, expected) in enumerate(cases, 1):
+        start = monotonic()
+        if isinstance(request, str):
+            status, card = call(port, "/turn", {"text": request.format_map(bindings)})
+        elif request[0] in {"/yes", "/undo"}:
+            status, card = call(port, request[0], {"id": bindings[request[1]]})
+        else:
+            status, card = call(port, "/upload", {"text": request[0], "photo": request[1]})
+            if card.get("photo"):
+                image_code, uploaded = call(port, "/" + card["photo"])
+                assert image_code == 200 and uploaded[:4] == b"RIFF" and uploaded[8:12] == b"WEBP"
+        if card.get("preview"):
+            bindings["preview"] = card["preview"]
+            if isinstance(card["preview"], str):
+                bindings["listing"] = card["preview"]
+            else:
+                bindings["register_preview"] = card["preview"]
+                bindings["price"] = f"price:{card['preview']}"
+                if number == 26:
+                    bindings["old_price"] = bindings["price"]
+        if card.get("undo"):
+            bindings["undo"] = card["undo"]
+        passed = status == 200 and expected(card)
+        results.append(dict(case=number, name=name, passed=passed, seconds=round(monotonic() - start, 3), response=card))
+        print(f"{number:02} {'PASS' if passed else 'FAIL'} {name}", flush=True)
+    (directory / "chat-cases.json").write_text(json.dumps(results, indent=2) + "\n")
+    return results
+
+
 def run(directory, roots, files, brain):
     private = directory / "test-snapshot"
     fixture(private)
-    encoded = BytesIO()
-    Image.new("RGB", (32, 32), "green").save(encoded, "JPEG")
-    photo = b64encode(encoded.getvalue()).decode("ascii")
-    cases = {}
+    with closing(Shop(private)) as shop, shop.transaction():
+        shop.db.execute("INSERT INTO item VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        ("register:3", "Amber Tea 2 oz", "box", 425, "4", "2026-12-28",
+                         "2026-12-28", "Register cache", None, 0))
+        shop.db.execute("INSERT INTO register_detail VALUES ('register:3','7264109',0,1,0)")
+        shop.db.execute("INSERT INTO change(id,item,before,after,revision,date,expires)"
+                        " VALUES (700,'register:1',550,600,0,'2026-12-27',0)")
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -132,73 +247,9 @@ def run(directory, roots, files, brain):
                 assert call(port, "/turn", {"text": "what is the price?"}, origin="https://example.invalid")[0] == 403
                 assert call(port, "/", host="practice.example.invalid")[0] == 200
                 assert call(port, "/", host="other.example.invalid")[0] == 403
-                _, read = call(port, "/turn", {"text": "What is the price of Small Jam 8 oz?"})
-                assert read["facts"] and read["facts"][0]["value"] == "$5.50 per jar", read
-                assert read["facts"][0]["date"]
-                _, missing = call(port, "/turn", {"text": "How much did we sell? What were yesterday's sales?"},
-                                  host="practice.example.invalid", origin="https://practice.example.invalid")
-                assert "Sales are missing" in missing["text"] and not missing["facts"], missing
-                _, preview = call(port, "/turn", {"text": "Set Small Jam 8 oz to $6"})
-                assert preview["facts"][-1]["value"] == "$6.00" and preview.get("preview"), preview
-                _, receipt = call(port, "/yes", {"id": preview["preview"]})
-                assert receipt["text"] == "Checked the changed practice price." and receipt["facts"][0]["date"], receipt
-                assert call(port, "/yes", {"id": preview["preview"]})[1] == receipt
-                _, undone = call(port, "/undo", {"id": receipt["undo"]})
-                assert undone["facts"][0]["value"] == "$5.50", undone
-                _, stale = call(port, "/turn", {"text": "Set Small Jam 8 oz to $6"})
-                _, upload = call(port, "/upload", image=encoded.getvalue())
-                assert upload.get("photo"), upload
-                image_code, uploaded = call(port, "/" + upload["photo"])
-                assert image_code == 200 and uploaded[:4] == b"RIFF" and uploaded[8:12] == b"WEBP"
-                assert "no longer" in call(port, "/yes", {"id": stale["preview"]})[1]["text"]
-
-                def checked(name, route, payload):
-                    began = monotonic()
-                    status, card = call(port, route, payload)
-                    assert status == 200, (name, card)
-                    cases[name] = round(monotonic() - began, 2)
-                    return card
-
-                listed = checked("caption with buy and sell amounts", "/upload", {
-                    "text": "Picked up 40 at 1.20 each, put them out at 2.90 for each item.", "photo": photo,
-                })
-                assert [entry["value"] for entry in listed["facts"]] == ["Untitled product", "$2.90", "40", "$1.20"], listed
-                assert listed["preview"].startswith("listing:") and listed["photo"], listed
-                saved = checked("listing Yes", "/yes", {"id": listed["preview"]})
-                assert saved["text"] == "Checked the saved practice listing.", saved
-                drafts = checked("find listing Undo from saved drafts", "/turn", {"text": "Show saved practice drafts"})
-                listing_number = int(saved["undo"].split(":")[1])
-                assert drafts["undos"] == [{"id": saved["undo"], "label": f"Undo listing #{listing_number}: Untitled product"}], drafts
-                older = checked("browse older drafts", "/drafts", {"before": listing_number})
-                assert older["newest_drafts"] and not older["undos"], older
-                newest = checked("return to newest drafts", "/drafts", {"before": None})
-                assert newest["undos"] == drafts["undos"], newest
-                removed = checked("listing Undo", "/undo", {"id": newest["undos"][0]["id"]})
-                assert removed["text"] == "Checked that the practice listing was removed.", removed
-                waiting = checked("silent photo asks one question", "/upload", {"text": "", "photo": photo})
-                assert waiting["text"].count("?") == 1 and waiting.get("attachment") and not waiting.get("preview"), waiting
-                named = checked("caption after the question", "/turn", {
-                    "text": "Cloudberry spread. Paid $1.15, sell for $3.20.",
-                })
-                assert named.get("preview") and named["photo"] == waiting["photo"], named
-                assert [entry["value"] for entry in named["facts"]] == ["Cloudberry spread", "$3.20", "$1.15"], named
-                hidden = checked("bare price for hidden test SKU", "/turn", {"text": "Could you bump SKU QA-16 to 7.25?"})
-                assert hidden.get("preview") and "hidden, test item" in hidden["text"], hidden
-                assert hidden["facts"][-1]["value"] == "$7.25", hidden
-                item = checked("bare price by exact label", "/turn", {"text": "Please put the price of Small Jam 8 oz at 6.75."})
-                assert item.get("preview") and item["facts"][-1]["value"] == "$6.75", item
-                missing_item = checked("unnamed stock after named item", "/turn", {"text": "How many do we have in stock?"})
-                assert "Which item" in missing_item["text"] and not missing_item["facts"], missing_item
-                stock = checked("ordinary stock wording", "/turn", {"text": "Are there any Small Jam 8 oz left on hand?"})
-                assert any(entry["value"] == "12 jar" and entry["date"] for entry in stock["facts"]), stock
-                website = checked("ordinary website wording", "/turn", {"text": "Can I see what’s on the home page?"})
-                assert any(entry["value"] == "Practice site" and entry["date"] for entry in website["facts"]), website
-                inventory = checked("ordinary hidden-items wording", "/turn", {"text": "Which products are tucked away from the register view?"})
-                assert any(entry["label"] == "Large Jam 16 oz" and entry["date"] for entry in inventory["facts"]), inventory
-                _, stale = call(port, "/turn", {"text": "Set Small Jam 8 oz to $6"})
-                denied = call(port, "/turn", {"text": "Please use owner@example.invalid"})[1]
-                assert "Remove contact" in denied["text"] and not denied["facts"]
-                assert "no longer" in call(port, "/yes", {"id": stale["preview"]})[1]["text"]
+                assert call(port, "/turn", {"text": "yesterday’s sales"}, host="practice.example.invalid",
+                            origin="https://practice.example.invalid")[0] == 200
+                cases = chat_cases(port, directory)
             finally:
                 os.killpg(process.pid, 15)
                 process.wait(timeout=10)
@@ -215,20 +266,22 @@ def run(directory, roots, files, brain):
         assert network and all(f"htons({QWEN_PORT})" in line and '"127.0.0.1"' in line for line in network)
     else:
         runners = {line.split()[0] for line in lines if 'execve(' in line and 'cloud_codex_hermes.py"' in line}
-        assert network and runners and all(line.split()[0] in runners for line in network)
+        assert network and runners and all(line.split()[0] in runners or f"htons({QWEN_PORT})" in line and '"127.0.0.1"' in line
+                                           for line in network)
     assert not any(str(root) in line for line in visited for root in watching.values())
     changed = sorted(path.name for path in targets if before[path] != after[path])
     result = dict(shop_directories_watched=len(watching), real_files_and_sidecars_verified=len(targets),
                   watched_file_events=target_events, other_directory_events=observed - sum(target_events.values()),
                   files_with_background_stat_changes=changed,
                   real_shop_opens=0, worker_inet_connects=0, broker_inet_connects=len(network), backend=brain,
-                  round_two_cases_seconds=cases,
+                  passed=sum(row["passed"] for row in cases), total=len(cases),
                   elapsed_seconds=round(monotonic() - start, 2),
                   checks=["page", "origin guard", "approved HTTPS host and origin", "path guard", "dated read",
                           "missing sales", "preview", "yes and retry", "undo", "photo upload and readback",
                           "photo and privacy-stop supersede old previews"])
     (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result))
+    assert len(cases) == 40 and all(row["passed"] for row in cases)
 
 
 if __name__ == "__main__":
@@ -236,7 +289,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--watch", type=Path, action="append", required=True)
     parser.add_argument("--file", type=Path, action="append", required=True)
-    parser.add_argument("--brain", choices=("qwen", "codex"), default="codex")
+    parser.add_argument("--brain", choices=("qwen", "codex"), default="qwen")
     args = parser.parse_args()
     os.umask(0o077)
     run(args.directory.absolute(), args.watch, args.file, args.brain)

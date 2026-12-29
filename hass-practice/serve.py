@@ -14,14 +14,15 @@ import subprocess
 import sys
 from urllib.parse import urlsplit
 
-from shop import PRIVACY, SALES_REQUEST, Shop, plan, reply
+from guards import PRIVACY, mention
+from shop import Shop, plan, reply
 
 
 HERE = Path(__file__).resolve().parent
 BRAIN_NAMES = ("codex", "qwen", "offline")
 MAX_TURN = 1200
 MAX_IMAGE = 2_000_000
-MAX_PACKET = 16_384
+MAX_PACKET = 4 * ((MAX_IMAGE + 2) // 3) + 8192
 
 
 def receive(stream):
@@ -44,11 +45,17 @@ def broker(channel, brain):
     with channel.makefile("rwb") as stream:
         while (packet := receive(stream)) is not None:
             result = {}
-            if (type(packet) is dict and set(packet) == {"request", "has_photo"}
-                    and type(packet["has_photo"]) is bool and isinstance(packet["request"], str)
-                    and 0 < len(packet["request"]) <= MAX_TURN and not PRIVACY.search(packet["request"])):
+            if (type(packet) is dict and set(packet) == {"request", "context", "image"}
+                    and isinstance(packet["request"], str) and len(packet["request"]) <= MAX_TURN
+                    and type(packet["context"]) is dict and not PRIVACY.search(packet["request"])):
                 try:
-                    result = plan(BACKENDS[brain](packet))
+                    image = packet.pop("image")
+                    if image is not None:
+                        pixels = base64.b64decode(image, validate=True)
+                        if not (len(pixels) <= MAX_IMAGE and pixels.startswith(b"\xff\xd8\xff")):
+                            raise ValueError("Invalid model attachment")
+                        image = "data:image/jpeg;base64," + image
+                    result = plan(BACKENDS[brain](packet, image))
                 except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError,
                         subprocess.TimeoutExpired, http.client.HTTPException):
                     pass
@@ -206,6 +213,8 @@ class Handler(BaseHTTPRequestHandler):
         return reply("That choice is no longer current.")
 
     def turn(self, shop, message, photo=None):
+        from picture import label, model_jpeg
+
         if not isinstance(message, str) or len(message) > MAX_TURN or not (message.strip() or photo):
             raise ValueError("Invalid message")
         if PRIVACY.search(message):
@@ -214,15 +223,25 @@ class Handler(BaseHTTPRequestHandler):
                 result = reply("Use shop details only. Remove contact or login information and try again.")
                 shop.record(result)
             return result
-        if photo is None and message:
+        pixels = photo
+        if photo is None:
             previous = shop.db.execute("SELECT response FROM turn ORDER BY id DESC LIMIT 1").fetchone()
             photo = json.loads(previous["response"]).get("attachment") if previous else None
-        if message.strip() and (photo or not SALES_REQUEST.search(message)):
-            send(self.server.brain, dict(request=message, has_photo=bool(photo)))
-            proposed = receive(self.server.brain)
-        else:
-            proposed = {}
-        return shop.turn(message, proposed, photo)
+            if photo:
+                saved = shop.db.execute("SELECT bytes FROM upload WHERE id=?", (photo,)).fetchone()
+                pixels = saved["bytes"] if saved else None
+        context = shop.context() if not isinstance(photo, bytes) else {}
+        context["practice_references_in_message"] = re.findall(r"\b(?:price|listing):[0-9]+\b", message, re.I)
+        send(self.server.brain, dict(request=message, context=context,
+                                    image=base64.b64encode(model_jpeg(pixels)).decode("ascii") if pixels else None))
+        proposed = receive(self.server.brain)
+        visible_label = ""
+        if (pixels and proposed.get("operation") == "preview_listing" and proposed["name"]
+                and not mention(message, proposed["name"])):
+            visible_label = label(pixels)
+            if not mention(visible_label, proposed["name"]):
+                visible_label = label(pixels, "6")
+        return shop.turn(message, proposed, photo, visible_label)
 
     def upload(self, shop):
         from picture import webp
@@ -296,7 +315,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--brain", choices=BRAIN_NAMES, default="codex")
+    parser.add_argument("--brain", choices=BRAIN_NAMES, default="qwen")
     parser.add_argument("--browser-origin", type=https_origin,
                         help="Exact approved HTTPS origin for the existing private reverse proxy")
     options = parser.parse_args()

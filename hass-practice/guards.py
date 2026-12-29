@@ -1,138 +1,114 @@
-"""Independently bind proposed values to the owner's words."""
-
+"""Verify literal evidence, independently of the model's interpretation."""
 from decimal import Decimal
 import re
 
 CENT_LIMIT = 1_000_000
-NUMBER = re.compile(r"(?<![\w$.,+/\-])(?P<currency>\$\s*)?(?P<value>[0-9]+(?:[.,][0-9]+)*)(?![\w/+-]|[.,]\d)")
-UNSAFE = re.compile(r"\b(?:don['’]?t|do not|never|not|instead of|maybe|if|unless|or|between|tomorrow|percent|"
-                    r"correction|corrected|later|tonight|next (?:week|month|year)|"
-                    r"(?:on|this) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b"
-                    r"|[%€£¥₹]", re.I)
-PRICE_ACTION = re.compile(
-    r"\s*(?:please[, ]+)?(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?)?"
-    r"(?:set|change|make|update|bump|raise|lower|drop|adjust|mark|reduce|increase|bring|price"
-    r"|put(?=\s+(?:the\s+)?(?:register\s+)?price\b))\s+"
-    r"(?:(?:the\s+)?(?:register\s+)?price\s+(?:(?:of|for|on)\s+)?)?"
-    r"(?:(?:the|sku|item(?:\s+sku)?)\s+)?", re.I)
-PRICE_TARGET = re.compile(
-    r"\s*(?:(?:to|at|down to|should be|needs to be)\s+"
-    r"|,?\s*new\s+(?:register\s+)?price(?:\s+(?:is|of))?\s*[:=]?\s*"
-    r"|[:=]\s*)?", re.I)
-SELL_PRICE_CUE = re.compile(r"\b(?:to|at|for|is|should be)\s*[:=]?\s*$", re.I)
-NON_MONEY = re.compile(r"\s*(?:am|pm|oz|lbs?|kg|units?|cases?|packs?|cents?|%)\b", re.I)
-BUY = re.compile(r"\b(?:bought|paid|spent|purchase[ds]?|picked up|got|ordered|cost(?:s| me)?|wholesale)\b", re.I)
-PAID_AMOUNT = re.compile(r"(?:paid|spent|cost(?:s| me)?|wholesale)", re.I)
-SELL = re.compile(r"\b(?:sell(?:ing)?(?:\s+price)?|retail(?:\s+price)?|price (?:it|them)|charge|"
-                  r"put (?:it|them) out|list(?: it| them| price)?|offer)\b", re.I)
-WRITTEN_MONEY = re.compile(r"\b(?:a|an|half)\s+(?:dollars?|bucks)\b", re.I)
-PER_ITEM = re.compile(r"\b(?:(?:for\s+)?each|per)\s+(?:item|unit)\b", re.I)
-DIGIT = re.compile(r"[0-9]")
-WORD = re.compile(r"[^\W\d_]+")
-PRICE_SUFFIX = re.compile(r"\s*(?:dollars?\b\s*)?(?:each\b\s*)?"
-                          r"(?:(?:at|in)\s+(?:the\s+)?(?:till|register|practice copy)\b\s*)?"
-                          r"(?:,?\s*please\b\s*)?[.?!]?\s*", re.I)
-LEAD_WORDS = {"a", "and", "at", "hey", "hi", "i", "it", "please", "the", "them", "this", "we", "would", "you"}
-MONEY_WORDS = LEAD_WORDS | {
-    "are", "as", "be", "bucks", "can", "could", "dollar", "dollars", "each", "for", "is", "like", "now", "of", "should",
-    "that", "then", "these", "to", "usd", "want", "will",
-}
-BUY_WORDS = MONEY_WORDS | {"item", "items", "on", "piece", "pieces", "price", "total", "unit", "units", "was"}
+PRIVACY = re.compile(
+    r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|https?://"
+    r"|\b(?:password|passkey|login|api[ _-]?key|token|secret)\s*(?:[:=]|\bis\b)\s*\S"
+    r"|\bbearer\s+\S+|\bsk-[a-z0-9_-]{12,}\b|\beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+\b"
+    r"|(?<!\d)(?:\+?1[ .-]?)?(?:\(\d{3}\)[ .-]?|\d{3}[ .-])\d{3}[ .-]\d{4}(?!\d)"
+    r"|(?<![\w-])(?:\d[ -]?){13,19}(?![\w-])", re.I)
+WORDS = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+         "fifteen sixteen seventeen eighteen nineteen").split()
+NUMBERS = {word: i for i, word in enumerate(WORDS)}
+NUMBERS.update(zip("twenty thirty forty fifty sixty seventy eighty ninety".split(), range(20, 100, 10)))
+NUMBER = r"(?:[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?|\.[0-9]+)"
+EACH = r"(?:each(?: (?:item|unit))?|for each(?: (?:item|unit))?|apiece|per (?:item|unit))"
+# These boundaries prevent a quote from matching only part of a decimal,
+# signed amount, fraction, SKU or longer amount in words.
+AMOUNT_TOKEN = re.compile(r"(?<![\w])(?:\$?\s*" + NUMBER + r"|"
+                          + "|".join(NUMBERS) + r"|hundred|thousand|dollars?|bucks?|cents?)\b", re.I)
+RISKY_MATH = re.compile(r"[%€£¥₹+×÷=]|\b(?:minus|negative|plus|times)\b|(?:\d|\$)\s*[-–−/]\s*(?:\d|\$)", re.I)
+STOP = re.compile(r"\b(?:don['’]t|do not|never|unless|if|maybe|between|tomorrow|next (?:week|month|year))\b", re.I)
 
 
 def mention(text, label):
-    if not label:
+    if not label or not label.strip():
         return None
     words = re.split(r"\s+", label.strip())
     return re.search(r"(?<![\w-])" + r"\s+".join(map(re.escape, words)) + r"(?![\w-])", text, re.I)
 
 
-def cents(number):
-    raw = number["value"]
-    if re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,2})?", raw):
-        value = int(Decimal(raw) * 100)
-        if 0 < value <= CENT_LIMIT:
-            return value
-    return None
-
-
-def price_change_amount(text, item_span, item_unit):
-    before, after = text[:item_span.start()], text[item_span.end():]
-    numbers = list(NUMBER.finditer(after))
-    if len(numbers) != 1 or not PRICE_ACTION.fullmatch(before) or UNSAFE.search(after):
-        return None
-    value = numbers[0]
-    # Require the whole phrase to express a change to this exact item. An
-    # amount mentioned later as background does not supply the target.
-    if not PRICE_TARGET.fullmatch(after[:value.start()]):
-        return None
-    suffix = after[value.end():]
-    unit = re.match(r"\s*(?:per\s+|/\s*)([a-zA-Z]+)", suffix, re.I)
-    if (unit and unit[1].casefold() != (item_unit or "").casefold()) or NON_MONEY.match(suffix):
-        return None
-    if not PRICE_SUFFIX.fullmatch(suffix[unit.end():] if unit else suffix):
-        return None
-    return cents(value)
-
-
-def listing_values(text, title):
-    """A seller cue pins the selling price; a buy clause pins private figures."""
-    if UNSAFE.search(text):
-        return None
-    named = mention(text, title)
-    if title and (not named or "$" in title or BUY.search(title) or SELL.search(title)):
-        return None
-    if named:
-        text = text[:named.start()] + " " * len(named[0]) + text[named.end():]
-    markers = sorted([(m.start(), m.end(), "buy") for m in BUY.finditer(text)]
-                     + [(m.start(), m.end(), "sell") for m in SELL.finditer(text)])
-    if (sum(role == "sell" for _, _, role in markers) != 1
-            or set(WORD.findall(text[:markers[0][0]].casefold())) - LEAD_WORDS):
-        return None
-    values = {"buy": [], "sell": []}
-    covered_digits = 0
-    for i, (start, end, role) in enumerate(markers):
-        stop = markers[i + 1][0] if i + 1 < len(markers) else len(text)
-        clause = text[end:stop]
-        numbers = list(NUMBER.finditer(clause))
-        wording = NUMBER.sub(" ", clause)
-        if role == "sell":
-            wording = PER_ITEM.sub("each", wording)
-        other_words = set(WORD.findall(wording.casefold()))
-        # Unsupported quantities, currencies, schedules and corrections must be
-        # clarified. The preview promises an ordinary price for one item.
-        if (not numbers or other_words - (BUY_WORDS if role == "buy" else MONEY_WORDS)
-                or {"each", "total"} <= other_words or WRITTEN_MONEY.search(clause)):
-            return None
-        covered_digits += sum(len(DIGIT.findall(part["value"])) for part in numbers)
-        direct_cost = (role == "buy" and PAID_AMOUNT.fullmatch(text[start:end]) and numbers
-                       and not re.search(r"\bfor\s*$", clause[:numbers[0].start()], re.I))
-        values[role].extend((part, clause, bool(direct_cost and index == 0))
-                            for index, part in enumerate(numbers))
-    if len(values["sell"]) != 1 or covered_digits != len(DIGIT.findall(text)):
-        return None
-    sale, clause, _ = values["sell"][0]
-    suffix = clause[sale.end():]
-    if (NON_MONEY.match(suffix) or SELL_PRICE_CUE.search(suffix)
-            or not (sale["currency"] or SELL_PRICE_CUE.search(clause[:sale.start()]) or PER_ITEM.search(suffix)
-                    or re.match(r"\s*each\b", suffix, re.I))):
-        return None
-    price = cents(sale)
-    if price is None or len(values["buy"]) > 2:
-        return None
-    quantity, cost = None, None
-    for digit, clause, direct_cost in values["buy"]:
-        prefix = clause[:digit.start()]
-        if (direct_cost or digit["currency"] or "." in digit["value"] or re.search(r"\bat\s*$", prefix, re.I)
-                or re.match(r"\s*(?:each|dollars?|bucks)\b", clause[digit.end():], re.I)
-                or cost is None and re.search(r"\bfor\s*$", prefix, re.I)):
-            if cost is not None:
-                return None
-            cost = cents(digit)
-            if cost is None or NON_MONEY.match(clause[digit.end():]):
-                return None
-        elif re.fullmatch(r"[0-9]{1,6}", digit["value"]) and quantity is None:
-            quantity = int(digit["value"])
+def integer(raw):
+    if re.fullmatch(r"[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,7}", raw):
+        return int(raw.replace(",", ""))
+    words = raw.replace("-", " ").split()
+    total = group = 0
+    for word in words:
+        if word in {"a", "an"} and not group:
+            group = 1
+        elif word == "and" and (group or total):
+            continue
+        elif word == "hundred" and 1 <= group <= 9:
+            group *= 100
+        elif word == "thousand" and group and not total:
+            total, group = group * 1000, 0
+        elif word in NUMBERS and (not group % 100 or 20 <= group % 100 <= 90
+                                    and not group % 10 and NUMBERS[word] < 10):
+            group += NUMBERS[word]
         else:
             return None
-    return quantity, cost, price
+    return total + group if words else None
+
+
+def money_value(raw):
+    if re.fullmatch(r"\$?\s*" + NUMBER + r"(?: (?:dollars?|bucks?))?", raw):
+        digits = raw.removeprefix("$").strip().split()[0].replace(",", "")
+        if len(digits) <= 10 and len(digits.partition(".")[2]) <= 2:
+            return int(Decimal(digits) * 100)
+    match = re.fullmatch(r"(?:(.+?) (?:dollars?|bucks?))(?: (?:and )?(.+?) cents?)?", raw)
+    if match:
+        dollars = integer(match[1])
+        coins = integer(match[2]) if match[2] else 0
+        return dollars * 100 + coins if dollars is not None and coins is not None and coins < 100 else None
+    if raw.endswith((" cents", " cent")):
+        return integer(raw.rsplit(" ", 1)[0])
+    if raw in {"a buck", "one buck"}:
+        return 100
+    dollars, separator, fraction = raw.partition(" point ")
+    if separator and (dollars := integer(dollars)) is not None:
+        digits = [NUMBERS.get(word) for word in fraction.split()]
+        if 1 <= len(digits) <= 2 and all(digit is not None and digit <= 9 for digit in digits):
+            return dollars * 100 + (digits[0] * 10 + digits[1] if len(digits) == 2 else digits[0] * 10)
+    dollars, _, fractional = raw.partition(" ")
+    if dollars in NUMBERS and 20 <= (coins := integer(fractional) or 0) <= 99:
+        if NUMBERS[dollars] < 10:
+            return NUMBERS[dollars] * 100 + coins
+    dollars = integer(raw)
+    return dollars * 100 if dollars is not None else None
+
+
+def evidence(text, entry, *, kind, unit=None):
+    """Match one unambiguous quote and parse its value without the model."""
+    if entry is None:
+        return None
+    quote, expected = entry
+    span = mention(text, quote)
+    if not span or mention(text[span.end():], quote):
+        return None
+    raw = " ".join(span[0].casefold().split())
+    value = money_value(raw) if kind == "money" else integer(raw)
+    tail = text[span.end():]
+    prefix = text[:span.start()]
+    if (value != expected or prefix.endswith(("$", "+", "-", "/", "−"))
+            or re.search(r"\d[.,]\s*$", prefix)
+            or re.match(r"[.,]\d|[/%€£¥₹]|\s+cents?\b", tail, re.I)):
+        return None
+    if measure := re.match(r"\s+(?:per\s+|/\s*)([a-z]+)", tail, re.I):
+        if not re.match(r"\s+" + EACH + r"\b", tail, re.I) and measure[1].casefold() != (unit or "").casefold():
+            return None
+    if raw.startswith("$") and kind != "money":
+        return None
+    return span
+
+
+def uncovered(text, spans):
+    """Reject additional numeric choices and arithmetic, after removing verified quotes."""
+    residue = list(text)
+    for span in spans:
+        if span:
+            residue[span.start():span.end()] = " " * len(span[0])
+    remainder = re.sub(r"\b(?:each|one) (?:item|jar|bottle|bag|pack|bar|piece)\b|\b(?:each|this|that) one\b",
+                       " ", "".join(residue), flags=re.I)
+    return bool(AMOUNT_TOKEN.search(remainder) or RISKY_MATH.search(remainder) or STOP.search(remainder))

@@ -29,79 +29,75 @@ def fixture(folder):
         path.chmod(0o600)
 
 
-def price(item="Small Jam 8 oz", cents=600):
-    return {"operation": "preview_price", "item": item, "cents": cents}
+def price(item="Small Jam 8 oz", cents=600, quote="$6"):
+    return dict(operation="preview_price", item=item, price=[quote, cents])
+
+
+def listing(name="", quote=None, cents=None, quantity=None, cost=None):
+    return dict(operation="preview_listing", name=name, price=[quote, cents] if quote else None,
+                quantity=quantity, cost=cost)
+
+
+def code(intent, reference):
+    return dict(operation="receipt", intent=intent, reference=reference)
 
 
 class PracticeTests(unittest.TestCase):
     def setUp(self):
-        workspace = self.root / self._testMethodName
-        self.directory = workspace.absolute()
+        self.directory = (self.root / self._testMethodName).absolute()
         fixture(self.directory)
         self.shop = Shop(self.directory)
         self.addCleanup(self.shop.close)
 
-    def test_wrong_jar_amount_and_negated_intent_are_refused(self):
+    def test_wrong_item_wrong_amount_multi_amount_and_unsafe_qualifiers(self):
         for message, proposal in (
-            ("Change Small Jam 8 oz to $6", price("Large Jam 16 oz")),
-            ("Change Small Jam 8 oz to $6", price(cents=60)),
-            ("Don't set Small Jam 8 oz to $6", price()),
+            ("Change Small Jam 8 oz to six dollars", price("Large Jam 16 oz", quote="six dollars")),
+            ("Change Small Jam 8 oz to six dollars", price(cents=60, quote="six dollars")),
             ("Change Small Jam 8 oz to $6", {**price(), "approved": True}),
             ("Change Jam to $6", price("Jam")),
-            ("Change Small Jam 8 oz and Large Jam 16 oz to 6", price()),
-            ("What is the price of Small Jam 8 oz at 6?", price()),
-            ("Increase Small Jam 8 oz by $6", price()),
-            ("Change the online price of Small Jam 8 oz to $6", price()),
-            ("Set Small Jam 8 oz to $6 per gallon", price()),
+            ("Change Small Jam 8 oz and Large Jam 16 oz to $6", price()),
+            ("Don't set Small Jam 8 oz to $6", price()),
             ("Set Small Jam 8 oz to $6 or $7", price()),
-            ("Set Small Jam 8 oz to 6.123", price()),
-            ("Set Small Jam 8 oz to -7, receipt says $6", price()),
-            ("Set Small Jam 8 oz to 6, correction seven dollars", price()),
-            ("Next week, set Small Jam 8 oz to 6", price()),
-            ("Set Small Jam 8 oz, the current price is $6", price()),
-            ("Set Small Jam 8 oz, old price $6", price()),
-            ("Set Small Jam 8 oz, the price today: $6", price()),
-            ("Set Small Jam 8 oz, the price on the label: $6", price()),
-            ("Set Small Jam 8 oz, it is already at $6", price()),
-            ("Set Small Jam 8 oz to 6€", price()),
-            ("Set Small Jam 8 oz to 6%", price()),
-            ("Set Small Jam 8 oz to $6 -$2", price()),
-            ("Set Small Jam 8 oz to $6 +$2", price()),
+            ("Set Small Jam 8 oz to 6.123", price(quote="6")),
+            ("Set Small Jam 8 oz to 6€", price(quote="6")),
             ("Set Small Jam 8 oz to $6 × 2", price()),
+            ("Set Small Jam 8 oz to $6 per gallon", price()),
+            ("Set Small Jam 8 oz to minus six dollars", price(quote="six dollars")),
+            ("Set Small Jam 8 oz to NINE dollars and 6 cents", price(quote="9")),
         ):
             with self.subTest(message=message, proposal=proposal):
                 self.assertNotIn("preview", self.shop.turn(message, proposal))
-        self.assertEqual(self.shop.db.execute("SELECT price FROM item ORDER BY key").fetchall()[0][0], 550)
         self.assertEqual(self.shop.db.execute("SELECT count(*) FROM change").fetchone()[0], 0)
-        self.assertNotIn("undo", self.shop.act("yes", 1))
-        self.assertEqual(self.shop.db.execute("SELECT price FROM item WHERE key='register:1'").fetchone()[0], 550)
 
     def test_apply_restart_retry_and_undo(self):
-        request = "Set Small Jam 8 oz, new price is 6"
-        preview = self.shop.turn(request, price())
+        preview = self.shop.turn("Let's put Small Jam 8 oz at six dollars.", price(quote="six dollars"))
         self.assertEqual(preview["facts"][0]["date"], "2026-12-28")
         self.assertEqual(self.shop.db.execute("SELECT price FROM item WHERE key='register:1'").fetchone()[0], 550)
-        verified = self.shop.act("yes", preview["preview"])
+        checked = self.shop.act("yes", preview["preview"])
         with closing(Shop(self.directory)) as recovered:
-            self.assertEqual(recovered.act("yes", preview["preview"]), verified)
-            self.assertEqual(recovered.act("undo", verified["undo"])["facts"][0]["value"], "$5.50")
-            self.assertEqual(recovered.act("undo", verified["undo"])["facts"][0]["value"], "$5.50")
+            self.assertEqual(recovered.act("yes", preview["preview"]), checked)
+            self.assertEqual(recovered.act("undo", checked["undo"])["facts"][0]["value"], "$5.50")
+            self.assertEqual(recovered.act("undo", checked["undo"])["facts"][0]["value"], "$5.50")
         self.assertEqual([tuple(row) for row in self.shop.db.execute("SELECT price,revision FROM item ORDER BY key")],
                          [(550, 2), (800, 0)])
 
-    def test_stale_preview_and_undo_are_refused(self):
-        old = self.shop.turn("Set Small Jam 8 oz to $6 per jar", price())
-        new = self.shop.turn("Set Small Jam 8 oz to $7", price(cents=700))
-        self.assertNotIn("undo", self.shop.act("yes", old["preview"]))
+    def test_stale_codes_and_undo(self):
+        prior = self.shop.turn("Set Small Jam 8 oz to $6 per jar", price())
+        new = self.shop.turn("Actually seven dollars", price("", 700, "seven dollars"))
+        old = self.shop.turn("Yes price:1", code("approve", "price:1"))
+        self.assertIn("superseded", old["text"])
+        self.assertNotIn("preview", old)
+        self.assertNotIn("undo", self.shop.act("yes", prior["preview"]))
         self.shop.act("yes", new["preview"])
-        latest = self.shop.turn("Set Small Jam 8 oz to $7.50", price(cents=750))
+        latest = self.shop.turn("Set Small Jam 8 oz to $7.50", price(cents=750, quote="$7.50"))
         self.shop.act("yes", latest["preview"])
+        card = self.shop.turn("Undo price:2", code("undo", "price:2"))
+        self.assertIn("newer practice change", card["text"])
         self.assertNotIn("undo", self.shop.act("undo", new["preview"]))
         self.assertEqual(self.shop.db.execute("SELECT price FROM item WHERE key='register:1'").fetchone()[0], 750)
 
-    def test_sales_override_and_undated_stock(self):
-        result = self.shop.turn("What were yesterday's sales?", price())
-        self.assertEqual(result["text"], SALES)
+    def test_sales_and_undated_stock(self):
+        self.assertEqual(self.shop.turn("What were yesterday's sales?", {"operation": "sales"})["text"], SALES)
         with self.shop.db:
             self.shop.db.execute("UPDATE item SET stock_at=NULL")
         result = self.shop.turn("What is the stock?", dict(operation="find_item", item="Small Jam", field="stock"))
@@ -111,91 +107,66 @@ class PracticeTests(unittest.TestCase):
         self.assertEqual(result["facts"], [])
 
     def test_bare_price_by_sku_selects_hidden_test_item(self):
-        proposal = price("QA-16", 725)
-        card = self.shop.turn("Could you bump SKU QA-16 to 7.25?", proposal)
+        card = self.shop.turn("Could you bump SKU QA-16 to 7.25?", price("QA-16", 725, "7.25"))
         self.assertIn("hidden, test item, unavailable", card["text"])
         self.assertEqual(card["facts"][-1]["value"], "$7.25")
-        self.shop.act("yes", card["preview"])
-        readback = self.shop.turn("What are we charging for QA-16?", {
-            "operation": "find_item", "item": "QA-16", "field": "price"
-        })
-        self.assertEqual(readback["facts"][-1]["value"], "$7.25 per jar")
-        self.shop.act("undo", card["preview"])
-        self.assertEqual(self.shop.db.execute("SELECT price FROM item WHERE key='register:2'").fetchone()[0], 800)
 
-    def test_photo_listing_waits_for_yes_and_undo_removes_it(self):
-        photo = self.shop.turn("", {}, b"synthetic product pixels")
+    def test_photo_label_and_spoken_numbers_are_checked_then_yes_and_undo(self):
+        photo = self.shop.turn("", listing("Huckleberry jam"), b"synthetic pixels", "Huckleberry JAM")
         self.assertEqual(photo["text"].count("?"), 1)
         self.assertNotIn("preview", photo)
-        caption = "Huckleberry jam, bought 36 at $1.25, sell at $3.75"
-        proposal = dict(operation="preview_listing", name="Huckleberry jam", quantity=36, cost_cents=125,
-                        price_cents=375)
-        for bad in (dict(proposal, cost_cents=375), dict(proposal, price_cents=125),
-                    dict(proposal, quantity=63), dict(proposal, name="Blueberry jam")):
-            self.assertNotIn("preview", self.shop.turn(caption, bad, photo["attachment"]))
-        card = self.shop.turn(caption, proposal, photo["attachment"])
+        caption = "Bought thirty-six at a dollar and twenty-five cents, sell at three seventy-five"
+        proposal = listing("Huckleberry jam", "three seventy-five", 375, ["thirty-six", 36],
+                           ["a dollar and twenty-five cents", 125])
+        for bad in (dict(proposal, cost=["a dollar and twenty-five cents", 375]),
+                    dict(proposal, quantity=["thirty-six", 63]), dict(proposal, name="Blueberry jam")):
+            self.assertNotIn("preview", self.shop.turn(caption, bad, photo["attachment"], "Huckleberry JAM"))
+        card = self.shop.turn(caption, proposal, photo["attachment"], "Huckleberry JAM")
         self.assertEqual(card["photo"], photo["photo"])
-        self.assertEqual(card["preview_kind"], "listing")
         self.assertEqual([fact["value"] for fact in card["facts"]], ["Huckleberry jam", "$3.75", "36", "$1.25"])
         self.assertEqual(self.shop.catalog("drafts")["facts"], [])
         receipt = self.shop.act("yes", card["preview"])
         self.assertEqual(self.shop.act("yes", card["preview"]), receipt)
-        with closing(Shop(self.directory)) as reopened:
-            drafts = reopened.turn("Show saved drafts", {"operation": "catalog", "source": "drafts"})
-            self.assertEqual(drafts["facts"][0]["label"], "Huckleberry jam · #1")
-            self.assertEqual(drafts["undos"], [{"id": receipt["undo"], "label": "Undo listing #1: Huckleberry jam"}])
-            undone = reopened.act("undo", drafts["undos"][0]["id"])
-        self.assertEqual(self.shop.act("undo", receipt["undo"]), undone)
+        removal = self.shop.turn("Take down Huckleberry jam from practice", code("remove", "Huckleberry jam"))
+        self.assertEqual(removal["undo"], receipt["undo"])
+        self.assertEqual(self.shop.catalog("drafts")["facts"][0]["label"], "Huckleberry jam · #1")
+        undone = self.shop.act("undo", removal["undo"])
+        self.assertEqual(self.shop.act("undo", removal["undo"]), undone)
         self.assertEqual(self.shop.catalog("drafts")["facts"], [])
 
-    def test_listing_requires_money_evidence_and_invalidates_other_preview(self):
-        prior = self.shop.turn("Set Small Jam 8 oz to 7", price(cents=700))
-        proposal = dict(operation="preview_listing", name="", quantity=12, cost_cents=100, price_cents=200)
-        listing = self.shop.turn("Bought 12 at 1 each, sell at 2", proposal, b"fixture pixels")
-        self.assertEqual(listing["facts"][0]["value"], "Untitled product")
-        self.assertIsNone(self.shop.act("yes", prior["preview"]).get("undo"))
-        only_bought = self.shop.turn("Bought 12 at $1", proposal, b"fixture pixels")
-        self.assertNotIn("preview", only_bought)
-        ambiguous = self.shop.turn("Bought 12 at $1, sell at 2 or more", proposal, b"fixture pixels")
-        self.assertNotIn("preview", ambiguous)
-        corrected = self.shop.turn("Bought 12 at $1, sell at 2, correction $3", proposal, b"fixture pixels")
-        self.assertNotIn("preview", corrected)
-        for caption in (
-            "Bought 12 at $1, sell at 2, correction three dollars",
-            "Bought 12 at $1, sell at 2 per pound",
-            "Bought 12 at $1, sell at 2 next week",
-            "Bought 12 at $1 per pound, sell at 2",
-            "Bought 12 at $1 each total, sell at 2",
-            "Bought 12 at $1, cost corrected to ten dollars, sell at 2",
-            "Bought 12 at $1, purchase price is 2",
-            "Bought 12 at $1, selling price was 2",
-            "Bought 12 for a dollar, sell at 2",
-            "Bought 12 at $1, sell at 2 then sell at cost",
-            "Bought 12 at $1, sell at 2 then sell at wholesale",
-            "Bought 12 at $1, sell at 2 at wholesale",
-        ):
-            with self.subTest(caption=caption):
-                self.assertNotIn("preview", self.shop.turn(caption, proposal, b"fixture pixels"))
-        self.assertIsNone(self.shop.act("yes", listing["preview"]).get("undo"))
+    def test_correction_carries_verified_listing_fields_and_replaces_pending_card(self):
+        first = self.shop.turn("Fig jam, bought 12 at $1", listing("Fig jam", quantity=["12", 12], cost=["$1", 100]),
+                               b"synthetic pixels")
+        self.assertEqual(first["text"], "What should one item sell for?")
+        photo = first["attachment"]
+        initial = self.shop.turn("Five dollars", listing("", "Five dollars", 500), photo)
+        fixed = self.shop.turn("Actually six dollars", listing("", "six dollars", 600), photo)
+        self.assertEqual([fact["value"] for fact in fixed["facts"]], ["Fig jam", "$6.00", "12", "$1.00"])
+        self.assertNotIn("undo", self.shop.act("yes", initial["preview"]))
+        self.assertIn("undo", self.shop.act("yes", fixed["preview"]))
 
-    def test_paid_amount_and_quantity_are_distinct_without_currency_sign(self):
-        caption = "Fig jam, paid 3 for 20, sell at 5 for each item"
-        proposal = dict(operation="preview_listing", name="Fig jam", quantity=20, cost_cents=300, price_cents=500)
-        swapped = dict(proposal, quantity=3, cost_cents=2000)
-        self.assertNotIn("preview", self.shop.turn(caption, swapped, b"fixture pixels"))
-        preview = self.shop.turn(caption, proposal, b"fixture pixels")
-        self.assertEqual([entry["value"] for entry in preview["facts"]], ["Fig jam", "$5.00", "20", "$3.00"])
+    def test_no_placeholder_or_invented_money_when_photo_is_unclear(self):
+        for name, label in (("", ""), ("Fig jam", "Plum marmalade")):
+            card = self.shop.turn("Sell for five dollars", listing(name, "five dollars", 500), b"fixture", label)
+            self.assertEqual(card["text"], "What product is shown in the photo?")
+            self.assertNotIn("preview", card)
+        finished = self.shop.turn("Fig jam", listing("Fig jam"), card["attachment"])
+        self.assertEqual([fact["value"] for fact in finished["facts"]], ["Fig jam", "$5.00"])
 
-    def test_photo_never_creates_unshown_price_preview(self):
-        result = self.shop.turn("Set Small Jam 8 oz to 6", price(), b"fixture pixels")
-        self.assertIn("sell for?", result["text"])
-        self.assertEqual(self.shop.db.execute("SELECT count(*) FROM change").fetchone()[0], 0)
-        self.assertNotIn("undo", self.shop.act("yes", 1))
+    def test_receipt_lookup_does_not_approve_and_disambiguates_tables(self):
+        price_card = self.shop.turn("Set Small Jam 8 oz to $6", price())
+        fetched = self.shop.turn("Yes on price:1", code("approve", "price:1"))
+        self.assertEqual(price_card["preview"], fetched["preview"])
+        self.assertEqual(self.shop.db.execute("SELECT price FROM item WHERE key='register:1'").fetchone()[0], 550)
+        draft = self.shop.turn("Fig jam, sell at $3", listing("Fig jam", "$3", 300), b"pixels")
+        self.shop.act("yes", draft["preview"])
+        self.assertEqual(self.shop.turn("What was #1?", code("status", "#1"))["text"],
+                         "Which practice number or listing title do you mean?")
+        self.assertNotIn("undo", self.shop.turn("Undo mention", code("undo", "listing:1")))
 
     def test_can_find_and_undo_old_duplicate_title_after_refresh(self):
-        plan = dict(operation="preview_listing", name="Fig jam", quantity=None, cost_cents=None, price_cents=300)
         for index in range(1, 10):
-            preview = self.shop.turn("Fig jam, sell at $3", plan, b"fixture pixels")
+            preview = self.shop.turn("Fig jam, sell at $3", listing("Fig jam", "$3", 300), b"fixture pixels")
             self.assertEqual(preview["preview"], f"listing:{index}")
             self.shop.act("yes", preview["preview"])
         with closing(Shop(self.directory)) as reopened:

@@ -8,7 +8,7 @@ import re
 import sqlite3
 from time import time
 
-from guards import CENT_LIMIT, listing_values, mention, price_change_amount
+from guards import CENT_LIMIT, PRIVACY, evidence, mention, uncovered
 
 
 UNKNOWN = "I do not know from this copy."
@@ -16,8 +16,24 @@ SALES = "Sales are missing from this copy. I do not know the sales totals."
 FIELDS = {"all", "price", "cost", "stock", "website"}
 UNNAMED = {"", "item", "the item", "product", "the product", "this", "that", "it", "stock", "price", "cost"}
 SOURCES = {"Register cache", "Local website catalog", "Archived catalog candidates"}
-PRIVACY = re.compile(r"@|https?://|(?:\d[() +\-]*){7}|\b(?:api[ _-]?key|credential|password|passkey|bearer|token)\b", re.I)
-SALES_REQUEST = re.compile(r"\b(sales|revenue|sold|takings|transactions|orders|gross|net sales)\b", re.I)
+ASK = {"item": "Which item do you mean? Give its name or SKU.",
+       "product": "What product is shown in the photo?",
+       "price": "What should one item sell for?",
+       "photo": "Which product photo should go on the listing?",
+       "reference": "Which practice number or listing title do you mean?",
+       "revision": "What should I change on the practice preview?"}
+UNAVAILABLE = {
+    "live": "This practice copy cannot change the shop, make payments or send messages. No change was made.",
+    "removal": "I can undo a saved practice listing. I cannot remove shop records. No change was made.",
+    "unsupported": "I can’t complete that request with this practice copy. No change was made.",
+}
+OPTIONS = {"field": FIELDS, "source": {"register", "website", "drafts"}, "view": {"low", "hidden", "test"},
+           "intent": {"status", "approve", "undo", "remove"}, "missing": ASK, "reason": UNAVAILABLE}
+TOOLS = {name: set(fields.split()) for name, fields in {
+    "find_item": "item field", "find_page": "query", "catalog": "source", "inventory": "view", "history": "",
+    "sales": "", "preview_price": "item price", "preview_listing": "name quantity cost price",
+    "receipt": "intent reference", "ask": "missing", "unavailable": "reason",
+}.items()}
 REGISTER_DETAIL = """
 CREATE TABLE IF NOT EXISTS register_detail(
   item TEXT PRIMARY KEY, sku TEXT, hidden INTEGER NOT NULL, available INTEGER NOT NULL, test INTEGER NOT NULL
@@ -32,6 +48,9 @@ CREATE TABLE IF NOT EXISTS change(
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_preview ON change(state) WHERE state='preview';
 CREATE TABLE IF NOT EXISTS upload(id INTEGER PRIMARY KEY, date TEXT NOT NULL, bytes BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS photo_note(
+  photo INTEGER PRIMARY KEY REFERENCES upload(id), title TEXT, quantity INTEGER, cost INTEGER, price INTEGER
+);
 CREATE TABLE IF NOT EXISTS listing(
   id INTEGER PRIMARY KEY, photo INTEGER NOT NULL REFERENCES upload(id), title TEXT NOT NULL,
   quantity INTEGER, cost INTEGER, price INTEGER NOT NULL, date TEXT NOT NULL, expires REAL NOT NULL,
@@ -62,38 +81,22 @@ def fact(label, value, date, source):
 
 
 def plan(value):
-    """Reject extras, types, broken schemas and any model-selected authority."""
-    schemas = {
-        "find_item": {"operation", "item", "field"},
-        "find_page": {"operation", "query"},
-        "catalog": {"operation", "source"},
-        "inventory": {"operation", "view"},
-        "history": {"operation"},
-        "sales": {"operation"},
-        "preview_price": {"operation", "item", "cents"},
-        "preview_listing": {"operation", "name", "quantity", "cost_cents", "price_cents"},
-        "unknown": {"operation"},
-    }
+    """Reject extra fields and keep write authority out of model actions."""
     if type(value) is not dict or type(value.get("operation")) is not str:
         raise ValueError("Unknown tool")
     operation = value["operation"]
-    if set(value) != schemas.get(operation):
+    if operation not in TOOLS or value.keys() - {"operation"} != TOOLS[operation]:
         raise ValueError("Invalid tool fields")
     for field, entry in value.items():
-        if field in {"cents", "price_cents", "cost_cents", "quantity"}:
+        if field in {"price", "cost", "quantity"}:
             if entry is None and operation == "preview_listing":
                 continue
-            if type(entry) is not int or not 1 <= entry <= CENT_LIMIT:
-                raise ValueError("Invalid number")
-        elif (not isinstance(entry, str) or len(entry) > 160
-              or not entry.strip() and field not in {"name", "item"}):
-            raise ValueError("Invalid text argument")
-    if operation == "find_item" and value["field"] not in FIELDS:
-        raise ValueError("Unknown field")
-    if operation == "catalog" and value["source"] not in {"register", "website", "drafts"}:
-        raise ValueError("Unknown catalog")
-    if operation == "inventory" and value["view"] not in {"low", "hidden", "test"}:
-        raise ValueError("Unknown inventory view")
+            if (not isinstance(entry, list) or len(entry) != 2 or not isinstance(entry[0], str)
+                    or not 1 <= len(entry[0]) <= 100 or type(entry[1]) is not int or not 1 <= entry[1] <= CENT_LIMIT):
+                raise ValueError("Invalid number evidence")
+        elif (not isinstance(entry, str) or len(entry) > 160 or PRIVACY.search(entry)
+              or field in OPTIONS and entry not in OPTIONS[field]):
+            raise ValueError("Invalid argument")
     return value
 
 
@@ -178,6 +181,7 @@ class Shop:
                  "website": {"Local website catalog"}, "cost": SOURCES, "all": SOURCES}[field]
         if normalized(name) in UNNAMED or not mention(text, name):
             return reply("Which item do you mean? Give its name or SKU.")
+        name = re.sub(r"^sku\s+", "", name, flags=re.I)
         words = normalized(name).split()
         if not words:
             return reply("Which item do you mean? Give its name or SKU.")
@@ -268,16 +272,26 @@ class Shop:
                  for row in self.db.execute("SELECT * FROM history ORDER BY as_of DESC LIMIT 6")]
         return reply("Recent recorded activity." if facts else UNKNOWN, facts)
 
-    def preview(self, text, proposed):
+    def preview(self, text, proposed, pending):
+        target = re.sub(r"^sku\s+", "", proposed["item"].strip(), flags=re.I)
         matches = self.matching_register(text)
+        if pending and not matches:
+            matches = [(row, None) for row in self.items() if row["key"] == pending["item"]]
         if len({row["key"] for row, _ in matches}) != 1:
             return reply("Which register item should change? Give one exact item name or SKU.")
         row, span = matches[0]
-        if (not any(proposed["item"].casefold() == (alias or "").casefold()
-                    for alias in (row["name"], row["sku"]))
-                or price_change_amount(text, span, row["unit"]) != proposed["cents"]):
-            return reply("Give the exact register name or SKU and one new dollar price, such as “set ITEM to 6.50”.")
-        cents = proposed["cents"]
+        if ((span or target) and not any(target.casefold() == alias.casefold()
+                                         for alias in (row["name"], row["sku"]) if alias)):
+            return reply("Which register item should change? Give its exact name or SKU.")
+        price = evidence(text, proposed["price"], kind="money", unit=row["unit"])
+        if (not price or any(match and price.start() < match.end() and match.start() < price.end()
+                             for _, match in matches)
+                or uncovered(text, [price, *(match for _, match in matches)])):
+            return reply("What single new price should I use for this register item?")
+        if (row["unit"] and row["unit"].casefold() in {"lb", "lbs", "pound", "kg", "oz", "g", "gram"}
+                and re.search(r"\b(?:each|apiece)\b", text[price.end():], re.I)):
+            return reply(f"The register prices this by {row['unit']}. What price should I use per {row['unit']}?")
+        cents = proposed["price"][1]
         if row["price"] is None or not row["as_of"]:
             return reply("I need a dated starting price before I can prepare a change.")
         if cents == row["price"]:
@@ -292,90 +306,113 @@ class Shop:
         prior = "Practice register" if revision else row["source"]
         return reply(f"Change the practice register price for {identity}{unit}?", [
             fact("From", money(row["price"]), row["as_of"], prior),
-            fact("To", money(cents), created, "Proposed practice price"),
+            fact("To", money(cents), created, f"Practice price #{cursor.lastrowid}"),
         ], preview=cursor.lastrowid)
 
-    def turn(self, message, proposed, photo=None):
+    def pending(self, table):
+        return self.db.execute(f"SELECT * FROM {table} WHERE state='preview' AND expires>?", (time(),)).fetchone()
+
+    def context(self):
+        if row := self.pending("change"):
+            item = self.db.execute("SELECT name FROM item WHERE key=?", (row["item"],)).fetchone()
+            return {"pending_register_price": item["name"], "practice_number": f"price:{row['id']}"}
+        if row := self.pending("listing"):
+            return {"pending_listing": row["title"], "practice_number": f"listing:{row['id']}"}
+        return {}
+
+    def turn(self, message, proposed, photo=None, label=""):
         with self.transaction():
-            self.supersede()
             attached = isinstance(photo, bytes)
+            pending_price, pending_listing = self.pending("change"), self.pending("listing")
             if attached:
                 photo = self.db.execute("INSERT INTO upload(date,bytes) VALUES (?,?)", (clock(), photo)).lastrowid
-            if not photo and SALES_REQUEST.search(message):
-                result = reply(SALES)
-            else:
-                try:
-                    args = plan(proposed)
-                except ValueError:
-                    args = {"operation": "unknown"}
-                if attached and args["operation"] != "preview_listing":
-                    args = {"operation": "photo_question"}
-                match args["operation"]:
-                    case "find_item":
-                        result = self.find_item(message, args["item"], args["field"])
-                    case "find_page":
-                        result = self.find_page(args["query"])
-                    case "history":
-                        result = self.history()
-                    case "catalog":
-                        result = self.catalog(args["source"])
-                    case "inventory":
-                        result = self.inventory(args["view"])
-                    case "sales":
-                        result = reply(SALES)
-                    case "preview_price":
-                        result = self.preview(message, args)
-                    case "preview_listing":
-                        result = self.preview_listing(message, args, photo)
-                    case "photo_question":
-                        result = self.listing_question(photo)
-                    case _:
-                        result = reply("I couldn’t match that to a practice task. Try a product name, a website "
-                                       "page, recent activity, or a product photo with its selling price.")
+            try:
+                args = plan(proposed)
+            except ValueError:
+                args = {"operation": "offline"}
+            if args["operation"] != "receipt" or attached:
+                self.supersede()
+            match args["operation"]:
+                case "find_item":
+                    result = self.find_item(message, args["item"], args["field"])
+                case "find_page":
+                    result = self.find_page(args["query"])
+                case "history":
+                    result = self.history()
+                case "catalog":
+                    result = self.catalog(args["source"])
+                case "inventory":
+                    result = self.inventory(args["view"])
+                case "sales":
+                    result = reply(SALES)
+                case "preview_price":
+                    result = self.preview(message, args, None if attached else pending_price)
+                case "preview_listing":
+                    result = self.preview_listing(message, args, photo, label)
+                case "receipt":
+                    result = self.check_receipt(message, args, pending_price, pending_listing)
+                case "ask":
+                    result = self.listing_question(photo, ASK[args["missing"]])
+                case "unavailable":
+                    result = reply(UNAVAILABLE[args["reason"]])
+                case _:
+                    result = self.listing_question(photo, "I couldn’t read that request just now. Please try it again.")
             self.record(result)
         return result
 
     def supersede(self):
-        self.db.execute("UPDATE change SET state='superseded' WHERE state='preview'")
-        self.db.execute("UPDATE listing SET state='superseded' WHERE state='preview'")
+        now = time()
+        for table in ("change", "listing"):
+            self.db.execute(f"UPDATE {table} SET state=CASE WHEN expires<=? THEN 'expired' ELSE 'superseded' END "
+                            "WHERE state='preview'", (now,))
 
     def record(self, response):
         self.db.execute("INSERT INTO turn(response) VALUES (?)", (json.dumps(response),))
 
     def act(self, action, ref):
-        if isinstance(ref, str):
-            return self.act_listing(action, int(ref.removeprefix("listing:")))
+        listing = isinstance(ref, str)
+        table = "listing" if listing else "change"
+        number = int(ref.removeprefix("listing:")) if listing else ref
+        render = self.listing_card if listing else self.receipt
         with self.transaction():
-            receipt = self.db.execute("SELECT * FROM change WHERE id=?", (ref,)).fetchone()
-            if receipt is None:
+            row = self.db.execute(f"SELECT * FROM {table} WHERE id=?", (number,)).fetchone()
+            if not row:
                 return reply("I could not find that practice preview.")
-            state = receipt["state"]
-            if (action == "yes" and state == "applied") or (action == "undo" and state == "undone"):
-                return self.receipt(receipt)
-            if action == "yes" and state == "preview" and receipt["expires"] > time():
-                before, after, revision = receipt["before"], receipt["after"], receipt["revision"]
-                state, date_field = "applied", "applied_at"
-            elif action == "undo" and state == "applied":
-                before, after, revision = receipt["after"], receipt["before"], receipt["revision"] + 1
-                state, date_field = "undone", "undone_at"
+            if (action, row["state"]) in {("yes", "applied"), ("undo", "undone")}:
+                return render(row)
+            if action == "yes" and row["state"] == "preview" and row["expires"] > time():
+                state, field = "applied", "applied_at"
+            elif action == "undo" and row["state"] == "applied":
+                state, field = "undone", "undone_at"
             else:
                 return reply("That preview or undo is no longer available.")
-            checked_at = clock()
-            item = receipt["item"]
-            cursor = self.db.execute(
-                "UPDATE item SET price=?, as_of=?, revision=revision+1 "
-                "WHERE key=? AND source='Register cache' AND price=? AND revision=?",
-                (after, checked_at, item, before, revision),
-            )
-            if cursor.rowcount != 1:
+            date = clock()
+            if not listing and not self.write_price(row, date, undo=action == "undo"):
                 return reply("The practice price changed in the meantime. No change was made.")
-            checked = self.db.execute("SELECT price,revision FROM item WHERE key=?", (item,)).fetchone()
-            if tuple(checked) != (after, revision + 1):
-                raise sqlite3.IntegrityError("Practice readback failed.")
-            self.db.execute(f"UPDATE change SET state=?, {date_field}=? WHERE id=?", (state, checked_at, ref))
-            final = self.receipt(self.db.execute("SELECT * FROM change WHERE id=?", (ref,)).fetchone())
-            self.record(final)
-        return final
+            self.db.execute(f"UPDATE {table} SET state=?, {field}=? WHERE id=?", (state, date, number))
+            checked = self.db.execute(f"SELECT * FROM {table} WHERE id=?", (number,)).fetchone()
+            if (checked["state"], checked[field]) != (state, date):
+                raise sqlite3.IntegrityError("Practice receipt readback failed.")
+            result = render(checked)
+            self.record(result)
+        return result
+
+    def write_price(self, row, date, *, undo):
+        before, after, revision = row["before"], row["after"], row["revision"]
+        if undo:
+            before, after, revision = after, before, revision + 1
+        item = row["item"]
+        cursor = self.db.execute(
+            "UPDATE item SET price=?, as_of=?, revision=revision+1 "
+            "WHERE key=? AND source='Register cache' AND price=? AND revision=?",
+            (after, date, item, before, revision),
+        )
+        if cursor.rowcount != 1:
+            return False
+        checked = self.db.execute("SELECT price,revision FROM item WHERE key=?", (item,)).fetchone()
+        if tuple(checked) != (after, revision + 1):
+            raise sqlite3.IntegrityError("Practice price readback failed.")
+        return True
 
     def receipt(self, receipt):
         row = self.db.execute("SELECT name,price,revision FROM item WHERE key=?", (receipt["item"],)).fetchone()
@@ -386,29 +423,98 @@ class Shop:
         message = "Checked the restored price." if restored else "Checked the changed practice price."
         return reply(message if current else "This receipt records an earlier practice change.", [
             fact(row["name"], money(shown), receipt["undone_at"] if restored else receipt["applied_at"],
-                 "Practice receipt"),
+                 f"Practice price:{receipt['id']}"),
         ], undo=receipt["id"] if current and not restored else None)
 
-    def listing_question(self, photo, text="What’s the product and what should it sell for?"):
-        return reply(text, photo=f"upload/{photo}", attachment=photo)
+    def listing_question(self, photo, text):
+        return reply(text, **({"photo": f"upload/{photo}", "attachment": photo} if photo else {}))
 
-    def preview_listing(self, text, args, photo):
+    def preview_listing(self, text, args, photo, label):
         if not photo:
-            return reply("Which product photo should go on the listing? Attach it with the selling price.")
-        title = args["name"].strip()
-        values = listing_values(text, title)
-        if not values or values != (args["quantity"], args["cost_cents"], args["price_cents"]):
-            return self.listing_question(photo, "What should one item sell for? Give one price and put the "
-                                                "purchase amount and quantity separately.")
+            return reply(ASK["photo"])
+        note = self.db.execute("SELECT * FROM photo_note WHERE photo=?", (photo,)).fetchone()
+        proposed = args["name"].strip()
+        title_in_text = mention(text, proposed)
+        title = proposed if title_in_text or mention(label, proposed) else None
+        if not proposed and note:
+            title = note["title"]
+        if title and normalized(title) in UNNAMED | {"untitled", "untitled product", "product photo"}:
+            title = None
+        amounts = [args["quantity"], args["cost"], args["price"]]
+        spans = [evidence(text, entry, kind=kind) for entry, kind in zip(amounts, ("count", "money", "money"))]
+        for i, (entry, span) in enumerate(zip(amounts, spans)):
+            if entry and (not span or any(other and span.start() < other.end() and other.start() < span.end()
+                                          for other in (title_in_text, *spans[:i]))):
+                question = ("How many pieces did you buy?", "What purchase amount should I record?",
+                            ASK["price"])[i]
+                return self.listing_question(photo, question)
+        if uncovered(text, [title_in_text, *spans]):
+            return self.listing_question(photo, "Which figures should I use for this listing?")
+        quantity, cost, price = [entry[1] if entry else note[field] if note else None
+                                 for field, entry in zip(("quantity", "cost", "price"), amounts)]
+        self.db.execute("INSERT OR REPLACE INTO photo_note VALUES (?,?,?,?,?)", (photo, title, quantity, cost, price))
+        if not title:
+            return self.listing_question(photo, ASK["product"])
+        if price is None:
+            return self.listing_question(photo, ASK["price"])
         date = clock()
-        quantity, cost, price = values
-        title = title or "Untitled product"
         cursor = self.db.execute(
             "INSERT INTO listing(photo,title,quantity,cost,price,date,expires) VALUES (?,?,?,?,?,?,?)",
             (photo, title, quantity, cost, price, date, time() + 600),
         )
         listing = self.db.execute("SELECT * FROM listing WHERE id=?", (cursor.lastrowid,)).fetchone()
         return self.listing_card(listing)
+
+    def check_receipt(self, text, args, pending_price, pending_listing):
+        intent, reference = args["intent"], args["reference"].strip()
+        if reference and not mention(text, reference):
+            return reply(ASK["reference"])
+        ref = re.fullmatch(r"(?:(listing|price):|#)?([1-9]\d{0,17})", reference, re.I | re.ASCII)
+        matches = []
+        if ref:
+            kind, number = ref.groups()
+            for table, alias in (("change", "price"), ("listing", "listing")):
+                if kind and alias != kind.casefold():
+                    continue
+                row = self.db.execute(f"SELECT * FROM {table} WHERE id=?", (int(number),)).fetchone()
+                if row:
+                    matches.append((table, row))
+        elif intent == "remove" and reference:
+            matches = [("listing", row) for row in self.db.execute(
+                "SELECT * FROM listing WHERE title=? COLLATE NOCASE AND state IN ('applied','preview')", (reference,))]
+        elif not reference and intent == "approve":
+            matches = [(table, row) for table, row in (("change", pending_price), ("listing", pending_listing)) if row]
+        if len(matches) > 1 or not reference and not matches:
+            return reply(ASK["reference"])
+        if not matches:
+            message = "I can only remove a named practice listing that I can find." if intent == "remove" else (
+                "I can’t verify that code in this copy.")
+            return reply(f"{message} No change was made.")
+        table, row = matches[0]
+        if intent == "remove" and table != "listing":
+            return reply(UNAVAILABLE["removal"])
+        ref = f"{'listing' if table == 'listing' else 'price'}:{row['id']}"
+        if row["state"] in {"applied", "undone"}:
+            card = self.listing_card(row) if table == "listing" else self.receipt(row)
+            if intent in {"undo", "remove"} and row["state"] == "applied":
+                card["text"] = ("Tap Undo to reverse this practice change." if card.get("undo") else
+                                "A newer practice change prevents undo. No change was made.")
+            return card
+        if row["state"] == "preview" and row["expires"] > time():
+            if intent in {"undo", "remove"}:
+                self.supersede()
+                return reply(f"Discarded the unsaved {ref} preview. No saved change was made.")
+            if table == "listing":
+                return self.listing_card(row)
+            item = self.db.execute("SELECT name,unit FROM item WHERE key=?", (row["item"],)).fetchone()
+            measure = f" per {item['unit']}" if item["unit"] else ""
+            return reply(f"Tap Yes to change {item['name']}{measure} in the practice register.", [
+                fact("From", money(row["before"]), row["date"], f"Practice preview {ref}"),
+                fact("To", money(row["after"]), row["date"], f"Practice preview {ref}"),
+            ], preview=row["id"])
+        state = "expired" if row["state"] == "preview" else row["state"]
+        return reply(f"The practice preview was {state}. No change was made.",
+                     [fact("Practice number", ref, row["date"], "Practice preview")])
 
     def listing_card(self, row):
         ref = f"listing:{row['id']}"
@@ -417,34 +523,13 @@ class Shop:
             "applied": ("Checked the saved practice listing.", row["applied_at"]),
             "undone": ("Checked that the practice listing was removed.", row["undone_at"]),
         }[row["state"]]
-        facts = [fact("Product", row["title"], when, "Practice listing"),
-                 fact("Selling price", money(row["price"]), when, "Practice listing")]
+        facts = [fact("Product", row["title"], when, f"Practice {ref}"),
+                 fact("Selling price", money(row["price"]), when, f"Practice {ref}")]
         if row["quantity"] is not None:
             facts.append(fact("Quantity bought", row["quantity"], row["date"], "Owner caption · private"))
         if row["cost"] is not None:
             facts.append(fact("Purchase amount as entered", money(row["cost"]), row["date"], "Owner caption · private"))
         return reply(text, facts, photo=f"upload/{row['photo']}", preview_kind="listing",
+                     attachment=row["photo"] if row["state"] == "preview" else None,
                      preview=ref if row["state"] == "preview" else None,
                      undo=ref if row["state"] == "applied" else None)
-
-    def act_listing(self, action, ref):
-        with self.transaction():
-            row = self.db.execute("SELECT * FROM listing WHERE id=?", (ref,)).fetchone()
-            if row is None:
-                return reply("I could not find that practice preview.")
-            if (action, row["state"]) in {("yes", "applied"), ("undo", "undone")}:
-                return self.listing_card(row)
-            if action == "yes" and row["state"] == "preview" and row["expires"] > time():
-                state, field = "applied", "applied_at"
-            elif action == "undo" and row["state"] == "applied":
-                state, field = "undone", "undone_at"
-            else:
-                return reply("That preview or undo is no longer available.")
-            date = clock()
-            self.db.execute(f"UPDATE listing SET state=?, {field}=? WHERE id=?", (state, date, ref))
-            checked = self.db.execute("SELECT * FROM listing WHERE id=?", (ref,)).fetchone()
-            if checked["state"] != state or checked[field] != date:
-                raise sqlite3.IntegrityError("Practice listing readback failed.")
-            result = self.listing_card(checked)
-            self.record(result)
-            return result

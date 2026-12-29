@@ -21,13 +21,13 @@ The serving process receives a pre-bound loopback listener and a broker socket. 
 
 ## What to try
 
-1. Attach a product photo and send a caption like “Fig spread, bought 40 at 1.20 each, sell at 2.90.” Check the listing preview, tap Yes, and tap Undo. Ask to see your saved drafts to get back to a listing’s Undo later.
+1. Attach a product photo and send a caption like “Fig spread, bought 40 at 1.20 each, sell at 2.90.” Check the listing preview, tap Yes, and tap Undo. Ask to see saved drafts to get back to Undo later. Older listings have their own pages and every draft has a distinct listing number.
 2. Send a photo on its own. Answer the question with the product and selling price.
 3. Ask to change a register price by exact item name or SKU, with or without a dollar sign. Hidden and test items appear when reviewed and are labeled in the preview.
 4. Ask “How many do we have in stock?” Then give a name or SKU and check the date on the answer.
 5. Ask about the website, low stock, recent drafts, or yesterday’s sales.
 
-The practice price change uses an exact reviewed register name or SKU and a single amount. “Set Small Jam 8 oz to 6” works with the synthetic fixture. Code independently checks the record, dollar amount and any stated unit. For a listing, code checks the buyer and seller phrases and amounts independently. A caption with selling terms and no product name produces an untitled practice preview. The page shows the supplied photo. The approval expires after ten minutes. A new request or a saved photo supersedes a pending preview. Price apply and undo check the current revision. Both actions verify the result within the same SQLite transaction.
+The practice price change uses an exact reviewed register name or SKU and a single amount. “Set Small Jam 8 oz to 6” works with the synthetic fixture. Code independently checks the record, dollar amount and any stated unit. For listings, use a selling price for one item. Code asks for clarification about corrections, alternate prices, timing or a different unit. A caption with selling terms and no product name produces an untitled practice preview. The page shows the supplied photo. The approval expires after ten minutes. A new request or a saved photo supersedes a pending preview. Price apply and undo check the current revision. Both actions verify the result within the same SQLite transaction.
 
 The copy contains catalog-linked photos and dates and states from the past-request, draft and register change journals. The page shows website headings and product records. Historical draft text, unreviewed photos, subscriber and contact records, and real chat text stay at their source. Sales data is missing. Product photos supply the picture for a practice listing. The caption supplies the title and figures.
 

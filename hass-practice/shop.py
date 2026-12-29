@@ -212,25 +212,31 @@ class Shop:
 
     def catalog(self, source):
         if source == "drafts":
-            listings = self.db.execute(
-                "SELECT * FROM listing WHERE state='applied' ORDER BY id DESC LIMIT 8"
-            ).fetchall()
-            facts = [fact(row["title"], money(row["price"]), row["applied_at"], "Practice listing")
-                     for row in listings]
-            history = self.db.execute(
-                "SELECT * FROM history WHERE kind='Draft history' ORDER BY as_of DESC LIMIT 8"
-            ).fetchall()
-            facts.extend(fact("Saved draft", row["status"], row["as_of"], "Snapshot of Hass history")
-                         for row in history)
-            undos = [{"id": f"listing:{row['id']}", "label": f"Undo listing: {row['title']}"}
-                     for row in listings]
-            return reply("Recent drafts in this copy." if facts else "This copy has no saved drafts.",
-                         facts[:8], undos=undos)
+            return self.drafts()
         source_name = "Register cache" if source == "register" else "Local website catalog"
         rows = [row for row in self.items() if row["source"] == source_name and row["as_of"]]
         facts = [fact(row["name"], self.register_status(row) or "Item", row["as_of"], source_name)
                  for row in rows[:12]]
         return reply("First items in the copy. Ask for a product by name or SKU." if facts else UNKNOWN, facts)
+
+    def drafts(self, before=None):
+        listings = self.db.execute(
+            "SELECT * FROM listing WHERE state='applied' AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT 9",
+            (before, before),
+        ).fetchall()
+        facts = [fact(f"{row['title']} · #{row['id']}", money(row["price"]), row["applied_at"], "Practice listing")
+                 for row in listings[:8]]
+        if before is None and len(facts) < 8:
+            history = self.db.execute(
+                "SELECT * FROM history WHERE kind='Draft history' ORDER BY as_of DESC LIMIT ?", (8 - len(facts),)
+            ).fetchall()
+            facts.extend(fact("Saved draft", row["status"], row["as_of"], "Snapshot of Hass history")
+                         for row in history)
+        undos = [{"id": f"listing:{row['id']}", "label": f"Undo listing #{row['id']}: {row['title']}"}
+                 for row in listings[:8]]
+        return reply("Drafts in this copy." if facts else "There are no saved drafts on this page.",
+                     facts, undos=undos, older_drafts=listings[7]["id"] if len(listings) > 8 else None,
+                     newest_drafts=before is not None)
 
     def inventory(self, view):
         rows = [row for row in self.items() if row["source"] == "Register cache"]
@@ -392,8 +398,8 @@ class Shop:
         title = args["name"].strip()
         values = listing_values(text, title)
         if not values or values != (args["quantity"], args["cost_cents"], args["price_cents"]):
-            return self.listing_question(photo, "What should this sell for? If you include what you bought, "
-                                                "write it separately from the selling price.")
+            return self.listing_question(photo, "What should one item sell for? Give one price and put the "
+                                                "purchase amount and quantity separately.")
         date = clock()
         quantity, cost, price = values
         title = title or "Untitled product"

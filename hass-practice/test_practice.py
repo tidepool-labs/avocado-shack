@@ -56,6 +56,8 @@ class PracticeTests(unittest.TestCase):
             ("Set Small Jam 8 oz to $6 or $7", price()),
             ("Set Small Jam 8 oz to 6.123", price()),
             ("Set Small Jam 8 oz to -7, receipt says $6", price()),
+            ("Set Small Jam 8 oz to 6, correction seven dollars", price()),
+            ("Next week, set Small Jam 8 oz to 6", price()),
         ):
             with self.subTest(message=message, proposal=proposal):
                 self.assertNotIn("preview", self.shop.turn(message, proposal))
@@ -128,8 +130,8 @@ class PracticeTests(unittest.TestCase):
         self.assertEqual(self.shop.act("yes", card["preview"]), receipt)
         with closing(Shop(self.directory)) as reopened:
             drafts = reopened.turn("Show saved drafts", {"operation": "catalog", "source": "drafts"})
-            self.assertEqual(drafts["facts"][0]["label"], "Huckleberry jam")
-            self.assertEqual(drafts["undos"], [{"id": receipt["undo"], "label": "Undo listing: Huckleberry jam"}])
+            self.assertEqual(drafts["facts"][0]["label"], "Huckleberry jam · #1")
+            self.assertEqual(drafts["undos"], [{"id": receipt["undo"], "label": "Undo listing #1: Huckleberry jam"}])
             undone = reopened.act("undo", drafts["undos"][0]["id"])
         self.assertEqual(self.shop.act("undo", receipt["undo"]), undone)
         self.assertEqual(self.shop.catalog("drafts")["facts"], [])
@@ -146,13 +148,50 @@ class PracticeTests(unittest.TestCase):
         self.assertNotIn("preview", ambiguous)
         corrected = self.shop.turn("Bought 12 at $1, sell at 2, correction $3", proposal, b"fixture pixels")
         self.assertNotIn("preview", corrected)
+        for caption in (
+            "Bought 12 at $1, sell at 2, correction three dollars",
+            "Bought 12 at $1, sell at 2 per pound",
+            "Bought 12 at $1, sell at 2 next week",
+            "Bought 12 at $1 per pound, sell at 2",
+            "Bought 12 at $1 each total, sell at 2",
+            "Bought 12 at $1, cost corrected to ten dollars, sell at 2",
+            "Bought 12 at $1, purchase price is 2",
+            "Bought 12 at $1, selling price was 2",
+            "Bought 12 for a dollar, sell at 2",
+        ):
+            with self.subTest(caption=caption):
+                self.assertNotIn("preview", self.shop.turn(caption, proposal, b"fixture pixels"))
         self.assertIsNone(self.shop.act("yes", listing["preview"]).get("undo"))
+
+    def test_paid_amount_and_quantity_are_distinct_without_currency_sign(self):
+        caption = "Fig jam, paid 3 for 20, sell at 5"
+        proposal = dict(operation="preview_listing", name="Fig jam", quantity=20, cost_cents=300, price_cents=500)
+        swapped = dict(proposal, quantity=3, cost_cents=2000)
+        self.assertNotIn("preview", self.shop.turn(caption, swapped, b"fixture pixels"))
+        preview = self.shop.turn(caption, proposal, b"fixture pixels")
+        self.assertEqual([entry["value"] for entry in preview["facts"]], ["Fig jam", "$5.00", "20", "$3.00"])
 
     def test_photo_never_creates_unshown_price_preview(self):
         result = self.shop.turn("Set Small Jam 8 oz to 6", price(), b"fixture pixels")
         self.assertIn("sell for?", result["text"])
         self.assertEqual(self.shop.db.execute("SELECT count(*) FROM change").fetchone()[0], 0)
         self.assertNotIn("undo", self.shop.act("yes", 1))
+
+    def test_can_find_and_undo_old_duplicate_title_after_refresh(self):
+        plan = dict(operation="preview_listing", name="Fig jam", quantity=None, cost_cents=None, price_cents=300)
+        for index in range(1, 10):
+            preview = self.shop.turn("Fig jam, sell at $3", plan, b"fixture pixels")
+            self.assertEqual(preview["preview"], f"listing:{index}")
+            self.shop.act("yes", preview["preview"])
+        with closing(Shop(self.directory)) as reopened:
+            newest = reopened.drafts()
+            self.assertEqual(len(newest["undos"]), 8)
+            oldest = reopened.drafts(newest["older_drafts"])
+            self.assertTrue(oldest["newest_drafts"])
+            self.assertEqual(oldest["undos"], [{"id": "listing:1", "label": "Undo listing #1: Fig jam"}])
+            reopened.act("undo", oldest["undos"][0]["id"])
+            self.assertEqual(reopened.drafts(newest["older_drafts"])["undos"], [])
+            self.assertEqual(len(reopened.drafts()["undos"]), 8)
 
     def test_snapshot_filters_values_and_copies_committed_wal(self):
         source = self.directory / "fixture-source.sqlite3"

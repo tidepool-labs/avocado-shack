@@ -167,8 +167,13 @@ def run(directory, roots, files, brain):
                 saved = checked("listing Yes", "/yes", {"id": listed["preview"]})
                 assert saved["text"] == "Checked the saved practice listing.", saved
                 drafts = checked("find listing Undo from saved drafts", "/turn", {"text": "Show saved practice drafts"})
-                assert drafts["undos"] == [{"id": saved["undo"], "label": "Undo listing: Untitled product"}], drafts
-                removed = checked("listing Undo", "/undo", {"id": drafts["undos"][0]["id"]})
+                listing_number = int(saved["undo"].split(":")[1])
+                assert drafts["undos"] == [{"id": saved["undo"], "label": f"Undo listing #{listing_number}: Untitled product"}], drafts
+                older = checked("browse older drafts", "/drafts", {"before": listing_number})
+                assert older["newest_drafts"] and not older["undos"], older
+                newest = checked("return to newest drafts", "/drafts", {"before": None})
+                assert newest["undos"] == drafts["undos"], newest
+                removed = checked("listing Undo", "/undo", {"id": newest["undos"][0]["id"]})
                 assert removed["text"] == "Checked that the practice listing was removed.", removed
                 waiting = checked("silent photo asks one question", "/upload", {"text": "", "photo": photo})
                 assert waiting["text"].count("?") == 1 and waiting.get("attachment") and not waiting.get("preview"), waiting

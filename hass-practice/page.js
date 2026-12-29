@@ -64,6 +64,8 @@ function show(card, owner = false, interactive = true) {
     }
     if (card.undo) button("Undo practice change", "undo", {id: card.undo});
     for (const undo of card.undos || []) button(undo.label, "undo", {id: undo.id});
+    if (card.newest_drafts) button("Newest listings", "drafts", {before: null});
+    if (card.older_drafts) button("Older listings", "drafts", {before: card.older_drafts});
   }
   if (actions.childElementCount) row.append(actions);
   conversation.append(row);

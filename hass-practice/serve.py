@@ -180,6 +180,15 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/select" and set(payload) == {"item", "field"}:
                 self.json(self.select(shop, payload))
                 return
+            if self.path == "/drafts" and set(payload) == {"before"}:
+                before = payload["before"]
+                if before is None or type(before) is int and 0 < before <= 2**63 - 1:
+                    with shop.transaction():
+                        shop.supersede()
+                        result = shop.drafts(before)
+                        shop.record(result)
+                    self.json(result)
+                    return
             raise ValueError("Unknown request")
 
     def select(self, shop, payload):

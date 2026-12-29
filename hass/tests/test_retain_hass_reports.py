@@ -46,9 +46,11 @@ class RetainHassReportsTests(unittest.TestCase):
         base = self.git("rev-parse", "HEAD").decode().strip()
         self.git("switch", "-qc", "report-removal")
         self.git("rm", "-q", "--", *REPORTS)
+        (self.repo / "tools").mkdir()
+        (self.repo / "tools" / HELPER.name).write_bytes(HELPER.read_bytes())
         (self.repo / ".gitignore").write_text("\n".join(REPORTS) + "\n")
         (self.repo / KEPT[0]).write_text("stays tracked, newer\n")  # an ordinary change, needs no archive
-        self.git("add", ".gitignore", KEPT[0])
+        self.git("add", ".gitignore", KEPT[0], "tools")
         self.git("commit", "-qm", "stop tracking synthetic reports")
         target = self.git("rev-parse", "HEAD").decode().strip()
         self.git("switch", "-qc", "existing-clean-checkout", base)
@@ -67,6 +69,14 @@ class RetainHassReportsTests(unittest.TestCase):
             "APPROVED_TARGET_SHA": target,
         }
         return subprocess.run([substitutions.get(arg, arg) for arg in args], capture_output=True, text=True)
+
+    def test_the_page_takes_the_helper_from_the_target(self):
+        # An older helper knows only the 19 names of #996: it checks those and lets the update delete every other report.
+        _, target = self.prepare_report_removal()
+        page = (HELPER.parents[1] / "docs/hass/REPORT-RETENTION.md").read_text()
+        command, = (part for part in page.split("`") if part.startswith("git show "))
+        git, *args = shlex.split(command.replace("APPROVED_TARGET_SHA", target))
+        self.assertEqual(self.git(*args), HELPER.read_bytes())
 
     def test_plain_fast_forward_removes_unarchived_reports(self):
         _, target = self.prepare_report_removal()

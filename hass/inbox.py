@@ -1,4 +1,4 @@
-"""Hass durable inbound queue (H16): every inbound message is stored before any processing and drained once, in order.
+"""Hass durable inbound queue (H16): every inbound message is stored before any processing.
 
 `<state>/inbox.sqlite3` (0600) records the approved start point on first open; a message received before it is kept as
 `history` (id and time only) and never becomes a command. `drain()` hands each pending message to `Conversation.handle`
@@ -6,8 +6,8 @@ in `(received_at, provider_id)` order and only then marks it done, so a crash in
 `Conversation` answers `duplicate` without a second write. Payloads are erased once a message is done. A payload that
 cannot be decoded into an `Inbound`, or whose fields have the wrong types (RF0220-10), is marked done as `unreadable`
 and skipped; its content is not kept. Fixtures only.
-NB-AV-11: a photo that cannot be fetched (`AttachmentPending`) stays pending with a try count and holds every later
-message until its next try (30 s, then 2 min); the 3rd try is handled as the last one and replies once.
+A photo that cannot be fetched (`AttachmentPending`) stays pending with a retry time. While waiting, independent
+read commands at the front of the remaining queue can be answered. Contextual requests and actions stay in order.
 RF1710-3: `python3 hass/inbox.py status --state DIR` prints one JSON line of counts (sqlite mode=ro; no ids or text;
 clock_behind when a pending row is stamped after now).
 """
@@ -19,6 +19,7 @@ from pathlib import Path
 if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hass import editor as editor_mod  # noqa: E402
+from hass.chat.commands import read_command  # noqa: E402
 from hass.conversation import AttachmentPending, Inbound  # noqa: E402
 from hass.memory import private_db  # noqa: E402
 
@@ -56,6 +57,15 @@ def parse_aware(value, what="received_at") -> datetime:
 
 
 _STR_FIELDS = ("provider_id", "chat", "sender", "text", "kind", "received_at")
+
+
+def _can_pass_photo(msg: Inbound) -> bool:
+    # An explicit read with no arguments cannot apply a change or pick up a previous photo.
+    # In particular "?" can ask for a preview again or answer an existing question.
+    if msg.attachments or msg.from_me or msg.kind != "new" or msg.text.strip() == "?":
+        return False
+    return read_command(msg.text) in (("status", None), ("help", None), ("photos", None),
+                                      ("hidden", None), ("held", None))
 
 
 def _decode_payload(payload, provider_id: str) -> Inbound:
@@ -154,9 +164,11 @@ class Inbox:
                                                         _iso(self.clock())))
         return "queued" if state == "pending" else "history"
 
-    def _next(self):
-        return self.db.execute("SELECT provider_id, payload, tries, next_try_at, enqueued_at FROM inbound WHERE state = 'pending'"
-                               " ORDER BY received_at, provider_id LIMIT 1").fetchone()
+    def _next(self, after=None):
+        query = "SELECT provider_id, received_at, payload, tries, next_try_at, enqueued_at FROM inbound WHERE state = 'pending'"
+        if after is not None:
+            query += " AND (received_at, provider_id) > (?, ?)"
+        return self.db.execute(query + " ORDER BY received_at, provider_id LIMIT 1", after or ()).fetchone()
 
     def _retry(self, provider_id: str, tries: int) -> None:
         wait = BACKOFF_S[min(tries, len(BACKOFF_S)) - 1]
@@ -171,16 +183,26 @@ class Inbox:
                             (disposition, _iso(self.clock()), provider_id))
 
     def drain(self, conversation) -> list:
-        """Hand each pending message to conversation.handle in order, marking it done afterwards. An exception from
-        handle (or the mark) propagates and leaves that message and every later one pending for the next drain;
-        AttachmentPending counts a try and stops the drain until that message's next try time."""
+        """Retry a parked photo in place, letting consecutive independent reads pass it during backoff.
+
+        Keep contextual requests and actions in queue order. Every handled message follows the usual handler
+        and is marked done only afterwards. Any unexpected failure stops the drain.
+        """
         handled = []
-        while (row := self._next()) is not None:
-            if row["next_try_at"] is not None and row["next_try_at"] > _iso(self.clock()): break  # order is kept
+        after = None
+        while (row := self._next(after)) is not None:
             try:
                 msg = _decode_payload(row["payload"], row["provider_id"])
             except (TypeError, ValueError, RecursionError):  # a poison payload must not block every later message
                 msg = None
+            waiting = row["next_try_at"] is not None and row["next_try_at"] > _iso(self.clock())
+            if after is not None and (waiting or msg is None or not _can_pass_photo(msg)):
+                break
+            if waiting:
+                if msg is None or not msg.attachments or not row["tries"]:
+                    break
+                after = (row["received_at"], row["provider_id"])
+                continue
             try:  # last_try only on the last try, so a plain handle(msg) stand-in still works
                 photos = getattr(getattr(conversation, "conversation", conversation), "photos", None)
                 lifetime = getattr(photos, "retry_seconds", 0) if msg is not None and msg.attachments else 0
@@ -198,7 +220,10 @@ class Inbox:
                     conversation.handle(msg, last_try=True) if last else conversation.handle(msg)
             except AttachmentPending:
                 self._retry(row["provider_id"], row["tries"] + 1)
-                break
+                if after is not None or msg is None or not msg.attachments:
+                    break
+                after = (row["received_at"], row["provider_id"])
+                continue
             self._mark(row["provider_id"], disposition)
             handled.append((row["provider_id"], disposition))
         return handled

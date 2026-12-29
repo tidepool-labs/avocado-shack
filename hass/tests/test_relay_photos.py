@@ -209,11 +209,50 @@ class PhotoTests(harness.HostCase):
         self.assertEqual(self.drafts(), [])
         data = (REPO_ROOT / item.JAR).read_bytes()
         self.assertEqual(self.post(srv, "/v1/photo", self.sealed(self.body(guid="late-photo", data=data)))[0], 200)
-        self.now += timedelta(seconds=31)
+        self.assertEqual(self.conv.photos.fetch_for_inbox("late-photo", 1), [data])
+        self.now += timedelta(seconds=1)
         work.cycle()
         self.assertEqual([r["state"] for r in self.inbound_rows()], ["done"])
         self.assertEqual([r["state"] for r in self.drafts()], ["needs-details"])
         self.assertEqual(self.relay_rows(), [conversation.PHOTO_QUESTION])
+
+    def test_parked_photo_lets_reads_pass_but_keeps_actions_in_order_after_restart(self):
+        srv, _ = self.photo_server()
+        self.conv.photos = self.source()
+        older = (REPO_ROOT / item.JAR).read_bytes()
+        self.conv.photos.put(self.body(guid="older-photo", data=older), int(self.now.timestamp()))
+        work = self.worker(False)
+        sent = int(self.now.timestamp())
+        photo = self.event_from("new-message", guid="waiting-photo", text="", attachments=[{}])
+        self.assertEqual(self.inbound(srv, self.seal(photo)), (200, "queued"))
+        work.cycle()
+        for offset, (guid, words) in enumerate((("read-1", "status"), ("read-2", "help"),
+                                                ("action", "no"), ("read-3", "status")), 1):
+            self.now += timedelta(seconds=1)
+            self.assertEqual(self.inbound(srv, self.owner_says(words, guid, sent + offset)), (200, "queued"))
+        work.cycle()
+        rows = {row["provider_id"]: row for row in self.inbox.db.execute("SELECT * FROM inbound")}
+        self.assertEqual([rows[pid]["state"] for pid in ("waiting-photo", "read-1", "read-2", "action", "read-3")],
+                         ["pending", "done", "done", "pending", "pending"])
+        self.assertEqual([rows[pid]["disposition"] for pid in ("read-1", "read-2")], ["status", "help"])
+        self.assertEqual(len(self.relay_rows()), 2)
+
+        self.inbox = inbox.Inbox(self.repo.state, clock=self.clock)
+        self.addCleanup(self.inbox.close)
+        work = self.worker(False)
+        work.cycle()
+        self.assertEqual(len(self.relay_rows()), 2)
+        self.now += timedelta(seconds=relay_photos.RelayPhotos.retry_seconds)
+        work.cycle()
+        rows = {row["provider_id"]: row for row in self.inbox.db.execute("SELECT * FROM inbound")}
+        self.assertTrue(all(row["state"] == "done" for row in rows.values()))
+        self.assertEqual(rows["waiting-photo"]["disposition"], "attachment-failed")
+        self.assertTrue(self.relay_rows()[2].endswith(conversation.FETCH_FAILED))
+        self.assertEqual(self.conv.photos.fetch_for_inbox("older-photo", 1), [older])
+        self.assertEqual(self.drafts(), [])
+        self.assertEqual(self.inbound(srv, self.seal(photo, now=self.now)), (200, "duplicate"))
+        work.cycle()
+        self.assertEqual(sum(reply.endswith(conversation.FETCH_FAILED) for reply in self.relay_rows()), 1)
 
     def test_codex_photo_worker_builds_label_reader_with_local_fallback(self):
         import tempfile

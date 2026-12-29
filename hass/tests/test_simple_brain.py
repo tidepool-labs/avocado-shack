@@ -617,6 +617,29 @@ class Simple(unittest.TestCase):
         self.assertEqual(disposition, "proposed", said)
         self.assertEqual([o["op"] for o in json.loads(self.waiting(chat)[0]["ops_json"])], ["store.set_notice"])
 
+    def test_a_banned_word_of_the_model_leaves_the_preview_and_its_code(self):
+        chat, _ = self.chat(act(playbook="notice", action="set", kind="notice", text="We are closed on Monday.", until="2026-11-09",
+                                say="Got it. I've drafted a notice for Monday."))
+        disposition, said = self.say(chat, "Post a notice: we are closed on Monday")
+        self.assertEqual(disposition, "proposed", said)
+        (card,) = self.waiting(chat)
+        self.assertTrue(said[0].startswith("Got it.\n"), said)
+        self.assertIn("We are closed on Monday.", said[0])
+        self.assertRegex(said[0], rf"Reply .?yes( {card['code']})?")
+
+    def test_a_playbook_without_a_sentence_never_gets_the_safe_line_beside_waiting_photos(self):
+        # Two photos wait for his answer, he asks something, and the model answers with a playbook whose sentence is dropped.
+        for name, fields in (("notice", {"action": "set", "kind": "notice", "text": "We are open on Monday.", "until": "2026-11-09"}),
+                             ("add_product", {"name": "Whole milk"})):
+            with self.subTest(playbook=name):
+                chat, brain = self.chat(act("ask_owner", "add_product", say="Is this one product or two?"),
+                                        *[act(playbook=name, say="I've drafted it.", **fields)] * 2)
+                self.assertEqual(self.say(chat, "Add these products to the website; sell for $4 each", base.JAR, base.BAG)[0], "question")
+                _, said = self.say(chat, "What are your hours on Monday?")
+                self.assertGreater(len(brain.calls), 1)
+                self.assertTrue(said)
+                self.assertNotIn(voice.SAFE_LINE, "\n".join(said))
+
     def test_a_reply_or_question_changes_nothing(self):
         chat, _ = self.chat(act("reply", say="You're welcome!"), act("ask_owner", "add_product", say="Is this one product or two?"))
         self.assertEqual(self.say(chat, "thanks!"), ("simple-reply", ["You're welcome!"]))
@@ -1781,6 +1804,18 @@ class Playbooks(unittest.TestCase):
         self.assertIsNone(brain_mod.parse('{"action": "playbook", "playbook": "publish_now", "fields": {}}', BOOKS))
         self.assertIsNone(brain_mod.parse('{"action": "reply", "say": ""}', BOOKS))
         self.assertEqual(brain_mod.parse('Here you go: {"action": "reply", "say": "Hi"} {"extra": 1}', BOOKS)["say"], "Hi")
+
+    def test_a_banned_word_costs_the_models_sentence_not_the_preview(self):
+        def say(action, text):
+            return brain_mod.parse(json.dumps({"action": action, "playbook": "notice" if action == "playbook" else None, "fields": {}, "say": text}), BOOKS)["say"]
+
+        self.assertEqual(say("playbook", "Got it. I've drafted a notice that you're closed on January 8. Please check it."), "Got it. Please check it.")
+        self.assertEqual(say("playbook", "Got it! Here it is!"), "")  # each sentence is fine, both together are not
+        self.assertEqual(say("playbook", "It runs until 2027-01-08."), "")
+        self.assertEqual(say("playbook", "Here's the notice for you to check."), "Here's the notice for you to check.")
+        self.assertEqual(say("reply", "Why did the avocado blush? It saw the salad dressing. \U0001F951"), "Why did the avocado blush? It saw the salad dressing.")
+        self.assertEqual(say("reply", "\U0001F44D"), "\U0001F44D")  # nothing else to say: the outbox decides
+        self.assertEqual(say("reply", "I've drafted it."), "I've drafted it.")  # an answer is never emptied: the outbox decides
 
     def test_model_gets_format_feedback_on_its_one_retry(self):
         calls = []

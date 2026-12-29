@@ -101,6 +101,10 @@ def has_emoji(text) -> bool:
     return bool(_EMOJI_RE.search(str(text or "")))
 
 
+def no_emoji(text) -> str:
+    return _EMOJI_RE.sub("", text)
+
+
 def check(text, *, emoji_ok=False, long_ok=False, ids_ok=False) -> list:
     """The rules a message breaks, as short plain phrases; [] when it is fine.
 

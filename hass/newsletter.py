@@ -10,7 +10,8 @@ from hass.content_model import (INVISIBLE_RE, SPECIAL_EMAIL_RE, SPECIAL_FORBIDDE
                                 SPECIAL_LINK_RE, SPECIAL_PHONE_RE, iso_day)
 
 OP = "store.add_newsletter"
-ASK = "Please send the complete newsletter as text or clear photos in page order. Start with “Newsletter” so I know it's a letter."
+ASK = ("Start with “Newsletter:” and paste the whole letter, or send clear photos in page order "
+       "with the caption “Newsletter”.")
 CHECK = "I found something that could be an ad, private detail or instruction. Please send just the letter as you want it to appear."
 # Treat uncertain OCR, commercial inserts and instructions as a reason to ask, never to edit a passage silently.
 _HOLD = re.compile(

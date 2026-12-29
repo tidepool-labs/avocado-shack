@@ -202,7 +202,8 @@ def _sync_live(args, clover, state, transport, sleep, monotonic, clock, committe
     client = _client(clover, token, transport, sleep, monotonic)
     start = monotonic()
     try:
-        rows, skipped, unknown = syncmod.pull(client)
+        coverage = {}
+        rows, skipped, unknown = syncmod.pull(client, coverage)
     except cl.CloverError as exc:
         word = next(w for kind, w in FAILURES if isinstance(exc, kind))
         failures = cache.record_failure(state, word, clock(), getattr(exc, "retry_after", None), identity=identity)
@@ -211,7 +212,7 @@ def _sync_live(args, clover, state, transport, sleep, monotonic, clock, committe
     done = clock()
     cache.write_items(state, rows, done, identity)
     committed()
-    return {"result": "ok", "items": len(rows), "counted": sum(1 for r in rows if r["stock"] is not None), "skipped": skipped,
+    return {"result": "ok", "items": len(rows), "counted": sum(1 for r in rows if r["stock"] is not None), "skipped": skipped, **coverage,
             "categoriesUnknown": unknown,   # a list never fills in a category there: an answer without the whole list is no proof of "none"
             "asOf": cache._iso(done), "elapsedMs": int(round((monotonic() - start) * 1000))}, 0
 
@@ -255,6 +256,8 @@ def sales_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic, 
             raise Stop({"result": "sales", "problem": "since"})
         if _same_file(clover.sales_token_file, clover.effective_write_token_file):   # two names for the key that can write; it is not opened
             raise Stop({"result": "token", "problem": "write-key"})
+        if _same_file(clover.sales_token_file, clover.token_file):
+            raise Stop({"result": "token", "problem": "inventory-key"})
         try:
             token = credential.load_token(clover.sales_token_file)
         except credential.CredentialError as exc:

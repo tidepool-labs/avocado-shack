@@ -225,8 +225,9 @@ class RelayStore:
         if state == 'confirmed' and not valid_receipt_guid(guid): state = 'unconfirmed'
         return dict(zip(('state', 'png_sha256', 'provider_guid', 'confirmed_at'), (state, digest, guid, stamp)))
 
-    def add(self, chat, text, pictures, now, shots=(), *, card=None, aside=False) -> int:
-        """`shots`: PNG bytes (already checked) stored with the row, in one transaction. `aside`: a text of the console's (AGE-8149), see unacked."""
+    def add(self, chat, text, pictures, now, shots=(), *, card=None, aside=False, end=None) -> int:
+        """`shots`: PNG bytes (already checked) stored with the row, in one transaction. `aside`: a text of the console's (AGE-8149), see unacked.
+        `end` (AGE-10269): (second, words): the words that take the text's place if the Mac hasn't got it by then, see expire."""
         self.db.execute("BEGIN IMMEDIATE")
         try:
             if aside: self.db.execute("CREATE TABLE IF NOT EXISTS aside(relay_id INTEGER PRIMARY KEY)")  # not there while the console was never used
@@ -240,6 +241,9 @@ class RelayStore:
             rid = self.db.execute("INSERT INTO relay(chat, text, pictures, created_at) VALUES (?, ?, ?, ?)",
                                   (chat, text, pictures, int(now))).lastrowid
             if aside: self.db.execute("INSERT INTO aside VALUES (?)", (rid,))
+            if end is not None:
+                self.db.execute("CREATE TABLE IF NOT EXISTS text_end(relay_id INTEGER PRIMARY KEY, at INTEGER NOT NULL, words TEXT NOT NULL)")
+                self.db.execute("INSERT INTO text_end VALUES (?, ?, ?)", (rid, *end))
             self.db.executemany("INSERT INTO picture VALUES (?, ?, ?, ?, ?)",
                                 [(rid, n, sha256(d).hexdigest(), len(d), d) for n, d in enumerate(shots)])
             if card is not None:
@@ -249,6 +253,26 @@ class RelayStore:
             raise
         self.db.execute("COMMIT")
         return rid
+
+    def expire(self, now):
+        """AGE-10269: a text with an end that the Mac hasn't got by then loses its words. Its row stays and waits like any other."""
+        if not self._due(now): return
+        self.db.execute("BEGIN IMMEDIATE")
+        try: self._end(now)
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        self.db.execute("COMMIT")
+
+    def _due(self, now):
+        return (self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'text_end'").fetchone()
+                and self.db.execute("SELECT 1 FROM text_end WHERE at <= ?", (now,)).fetchone())
+
+    def _end(self, now):
+        """The caller has the transaction: a copy that another connection adds between the two would lose its end and keep its words."""
+        self.db.execute("UPDATE relay SET text = (SELECT words FROM text_end WHERE relay_id = relay.id) WHERE acked_at IS NULL"
+                        " AND id IN (SELECT relay_id FROM text_end WHERE at <= ?)", (now,))
+        self.db.execute("DELETE FROM text_end WHERE at <= ?", (now,))
 
     def unacked(self, chat, aside=False) -> int:
         """How many replies to this chat wait for the Mac. The console's texts are counted apart (`aside`), so none of them ever takes the place of a reply."""
@@ -267,6 +291,7 @@ class RelayStore:
         now = int(now)
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            if self._due(now): self._end(now)
             rows = self.db.execute("SELECT r.id,r.chat,r.text,r.pictures,c.relay_id FROM relay r"
                                    " LEFT JOIN card_receipt c ON c.relay_id=r.id WHERE acked_at IS NULL AND"
                                    " (? OR c.relay_id IS NULL) AND (handed_at IS NULL OR ? - handed_at > ?) ORDER BY r.id LIMIT ?",
@@ -397,8 +422,11 @@ class RelaySender:
             raise RelayRefused("reply refused")
         return self.store.add(chat, text, 0, self.clock(), aside=True)
 
-    def send(self, chat, text, attachments=()):
-        """Stores the reply for the Mac to pull; returns the relay id (HASS-FAST-1: the stage log joins reply to message by it)."""
+    takes_end = True
+
+    def send(self, chat, text, attachments=(), **end):
+        """Stores the reply for the Mac to pull; returns the relay id (HASS-FAST-1: the stage log joins reply to message by it).
+        `end`: only for a text that may not wait for ever (AGE-10269), see RelayStore.add."""
         if self.g_chat is not None and chat == self.g_chat and (attachments or self.store.unacked(chat) >= G_PENDING_MAX):
             raise RelayRefused("reply refused")  # G's chat: text only, and never more than G_PENDING_MAX waiting for the Mac
         if chat in self.other_owner_chats and chat not in self.picture_chats: attachments = ()  # HASS-OWNERS-2: only when a caller narrows picture_chats
@@ -409,7 +437,7 @@ class RelaySender:
             for path in attachments[:MAX_SHOTS]:
                 data = read_shot(path, self.shots_dir)
                 if data is not None: shots.append(data)
-        return self.store.add(chat, text, len(attachments) - len(shots), self.clock(), shots)
+        return self.store.add(chat, text, len(attachments) - len(shots), self.clock(), shots, **end)
 
     def send_card(self, outbox_row_id, chat, text, png_path, png_sha256):
         """Queue once by outbox id; success here is enqueue only, never a receipt."""

@@ -151,6 +151,72 @@ class RecordTests(unittest.TestCase):
 
 
 class ClientTests(NoNetwork):
+    def test_no_customer_staff_card_or_free_text_at_read_boundary(self):
+        source = shop()
+        private = {"customer": "PRIVATE", "employee": "PRIVATE", "note": "PRIVATE",
+                   "payments": {"elements": [{"cardTransaction": "PRIVATE"}]}, "futureField": "PRIVATE"}
+        for order_row in source:
+            order_row.update(private)
+            for detail in order_row["lineItems"]["elements"]:
+                detail.update(private)
+                detail["item"].update(private)
+            for refund_row in order_row.get("refunds", {}).get("elements", []):
+                refund_row.update(private)
+                refund_row["lineItems"]["elements"][0].update(private)
+        reader, transport = client({query(): (200, {}, {"elements": source, **private})})
+        rows = reader.orders(START, END)
+        self.assertNotIn("PRIVATE", repr(rows))
+        self.assertNotIn("Invented", repr(rows))
+        self.assertEqual(sales.records(rows), sales.records(shop()))
+        self.assertEqual(len(transport.seen), 1)
+        self.assertEqual(parse_qs(urlsplit(transport.seen[0].url).query)["expand"], ["lineItems,refunds"])
+
+    def test_direct_query_cannot_request_extra_data(self):
+        reader, transport = client({})
+        ok = {"expand": "lineItems,refunds", "limit": 100, "filter": ["modifiedTime>=1", "modifiedTime<9"]}
+        self.assertEqual(reader.build("GET", "/orders", ok).method, "GET")
+        for change in ({"expand": "lineItems,payments"}, {"expand": "customers"}, {"expand": "employee"},
+                       {"filter": ["note>=1", "modifiedTime<9"]}, {"filter": ["modifiedTime>=1", "clientCreatedTime<9"]},
+                       {"filter": ["modifiedTime>=1", "modifiedTime<999999999999"]}, {"offset": 1}, {"limit": 1}):
+            with self.subTest(change=change), self.assertRaises(cl.CloverRefused):
+                reader.build("GET", "/orders", {**ok, **change})
+        self.assertFalse(transport.seen)
+
+    def test_unknown_unit_is_not_free_text_or_an_each_sale(self):
+        raw = [order("O1", START, line("L", 399, 599, unitQty=1500, unitName="PRIVATE NAME"))]
+        rows = client({query(): (200, {}, {"elements": raw})})[0].orders(START, END)
+        self.assertNotIn("PRIVATE", repr(rows))
+        record, = sales.records(rows)
+        self.assertEqual((record["unit"], record["units"]), ("unit", Decimal("1.5")))
+
+    def test_transient_handoff_retains_range_and_drops_both_bodies(self):
+        for first in (True, False):
+            seen = []
+
+            def transport(request):
+                seen.append((request.method, request.url))
+                if len(seen) == 1:
+                    return cl.Response(503, {}, b"PRIVATE" if first else b"")
+                rows = shop()
+                if not first:
+                    rows[0]["customer"] = {"name": "PRIVATE"}
+                return cl.Response(200, {}, json.dumps({"elements": rows}).encode())
+
+            reader = sales.SalesClient(MID, Token(FAKE_TOKEN), transport, min_interval=0, sleep=lambda _: None)
+            projected = reader.orders(START, END)
+            self.assertEqual(len(seen), 2)
+            self.assertEqual(seen[0], seen[1])
+            self.assertNotIn("PRIVATE", repr(projected))
+            self.assertEqual(sales.records(projected), sales.records(shop()))
+
+    def test_nested_private_data_in_scalar_slot_stops_the_read(self):
+        for key in ("price", "id", "unitName", "isRevenue", "unitQty"):
+            source = shop()
+            source[0]["lineItems"]["elements"][0][key] = {"card": "PRIVATE"}
+            with self.subTest(key=key), self.assertRaises(sales.Unreadable) as refused:
+                client({query(): (200, {}, {"elements": source})})[0].orders(START, END)
+            self.assertEqual(str(refused.exception), key)
+
     def test_a_range_that_fills_a_page_is_halved(self):
         register = Register(shop())
         reader = sales.SalesClient(MID, Token(FAKE_TOKEN), register, min_interval=0, sleep=lambda s: None, page_size=3)

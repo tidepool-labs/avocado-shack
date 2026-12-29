@@ -980,6 +980,20 @@ class Simple(unittest.TestCase):
                 self.assertFalse(self.waiting(chat))
         self.assertFalse(chat.drafts())
 
+    def test_a_till_that_keeps_the_item_is_not_the_place_to_remove_it_from(self):
+        product = {"id": "fixture-figs", "name": "Figs"}
+        action = json.loads(act(playbook="remove_product", product=product["id"]))
+        for text in ("take figs off the website, keep them on the till", "Take the figs off the site but leave them in Clover",
+                     "take the figs off the website, not the till", "take the figs off the site, not from Clover",
+                     "Remove the figs listing, leave the register alone"):
+            with self.subTest(text=text):
+                self.assertIsNone(route._removal_question(None, text, action, [product], None, {}))
+        for text in ("Keep the site but remove the figs from the till", "Not the website, the till: take the figs off",
+                     "Not the website but the till: take the figs off", "Take the figs off the site, don't keep them on the till",
+                     "Take the figs off the site and leave nothing on the till", "Take the figs off the till, keep them on the website"):
+            with self.subTest(text=text):
+                self.assertEqual(route._removal_question(None, text, action, [product], None, {}), route.REMOVAL_QUESTION)
+
     def test_till_as_until_does_not_name_the_till(self):
         product = {"id": "fixture-figs", "name": "Figs"}
         action = json.loads(act(playbook="remove_product", product=product["id"]))

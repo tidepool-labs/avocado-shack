@@ -16,6 +16,7 @@ NON_MONEY = re.compile(r"\s*(?:am|pm|oz|lbs?|kg|units?|cases?|packs?|cents?|%)\b
 BUY = re.compile(r"\b(?:bought|paid|spent|purchase[ds]?|picked up|got|ordered|cost(?:s| me)?|wholesale)\b", re.I)
 SELL = re.compile(r"\b(?:sell(?:ing)?(?:\s+price)?|retail(?:\s+price)?|price(?: it| them)?|charge|put (?:it|them) out|list(?: it| them)?|offer)\b", re.I)
 CLAUSE = re.compile(r"[;!?\n]|,(?!\d)|\.(?!\d)")
+DIGIT = re.compile(r"[0-9]")
 
 
 def mention(text, label):
@@ -63,11 +64,14 @@ def listing_values(text, title):
     markers = sorted([(m.start(), m.end(), "buy") for m in BUY.finditer(text)]
                      + [(m.start(), m.end(), "sell") for m in SELL.finditer(text)])
     values = {"buy": [], "sell": []}
+    covered_digits = 0
     for i, (_, end, role) in enumerate(markers):
         stop = markers[i + 1][0] if i + 1 < len(markers) else len(text)
         clause = CLAUSE.split(text[end:stop], maxsplit=1)[0]
-        values[role].extend((part, clause) for part in NUMBER.finditer(clause))
-    if len(values["sell"]) != 1:
+        numbers = list(NUMBER.finditer(clause))
+        covered_digits += sum(len(DIGIT.findall(part["value"])) for part in numbers)
+        values[role].extend((part, clause) for part in numbers)
+    if len(values["sell"]) != 1 or covered_digits != len(DIGIT.findall(text)):
         return None
     sale, clause = values["sell"][0]
     price = None if NON_MONEY.match(clause[sale.end():]) else cents(sale)

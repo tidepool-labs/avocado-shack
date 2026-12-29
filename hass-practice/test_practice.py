@@ -126,8 +126,11 @@ class PracticeTests(unittest.TestCase):
         self.assertEqual(self.shop.catalog("drafts")["facts"], [])
         receipt = self.shop.act("yes", card["preview"])
         self.assertEqual(self.shop.act("yes", card["preview"]), receipt)
-        self.assertEqual(self.shop.catalog("drafts")["facts"][0]["label"], "Huckleberry jam")
-        undone = self.shop.act("undo", receipt["undo"])
+        with closing(Shop(self.directory)) as reopened:
+            drafts = reopened.turn("Show saved drafts", {"operation": "catalog", "source": "drafts"})
+            self.assertEqual(drafts["facts"][0]["label"], "Huckleberry jam")
+            self.assertEqual(drafts["undos"], [{"id": receipt["undo"], "label": "Undo listing: Huckleberry jam"}])
+            undone = reopened.act("undo", drafts["undos"][0]["id"])
         self.assertEqual(self.shop.act("undo", receipt["undo"]), undone)
         self.assertEqual(self.shop.catalog("drafts")["facts"], [])
 
@@ -141,7 +144,15 @@ class PracticeTests(unittest.TestCase):
         self.assertNotIn("preview", only_bought)
         ambiguous = self.shop.turn("Bought 12 at $1, sell at 2 or more", proposal, b"fixture pixels")
         self.assertNotIn("preview", ambiguous)
+        corrected = self.shop.turn("Bought 12 at $1, sell at 2, correction $3", proposal, b"fixture pixels")
+        self.assertNotIn("preview", corrected)
         self.assertIsNone(self.shop.act("yes", listing["preview"]).get("undo"))
+
+    def test_photo_never_creates_unshown_price_preview(self):
+        result = self.shop.turn("Set Small Jam 8 oz to 6", price(), b"fixture pixels")
+        self.assertIn("sell for?", result["text"])
+        self.assertEqual(self.shop.db.execute("SELECT count(*) FROM change").fetchone()[0], 0)
+        self.assertNotIn("undo", self.shop.act("yes", 1))
 
     def test_snapshot_filters_values_and_copies_committed_wal(self):
         source = self.directory / "fixture-source.sqlite3"

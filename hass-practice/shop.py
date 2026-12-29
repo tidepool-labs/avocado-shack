@@ -222,7 +222,10 @@ class Shop:
             ).fetchall()
             facts.extend(fact("Saved draft", row["status"], row["as_of"], "Snapshot of Hass history")
                          for row in history)
-            return reply("Recent drafts in this copy." if facts else "This copy has no saved drafts.", facts[:8])
+            undos = [{"id": f"listing:{row['id']}", "label": f"Undo listing: {row['title']}"}
+                     for row in listings]
+            return reply("Recent drafts in this copy." if facts else "This copy has no saved drafts.",
+                         facts[:8], undos=undos)
         source_name = "Register cache" if source == "register" else "Local website catalog"
         rows = [row for row in self.items() if row["source"] == source_name and row["as_of"]]
         facts = [fact(row["name"], self.register_status(row) or "Item", row["as_of"], source_name)
@@ -299,6 +302,8 @@ class Shop:
                     args = plan(proposed)
                 except ValueError:
                     args = {"operation": "unknown"}
+                if attached and args["operation"] != "preview_listing":
+                    args = {"operation": "photo_question"}
                 match args["operation"]:
                     case "find_item":
                         result = self.find_item(message, args["item"], args["field"])
@@ -316,11 +321,11 @@ class Shop:
                         result = self.preview(message, args)
                     case "preview_listing":
                         result = self.preview_listing(message, args, photo)
+                    case "photo_question":
+                        result = self.listing_question(photo)
                     case _:
                         result = reply("I couldn’t match that to a practice task. Try a product name, a website "
                                        "page, recent activity, or a product photo with its selling price.")
-                if attached and args["operation"] != "preview_listing":
-                    result = self.listing_question(photo)
             self.record(result)
         return result
 

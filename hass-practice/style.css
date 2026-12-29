@@ -41,7 +41,10 @@ button:focus-visible, textarea:focus-visible, .attachment:focus-within .photo-bu
 }
 #conversation .owner { justify-self: end; background: #e6ede1; }
 #conversation li p { margin: 0; }
-#conversation img { display: block; width: min(100%, 18rem); max-height: 18rem; object-fit: contain; margin-top: .7rem; border-radius: .5rem; }
+#conversation img {
+  display: block; width: min(100%, 18rem); height: min(24vh, 9rem);
+  object-fit: contain; object-position: left center; margin-top: .7rem; border-radius: .5rem;
+}
 dl { margin: .75rem 0 0; }
 dl div { padding: .6rem 0; border-top: 1px solid var(--line); }
 dt { font-size: .89rem; color: var(--ink-muted); }

@@ -166,7 +166,9 @@ def run(directory, roots, files, brain):
                 assert listed["preview"].startswith("listing:") and listed["photo"], listed
                 saved = checked("listing Yes", "/yes", {"id": listed["preview"]})
                 assert saved["text"] == "Checked the saved practice listing.", saved
-                removed = checked("listing Undo", "/undo", {"id": saved["undo"]})
+                drafts = checked("find listing Undo from saved drafts", "/turn", {"text": "Show saved practice drafts"})
+                assert drafts["undos"] == [{"id": saved["undo"], "label": "Undo listing: Untitled product"}], drafts
+                removed = checked("listing Undo", "/undo", {"id": drafts["undos"][0]["id"]})
                 assert removed["text"] == "Checked that the practice listing was removed.", removed
                 waiting = checked("silent photo asks one question", "/upload", {"text": "", "photo": photo})
                 assert waiting["text"].count("?") == 1 and waiting.get("attachment") and not waiting.get("preview"), waiting

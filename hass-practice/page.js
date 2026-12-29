@@ -63,6 +63,7 @@ function show(card, owner = false, interactive = true) {
       button(label, "yes", {id: card.preview}, "primary");
     }
     if (card.undo) button("Undo practice change", "undo", {id: card.undo});
+    for (const undo of card.undos || []) button(undo.label, "undo", {id: undo.id});
   }
   if (actions.childElementCount) row.append(actions);
   conversation.append(row);
@@ -89,8 +90,8 @@ async function respond(endpoint, body, photo = null) {
       if (photo) setAttachment(null);
     }
     show(card);
-    conversation.lastElementChild.scrollIntoView({block: "end"});
     status.textContent = "";
+    window.scrollTo(0, document.documentElement.scrollHeight);
   } catch (error) {
     status.textContent = error instanceof PhotoError
       ? "I couldn’t open that photo. Try a JPEG or PNG under 25 MB."
@@ -107,6 +108,7 @@ form.addEventListener("submit", (event) => {
   if (busy || (!text && !attached)) return;
   show({text: attached ? (text || "Product photo") : text}, true);
   message.value = "";
+  message.blur();
   respond(attached ? "upload" : "turn", {text}, attached);
 });
 

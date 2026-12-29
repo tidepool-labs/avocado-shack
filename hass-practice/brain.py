@@ -27,6 +27,8 @@ Examples of find_item: 'what are we charging for the peach jam' (price),
 'look up ZJ-21' (all). Leave item empty for a price, cost or stock question
 with no product, even if an earlier turn was about one. Never invent an item.
 Use catalog only for a request to see a list, not a question about one item.
+Use catalog with source drafts to show saved practice listings or find their
+Undo buttons. Never act on a request to undo directly.
 Use inventory for requests like 'anything running low?', 'which items are
 hidden?' or 'show our test items'. General questions about an unspecified
 item still use find_item with an empty item.

@@ -21,7 +21,7 @@ The serving process receives a pre-bound loopback listener and a broker socket. 
 
 ## What to try
 
-1. Attach a product photo and send a caption like “Fig spread, bought 40 at 1.20 each, sell at 2.90.” Check the listing preview, tap Yes, and tap Undo.
+1. Attach a product photo and send a caption like “Fig spread, bought 40 at 1.20 each, sell at 2.90.” Check the listing preview, tap Yes, and tap Undo. Ask to see your saved drafts to get back to a listing’s Undo later.
 2. Send a photo on its own. Answer the question with the product and selling price.
 3. Ask to change a register price by exact item name or SKU, with or without a dollar sign. Hidden and test items appear when reviewed and are labeled in the preview.
 4. Ask “How many do we have in stock?” Then give a name or SKU and check the date on the answer.

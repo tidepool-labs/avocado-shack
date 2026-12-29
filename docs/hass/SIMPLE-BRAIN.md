@@ -3,6 +3,31 @@
 G asked on 2026-12-08 for owner chat to be built much more simply: the model reads each message and does the job, using
 a standard set of procedures so that routine work always runs the same way.
 
+## Private deal ideas
+
+An owner can send “milk expires Jan 4”, “milk received Dec 27” or “milk cost” followed by a purchase amount
+and “each” or “for” and the number of items in the pack. Send one fact per message. An exact catalog name or
+product ID uses that listing. A short label like “milk” can stand on its own, without inheriting the picture,
+price or history of a similarly named listing. Repeat a note to correct it. Use “clear milk expiry”,
+“clear milk received” or “clear milk cost” to clear an owner note. A separate recorded delivery may still
+have its own purchase information. Use “milk cost” for a private note. “Milk cost me”, “milk cost was”
+and “milk cost is” with a single amount work too. The existing “costs us” wording can request a separate
+till preview. A longer request about a price goes through the usual conversation. It cannot supply a
+priced website offer unless the item, offer and last day match a single typed deal.
+
+“Any deal ideas?” reads local private records. It returns at most five items, with missing facts marked.
+The short-date window includes today through seven days ahead. For slower sales Hass checks two complete
+local weeks of fresh, itemized records linked to one item. The earlier week needs at least three units,
+the recent week at most half as many and the receipt date at least two weeks ago. A falling count in the
+stock file cannot establish a sale. These observations do not enable any dashboard financial metric.
+
+The price illustration uses the private margin calculator, a 20% gross target and, when the usual selling
+price is known, a cap at 90% of it. It rounds up to cents, allows no tax or spoilage, and skips any discount
+that would leave no margin. Check availability, the lot, units and the usual price. No suggestion changes
+a price. To make an offer, send the exact deal as a new message. Its approval card warns privately about an
+unknown cost, mismatched units or a below-cost price. An offer beyond the stated date is refused. Changed
+facts require a fresh preview before approval. No private note is placed in the website change.
+
 ## What happens to one owner message (`hass/simple/route.py`)
 
 1. **Rails first, in code.** Exact words never reach the model, and the classic code answers them the same way every

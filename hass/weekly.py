@@ -36,6 +36,15 @@ def day(words, today):
         return rows[0].get("date")
 
 
+def date_fragment(words):
+    """Distinguish an incomplete date from an unrelated sentence. Only day() accepts an actual offer date."""
+    from hass import nl_prep
+    return set(re.findall(r"[^\W\d_]+", words.casefold())) <= (nl_prep.MONTHS.keys() | nl_prep.WEEKDAYS.keys() | {
+        "on", "by", "about", "around", "today", "now", "yesterday", "tomorrow", "this", "next", "last",
+        "coming", "in", "the", "of", "day", "days", "week", "weeks", "month", "months", "st", "nd", "rd",
+        "th", "or", "and"})
+
+
 def mentioned_days(text, today):
     from hass import nl_prep
     rows, _ = nl_prep.all_date_rows(text, today)
@@ -54,10 +63,15 @@ def read(text, today):
         return None
     # A listing correction may include a quantity and purchase cost, e.g. "Bought 50 for $2 each".
     # Leave it with the product handler. A simultaneous offer still needs clarification.
-    if not cue and re.search(r"\b(?:bought|paid|purchase[ds]?|listing|new product|new item)\b", text, re.I):
+    purchase = re.search(r"\b(?:bought|paid|purchase[ds]?|listing|new product|new item)\b", text, re.I)
+    if not cue and purchase:
         return None
     match = _OFFER.fullmatch(text.strip())
-    if not match or _PRIVATE.search(match["title"]) or not 3 <= len(match["title"]) <= 60:
+    if not match or _PRIVATE.search(match["title"]):
+        # A cue and a dollar sign alone do not identify an offer. Leave ordinary sentences to chat.
+        # A purchase mixed with a separate offer still has to be split before either can be used.
+        return ASK_ONE if (not match or purchase) and len(PRICE.findall(text)) > 1 else None
+    if not 3 <= len(match["title"]) <= 60:
         return ASK_ONE
     tail = match["tail"].strip(" ,!")
     if (match["week"] and tail not in ("", ".")) or (match["unit"] and match["units"]):
@@ -69,7 +83,7 @@ def read(text, today):
     when = match["week"] or (boundary[1] if boundary else tail)
     end = day(when, today)
     if not end:
-        return ASK_ONE
+        return ASK_ONE if date_fragment(when) or PRICE.search(tail) or _PRIVATE.search(tail) else None
     if end < today.isoformat() or end > (today + timedelta(days=30)).isoformat():
         return "Please give a last day from today through the next 30 days."
     return {**fields, "end": end}

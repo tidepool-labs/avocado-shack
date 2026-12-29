@@ -11,6 +11,8 @@ from hass.simple import executors, playbooks
 _LABEL = re.compile(r"(?:(?:please +)?(?:add|post|preview|update) +(?:the |this )?|(?:this week['’]s|weekly) +)?"
                     r"newsletter\b(?P<rest>.*)", re.I | re.S)
 _PART = re.compile(r"(?:page +)?([1-4]) *(?:of|/) *([1-4])", re.I)
+_HEADING_END = re.compile(r"^[ \t]*(?::|—|-|\r?\n)")
+_SUBSCRIBER_QUESTION = re.compile(r"how many (?:newsletter )?subscribers\b[^\r\n]*\?", re.I)
 
 
 def _read(data, mode):
@@ -50,6 +52,13 @@ def take(conv, msg, now, text, state, last_try):
     batch = state.get("letter_batch") or {}
     if not label and not (batch and msg.attachments and not text):
         return None
+    rest = label["rest"] if label else ""
+    caption = rest.strip(" :.!-\n\t")
+    heading = _HEADING_END.match(rest)
+    if not msg.attachments and caption:
+        # Honor a bare word as a photo label and a heading as a text label. Ordinary subscriber questions stay in chat.
+        if not heading or _SUBSCRIBER_QUESTION.fullmatch(rest[heading.end():].strip()):
+            return None
     if conv._paused():
         conv._reply("Changes are paused. Say 'resume changes' before asking for a preview.")
         return "paused"
@@ -63,8 +72,6 @@ def take(conv, msg, now, text, state, last_try):
         conv._reply(question)
         return "question"
 
-    rest = label["rest"] if label else ""
-    caption = rest.strip(" :.!-\n\t")
     day = shop_today(now).isoformat()
     if msg.attachments:
         numbered = _PART.fullmatch(caption)
@@ -91,11 +98,8 @@ def take(conv, msg, now, text, state, last_try):
     elif not caption:
         return ask(newsletter.ASK, {"pages": []})
     else:
-        # A heading is a delimiter. Don't publish "newsletter looks good" or silently drop surrounding words.
-        if not re.match(r"^[ \t]*(?::|—|-|\r?\n)", rest):
-            return ask(newsletter.ASK)
         pages = []
-        paragraphs = [line.strip() for line in re.sub(r"^[ \t]*(?::|—|-|\r?\n)", "", rest).splitlines() if line.strip()]
+        paragraphs = [line.strip() for line in rest[heading.end():].splitlines() if line.strip()]
 
     if pages:
         paragraphs = []

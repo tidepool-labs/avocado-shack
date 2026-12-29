@@ -198,9 +198,8 @@ class PublishedSite(unittest.TestCase):
                     r'<link rel="canonical" href="https://www\.avoshack\.com/"><meta name="viewport" content="width=device-width,initial-scale=1">\n'
                     rf'<meta http-equiv="refresh" content="0; url={to}">\n<title>([A-Za-z ]+) · Avocado Shack</title>\n</head>\n'
                     rf'<body><p><a href="{to}">\1</a></p></body></html>\n\Z'))
-                if "#" in to:  # only the start page from before the shelf has no store-details; the link then opens its top
-                    there = 1 if self.uses_shelf or to != "/#store-details" else 0
-                    self.assertEqual(self.text["index.html"].count(f'id="{to.removeprefix("/#")}"'), there)
+                if "#" in to:
+                    self.assertEqual(self.text["index.html"].count(f'id="{to.removeprefix("/#")}"'), 1)
 
     def test_no_pre_launch_or_internal_copy(self):
         self.assertTrue(PRELAUNCH.search((SITE_DIR / "community-server.py").read_text("utf-8")))  # control

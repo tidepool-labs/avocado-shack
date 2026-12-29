@@ -2174,6 +2174,13 @@ class OldYearTests(unittest.TestCase):
                     plan = executors.store_special({"action": "add", "title": "figs", "deal": deal, "end": f"2026-{last}"}, ctx)
                     self.assertEqual(plan["ops"][0]["args"]["end"], f"2027-{last}")
 
+    def test_the_first_day_of_a_special_too(self):
+        for today, first, last, said in (("2026-12-29", "01-02", "01-05", "January 2 until January 5"), ("2027-01-02", "01-04", "01-09", "January 4 until January 9")):
+            with self.subTest(today=today):
+                ctx = {"today": date.fromisoformat(today), "said": f"figs buy one get one from {said}"}
+                plan = executors.store_special({"action": "add", "title": "figs", "deal": "buy one get one", "start": f"2026-{first}", "end": f"2026-{last}"}, ctx)
+                self.assertEqual(plan["ops"][0]["args"], {"title": "figs", "deal": "buy one get one", "start": f"2027-{first}", "end": f"2027-{last}"})
+
     def test_every_other_day_stays_as_given(self):
         for today, until in (("2026-12-29", "2026-12-29"), ("2026-12-29", "2027-01-05"), ("2026-12-29", "2026-12-28"), ("2026-12-29", "2026-03-15"),
                              ("2027-01-02", "2026-12-30"), ("2027-07-10", "2027-07-09"), ("2028-12-31", "2028-02-29")):

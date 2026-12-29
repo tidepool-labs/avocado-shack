@@ -19,21 +19,26 @@ EACH = r"(?:each(?: (?:item|unit))?|for each(?: (?:item|unit))?|apiece|per (?:it
 # signed amount, fraction, SKU or longer amount in words.
 AMOUNT_TOKEN = re.compile(r"(?<![\w])(?:\$?\s*" + NUMBER + r"|"
                           + "|".join(NUMBERS) + r"|hundred|thousand|dollars?|bucks?|cents?)\b", re.I)
-RISKY_MATH = re.compile(r"[%€£¥₹+×÷=]|\b(?:minus|negative|plus|times)\b|(?:\d|\$)\s*[-–−/]\s*(?:\d|\$)", re.I)
+RISKY_MATH = re.compile(r"[%€£¥₹+×÷=]|\b(?:minus|negative|plus|times|twice|double)\b"
+                        r"|(?:\d|\$)\s*[-–−/]\s*(?:\d|\$)", re.I)
 STOP = re.compile(
-    r"\b(?:don['’]t|not|never|unless|if|maybe|between|tomorrow|tonight|later|next \w+"
-    r"|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", re.I)
+    r"\b(?:don['’]t|not|never|unless|if|maybe|between|tomorrow|tonight|later|next \w+|before|after|until"
+    r"|monday|tuesday|wednesday|thursday|friday|saturday|sunday|starting|effective|scheduled"
+    r"|january|february|march|april|may|june|july|august|september|october|november|december)\b", re.I)
 REGISTER_CONFLICT = re.compile(
-    r"^\s*(?:what|how|is|are|was|were|did|does|should (?:i|we))\b"
-    r"|\b(?:worth|currently|already|current price|old price|used to|online|website)\b", re.I)
+    r"\b(?:worth|currently|already|current price|old price|used to|online|website|whether"
+    r"|should (?:i|we)|when|possibly|might)\b", re.I)
 REGISTER_CHANGE = re.compile(
     r"\b(?:set|change|update|bump|raise|lower|adjust|mark|reduce|increase|drop|put|make)\b", re.I)
 CORRECTION = re.compile(r"\b(?:actually|instead|scratch that|correction)\b", re.I)
 MONEY_ROLE = re.compile(
-    r"\b(?P<purchase>bought|buy|paid|purchas(?:e[ds]?|ing)|cost|wholesale|supplier|picked up|got)\b"
+    r"\b(?P<purchase>bought|buy|paid|purchas(?:e[ds]?|ing)|cost|wholesale|invoice|supplier|picked up|got)\b"
     r"|\b(?P<selling>sell(?:ing)?|retail|list|charge(?!\s+(?:me|us))|put (?:it|them) out)\b", re.I)
-BARE_PRICE = re.compile(
-    r"(?:[\s.,:!?]+|\b(?:at|for|each|please|this|that|one|make|it|now|actually)\b)*", re.I)
+BARE_PRICE_WORDS = set("at for each please this that one make it now actually".split())
+REQUEST_LEAD = {"hey", "hi", "please", "can", "could", "will", "would", "you", "let's", "go", "ahead",
+                "in", "the", "practice", "copy", "register", "actually", "instead", "correction"}
+CORRECTION_WORDS = BARE_PRICE_WORDS | {"instead", "scratch", "correction", "sorry", "no"}
+CLAUSE = re.compile(r"[,;\n]|[.!?]\s+")
 
 
 def mention(text, label):
@@ -129,17 +134,29 @@ def uncovered(remainder):
     return bool(AMOUNT_TOKEN.search(remainder) or RISKY_MATH.search(remainder) or STOP.search(remainder))
 
 
+def words(text):
+    return set(re.findall(r"\w+(?:'\w+)?", text.casefold().replace("’", "'")))
+
+
 def register_change(remainder, pending):
-    """Require change evidence in addition to the exact item and amount."""
-    return (not REGISTER_CONFLICT.search(remainder) and not uncovered(remainder)
-            and (REGISTER_CHANGE.search(remainder) or pending and CORRECTION.search(remainder)))
+    """Require a direct request or an unambiguous correction of a pending price."""
+    if REGISTER_CONFLICT.search(remainder) or uncovered(remainder):
+        return False
+    preceding = set()
+    for clause in CLAUSE.split(remainder):
+        if cue := REGISTER_CHANGE.search(clause):
+            prefix = words(clause[:cue.start()])
+            if prefix <= REQUEST_LEAD and preceding <= (REQUEST_LEAD | CORRECTION_WORDS):
+                return True
+        preceding.update(words(clause))
+    return bool(pending and CORRECTION.search(remainder) and words(remainder) <= CORRECTION_WORDS)
 
 
 def money_role(text, span):
     """Recognize adjacent role evidence so a quoted purchase cannot be used as retail."""
     role = None
-    start = max(text.rfind(mark, 0, span.start()) for mark in (";", "\n", ". ")) + 1
-    for cue in MONEY_ROLE.finditer(text, start, span.start()):
+    clause = CLAUSE.split(text[:span.start()])[-1]
+    for cue in MONEY_ROLE.finditer(clause):
         role = cue.lastgroup
     suffix = re.match(r"\s+(retail|wholesale|(?:purchase )?cost)\b", text[span.end():], re.I)
     if suffix:
@@ -150,4 +167,5 @@ def money_role(text, span):
 def selling_amount(text, price, remainder, waiting):
     role = money_role(text, price)
     return role == "selling" or role is None and (
-        BARE_PRICE.fullmatch(remainder) or waiting and CORRECTION.search(remainder))
+        words(remainder) <= BARE_PRICE_WORDS
+        or waiting and CORRECTION.search(remainder) and words(remainder) <= CORRECTION_WORDS)

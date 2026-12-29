@@ -284,7 +284,7 @@ class Shop:
                                          for alias in (row["name"], row["sku"]) if alias)):
             return reply("Which register item should change? Give its exact name or SKU.")
         price = evidence(text, proposed["price"], kind="money", unit=row["unit"])
-        if (not price
+        if (not price or re.search(r"\bby\s*$", text[:price.start()], re.I)
                 or any(match and price.start() < match.end() and match.start() < price.end()
                              for _, match in matches)
                 or not register_change(without_quotes(text, [price, *(match for _, match in matches)]), pending)):

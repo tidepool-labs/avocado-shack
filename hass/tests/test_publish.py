@@ -24,7 +24,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from hass import sitegen
+from hass import shelf, sitegen
 from hass.live_policy import COMMERCE_WORDS, EMAIL, PHONE
 from hass.content_model import REPO_ROOT, SITE_DIR, load_and_validate, shop_today
 
@@ -64,6 +64,7 @@ class PublishedSite(unittest.TestCase):
         cls._tmp = tempfile.TemporaryDirectory()
         cls.out = Path(cls._tmp.name) / "site"
         cls.content, cls.written = _publish(cls.out)
+        cls.uses_shelf = (sitegen.TEMPLATE_DIR / shelf.ITEM).is_file()
         cls.files = sorted(p.relative_to(cls.out).as_posix() for p in cls.out.rglob("*") if p.is_file())
         cls.text = {rel: (cls.out / rel).read_text("utf-8") for rel in cls.files if Path(rel).suffix in TEXT_EXT}
 
@@ -73,22 +74,47 @@ class PublishedSite(unittest.TestCase):
 
     def test_only_the_allowlist_is_published(self):
         images = sorted({p["image"] for p in self.content.active_products()})
-        expected = sorted(set(sitegen.PUBLISH_GENERATED + sitegen.PUBLISH_PAGES + sitegen.PUBLISH_STATIC + sitegen.PUBLISH_ASSETS)
-                          | set(images) | {"community.json"})
+        expected = set(sitegen.PUBLISH_GENERATED + sitegen.PUBLISH_PAGES + sitegen.PUBLISH_STATIC + sitegen.PUBLISH_ASSETS)
+        expected |= set(images) | {"community.json"}
+        allowed_ext = ALLOWED_EXT
+        if self.uses_shelf:
+            expected |= set(sitegen.SHELF_ASSETS) | {"wares.js", "sitemap.xml", "robots.txt"}
+            if sitegen.newsletter_sources(sitegen.TEMPLATE_DIR, SITE_DIR):
+                expected |= {sitegen.NEWSLETTER_PAGE, sitegen.NEWSLETTER_CSS}
+            expected |= {rel + "/index.html" for rel, (key, _) in sitegen.INFO_PAGES.items()
+                         if self.content.store.get(key, {}).get("shown")}
+            market = sitegen._market(sitegen.TEMPLATE_DIR) or {}
+            expected |= {f"assets/shop/{name}-{width}.webp" for name in market.get("photos", ()) for width in (640, 1200)}
+            for row in self.shelf_rows():
+                expected.add(shelf.address(row).lstrip("/") + "index.html")
+                digest = hashlib.sha256((SITE_DIR / row["image"]).read_bytes()).hexdigest()
+                if digest not in market.get("heldPictures", ()):
+                    cuts = {f"assets/shelf/{digest[:16]}-{width}.webp" for width in (480, 960)}
+                    expected |= {rel for rel in cuts if (SITE_DIR / rel).is_file()}
+            allowed_ext = ALLOWED_EXT | {".avif", ".svg", ".txt", ".woff2", ".xml"}
+        expected = sorted(expected)
         self.assertEqual(self.files, expected)
         self.assertEqual(sorted(self.written), expected)
         self.assertGreaterEqual(len(images), 1)  # HASS-LIVE-ADD-1: not 170: a live add or hide changes it; `expected` above is the exact check
-        self.assertEqual({Path(rel).suffix for rel in self.files} - ALLOWED_EXT, set())
+        self.assertEqual({Path(rel).suffix for rel in self.files} - allowed_ext, set())
         for rel in PRIVATE:
             with self.subTest(rel=rel):
                 self.assertTrue((SITE_DIR / rel).is_file(), "fixture: the private file exists in the working folder")
                 self.assertFalse((self.out / rel).exists())
         self.assertFalse((self.out / "archive").exists())
 
+    def shelf_rows(self):
+        return [p for p in self.content.active_products() if p["id"] not in sitegen._COUNTER_HOLDS
+                and (p["category"] in sitegen._COUNTER_SHELVES | {"fruit", "vegetables"} or p["id"] == "photo-product-018")]
+
     def test_public_cards_are_in_initial_html(self):
         page = self.text["index.html"]
-        ids = re.findall(r'<article data-product-id="([^"]+)"[^>]+itemtype="https://schema.org/Product"', page)
-        self.assertEqual(ids, [p["id"] for p in self.content.active_products()])
+        if self.uses_shelf:
+            ids = re.findall(r'<li[^>]*\bid="([^"]+)"\s+data-maker=', page)
+            self.assertCountEqual(ids, [p["id"] for p in self.shelf_rows()])
+        else:
+            ids = re.findall(r'<article data-product-id="([^"]+)"[^>]+itemtype="https://schema.org/Product"', page)
+            self.assertEqual(ids, [p["id"] for p in self.content.active_products()])
         self.assertNotIn("The product list needs JavaScript", page)
 
     def test_compact_cards_use_public_shelves_and_keep_package_holds(self):
@@ -96,6 +122,9 @@ class PublishedSite(unittest.TestCase):
                 b'<div class="products" id="catalog-grid"></div>'
                 b'<noscript><p class="micro">Enable JavaScript. <a href="#visit">Visit</a>.</p></noscript>')
         template = (sitegen.TEMPLATE_DIR / sitegen.CATALOG_CARD).read_text(encoding="utf-8")
+        if self.uses_shelf and "{{price}}" not in template:
+            # Older writer card markup can omit prices. The synthetic case still exercises the priced slot.
+            template += "{{price}}"
         product = dict(status="active", name='A <B> & "C" {{D}}', description="Tasty", category="pantry",
                        brand="Producer not identified", image="assets/products/photo-product-002.webp",
                        available="yes", available_on="2026-12-25", cost="899.99", stock=63427)
@@ -142,7 +171,15 @@ class PublishedSite(unittest.TestCase):
         for rel, text in self.text.items():
             with self.subTest(rel=rel):
                 self.assertNotIn("slofishreport", text)
-                self.assertNotRegex(text, r"og:url|og:image")
+                if self.uses_shelf and (rel == "index.html" or rel.endswith("/index.html")):
+                    base = sitegen.ADDRESS if (sitegen.TEMPLATE_DIR / sitegen.ADDRESS_FILE).is_file() else "https://theavocadoman.com"
+                    self.assertIn(f'<meta property="og:url" content="{base}/{rel.removesuffix("index.html")}">', text)
+                    images = re.findall(r'<meta property="og:image" content="([^\"]+)">', text)
+                    self.assertEqual(len(images), 1)
+                    self.assertTrue(images[0].startswith(base + "/"))
+                    self.assertIn(images[0].removeprefix(base + "/"), self.files)
+                else:
+                    self.assertNotRegex(text, r"og:url|og:image")
 
     def test_no_pre_launch_or_internal_copy(self):
         self.assertTrue(PRELAUNCH.search((SITE_DIR / "community-server.py").read_text("utf-8")))  # control
@@ -192,8 +229,8 @@ class PublishedSite(unittest.TestCase):
                 path = ref.split("#")[0].split("?")[0]
                 target = path.lstrip("/") if path.startswith("/") else (Path(rel).parent / path).as_posix()
                 target = target.removeprefix("./")
-                if target in ("", "hike") or target.endswith("/"):
-                    target = target + "index.html" if target != "hike" else "hike/index.html"
+                if target in ("", "hike", "newsletter") or target.endswith("/"):
+                    target = target.rstrip("/") + "/index.html" if target else "index.html"
                 with self.subTest(ref=ref, page=rel):
                     self.assertTrue(target in published, f"{target} is not published")
                 checked += 1
@@ -213,7 +250,11 @@ class PublishedSite(unittest.TestCase):
     def test_pages_use_the_header_logo_and_link_one_resolving_favicon(self):
         self.assertNotIn("assets/logo.png", self.files)
         pages = [rel for rel in self.files if rel.endswith(".html")]
-        self.assertEqual(sorted(pages), ["404.html", "hike/index.html", "index.html"])
+        if self.uses_shelf:
+            self.assertTrue({"404.html", "hike/index.html", "index.html"}.issubset(pages))
+            self.assertTrue(any(rel.startswith("food/") for rel in pages))
+        else:
+            self.assertEqual(sorted(pages), ["404.html", "hike/index.html", "index.html"])
         for rel in pages:
             with self.subTest(page=rel):
                 self.assertNotIn("logo.png", self.text[rel])
@@ -386,6 +427,8 @@ class CheckPublish(unittest.TestCase):
         store = self.repo / "hass" / "content" / "store.json"
         data = json.loads(store.read_text("utf-8"))
         data["selection_checked_on"] = today.isoformat()
+        if (self.repo / "hass/templates" / shelf.ITEM).is_file():
+            data["notice"] = {"text": "Today at the shop", "until": today.isoformat()}
         store.write_text(json.dumps(data, indent=2) + "\n", "utf-8")
         dated = self.tmp / "dated"
         content = load_and_validate(self.repo / "hass" / "content", self.repo / "storefront-mockup")

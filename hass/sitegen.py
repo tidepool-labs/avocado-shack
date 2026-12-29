@@ -570,7 +570,6 @@ def newsletter_sources(template_dir, site):
 
 
 def _newsletter_page(content, template_dir, today):
-    from hass.newsletter import insert
     text = (template_dir / NEWSLETTER_PAGE).read_bytes().decode("utf-8")
     parts = front_parts(content.store, template_dir, NEWSLETTER_PAGE)
     signup = (template_dir / "home/newsletter.html").read_bytes().decode("utf-8")
@@ -579,7 +578,10 @@ def _newsletter_page(content, template_dir, today):
         text = text.replace("{{" + key + "}}", value)
     slots = {**store_slots(content.store, today), **front_banner(content.store, template_dir, NEWSLETTER_PAGE, today)}
     page = info_footer(content.store, render_template(text, slots))
-    return _mark_no_club_service(NEWSLETTER_PAGE, insert(page, content.store.get("newsletters", [])).encode("utf-8"))
+    if letters := content.store.get("newsletters"):
+        from hass.newsletter import insert
+        page = insert(page, letters)
+    return _mark_no_club_service(NEWSLETTER_PAGE, page.encode("utf-8"))
 
 
 def newsletter_preview(content, repo, today):
@@ -775,9 +777,8 @@ def _public_catalog(page: bytes, card_template: str, content: Content, market=No
 def _publish_shelf(content: Content, files: dict[str, bytes], site: Path, template_dir: Path, market, today):
     """Expand the opt-in public templates using the same public rows as the market."""
     choices = market or {"opening": [], "produceOpening": [], "heldPictures": [], "shopPhotos": []}
-    products = content.active_products()
-    food = [p for p in products if p["id"] not in _COUNTER_HOLDS
-            and (p["category"] in _COUNTER_SHELVES or p["id"] == "photo-product-018")]
+    products = [p for p in content.active_products() if p["id"] not in _COUNTER_HOLDS]
+    food = [p for p in products if p["category"] in _COUNTER_SHELVES or p["id"] == "photo-product-018"]
     produce = [p for p in products if p["category"] in ("fruit", "vegetables") and p["id"] != "photo-product-018"]
     food = _market_shelf(food, choices["opening"], choices, site)
     produce = _market_shelf(produce, choices["produceOpening"], choices, site)

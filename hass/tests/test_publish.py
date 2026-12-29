@@ -44,6 +44,7 @@ PRELAUNCH = re.compile(r"sandbox|before (?:a public )?launch|during setup|not be
                        r"saved locally|local service|local signup|unsubscribe|proposed mailbox|lorem|ipsum|"
                        r"\bTODO\b|\bFIXME\b", re.I)
 
+FORWARDS = {"hours": "/#store-details", "about": "/#visit", "inventory": "/#market", "gallery": "/", "coming-soon": "/"}
 PLACEHOLDER_EMAILS = {"you@example.com"}
 LOGO_SHA256 = "f958d2890a56b07894f0f53a2826cc9a57fe9c9fcfcef1a91098e419f0277387"  # assets/logo.png, kept unchanged
 # Hosts a published page may link to or name (outbound links only; nothing is loaded from them).
@@ -65,6 +66,10 @@ class PublishedSite(unittest.TestCase):
         cls.out = Path(cls._tmp.name) / "site"
         cls.content, cls.written = _publish(cls.out)
         cls.uses_shelf = (sitegen.TEMPLATE_DIR / shelf.ITEM).is_file()
+        # The former site's paths, published only by a source that names the shop's address; a real page at the same path wins.
+        cls.forwards = {f"{path}/index.html": to for path, to in FORWARDS.items()
+                        if (sitegen.TEMPLATE_DIR / sitegen.ADDRESS_FILE).is_file()
+                        and not cls.content.store.get(sitegen.INFO_PAGES.get(path, ("",))[0], {}).get("shown")}
         cls.files = sorted(p.relative_to(cls.out).as_posix() for p in cls.out.rglob("*") if p.is_file())
         cls.text = {rel: (cls.out / rel).read_text("utf-8") for rel in cls.files if Path(rel).suffix in TEXT_EXT}
 
@@ -75,7 +80,7 @@ class PublishedSite(unittest.TestCase):
     def test_only_the_allowlist_is_published(self):
         images = sorted({p["image"] for p in self.content.active_products()})
         expected = set(sitegen.PUBLISH_GENERATED + sitegen.PUBLISH_PAGES + sitegen.PUBLISH_STATIC + sitegen.PUBLISH_ASSETS)
-        expected |= set(images) | {"community.json"}
+        expected |= set(images) | {"community.json"} | set(self.forwards)
         allowed_ext = ALLOWED_EXT
         if self.uses_shelf:
             expected |= set(sitegen.SHELF_ASSETS) | {"wares.js", "sitemap.xml", "robots.txt"}
@@ -171,7 +176,7 @@ class PublishedSite(unittest.TestCase):
         for rel, text in self.text.items():
             with self.subTest(rel=rel):
                 self.assertNotIn("slofishreport", text)
-                if self.uses_shelf and (rel == "index.html" or rel.endswith("/index.html")):
+                if self.uses_shelf and rel not in self.forwards and (rel == "index.html" or rel.endswith("/index.html")):
                     base = sitegen.ADDRESS if (sitegen.TEMPLATE_DIR / sitegen.ADDRESS_FILE).is_file() else "https://theavocadoman.com"
                     self.assertIn(f'<meta property="og:url" content="{base}/{rel.removesuffix("index.html")}">', text)
                     images = re.findall(r'<meta property="og:image" content="([^\"]+)">', text)
@@ -180,6 +185,18 @@ class PublishedSite(unittest.TestCase):
                     self.assertIn(images[0].removeprefix(base + "/"), self.files)
                 else:
                     self.assertNotRegex(text, r"og:url|og:image")
+
+    def test_old_paths_only_forward_to_the_start_page(self):
+        """They have no logo and no share tags, so everything they may hold is pinned here."""
+        for rel, to in self.forwards.items():
+            with self.subTest(rel=rel):
+                self.assertRegex(self.text[rel], re.compile(
+                    r'<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">'
+                    r'<link rel="canonical" href="https://www\.avoshack\.com/"><meta name="viewport" content="width=device-width,initial-scale=1">\n'
+                    rf'<meta http-equiv="refresh" content="0; url={to}">\n<title>([A-Za-z ]+) · Avocado Shack</title>\n</head>\n'
+                    rf'<body><p><a href="{to}">\1</a></p></body></html>\n\Z'))
+                if "#" in to:
+                    self.assertEqual(self.text["index.html"].count(f'id="{to.removeprefix("/#")}"'), 1)
 
     def test_no_pre_launch_or_internal_copy(self):
         self.assertTrue(PRELAUNCH.search((SITE_DIR / "community-server.py").read_text("utf-8")))  # control
@@ -249,7 +266,7 @@ class PublishedSite(unittest.TestCase):
 
     def test_pages_use_the_header_logo_and_link_one_resolving_favicon(self):
         self.assertNotIn("assets/logo.png", self.files)
-        pages = [rel for rel in self.files if rel.endswith(".html")]
+        pages = [rel for rel in self.files if rel.endswith(".html") and rel not in self.forwards]
         if self.uses_shelf:
             self.assertTrue({"404.html", "hike/index.html", "index.html"}.issubset(pages))
             self.assertTrue(any(rel.startswith("food/") for rel in pages))

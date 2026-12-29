@@ -284,10 +284,9 @@ class Shop:
                                          for alias in (row["name"], row["sku"]) if alias)):
             return reply("Which register item should change? Give its exact name or SKU.")
         price = evidence(text, proposed["price"], kind="money", unit=row["unit"])
-        if (not price or re.search(r"\bby\s*$", text[:price.start()], re.I)
-                or any(match and price.start() < match.end() and match.start() < price.end()
-                             for _, match in matches)
-                or not register_change(without_quotes(text, [price, *(match for _, match in matches)]), pending)):
+        item_spans = sorted((match for _, match in matches if match), key=lambda match: match.end())
+        if (not price or any(price.start() < match.end() and match.start() < price.end() for match in item_spans)
+                or not register_change(text, price, item_spans, row["unit"], pending)):
             return reply("What single new price should I use for this register item?")
         if (row["unit"] and row["unit"].casefold() in {"lb", "lbs", "pound", "kg", "oz", "g", "gram"}
                 and re.search(r"\b(?:each|apiece)\b", text[price.end():], re.I)):

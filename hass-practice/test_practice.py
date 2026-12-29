@@ -72,7 +72,13 @@ class PracticeTests(unittest.TestCase):
             ("Change Small Jam 8 oz to $6 starting Monday", price()),
             ("Please change Small Jam 8 oz to $6 starting in January", price()),
             ("Please set Small Jam 8 oz to $6 after closing", price()),
+            ("Set Small Jam 8 oz to $6 at closing", price()),
+            ("Please set at closing Small Jam 8 oz to $6", price()),
+            ("Set Small Jam 8 oz to $6 in a week", price()),
+            ("Set Small Jam 8 oz in a week to $6", price()),
             ("Increase Small Jam 8 oz by $6", price()),
+            ("Increase Small Jam 8 oz $6", price()),
+            ("Increase Small Jam 8 oz $6 more", price()),
             ("Set Small Jam 8 oz, current price is $6", price()),
             ("Change the website price of Small Jam 8 oz to $6", price()),
         ):
@@ -168,7 +174,9 @@ class PracticeTests(unittest.TestCase):
         for caption in ("Fig jam. Bought it for $2; tell me the selling price later.",
                         "Fig jam. I purchased it for $2.", "Fig jam. The supplier charged me $2.",
                         "Fig jam. The vendor’s invoice shows $2.",
-                        "Fig jam, sell it, the invoice is $2"):
+                        "Fig jam, sell it, the invoice is $2",
+                        "Fig jam, sell it and the bill is $2",
+                        "Fig jam, sell it for $2 more"):
             result = self.shop.turn(caption, listing("Fig jam", "$2", 200), b"pixels")
             self.assertEqual(result["text"], "What should one item sell for?")
             self.assertNotIn("preview", result)

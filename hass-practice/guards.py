@@ -35,9 +35,15 @@ MONEY_ROLE = re.compile(
     r"\b(?P<purchase>bought|buy|paid|purchas(?:e[ds]?|ing)|cost|wholesale|invoice|supplier|picked up|got)\b"
     r"|\b(?P<selling>sell(?:ing)?|retail|list|charge(?!\s+(?:me|us))|put (?:it|them) out)\b", re.I)
 BARE_PRICE_WORDS = set("at for each please this that one make it now actually".split())
-REQUEST_LEAD = {"hey", "hi", "please", "can", "could", "will", "would", "you", "let's", "go", "ahead",
+SELLING_LINK = set("at for it them these this one each a item price is should be of only".split())
+REGISTER_LINK = set("to at down up the new register price is should be needs".split())
+REGISTER_TAIL = set("each per for item unit the register till practice copy please now".split())
+SELLING_TAIL = set("each per for item unit please now apiece retail".split())
+RELATIVE_CHANGE = {"bump", "raise", "lower", "reduce", "increase", "drop"}
+REQUEST_LEAD = {"hey", "hi", "please", "can", "could", "will", "would", "you", "we", "let's", "go", "ahead",
                 "in", "the", "practice", "copy", "register", "actually", "instead", "correction"}
 CORRECTION_WORDS = BARE_PRICE_WORDS | {"instead", "scratch", "correction", "sorry", "no"}
+REGISTER_OBJECT = {"of", "on", "for", "sku", "item", "till", "it", "this", "that"}
 CLAUSE = re.compile(r"[,;\n]|[.!?]\s+")
 
 
@@ -121,13 +127,17 @@ def evidence(text, entry, *, kind, unit=None):
     return span
 
 
-def without_quotes(text, spans):
+def redact_quotes(text, spans):
     residue = list(text)
     for span in spans:
         if span:
             residue[span.start():span.end()] = " " * len(span[0])
+    return "".join(residue)
+
+
+def without_quotes(text, spans):
     return re.sub(r"\b(?:each|one) (?:item|jar|bottle|bag|pack|bar|piece)\b|\b(?:each|this|that) one\b",
-                  " ", "".join(residue), flags=re.I)
+                  " ", redact_quotes(text, spans), flags=re.I)
 
 
 def uncovered(remainder):
@@ -138,15 +148,27 @@ def words(text):
     return set(re.findall(r"\w+(?:'\w+)?", text.casefold().replace("’", "'")))
 
 
-def register_change(remainder, pending):
+def register_change(text, price, item_spans, unit, pending):
     """Require a direct request or an unambiguous correction of a pending price."""
+    owner_words = redact_quotes(text, item_spans)
+    suffix = words(owner_words[price.end():])
+    if not suffix <= (REGISTER_TAIL | words(unit or "")):
+        return False
+    preceding_items = [span for span in item_spans if span.end() <= price.start()]
+    link = words(owner_words[preceding_items[-1].end() if preceding_items else 0:price.start()])
+    if preceding_items and not link <= REGISTER_LINK:
+        return False
+    remainder = without_quotes(text, [price, *item_spans])
     if REGISTER_CONFLICT.search(remainder) or uncovered(remainder):
         return False
     preceding = set()
     for clause in CLAUSE.split(remainder):
         if cue := REGISTER_CHANGE.search(clause):
             prefix = words(clause[:cue.start()])
-            if prefix <= REQUEST_LEAD and preceding <= (REQUEST_LEAD | CORRECTION_WORDS):
+            rest = words(clause[cue.end():])
+            if (prefix <= REQUEST_LEAD and preceding <= (REQUEST_LEAD | CORRECTION_WORDS)
+                    and (cue[0].casefold() not in RELATIVE_CHANGE or link & {"to", "at"})
+                    and rest <= (REQUEST_LEAD | REGISTER_OBJECT | REGISTER_LINK | REGISTER_TAIL | words(unit or ""))):
                 return True
         preceding.update(words(clause))
     return bool(pending and CORRECTION.search(remainder) and words(remainder) <= CORRECTION_WORDS)
@@ -158,6 +180,8 @@ def money_role(text, span):
     clause = CLAUSE.split(text[:span.start()])[-1]
     for cue in MONEY_ROLE.finditer(clause):
         role = cue.lastgroup
+        if role == "selling" and not words(clause[cue.end():]) <= SELLING_LINK:
+            role = "unverified"
     suffix = re.match(r"\s+(retail|wholesale|(?:purchase )?cost)\b", text[span.end():], re.I)
     if suffix:
         return "selling" if suffix[1].casefold() == "retail" else "purchase"
@@ -166,6 +190,7 @@ def money_role(text, span):
 
 def selling_amount(text, price, remainder, waiting):
     role = money_role(text, price)
-    return role == "selling" or role is None and (
+    tail = words(CLAUSE.split(text[price.end():])[0])
+    return role == "selling" and tail <= SELLING_TAIL or role is None and (
         words(remainder) <= BARE_PRICE_WORDS
         or waiting and CORRECTION.search(remainder) and words(remainder) <= CORRECTION_WORDS)

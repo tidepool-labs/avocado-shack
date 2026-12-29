@@ -3,7 +3,7 @@
 One small Cloudflare Worker at `club.avoshack.com` with one D1 database (AGE-10269), in the Cloudflare account that holds avoshack.com.
 The shop's pages stay static files in another account, at `www.avoshack.com`; only they (and the old name, until it goes) may use the forms.
 It replaces the local [community-server.py](../../storefront-mockup/community-server.py) on the public site and keeps its rules.
-**The forms are closed** until `OPEN` in [wrangler.jsonc](wrangler.jsonc) says `"yes"`.
+**The forms are open** while `OPEN` in [wrangler.jsonc](wrangler.jsonc) says `"yes"`. The pages show them while the website's release source has `hass/templates/home/club.json`.
 
 | Address | What it does |
 | --- | --- |
@@ -51,7 +51,9 @@ The first deploy makes the database and the DNS name; later ones find them by na
 
 **Undo:** in the dashboard, Deployments, Rollback; or take off the domain `club.avoshack.com`. The pages then say that sign-up isn't open. The data stays.
 
-**Opening**, in one change, after a real entry went all the way at the test address: `"OPEN": "yes"`, `"workers_dev": false`, `HIKES` at www.avoshack.com, the marker and the content policy in the pages, and the privacy words.
+**Opening:** first this service, then the pages. Deploy, check that `/api` says `"acceptsSubmissions":true` and that the `workers.dev` address is gone, and only then publish the website with `club.json`.
+
+**Closing:** the other way round, first the pages. In a hurry the service alone: `"OPEN": "no"` and deploy. The forms then say that sign-up isn't open; links in mails that are out still work.
 
 ## Known limits
 

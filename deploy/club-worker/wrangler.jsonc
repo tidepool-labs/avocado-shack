@@ -3,18 +3,18 @@
   "name": "avoshack-club",
   "main": "worker.mjs",
   "compatibility_date": "2026-12-22",
-  // The test address. It goes off ("workers_dev": false) in the change that says OPEN: "yes".
-  "workers_dev": true,
+  // The test address takes anybody's entry, so it is off while the forms are open.
+  "workers_dev": false,
   "preview_urls": false,
   "routes": [{ "pattern": "club.avoshack.com", "custom_domain": true }],
   "vars": {
     "HOME": "https://club.avoshack.com",
     // The only pages that may use the forms.
     "SHOPS": ["https://www.avoshack.com", "https://theavocadoman.com"],
-    // The hikes as Hass published them. The old name goes when it is given up.
-    "HIKES": "https://theavocadoman.com/community.json",
+    // The hikes as Hass published them.
+    "HIKES": "https://www.avoshack.com/community.json",
     // "yes" only after a real entry has gone all the way: mail, link, on the list, off again.
-    "OPEN": "no"
+    "OPEN": "yes"
   },
   // No id, on purpose: the first deploy makes the database, later ones find it.
   "d1_databases": [{ "binding": "DB", "database_name": "avoshack-club" }],

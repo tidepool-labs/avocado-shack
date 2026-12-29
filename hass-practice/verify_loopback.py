@@ -74,12 +74,13 @@ def fingerprints(targets):
     return checked
 
 
-def call(port, route, value=None, origin=None, image=None):
+def call(port, route, value=None, origin=None, image=None, host=None):
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=28)) as conn:
+        headers = {"Host": host} if host else {}
         if value is None and image is None:
-            conn.request("GET", route)
+            conn.request("GET", route, headers=headers)
         else:
-            headers = {"Origin": origin or f"http://127.0.0.1:{port}"}
+            headers["Origin"] = origin or f"http://127.0.0.1:{port}"
             headers["Content-Type"] = "image/jpeg" if image is not None else "application/json"
             conn.request("POST", route, image if image is not None else json.dumps(value), headers)
         response = conn.getresponse()
@@ -108,7 +109,8 @@ def run(directory, roots, files):
     try:
         with subprocess.Popen(
             ["/usr/bin/strace", "-f", "-qq", "-o", str(trace), "-e", "trace=%file,connect,mount",
-             sys.executable, "-B", str(HERE / "serve.py"), "--snapshot", str(private), "--port", str(port)],
+             sys.executable, "-B", str(HERE / "serve.py"), "--snapshot", str(private), "--port", str(port),
+             "--browser-origin", "https://practice.example.invalid"],
             start_new_session=True,
         ) as process:
             try:
@@ -125,10 +127,13 @@ def run(directory, roots, files):
                 assert code == 200 and b"Practice copy, nothing changes in the shop" in html
                 assert call(port, "/../manifest.json")[0] == 404
                 assert call(port, "/turn", {"text": "what is the price?"}, origin="https://example.invalid")[0] == 403
+                assert call(port, "/", host="practice.example.invalid")[0] == 200
+                assert call(port, "/", host="other.example.invalid")[0] == 403
                 _, read = call(port, "/turn", {"text": "What is the price of Small Jam 8 oz?"})
                 assert read["facts"] and read["facts"][0]["value"] == "$5.50 per jar", read
                 assert read["facts"][0]["date"]
-                _, missing = call(port, "/turn", {"text": "How much did we sell? What were yesterday's sales?"})
+                _, missing = call(port, "/turn", {"text": "How much did we sell? What were yesterday's sales?"},
+                                  host="practice.example.invalid", origin="https://practice.example.invalid")
                 assert "Sales are missing" in missing["text"] and not missing["facts"], missing
                 _, preview = call(port, "/turn", {"text": "Set Small Jam 8 oz to $6"})
                 assert preview["facts"][-1]["value"] == "$6.00" and preview.get("preview"), preview
@@ -137,10 +142,16 @@ def run(directory, roots, files):
                 assert call(port, "/yes", {"id": preview["preview"]})[1] == receipt
                 _, undone = call(port, "/undo", {"id": receipt["undo"]})
                 assert undone["facts"][0]["value"] == "$5.50", undone
+                _, stale = call(port, "/turn", {"text": "Set Small Jam 8 oz to $6"})
                 _, upload = call(port, "/upload", image=encoded.getvalue())
                 assert upload.get("photo"), upload
                 image_code, uploaded = call(port, "/" + upload["photo"])
                 assert image_code == 200 and uploaded[:4] == b"RIFF" and uploaded[8:12] == b"WEBP"
+                assert "no longer" in call(port, "/yes", {"id": stale["preview"]})[1]["text"]
+                _, stale = call(port, "/turn", {"text": "Set Small Jam 8 oz to $6"})
+                denied = call(port, "/turn", {"text": "Please use owner@example.invalid"})[1]
+                assert "Remove contact" in denied["text"] and not denied["facts"]
+                assert "no longer" in call(port, "/yes", {"id": stale["preview"]})[1]["text"]
             finally:
                 os.killpg(process.pid, 15)
                 process.wait(timeout=10)
@@ -159,8 +170,9 @@ def run(directory, roots, files):
                   files_with_background_stat_changes=changed,
                   real_shop_opens=0, outgoing_tcp_connects=len(network), destination="local Qwen",
                   elapsed_seconds=round(monotonic() - start, 2),
-                  checks=["page", "origin guard", "path guard", "dated read", "missing sales",
-                          "preview", "yes and retry", "undo", "photo upload and readback"])
+                  checks=["page", "origin guard", "approved HTTPS host and origin", "path guard", "dated read",
+                          "missing sales", "preview", "yes and retry", "undo", "photo upload and readback",
+                          "photo and privacy-stop supersede old previews"])
     (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result))
 

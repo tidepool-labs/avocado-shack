@@ -5,6 +5,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal
 from html.parser import HTMLParser
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,29 @@ def label(value, limit=140):
         if 0 < len(value) <= limit and value.isprintable() and not CONTACT.search(value):
             return value
     return None
+
+
+def review_digest(scope, value):
+    data = value.encode() if isinstance(value, str) else value
+    return sha256(scope.encode() + b"\x00" + data).hexdigest()
+
+
+class Reviewed:
+    def __init__(self, path):
+        self.as_of, self.digests = None, set()
+        if path:
+            if path.stat().st_mode & 0o077 or path.stat().st_uid != os.getuid():
+                raise ValueError("Use a private, owner-held content review file.")
+            raw, _ = read_bytes(path)
+            packet = json.loads(raw)
+            self.as_of = timestamp(packet["reviewed_at"])
+            if not self.as_of or not isinstance(packet["allowed"], list) or not all(
+                    isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest) for digest in packet["allowed"]):
+                raise ValueError("Content review file is invalid.")
+            self.digests = set(packet["allowed"])
+
+    def covers(self, scope, value):
+        return value is not None and review_digest(scope, value) in self.digests
 
 
 def amount(value):
@@ -98,7 +122,7 @@ def put_entry(manifest, kind, path, when, rows, omitted, result="included"):
                                     omitted=omitted, result=result))
 
 
-def clover(path, output, manifest):
+def clover(path, output, manifest, review):
     if not regular(path):
         put_entry(manifest, "Register items and stock history", path, None, 0, "Cache unavailable", "missing")
         return
@@ -112,7 +136,7 @@ def clover(path, output, manifest):
         ids = {}
         for upstream_id, name, cents, price_type, unit, stock, stock_ms, hidden, available in rows:
             safe_name = label(name)
-            if not safe_name or hidden or not available:
+            if hidden or not available or not review.covers("register item", safe_name):
                 continue
             key = f"register:{len(ids) + 1}"
             ids[upstream_id] = key
@@ -120,8 +144,10 @@ def clover(path, output, manifest):
             if type(stock_ms) is int and 0 < stock_ms <= 4_102_444_800_000:
                 stock_at = datetime.fromtimestamp(stock_ms / 1000, timezone.utc).isoformat(timespec="seconds")
             valid_price = type(cents) is int and 0 <= cents <= 10_000_000 and price_type in {"FIXED", "PER_UNIT"}
+            safe_unit = label(unit, 40)
             output.execute("INSERT INTO item VALUES (?,?,?,?,?,?,?,?,?,?)",
-                           (key, safe_name, label(unit, 40), cents if valid_price else None, amount(stock), when,
+                           (key, safe_name, safe_unit if review.covers("unit", safe_unit) else None,
+                            cents if valid_price else None, amount(stock), when,
                             stock_at, "Register cache", None, 0))
         history_sql = "SELECT taken, id, stock FROM snapshots ORDER BY taken"
         history = [(ids[key], stamp, count) for taken, key, stock in raw.execute(history_sql)
@@ -129,12 +155,12 @@ def clover(path, output, manifest):
         output.executemany("INSERT INTO stock_history VALUES (?,?,?)", history)
     put_entry(manifest, "Register items", path, when, len(ids),
               "Merchant/environment, item IDs, SKUs, categories and hidden/unavailable rows. "
-              f"{len(rows) - len(ids)} restricted or invalid rows.")
+              f"{len(rows) - len(ids)} unreviewed, restricted or invalid rows.")
     put_entry(manifest, "Register stock history", path, when, len(history),
               "Restricted items and sync marker rows. Stock observations are not sales.")
 
 
-def website(path, site_name, prefix, output, manifest):
+def website(path, site_name, prefix, output, manifest, review):
     if not regular(path):
         put_entry(manifest, "Website catalog", path, None, 0, "Catalog missing", "missing")
         return {}
@@ -155,7 +181,8 @@ def website(path, site_name, prefix, output, manifest):
         if not isinstance(entry, dict):
             continue
         item_id, name = entry.get("id"), label(entry.get("name"))
-        if not isinstance(item_id, str) or not SAFE_ID.fullmatch(item_id) or not name or item_id in keys:
+        if (not isinstance(item_id, str) or not SAFE_ID.fullmatch(item_id) or item_id in keys
+                or not review.covers(site_name, name)):
             continue
         if prefix == "web" and entry.get("status") not in {
                 None, "live", "active", "published", "listed", "in-stock", "confirmed", "ready"}:
@@ -172,13 +199,17 @@ def website(path, site_name, prefix, output, manifest):
                 image = str(asset.relative_to(path.parent))
                 photos.add((image, asset))
         # Archived catalog prices are not evidence of the register's current price.
+        unit = label(entry.get("unit"), 40)
         output.execute("INSERT INTO item VALUES (?,?,?,?,?,?,?,?,?,?)",
-                       (key, name, label(entry.get("unit"), 40), None, None, when, None, site_name, image, 0))
+                       (key, name, unit if review.covers("unit", unit) else None,
+                        None, None, when, None, site_name, image, 0))
     count = 0
     for image, asset in sorted(photos):
         try:
             content, photo_date = read_bytes(asset)
             clean = webp(content)
+            if not review.covers("listing photo", clean):
+                raise ValueError("Photo pixels have not been reviewed.")
         except (OSError, ValueError):
             output.execute("UPDATE item SET photo=NULL WHERE source=? AND photo=?", (site_name, image))
             continue
@@ -187,7 +218,7 @@ def website(path, site_name, prefix, output, manifest):
         output.execute("UPDATE item SET photo=? WHERE source=? AND photo=?", (asset_id, site_name, image))
         count += 1
     put_entry(manifest, site_name, path, when, len(keys),
-              f"{len(entries)-len(keys)} unlisted, invalid or restricted rows. Free-text notes, identity fields, "
+              f"{len(entries)-len(keys)} unreviewed, unlisted, invalid or restricted rows. Free-text notes, identity fields, "
               "historical prices without confirmed applicability and stock promises omitted.")
     put_entry(manifest, "Reviewed listing photos", path.parent / "assets/products", when, count,
               "Only catalog-linked photos, resized and stripped of metadata. Other images need product/privacy review.")
@@ -216,7 +247,7 @@ class Headings(HTMLParser):
             self.heading = None
 
 
-def pages(root, paths, output, manifest, source):
+def pages(root, paths, output, manifest, source, review):
     count = 0
     dates = []
     for relative in paths:
@@ -226,7 +257,8 @@ def pages(root, paths, output, manifest, source):
         content, when = read_bytes(path)
         parser = Headings()
         parser.feed(content.decode(errors="replace"))
-        checked = list(dict.fromkeys(parser.headings))
+        checked = list(dict.fromkeys(heading for heading in parser.headings
+                                     if review.covers(source, heading)))
         if checked:
             output.execute("INSERT INTO page VALUES (?,?,?,?)", (relative, source, when, json.dumps(checked)))
             dates.append(when)
@@ -296,28 +328,30 @@ CREATE TABLE photo(id TEXT PRIMARY KEY,source TEXT,as_of TEXT,bytes BLOB);
 """
 
 
-def make_snapshot(destination, state, shared, intake):
+def make_snapshot(destination, state, shared, intake, review):
     os.umask(0o077)
     if destination != destination.resolve() or not stat.S_ISDIR(destination.parent.stat().st_mode):
         raise ValueError("Snapshot destination must be a new directory under an existing, resolved parent.")
     destination.mkdir(mode=0o700)
-    manifest = dict(version=1, snapshot_started=now(), sources=[], exclusions=[
+    manifest = dict(version=2, snapshot_started=now(), content_review_as_of=review.as_of, sources=[], exclusions=[
         "Keys, logins, host settings, staff, subscribers, customers and card data are outside the copy.",
+        "Free-text labels, units, headings and photo pixels require a match to the private content review file.",
         "No raw conversations or identity data. The blind reader supplies only the masked test requests they select.",
         "Unreviewed intake photos, private drafts and receipt attachments remain at their source.",
         "No live calls. Sales are missing. Stock history and change receipts are not sales evidence.",
     ])
     with closing(sqlite3.connect(destination / "practice.sqlite3")) as output, output:
         output.executescript(SCHEMA)
-        clover(state / "state/clover/cache.sqlite3", output, manifest)
+        clover(state / "state/clover/cache.sqlite3", output, manifest, review)
         current = shared / "theavocadoman-site"
-        site_ids = website(current / "catalog-products.js", "Local website catalog", "web", output, manifest)
+        site_ids = website(current / "catalog-products.js", "Local website catalog", "web", output, manifest, review)
         archive_ids = website(shared / "runtime/storefront-mockup/catalog.json", "Archived catalog candidates", "archive",
-                              output, manifest)
-        pages(current, ["index.html", "hike/index.html", "newsletter/index.html"], output, manifest, "Local website pages")
+                              output, manifest, review)
+        pages(current, ["index.html", "hike/index.html", "newsletter/index.html"], output, manifest,
+              "Local website pages", review)
         pages(intake / "old-site-1228/avoshack.com", ["index.html", "hours/index.html", "about/index.html",
               "gallery/index.html", "inventory/index.html", "coming-soon/index.html"], output, manifest,
-              "December website export")
+              "December website export", review)
         conversation(state / "state/conversation.sqlite3", {**archive_ids, **site_ids}, output, manifest)
         receipts(state / "state/clover/journal.sqlite3", output, manifest)
         put_entry(manifest, "Sales", "Local sales coverage", None, 0,
@@ -342,8 +376,11 @@ def main():
     parser.add_argument("--share", type=Path, required=True)
     parser.add_argument("--intake", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--review", type=Path, help="Private reviewed label and photo digests")
     args = parser.parse_args()
-    result = make_snapshot(args.output.absolute(), args.state.absolute(), args.share.absolute(), args.intake.absolute())
+    review = Reviewed(args.review.absolute() if args.review else None)
+    result = make_snapshot(args.output.absolute(), args.state.absolute(), args.share.absolute(), args.intake.absolute(),
+                           review)
     for entry in result["sources"]:
         print(entry["kind"], entry["rows"], entry["as_of"] or "undated", entry["result"])
 

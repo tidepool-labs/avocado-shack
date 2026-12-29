@@ -148,7 +148,7 @@ class Shop:
     def find_page(self, query):
         query = normalized(query)
         facts = []
-        for entry in self.db.execute("SELECT * FROM page ORDER BY source,path"):
+        for entry in self.db.execute("SELECT * FROM page ORDER BY source='Local website pages' DESC,source,path"):
             headings = json.loads(entry["headings"])
             path = "home" if entry["path"] == "index.html" else entry["path"].removesuffix("/index.html")
             if any(query in normalized(value) for value in [path, *headings]) or query in {"pages", "website"}:
@@ -197,7 +197,7 @@ class Shop:
 
     def turn(self, message, proposed):
         with self.transaction():
-            self.db.execute("UPDATE change SET state='superseded' WHERE state='preview'")
+            self.supersede()
             if SALES_REQUEST.search(message):
                 result = reply(SALES)
             else:
@@ -220,6 +220,9 @@ class Shop:
                         result = reply(UNKNOWN)
             self.record(result)
         return result
+
+    def supersede(self):
+        self.db.execute("UPDATE change SET state='superseded' WHERE state='preview'")
 
     def record(self, response):
         self.db.execute("INSERT INTO turn(response) VALUES (?)", (json.dumps(response),))

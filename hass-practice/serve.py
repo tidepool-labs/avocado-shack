@@ -87,13 +87,21 @@ def broker(channel, brain):
             send(stream, result)
 
 
+def https_origin(value):
+    if (value and not re.fullmatch(r"https://[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?", value)
+            or value and urlsplit(value).port == 0):
+        raise ValueError("The approved browser origin must be an exact HTTPS origin.")
+    return value
+
+
 class Page(HTTPServer):
-    def __init__(self, listener, brain, root):
+    def __init__(self, listener, brain, root, browser_origin):
         super().__init__(listener.getsockname(), Handler, bind_and_activate=False)
         self.socket.close()
         self.socket = listener
         self.brain = brain
         self.root = root
+        self.browser_origin = browser_origin
         self.timeout = 5
 
     def get_request(self):
@@ -110,9 +118,14 @@ class Handler(BaseHTTPRequestHandler):
     def headers_ok(self, post=False):
         port = self.server.server_address[1]
         host = self.headers.get("Host", "")
-        if host not in {f"127.0.0.1:{port}", f"localhost:{port}"}:
+        local_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        proxy = self.server.browser_origin
+        proxy_host = urlsplit(proxy).netloc if proxy else None
+        if host not in local_hosts and host != proxy_host:
             return False
-        if post and self.headers.get("Origin") != f"http://{host}":
+        origin = self.headers.get("Origin")
+        proxy_origin_ok = proxy and origin == proxy and (host == proxy_host or host in local_hosts)
+        if post and not (proxy_origin_ok or host in local_hosts and origin == f"http://{host}"):
             return False
         return self.headers.get("Sec-Fetch-Site") not in {"cross-site", "same-site"}
 
@@ -216,7 +229,11 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(message, str) or not message.strip() or len(message) > MAX_TURN:
             raise ValueError("Invalid message")
         if PRIVACY.search(message):
-            return reply("Use shop details only. Remove contact or login information and try again.")
+            with shop.transaction():
+                shop.supersede()
+                result = reply("Use shop details only. Remove contact or login information and try again.")
+                shop.record(result)
+            return result
         if not SALES_REQUEST.search(message):
             previous = shop.db.execute("SELECT response FROM turn ORDER BY id DESC LIMIT 1").fetchone()
             item = json.loads(previous["response"]).get("focus", "") if previous else ""
@@ -235,6 +252,7 @@ class Handler(BaseHTTPRequestHandler):
         clean = webp(data)
         date = clock()
         with shop.transaction():
+            shop.supersede()
             ref = shop.db.execute("INSERT INTO upload(date,bytes) VALUES (?,?)", (date, clean)).lastrowid
             result = reply("Photo saved in this practice session. I can show it here.", [
                 fact("Upload", "Product photo", date, "Practice upload")
@@ -243,15 +261,15 @@ class Handler(BaseHTTPRequestHandler):
         return result
 
 
-def child():
+def child(browser_origin):
     # Descriptors 0 and 1 were opened by the launcher. There are no network routes
     # in the child namespace and no host user directories in its filesystem.
     with socket.socket(fileno=0) as brain, brain.makefile("rwb") as stream:
-        with Page(socket.socket(fileno=1), stream, Path("/practice")) as server:
+        with Page(socket.socket(fileno=1), stream, Path("/practice"), browser_origin) as server:
             server.serve_forever()
 
 
-def launch(snapshot, port, brain):
+def launch(snapshot, port, brain, browser_origin):
     snapshot = snapshot.absolute()
     allowed = {"manifest.json", "practice.sqlite3", "practice.sqlite3-journal", "practice.sqlite3-wal",
                "practice.sqlite3-shm"}
@@ -269,7 +287,7 @@ def launch(snapshot, port, brain):
         "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
         "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
         "--ro-bind", str(HERE), "/app", "--bind", str(snapshot), "/practice", "--chdir", "/app",
-        "/usr/bin/python3", "-IB", "/app/entry.py",
+        "/usr/bin/python3", "-IB", "/app/entry.py", browser_origin or "",
     ]
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -297,7 +315,9 @@ if __name__ == "__main__":
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--brain", choices=("qwen", "offline"), default="qwen")
+    parser.add_argument("--browser-origin", type=https_origin,
+                        help="Exact approved HTTPS origin for the existing private reverse proxy")
     options = parser.parse_args()
     if not 1024 <= options.port <= 65535:
         parser.error("Use an unprivileged loopback port.")
-    raise SystemExit(launch(options.snapshot, options.port, options.brain))
+    raise SystemExit(launch(options.snapshot, options.port, options.brain, options.browser_origin))

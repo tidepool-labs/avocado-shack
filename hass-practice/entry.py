@@ -5,4 +5,4 @@ sys.path.insert(0, "/app")
 
 from serve import child
 
-child()
+child(sys.argv[1])

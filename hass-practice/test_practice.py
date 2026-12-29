@@ -6,7 +6,7 @@ import sqlite3
 import unittest
 
 from shop import SALES, Shop
-from snapshot import SCHEMA, backup, conversation, receipts
+from snapshot import SCHEMA, Reviewed, backup, clover, conversation, receipts, review_digest
 
 
 def fixture(folder):
@@ -109,6 +109,36 @@ class PracticeTests(unittest.TestCase):
             self.assertEqual(self.shop.db.execute("SELECT unit_cost FROM cost").fetchone()[0], "2.000000")
             self.assertEqual(self.shop.db.execute("SELECT count(*) FROM history").fetchone()[0], 3)
             self.assertEqual(json.loads(json.dumps(manifest))["sources"][0]["rows"], 1)
+
+    def test_review_filters_unknown_names_and_changed_photo_pixels(self):
+        source = self.directory / "cache-source.sqlite3"
+        packet = self.directory / "review.json"
+        packet.write_text(json.dumps({
+            "reviewed_at": "2026-12-28", "allowed": [
+                review_digest("register item", "Apricot jam"), review_digest("listing photo", b"reviewed pixels")
+            ]
+        }))
+        packet.chmod(0o600)
+        review = Reviewed(packet)
+        self.assertTrue(review.covers("listing photo", b"reviewed pixels"))
+        self.assertFalse(review.covers("listing photo", b"different pixels"))
+        self.assertFalse(Reviewed(None).covers("register item", "Apricot jam"))
+        with closing(sqlite3.connect(source)) as live:
+            live.executescript("""
+                CREATE TABLE meta(key,value);
+                INSERT INTO meta VALUES('asOf','2026-12-28');
+                CREATE TABLE items(id,name,price_cents,price_type,unit_name,stock,stock_modified,hidden,available);
+                INSERT INTO items VALUES('a','Apricot jam',600,'FIXED','jar','9',NULL,0,1);
+                INSERT INTO items VALUES('b','Customer One',800,'FIXED','jar','15',NULL,0,1);
+                CREATE TABLE snapshots(taken,id,stock);
+                INSERT INTO snapshots VALUES('2026-12-28','a','9');
+                INSERT INTO snapshots VALUES('2026-12-28','b','15');
+            """)
+        with closing(sqlite3.connect(":memory:")) as projected:
+            projected.executescript(SCHEMA)
+            clover(source, projected, {"sources": []}, review)
+            self.assertEqual(projected.execute("SELECT name,unit FROM item").fetchall(), [("Apricot jam", None)])
+            self.assertEqual(projected.execute("SELECT count(*) FROM stock_history").fetchone()[0], 1)
 
 
 if __name__ == "__main__":

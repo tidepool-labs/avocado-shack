@@ -74,7 +74,7 @@ async function respond(endpoint, body, image = false) {
       body: image ? body : JSON.stringify(body),
     });
     const card = await response.json();
-    if (response.ok && endpoint !== "upload") {
+    if (response.ok) {
       for (const action of conversation.querySelectorAll(".actions")) action.remove();
     }
     show(card);

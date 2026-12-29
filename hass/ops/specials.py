@@ -103,6 +103,7 @@ def _save(content, specials, before, *, today):
 
 
 def _add(content, args, ctx):
+    from hass import weekly
     today = shop_today(ctx.now)
     title, deal = args["title"], args["deal"]
     if refused := _text_problems(title, deal):
@@ -115,6 +116,9 @@ def _add(content, args, ctx):
         return refused
     specials = copy.deepcopy(_list(content))
     live = [sp for sp in specials if (iso_day(sp["end"]) or today) >= today]
+    # A priced add at capacity previews the finished rows it replaces. There is no cleanup switch.
+    if len(specials) == MAX_SPECIALS_STORED and weekly.PRICE.fullmatch(deal):
+        specials = live
     if len(specials) >= MAX_SPECIALS_STORED:
         return Refused(f"there are already {len(specials)} saved specials; clear the finished ones first")
     if any(_spaced(sp["title"]).casefold() == _spaced(title).casefold() and iso_day(sp["end"]) >= today for sp in live):

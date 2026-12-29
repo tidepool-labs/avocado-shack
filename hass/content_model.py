@@ -523,7 +523,9 @@ def special_text_problem(value, *, deal=False) -> str | None:
     if any(c in value for c in LINE_SEPARATORS):
         return "must be one line"
     if sum(c.isalpha() for c in value) < 3:
-        return "needs at least 3 letters"
+        from hass.weekly import PRICE
+        if not (deal and PRICE.fullmatch(value)):
+            return "needs at least 3 letters"
     for bad in SPECIAL_FORBIDDEN:
         if bad in value:
             return f"contains forbidden text {bad!r}"

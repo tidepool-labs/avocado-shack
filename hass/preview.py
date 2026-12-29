@@ -132,6 +132,9 @@ def target_for(record: dict, today=None, *, store=None) -> dict:
                  if before.get("phone") != after.get("phone") else {})  # AV1222-04
         shown = ({"specials": [{"title": sp["title"], "deal": sp["deal"]} for sp in active_specials(after, day)]}
                  if before.get("specials") != after.get("specials") else {})  # AVO-SPECIALS-1: what the page shows today
+        # An offer-only card can be checked on both homepage layouts without relying on unrelated hero text.
+        if shown and {k: v for k, v in before.items() if k != "specials"} == {k: v for k, v in after.items() if k != "specials"}:
+            shown["specialDays"] = [sp["end"] for sp in active_specials(after, day)]
         return {"kind": "store", **phone, **shown, **({"homeImageCleared": True} if cleared else {}), "hours": list(after.get("hours") or []),
                 "streetAddress": after.get("streetAddress", ""), "town": after.get("town", ""),
                 "headline": list(after.get("headline") or []), "story": after.get("story"),
@@ -365,7 +368,8 @@ class Previewer:
                                 "OUT": str(shot), "VIEWPORT": name,
                                 **{k: self.env[k] for k in PASS_THROUGH if self.env.get(k)}}
                     try:
-                        proc = subprocess.run([self.env.get("NODE") or "node", str(SCRIPT)], env=node_env, cwd=tmp, capture_output=True,
+                        script = SCRIPT.with_name("specials_screenshot.cjs") if "specialDays" in target else SCRIPT
+                        proc = subprocess.run([self.env.get("NODE") or "node", str(script)], env=node_env, cwd=tmp, capture_output=True,
                                               text=True, timeout=CAPTURE_TIMEOUT)
                         ran = not proc.returncode and shot.is_file()
                         data = shot.read_bytes() if ran else b""  # admitted once; these bytes are what gets copied

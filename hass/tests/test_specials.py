@@ -296,7 +296,208 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(claims.unstated(draft, "add a special: Organic eggs, free sample Saturday", {}), [])
         priced = {"ops": [{"op": ADD, "args": {}}], "records": [{"collection": "store", "key": "store", "before": dict(STORE),
                   "after": {**STORE, "specials": [special()]}}]}
-        self.assertIn("protected sentences: prices", live_policy.check(priced))  # a deal price never goes live from chat
+        self.assertIn("protected sentences: prices", live_policy.check(priced))  # no matching typed operation
+
+
+class OwnerOffers(unittest.TestCase):
+    from hass.tests.test_simple_brain import Simple as _Owner
+    chat, say, waiting = _Owner.chat, _Owner.say, _Owner.waiting
+
+    def test_whole_owner_offer_approval_expiry_and_undo(self):
+        chat, brain = self.chat()
+        chat.now += timedelta(days=1)  # Monday
+        chat.conv.settings["liveSite"] = "fixture.example.invalid"
+        page = chat.kit.wt / INDEX
+        before = page.read_bytes()
+        result, replies = self.say(chat, "strawberries 2 for 7 through Sunday")
+        self.assertEqual(result, "proposed", replies)
+        card, = self.waiting(chat)
+        for phrase in ("strawberries", "2 for 7", "2026-11-15", "yes " + card["code"]):
+            self.assertIn(phrase, " ".join(replies))
+        self.assertEqual(page.read_bytes(), before)
+        self.say(chat, "yes " + card["code"])
+        self.assertIn('<p class="special-deal">2 for 7</p>', page.read_text())
+        self.assertIn('Through <time datetime="2026-11-15">', page.read_text())
+        store = json.loads((chat.kit.wt / "hass/content/store.json").read_text())
+        self.assertEqual(len(active_specials(store, date(2026, 11, 15))), 1)
+        self.assertFalse(active_specials(store, date(2026, 11, 16)))
+        self.say(chat, "undo")
+        self.say(chat, "yes " + chat.drafts()[-1]["code"])
+        self.assertEqual(page.read_bytes(), before)
+        self.assertFalse(brain.calls)
+
+    def test_no_invented_price_end_or_second_deal(self):
+        chat, brain = self.chat()
+        for text in ("plums 2 for $5 and pears 3 for $8 until Sunday", "pears 2 for 7 through yesterday",
+                     "I paid $3 for these. Special pears $4 through Sunday", "pears 2 for 7 through 2026-01-01",
+                     "pears 2 for 7"):
+            disposition, said = self.say(chat, text)
+            self.assertEqual(disposition, "question", (text, said))
+            self.assertFalse(self.waiting(chat))
+        self.assertIn("last day", said[0])
+        self.assertEqual(self.say(chat, "Saturday")[0], "proposed")
+        self.assertIn("2 for 7", self.waiting(chat)[0]["ops_json"])
+        self.assertFalse(brain.calls)
+
+    def test_one_price_is_bound_to_the_frozen_deal_only(self):
+        from hass import weekly
+        chat, _ = self.chat()
+        text = "Weekly deal: pears $3.50 each until Nov 14"
+        result, said = self.say(chat, text)
+        self.assertEqual(result, "proposed", said)
+        card, = self.waiting(chat)
+        draft = chat.conv.editor.show(card["change_id"])["draft"]
+        self.assertEqual(live_policy.check(draft), [])
+        self.assertIn("$3.50 each", " ".join(said))
+        self.assertTrue(weekly.as_typed(draft["ops"], text, date(2026, 11, 8)))
+        self.assertFalse(weekly.as_typed(draft["ops"], text.replace("3.50", "4.50"), date(2026, 11, 8)))
+        record, = draft["records"]
+        sp, = record["after"]["specials"]
+        for key, value in (("deal", "$5.50 each"), ("title", "Organic pears"), ("end", "2026-11-13")):
+            with self.subTest(key=key):
+                record["after"]["specials"] = [{**sp, key: value}]
+                self.assertTrue(live_policy.check(draft))
+        record["after"]["specials"] = [sp]
+        record["after"]["intro"] = "Prices start at $4."
+        self.assertTrue(live_policy.check(draft))
+
+    def test_purchase_and_missing_evidence_cannot_be_used_as_offers(self):
+        from hass.simple.executors import store_special
+        from hass import weekly
+        today = date(2026, 12, 28)
+        fields = {"title": "milk", "action": "add", "deal": "2 for $7", "end": "2027-01-03"}
+        for said in ("", "Got milk 2 for $7 through Sunday", "milk 2 for $9 through Sunday",
+                     "milk 2 for $7", "milk 2 for $7 through Sunday, my cost is private"):
+            self.assertNotIn("ops", store_special(fields, {"said": said, "today": today}))
+        words = "milk 2 for $7 through Sunday"
+        self.assertEqual(weekly.read(words, today), fields)
+        self.assertIsNone(weekly.read("New listing. Bought 50 for $2 each. Sell for $4 each.", today))
+        self.assertEqual(weekly.read("milk 2 for $7 each", today), weekly.ASK_ONE)
+        self.assertEqual(weekly.read("Bought 50 for $2 each. Deal milk $4 through Sunday", today),
+                         weekly.ASK_ONE)
+        self.assertIn("reply", store_special({**fields, "end": None}, {"said": words, "today": today}))
+        self.assertIn("reply", weekly.product("milk", [{"name": "Milk", "status": "held"}]))
+        for variant in ("Whole milk", "Half gallon milk", "Organic whole milk"):
+            self.assertIsNone(weekly.product("milk", [{"id": "milk", "name": variant, "status": "active"}]))
+        products = [{"id": "milk", "name": "Whole milk", "status": "active"},
+                    {"id": "other", "name": "Tall whole milk", "status": "active"}]
+        for items in (products, products[::-1]):
+            self.assertEqual(weekly.product("whole milk", items), {"product": "milk", "picture": True})
+            self.assertIsNone(weekly.product("milk", items))
+
+    def test_remove_one_and_clear_expired_owner_offers(self):
+        chat, brain = self.chat()
+        chat.conv.settings["liveSite"] = "fixture.example.invalid"
+        saved = chat.kit.wt / "hass/content/store.json"
+        original = json.loads(saved.read_text())
+        def item(n, end, deal):
+            return dict(id=f"case-{n}", title=("Cherries", "Oranges", "Pears")[n], order=n,
+                        start="2026-11-01", end=end, deal=deal)
+        expired = item(0, "2026-11-07", "2 for $5")
+        plain = item(1, "2026-11-06", "Free sample")
+        live = item(2, "2026-11-08", "$3 each")
+        rows = [expired, live, plain]
+        self.seed(chat, original, rows)
+        for words, left in (("clear expired deals", [live]), ("remove the Pears deal", [expired, plain])):
+            disposition, replies = self.say(chat, words)
+            self.assertEqual(disposition, "proposed", replies)
+            card, = self.waiting(chat)
+            draft = chat.conv.editor.show(card["change_id"])["draft"]
+            self.assertEqual(live_policy.check(draft), [])
+            for row in rows:
+                if row not in left:
+                    self.assertIn(row["deal"], " ".join(replies))
+            self.assertEqual(json.loads(saved.read_text())["specials"], rows)
+            wrong = copy.deepcopy(draft)
+            wrong["ops"][0]["args"] = {"id": "other"}
+            self.assertTrue(live_policy.check(wrong))
+            if words.startswith("clear"):
+                for bad in ([], [live, plain], [expired, live], [dict(live, deal="$8")]):
+                    changed = copy.deepcopy(draft)
+                    changed["records"][0]["after"]["specials"] = bad
+                    self.assertTrue(live_policy.check(changed))
+            self.say(chat, "yes " + card["code"])
+            self.assertEqual(json.loads(saved.read_text()).get("specials"), left)
+            self.say(chat, "undo")
+            self.say(chat, "yes " + chat.drafts()[-1]["code"])
+            self.assertEqual(json.loads(saved.read_text())["specials"], rows)
+        self.assertFalse(brain.calls)
+
+    def seed(self, chat, original, rows):
+        from hass.tests.test_editor import git
+        saved = chat.kit.wt / "hass/content/store.json"
+        saved.write_text(json.dumps({**original, "specials": rows}, ensure_ascii=False, indent=2) + "\n")
+        content = load_content(chat.kit.wt / "hass/content")
+        (chat.kit.wt / INDEX).write_bytes(sitegen.render(content, today=shop_today(chat.now))[INDEX])
+        git(chat.kit.wt, "commit", "-qam", "Fixture specials")
+
+    def test_twenty_finished_offers_leave_room_for_next_week(self):
+        chat, _ = self.chat()
+        chat.conv.settings["liveSite"] = "fixture.example.invalid"
+        saved = chat.kit.wt / "hass/content/store.json"
+        rows = [dict(id=f"old-{n}", title=f"Fruit {n}", order=n, start="2026-11-01", end="2026-11-05",
+                     deal="2 for $5" if n % 2 else "Free sample") for n in range(20)]
+        self.seed(chat, json.loads(saved.read_text()), rows)
+        status, replies = self.say(chat, "milk 2 for 7 through Friday")
+        self.assertEqual(status, "proposed", replies)
+        card, = self.waiting(chat)
+        self.assertIn("2 for 7", " ".join(replies))
+        self.assertIn("Fruit 19", " ".join(replies))
+        self.assertFalse(any(k in card["ops_json"] for k in ('"product"', '"picture"')))
+        self.say(chat, "yes " + card["code"])
+        new, = json.loads(saved.read_text())["specials"]
+        self.assertEqual(new["deal"], "2 for 7")
+        self.say(chat, "undo")
+        self.say(chat, "yes " + chat.drafts()[-1]["code"])
+        self.assertEqual(json.loads(saved.read_text())["specials"], rows)
+
+    def test_rollover_is_not_an_operation_argument_and_cannot_drop_today(self):
+        from hass import weekly
+        args = dict(title="milk", deal="2 for 7", end="2026-11-10")
+        self.assertNotIn("clearExpired", load_registry()["specials.add"].args)
+        old = [dict(id=f"previous-{n}", order=n, title=f"Fruit {n}", deal="2 for 5",
+                    start="2026-11-01", end="2026-11-08" if n == 1 else "2026-11-07") for n in range(20)]
+        offer = dict(args, id="milk", order=2, start="2026-11-08")
+        ops = [{"op": "specials.add", "args": args}]
+        def screen(before, after):
+            return weekly.screen(before, after, ops, False, "2026-11-08T17:00:00+00:00")
+        screen(old, [old[1], offer])
+        screen(old[:-1], [*old[:-1], offer])
+        for before, after in ((old, [offer]), (old[:-1], [old[1], offer])):
+            with self.assertRaises(ValueError):
+                screen(before, after)
+
+    @unittest.skipUnless(os.environ.get("PLAYWRIGHT_MODULE"), "requires installed browser")
+    def test_preview_on_the_new_opening_reads_the_offer_and_last_day(self):
+        chat, _ = self.chat()
+        self.say(chat, "strawberries 2 for 7 through Friday")
+        card, = self.waiting(chat)
+        rendered = chat.conv.editor.render_draft(card["change_id"])
+        record = rendered["records"][0]
+        target = preview.target_for(record, today=shop_today(chat.now))
+        self.assertEqual(target.get("specialDays"), ["2026-11-13"])
+        mixed = {**record, "after": {**record["after"], "intro": "Another introduction."}}
+        self.assertNotIn("specialDays", preview.target_for(mixed, today=shop_today(chat.now)))
+        original = rendered["files"][INDEX]
+        opening = b'<section class="welcome-hero"><h1>Shop opening</h1></section>'
+        files = {**rendered["files"], INDEX: re.sub(rb'<section class="hero".*?</section>', opening, original, count=1, flags=re.S)}
+        self.assertIn(b'class="welcome-hero"', files[INDEX])
+        # The editor fixture has no stylesheet. Use the actual site's tracked assets under the draft overlay.
+        run = preview.Previewer(REPO_ROOT).capture
+        out = chat.kit.repo.state / "private.png"
+        result = run(files, target, out)
+        self.assertTrue(result["ok"], result)
+        for key in ("specialsShown", "specialDates", "specialPictures", "noPosts", "noHorizontalOverflow"):
+            self.assertTrue(result["checks"][key] and result["checks"]["desktop:" + key])
+        for change, check in (({**target, "specialDays": ["2026-11-12"]}, "specialDates"),
+                              ({**target, "specials": [{"title": "strawberries", "deal": "2 for 8"}]}, "specialsShown")):
+            result = run(files, change, out, viewports=("phone",))
+            self.assertFalse(result["ok"])
+            self.assertFalse(result["checks"][check])
+        empty = preview.target_for({**record, "before": record["after"], "after": record["before"]}, today=shop_today(chat.now))
+        self.assertEqual(empty["specialDays"], [])
+        self.assertFalse(run(files, empty, out, viewports=("phone",))["ok"])
+        self.assertTrue(run({}, empty, out, viewports=("phone",))["ok"])
 
 
 class OpTests(StoreTestCase):

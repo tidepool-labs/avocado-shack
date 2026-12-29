@@ -234,6 +234,15 @@ def _aware(v):
 
 def _change_line(r: dict, field, b, a, undo: bool, full_before: bool, routes=None) -> str:
     who, phrase = _subject(r), voice.field_phrase(field)
+    if r.get("collection") == "store" and field == "specials":
+        lines = []
+        for verb, items, other in (("Take down", b, a), ("Show", a, b)):
+            for item in items or ():
+                if item not in (other or ()):
+                    lines.append(f"{verb} {q(item['title'])} · {q(item['deal'])} · "
+                                 f"{q(item['start'])} through {q(item['end'])} Pacific time.")
+        if lines:
+            return "\n".join(lines)
     if r.get("collection") == "events" and field == "status":  # AV2007-17: a hike says what happens to it, not the field
         if a == "cancelled" and b != "cancelled": return f"{who}: cancelled"
         if b == "cancelled" and a == "scheduled": return f"{who}: scheduled again"

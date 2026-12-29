@@ -25,7 +25,7 @@ import re
 import time
 from datetime import datetime, timedelta
 
-from hass import house_style, live_policy, media, photo_polish
+from hass import house_style, live_policy, media, photo_polish, weekly
 from hass.content_model import active_specials, load_content, shop_today
 from hass.simple import brain as brain_mod, executors, playbooks as pb_mod, private
 
@@ -491,6 +491,38 @@ def _drop_two(conv, chat, state, now):
     return "cancelled"
 
 
+def _weekly_offer(conv, msg, now, text, state):
+    """Bind the price before any model call, including a last-day reply to an incomplete offer."""
+    today = shop_today(now)
+    if state.get("special_waiting") and weekly.day(text, today):
+        text = state["special_waiting"] + " through " + text
+    fields = weekly.read(text, today)
+    if match := weekly.REMOVE.fullmatch(text):
+        _, content = shop(conv, now)
+        matches = [sp for sp in content.store.get("specials", []) if sp["title"].casefold() == match[1].casefold()]
+        fields = ({"action": "remove", "special": matches[0]["id"]} if len(matches) == 1
+                  else "Which deal? Please use its full title, or clear expired deals first.")
+    if fields is None:
+        return None
+    if conv._paused():
+        conv._reply("Changes are paused. Say 'resume changes' before asking for a preview.")
+        return "paused"
+    if isinstance(fields, str):
+        conv._reply(fields)
+        return "question"
+    if fields["action"] == "add" and not fields.get("end"):
+        _save(conv, msg.chat, {**state, "special_waiting": text.rstrip(".! ")}, now)
+        conv._reply(weekly.ASK_END)
+        return "question"
+    _, content = shop(conv, now)
+    action = {"action": "playbook", "playbook": "special", "fields": fields, "say": "", "evidence": text}
+    # No photo or private listing context can become evidence for a new offer.
+    request = {"photos": [], "turns": [{"owner": text}]}
+    if fields.get("title") and state.get("playbook") == "special" and state.get("fields", {}).get("title") == fields["title"]:
+        request.update(playbook="special", card=state.get("card"))
+    return _act(conv, msg, now, action, request, content, originals=[])
+
+
 def take(conv, msg, now, command, last_try=False):
     """The simple disposition, or None for classic (rail words, or no usable answer to words without photos)."""
     from hass import conversation as cmod
@@ -518,6 +550,9 @@ def take(conv, msg, now, command, last_try=False):
         conv._reply(cmod.HOSTILE_REPLY)
         return "unsupported"
     state = _load(conv, msg.chat, now)
+    if not msg.attachments and (offer := _weekly_offer(conv, msg, now, text, state)) is not None:
+        return offer
+    state.pop("special_waiting", None)
     if not msg.attachments and _DROP_TWO.fullmatch(" ".join(text.split())):
         return _drop_two(conv, msg.chat, state, now)
     if (not msg.attachments and state.get("card") and state.get("playbook") == "add_product"

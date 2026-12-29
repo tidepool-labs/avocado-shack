@@ -11,9 +11,13 @@ from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 import threading
+import unittest
 
 from hass import club, club_letter, editor
+from hass.skills import testkit
+from hass.tests import test_simple_brain as owner
 from hass.tests.test_conversation import ConversationTestCase, GROUP
+from hass.tests.test_writer_newsletter import add_archive
 
 MIKE, OTHER = "mike@shop.example", "other@shop.example"
 MCHAT = f"iMessage;-;{MIKE}"
@@ -202,3 +206,40 @@ class MailTheLetter(ConversationTestCase):
         [said] = self.round(days=15)
         self.assertIn("Not everybody got it", said)
         self.assertEqual([self.round(days=1), len(self.http.seen)], [[], 1])
+
+
+class WithHisOwnLetter(unittest.TestCase):
+    """The letter comes from the newsletter playbook, as in real use: what that writes is what this reads."""
+    say, waiting = owner.Simple.say, owner.Simple.waiting
+
+    def test_from_his_words_to_the_mail_and_back(self):
+        mine = "iMessage;-;" + testkit.OWNER
+        self.enterContext(mock.patch.object(testkit, "CHAT", mine))
+        self.enterContext(mock.patch.dict(testkit.SETTINGS, {"ownerChat": mine}))
+        chat, brain = owner.Simple.chat(self)
+        add_archive(chat.kit.wt)
+        chat.conv.settings["liveSite"] = "fixture.example.invalid"
+        path, key = chat.conv.sdir / "config.json", chat.conv.sdir / "club-key"
+        key.write_text(KEY + "\n", "ascii")
+        key.chmod(0o600)
+        cfg = json.loads(path.read_text("utf-8"))
+        path.write_text(json.dumps({**cfg, "settings": {**cfg["settings"], "club": {"keyFile": str(key), "letters": True}}}), "utf-8")
+        call = self.enterContext(mock.patch.object(club_letter, "_call", return_value=(3, 1, 0)))
+        words = "Good evening, friends.\n\nThank you for the lemons & limes."
+        self.assertEqual(self.say(chat, "Newsletter: " + words)[0], "proposed")
+        self.assertIn("no newsletter from you", self.say(chat, "mail the newsletter")[1][-1])   # a preview isn't on the website
+        [card] = self.waiting(chat)   # and it still waits for its own yes
+        self.say(chat, "yes " + card["code"])
+        club_letter.tick(chat.conv)
+        call.assert_not_called()   # the yes for the website mails nothing
+        code = re.search(r"mail (\d{4})", self.say(chat, "mail the newsletter")[1][-1])[1]
+        self.assertIn("going out now", self.say(chat, "mail " + code)[1][-1])
+        club_letter.tick(chat.conv)
+        self.assertEqual([json.loads(c.args[1])["text"] for c in call.call_args_list], [words])
+        self.say(chat, "undo")
+        self.say(chat, "yes " + chat.drafts()[-1]["code"])
+        chat.now += timedelta(minutes=2)
+        club_letter.tick(chat.conv)
+        self.assertEqual(call.call_count, 1)
+        self.assertIn("had gone to 3 readers", chat.conv.outbox.unsent()[-1]["text"])
+        self.assertFalse(brain.calls)

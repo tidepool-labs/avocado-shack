@@ -9,7 +9,7 @@ from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
-from hass import sitegen
+from hass import publish_live, sitegen
 from hass.content_model import REPO_ROOT, SITE_DIR, load_and_validate
 
 DESIGN = REPO_ROOT / "storefront-designs" / "version-a"
@@ -187,6 +187,74 @@ class Pages(unittest.TestCase):
         page = self.files["newsletter/index.html"].decode("utf-8")
         for mark in ('<article class="newsletter-letter" id="letter"', 'class="letter-body"', 'id="subscribe"'):
             self.assertEqual(page.count(mark), 1, mark)
+
+    def test_one_file_opens_the_forms_and_without_it_the_pages_are_as_approved(self):
+        switch = self.repo / "hass/templates" / sitegen.CLUB
+        self.addCleanup(switch.unlink, missing_ok=True)
+
+        def build(text):
+            switch.write_text(text, encoding="utf-8")
+            return sitegen.publish_files(self.content, self.repo, today=date(2026, 12, 28))
+
+        for rel in PAGES:
+            self.assertNotIn("club-news", self.files[rel].decode())
+            self.assertNotIn("club-hikes", self.files[rel].decode())
+        def text(*forms):
+            return json.dumps({"service": sitegen.CLUB_SERVICE, "forms": forms})
+
+        opened = build(text("news", "hikes"))
+        self.assertEqual({rel for rel in opened if re.search(rb"<form\b", opened[rel]) and rel.endswith(".html")}, {"newsletter/index.html", "hike/index.html"})
+        for rel, form in (("newsletter/index.html", "community-newsletter"), ("hike/index.html", "hike-updates")):
+            page = opened[rel].decode()
+            with self.subTest(rel=rel):
+                self.assertEqual([page.count(x) for x in (f'<form id="{form}">', f"connect-src 'self' {sitegen.CLUB_SERVICE};", f'<meta name="club-service" content="{sitegen.CLUB_SERVICE}">', "/community.js?v=", sitegen.NO_CLUB_SERVICE_MARKER)], [1, 1, 1, 1, 0])
+        self.assertIn('href="#newsletter"', opened["newsletter/index.html"].decode())   # the form is below a long letter
+        self.assertNotIn('href="#newsletter"', self.files["newsletter/index.html"].decode())
+        self.assertEqual(({rel for rel in PAGES if sitegen._CLUB_OPEN.encode() in opened[rel]}, {rel for rel in PAGES if b"club-open" in self.files[rel]}), (set(PAGES), set()))
+        self.assertEqual({rel for rel in opened if opened[rel] != self.files.get(rel)}, set(PAGES))   # the pages only
+        # Hass's own screen: an address in these pages would stop every release, also with the forms closed.
+        self.assertEqual(publish_live.baseline_privacy(self.files, self.files, ""), [])
+        self.assertEqual(publish_live.privacy(opened, self.files, ""), [])
+        self.assertEqual(publish_live.baseline_privacy({rel: data for rel, data in opened.items() if rel != sitegen.NEWSLETTER_PAGE}, {}, ""), [])
+        hikes = self.repo / "hass/templates/hike/index.html"
+        kept = hikes.read_bytes()
+        hikes.write_bytes(kept.replace(b"<!-- club-hikes -->\n", b""))
+        for forms in (("hikes",), ("news", "hikes")):
+            with self.assertRaisesRegex(ValueError, "no place"):   # a form that was asked for and isn't there is a mistake
+                build(text(*forms))
+        hikes.write_bytes(kept)
+        # The hiking club doesn't wait for the letter: its page opens alone, and the newsletter page stays byte for byte, also one without our markers.
+        alone = build(text("hikes"))
+        self.assertEqual((alone["newsletter/index.html"], alone["hike/index.html"]), (self.files["newsletter/index.html"], opened["hike/index.html"]))
+        self.assertEqual({rel for rel in PAGES if sitegen._CLUB_OPEN.encode() in alone[rel]}, set(PAGES) - {"newsletter/index.html"})
+        self.assertEqual(publish_live.baseline_privacy(alone, self.files, ""), [])
+        letter = self.repo / "hass/templates/newsletter/index.html"
+        kept = letter.read_bytes()
+        letter.write_bytes(re.sub(rb"<!-- club-\w+ -->\n", b"", kept))
+        self.assertEqual(build(text("hikes")), alone)
+        letter.write_bytes(kept)
+        self.assertNotIn(b"<form", build(text("news"))["hike/index.html"])
+        # Nobody may be asked for an address without the words that say what is kept, and no other address may get it.
+        for bad in ("{}", "[]", '{"service": "https://club.avoshack.com"}', text(), text("top"), text("news", "news"), text("hikes").replace(".com", ".com.evil.example"), text("hikes").replace("{", '{"x": 1, ', 1), "{"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                build(bad)
+        script = self.repo / "storefront-mockup/script.js"
+        self.addCleanup(script.write_bytes, script.read_bytes())
+        script.write_bytes(script.read_bytes().replace(b'meta[name="club-open"]', b""))
+        with self.assertRaisesRegex(ValueError, "privacy words"):
+            build(text("hikes"))
+
+    def test_the_privacy_words_and_the_club_service_name_the_same_terms(self):
+        words, worker = (DESIGN / "storefront-mockup/script.js").read_text("utf-8"), (REPO_ROOT / "deploy/club-worker/worker.mjs").read_text("utf-8")
+        dialog = (DESIGN / "storefront-mockup/community.js").read_text("utf-8")
+        asked, hike = re.search(r"KEEP = \{ asked: (\d+), hike: (\d+) \}", worker).groups()
+        self.assertIn(f"If you never confirm, we delete it after {asked} days.", words)
+        self.assertNotIn("everything deleted, use the link", words)   # no link deletes both the news and a place
+        self.assertNotIn("LATEST", worker)   # no second, longer term beside these two
+        self.assertIn(f"{hike} days after the hike", words)
+        self.assertIn(f"{hike} days after the hike", dialog)
+        shops = json.loads(re.search(r'"SHOPS": (\[.*?\])', (REPO_ROOT / "deploy/club-worker/wrangler.jsonc").read_text("utf-8"))[1])
+        self.assertIn(publish_live.URL, shops)   # the page Hass publishes may use the forms
 
 
 if __name__ == "__main__":

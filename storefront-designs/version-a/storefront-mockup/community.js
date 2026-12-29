@@ -99,11 +99,11 @@ const spotsCapacity=e=>Number.isInteger(e.capacity)&&e.capacity>0?e.capacity:nul
 function spotsState(e,count){
  const cap=spotsCapacity(e);
  if(e.rsvpEnabled!==true||(!e.staticSite&&e.rsvpOpen!==true))return {kind:'off',text:'RSVP details will be shared when confirmed.'};
- if(cap===null)return {kind:'nolimit',text:'To join, ask at the Shack.'};
+ if(cap===null)return {kind:'nolimit',text:e.rsvpOpen===true?'There is room. Save your place below.':'To join, ask at the Shack.'};
  const c=count&&Number.isInteger(count.capacity)&&count.capacity>=1&&count.capacity<=1000&&count.capacity===cap&&Number.isInteger(count.remaining)&&count.remaining>=0&&count.remaining<=cap?count.remaining:null;
  if(c===null)return {kind:'unknown',text:`Limited to ${cap} people · availability unconfirmed; ask at the Shack`};
  if(c===0)return {kind:'full',full:true,text:'Full. Ask at the Shack to go on the waitlist.',compact:'Full'};
- return {kind:'left',text:`${c} spot${c===1?'':'s'} left`};
+ return {kind:'left',text:`${c} spot${c===1?'':'s'} left. Save your place below.`};
 }
 const spotsMarkup=s=>`<p class="club-small${s.full?' hike-full':''}">${esc(s.text)}</p>`;
 // The live API computes capacity and remaining together; the static community.json has no count (any stray one is ignored).
@@ -142,10 +142,12 @@ function render(){
 // One GET /api/community at a time: callers that arrive while it is in flight (the probe, loadNext, liveData) share it.
 let serviceProbe,inflight;
 // AV-08: a published page carries <meta name="club-service" content="none"> (hass/sitegen.py publish): that host has no /api/community, so the page never asks and the console stays clean.
-const noService=!!document.querySelector('meta[name="club-service"][content="none"]');
+const clubMeta=document.querySelector('meta[name="club-service"]')?.content||'',noService=clubMeta==='none';
+// AGE-10269: an open page carries the address of the club service (deploy/club-worker) instead. The local server answers at /api/community.
+const CLUB=clubMeta.startsWith('https://')?clubMeta+'/api':'/api/community';
 const apiCommunity=()=>inflight??=(async()=>{try{
  if(noService)return null;
- const r=await fetch('/api/community',{cache:'no-store'});
+ const r=await fetch(CLUB,{cache:'no-store'});
  if(!r.ok||!(r.headers.get('Content-Type')||'').includes('application/json'))return null;
  return await r.json()}catch{return null}})().finally(()=>{inflight=null});
 const liveData=()=>apiCommunity();
@@ -161,22 +163,22 @@ async function load(){try{
  club=data;preview=previewResponse?.ok?await previewResponse.json().catch(()=>null):null;render();
 }catch{$('#upcoming-hikes').innerHTML='<p>The hike calendar isn’t available right now. Please try again shortly.</p>';$('#past-hikes').innerHTML='<p class="club-small">Past outings will appear when the calendar is available.</p>'}}
 // Visitors only ever see these sentences or the service's own plain message, never a browser or parser error.
-const SIGNUP_CLOSED='Online signup isn’t open yet, so nothing was sent or saved. Please say hello at the Shack instead.';
-const SIGNUP_UNREACHABLE='We couldn’t reach the signup service, so nothing was saved. Please try again later.';
+const SIGNUP_CLOSED='Online signup isn’t open right now, so nothing was sent or saved. Please say hello at the Shack instead.';
+const SIGNUP_UNREACHABLE='We got no clear answer, so we can’t tell whether that was saved. Please try again in a few minutes.';
 async function send(form,path,data){const status=form.querySelector('.form-status'),button=form.querySelector('button[type="submit"]');button.disabled=true;status.textContent='Saving…';try{
  // Without the club service (the published static site) nothing the visitor typed leaves the browser.
  if(!await liveService()){status.textContent=SIGNUP_CLOSED;return false}
  let r;try{r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})}catch{status.textContent=SIGNUP_UNREACHABLE;return false}
  let result=null;if((r.headers.get('Content-Type')||'').includes('application/json'))result=await r.json().catch(()=>null);
- if(!r.ok||!result||typeof result.message!=='string'){status.textContent=result&&typeof result.error==='string'?result.error:SIGNUP_CLOSED;return false}
+ if(!r.ok||!result||typeof result.message!=='string'){status.textContent=result&&typeof result.error==='string'?result.error:SIGNUP_UNREACHABLE;return false}
  status.textContent=result.message;form.reset();return true
-}finally{button.disabled=form.getAttribute('aria-disabled')==='true'}}
-if($('#hike-updates'))$('#hike-updates').onsubmit=e=>{e.preventDefault();send(e.currentTarget,'/api/community/subscriptions',{email:e.currentTarget.email.value,newsletter:false,hikes:true})};
-if($('#community-newsletter'))$('#community-newsletter').onsubmit=e=>{e.preventDefault();send(e.currentTarget,'/api/community/subscriptions',{email:e.currentTarget.email.value,newsletter:true,hikes:e.currentTarget.hikes.checked})};
+}finally{button.disabled=form.getAttribute('aria-disabled')==='true';status.scrollIntoView({block:'nearest'})}}  // on a phone the answer is below the edge of the hike dialog
+if($('#hike-updates'))$('#hike-updates').onsubmit=e=>{e.preventDefault();send(e.currentTarget,CLUB+'/subscriptions',{website:e.currentTarget.elements.website?.value||'',email:e.currentTarget.email.value,newsletter:false,hikes:true})};
+if($('#community-newsletter'))$('#community-newsletter').onsubmit=e=>{e.preventDefault();send(e.currentTarget,CLUB+'/subscriptions',{website:e.currentTarget.elements.website?.value||'',email:e.currentTarget.email.value,newsletter:true,hikes:e.currentTarget.hikes.checked})};
 // AV1422-07: without the club service both signup forms say so up front and are disabled; while the probe is pending they stay enabled. Same cached probe as send(); it shares the page's one in-flight GET /api/community.
-const SIGNUP_CLOSED_UPFRONT='Online signup isn’t open yet. Please say hello at the Shack instead.';
+const SIGNUP_CLOSED_UPFRONT='Online signup isn’t open right now. Please say hello at the Shack instead.';
 for(const form of [$('#community-newsletter'),$('#hike-updates')])if(form)liveService().then(ok=>{if(ok)return;form.querySelector('.form-status').textContent=SIGNUP_CLOSED_UPFRONT;form.setAttribute('aria-disabled','true');form.querySelectorAll('input,select,textarea,button').forEach(x=>x.disabled=true)});
-if($('#upcoming-hikes'))$('#upcoming-hikes').onclick=e=>{const button=e.target.closest('[data-rsvp]');if(!button)return;const event=club.events.find(x=>x.id===button.dataset.rsvp);if(!event)return;show(`<p class="label">NORTH COAST HIKING CLUB</p><h2>Join the next hike.</h2><h3>${esc(event.title)}</h3><p>${esc(dateLabel(event))}</p>${details(event)}<form id="hike-rsvp"><label for="rsvp-name">Your name</label><input id="rsvp-name" name="name" autocomplete="name" maxlength="120" required><label for="rsvp-email">Email address</label><input id="rsvp-email" name="email" type="email" autocomplete="email" required><label for="rsvp-party">People in your group, including you</label><select id="rsvp-party" name="partySize">${Array.from({length:Math.min(6,event.remaining??6)},(_,i)=>`<option value="${i+1}">${i+1}</option>`).join('')}</select><p class="setup-note">Your RSVP goes on the club’s list. No confirmation email is sent.</p><button class="button" type="submit">Save my RSVP ↗</button><p class="form-status" role="status"></p></form>`);$('#hike-rsvp').onsubmit=async e=>{e.preventDefault();const f=e.currentTarget;const saved=await send(f,'/api/community/rsvps',{eventId:event.id,name:f.elements.name.value,email:f.elements.email.value,partySize:Number(f.elements.partySize.value)});if(saved)load()}};
+if($('#upcoming-hikes'))$('#upcoming-hikes').onclick=e=>{const button=e.target.closest('[data-rsvp]');if(!button)return;const event=club.events.find(x=>x.id===button.dataset.rsvp);if(!event)return;show(`<p class="label">NORTH COAST HIKING CLUB</p><h2>Join the next hike.</h2><h3>${esc(event.title)}</h3><p>${esc(dateLabel(event))}</p>${details(event)}<form id="hike-rsvp"><label for="rsvp-name">Your name</label><input id="rsvp-name" name="name" autocomplete="name" maxlength="120" required><label for="rsvp-email">Email address</label><input id="rsvp-email" name="email" type="email" autocomplete="email" required><label for="rsvp-party">People in your group, including you</label><select id="rsvp-party" name="partySize">${Array.from({length:Math.min(6,event.remaining??6)},(_,i)=>`<option value="${i+1}">${i+1}</option>`).join('')}</select><p class="setup-note">Your place is saved at once, and one mail brings the details and a link to cancel. Michael sees your name and group size. We delete this sign-up, with your name and address, 14 days after the hike.</p><button class="button" type="submit">Save my RSVP ↗</button><p class="form-status" role="status"></p></form>`);$('#hike-rsvp').onsubmit=async e=>{e.preventDefault();const f=e.currentTarget;const saved=await send(f,CLUB+'/rsvps',{eventId:event.id,name:f.elements.name.value,email:f.elements.email.value,partySize:Number(f.elements.partySize.value)});if(saved)load()}};
 // AV1102-04/AV0007-01: the home page's one "Next hike" line. Live /api/community, else the published /community.json (never the sample hikes); any failure or no scheduled upcoming hike leaves it hidden.
 // RF0814-11: only scheduled events starting strictly after the instant sampled once at load are eligible (by parsed instant, not calendar day), so a started walk (still TODAY on /hike via upcoming()) never hides the actual next hike; started-only leaves the line hidden.
 async function loadNext(){try{

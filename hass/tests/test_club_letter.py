@@ -83,7 +83,7 @@ class MailTheLetter(ConversationTestCase):
         for words in ("mail the newsletter", "Email the letter to the readers.", "mail out my newsletter to everyone"):
             kind, said = self.text(words)
             self.assertEqual(kind, "club-letter", words)
-        for part in ("Good evening from Cambria.\n\nMichael", "A letter from Michael, ", "everyone who signed up", "can't be taken back"): self.assertIn(part, said)
+        for part in ("Good evening from Cambria.\n\nMichael", "A letter from Michael, ", "everyone on the newsletter list", "after the mailing began gets the next one", "can't be taken back"): self.assertIn(part, said)
         self.assertEqual((self.round(), self.http.seen), ([], []))   # asked, not approved
         code = self.approved()
         self.assertEqual(self.http.seen, [])   # not inside his message's transaction
@@ -304,6 +304,17 @@ class MailTheLetter(ConversationTestCase):
         self.key.chmod(0o600)
         with mock.patch.object(club_letter, "_block", side_effect=ValueError), self.assertLogs("hass.club", "ERROR"): self.assertEqual(self.round(hours=2), [])   # his answers go on
         self.assertIn("I'm done mailing", self.round(hours=25)[0])
+
+    def test_a_stop_just_before_the_call(self):
+        self.approved()
+        load = club_letter.load_token
+
+        def meanwhile(path):
+            self.assertIn("Stopped", self.text("stop mailing")[1])
+            return load(path)
+        with mock.patch.object(club_letter, "load_token", meanwhile): self.assertEqual(self.round(), [])
+        self.assertEqual([self.round(hours=2), self.http.seen], [[], []])
+        self.assertIn("Nothing has gone out yet", self.stopped_again())
 
     def test_a_call_that_fails_after_his_stop_is_told(self):
         self.approved()

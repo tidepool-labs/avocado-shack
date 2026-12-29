@@ -123,7 +123,7 @@ def _offer(conv, msg):
                     " chat=excluded.chat, body=excluded.body, code=excluded.code, until=excluded.until, state='asked', told=0",   # sent and doubt stay: other words come here only while there are none
                     (day.isoformat(), msg.chat, body, code, (now + timedelta(seconds=conv.settings["approvalTtlSeconds"])).isoformat(), now.isoformat()))
     mail = json.loads(body)   # he reads all of it: his yes is for these words
-    return (f"This mails the letter of {_day(day)} to everyone who signed up for the newsletter:\n\n{mail['subject']}\n\n{mail['text']}\n\n"
+    return (f"This mails the letter of {_day(day)} to everyone on the newsletter list. Whoever signs up after the mailing began gets the next one.\n\n{mail['subject']}\n\n{mail['text']}\n\n"
             f"A mail can't be taken back. To send it, reply {voice.quote('mail ' + code)}.")
 
 
@@ -209,7 +209,8 @@ def tick(conv):
             key = load_token(block["keyFile"])
             doubt = doubt or now.isoformat()   # written before the call: Hass can end during it
             with conv._tx():
-                conv.db.execute("UPDATE club_letter SET doubt=? WHERE date=?", (doubt, row["date"]))
+                if not conv.db.execute("UPDATE club_letter SET doubt=? WHERE date=? AND body=? AND state='going'", (doubt, row["date"], row["body"])).rowcount:
+                    return   # stopped since the row was read
             sent, waiting, unsure = _call(key, row["body"])
             if not unsure and now - datetime.fromisoformat(doubt) < timedelta(hours=22):
                 doubt = None   # a clear answer in time, not the passing of time

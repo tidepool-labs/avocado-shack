@@ -204,7 +204,7 @@ async function issue(env, { list, id, subject, text }) {
   // be on its way, it counts as sent, whoever calls: once is better than twice.
   const last = now - 23 * DAY / 24;
   await db.prepare("UPDATE had SET sure = 1 WHERE at < ?").bind(last - 300000).run();
-  let { batch } = await db.prepare("SELECT batch FROM had WHERE list = ? AND id = ? AND NOT sure AND at >= ?").bind(list, id, last).first() || {};
+  let { batch, at = now } = await db.prepare("SELECT batch, at FROM had WHERE list = ? AND id = ? AND NOT sure AND at >= ?").bind(list, id, last).first() || {};
   if (batch) await db.prepare("UPDATE had SET again = 1 WHERE batch = ?").bind(batch).run();
   else {
     batch = newKey();   // the readers are taken and counted in one transaction, before anything goes out: at most 100, as Resend takes them, and none once a newer issue has begun, or while a batch of another one is on its way
@@ -217,6 +217,7 @@ async function issue(env, { list, id, subject, text }) {
   if (to.length) {
     let got = null, said = null;
     try {
+      if (Date.now() >= at + 23 * DAY / 24) throw new Error("too late");   // the last look before it goes out, however long the steps above took
       got = await fetch("https://api.resend.com/emails/batch", {
         method: "POST", signal: AbortSignal.timeout(20000), headers: { authorization: `Bearer ${env.RESEND_KEY}`, "content-type": "application/json", "idempotency-key": "issue/" + batch },
         body: JSON.stringify(to.map(({ email, k }) => {

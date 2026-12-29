@@ -420,6 +420,17 @@ test("a newer issue waits while a batch of an earlier one is on its way or witho
   await at((23 * 60 - 1) / 1440, () => send(s, older));
   assert.deepEqual([meanwhile, order(s), s.here.tries], [[{ ...WAITS, unsure: 3, waiting: 0, stopped: null }, WAITS], "old,old,old", 2]);
 
+  s = shop(); await s.ask("/api"); readers(s, 3);   // the last try has read its readers and stops there until the newer issue went out: then it sends nothing any more
+  s.here.batch = "is down"; await send(s, older); s.here.batch = "";
+  const whole = s.env.DB, held = (one, sql) => ({ ...one, bind: (...x) => held(one.bind(...x), sql), all: async () => {
+    const got = await one.all();
+    if (sql.startsWith("SELECT email")) { s.env.DB = whole; mock.timers.setTime(Date.now() + 7 * 60e3); await send(s, newer); }
+    return got;
+  } });
+  s.env.DB = { ...whole, prepare: (sql) => held(whole.prepare(sql), sql) };
+  await at((23 * 60 - 1) / 1440, () => send(s, older));
+  assert.deepEqual([order(s), s.here.tries], ["new,new,new", 2]);
+
   s = shop(); await s.ask("/api"); readers(s, 3);
   s.here.batch = "is down"; await send(s, older); s.here.batch = "";
   assert.deepEqual([(await at((23 * 60 + 6) / 1440, () => send(s, newer))).sent, order(s)], [3, "new,new,new"]);

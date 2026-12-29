@@ -65,12 +65,30 @@ class Studio(unittest.TestCase):
         for a, b in zip(body(whole), body(mended)):
             self.assertAlmostEqual(a, b, delta=.006)
 
-    def test_a_bar_and_a_tall_pack_stand_on_the_same_line(self):
-        """A pack as high as allowed keeps room above and may stand a little lower, never higher."""
-        for box, low in ((BAR, ST["frame"]["line"]), (BOX, ST["frame"]["ground"])):
+    def test_low_packs_stand_together_above_the_line_of_the_tall_ones(self):
+        """A bar on the jars' line leaves half its tile empty above it."""
+        feet = {}
+        for name, box in (("bar", BAR), ("flat", (200, 760, 1600, 1180)), ("tall", BOX)):
             with model(box):
-                foot = body(studio.finish(master(box), ST, "none")[0])[1]
-            self.assertAlmostEqual(foot, low, delta=.004)
+                feet[name] = body(studio.finish(master(box), ST, "none")[0])[1]
+        self.assertAlmostEqual(feet["bar"], ST["frame"]["low"], delta=.004)
+        self.assertAlmostEqual(feet["flat"], feet["bar"], delta=.004)
+        self.assertGreater(feet["tall"], feet["bar"] + .08)
+
+    def test_bare_ground_under_a_round_clear_corner_goes(self):
+        def box(im, *_):
+            m = Image.new("L", im.size, 0)
+            ImageDraw.Draw(m).rectangle(BOX, fill=255)      # the outline squares the corner off
+            return cv2.GaussianBlur(np.asarray(m, np.float32) / 255, (0, 0), 1)
+        im = Image.new("RGB", (1800, 1800), (244, 240, 231))
+        ImageDraw.Draw(im).rounded_rectangle(BOX, 60, fill=(120, 150, 110))
+        b = io.BytesIO()
+        im.save(b, "PNG")
+        with mock.patch.object(matte, "outline", box):
+            square, round_ = (np.asarray(Image.open(io.BytesIO(studio.finish(b.getvalue(), ST, "none", clear=c)[0])).convert("RGBA")).astype(int) for c in (False, True))
+        pale = lambda a: int(((a[..., 3] > 242) & (a[..., :3].min(2) > 215)).sum())  # noqa: E731
+        self.assertGreater(pale(square), 200)
+        self.assertLess(pale(round_), pale(square) * .6)      # the upper corners are not its business
 
     def test_loose_goods_keep_the_models_outline(self):
         """The ground's outline would fetch back what the model left out: right for a pack's foot, wrong for shadow between roots."""

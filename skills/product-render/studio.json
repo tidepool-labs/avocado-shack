@@ -1,5 +1,5 @@
 {
  "version": "studio-1",
  "ground_shadow": {"strength": 0.32, "tight": 0.65, "tight_drop": 6, "tight_soft": 5.0, "wide_drop": 11, "wide_soft": 13.0, "from_foot": 0.13, "ramp": 0.1, "colour": [62, 46, 30]},
- "frame": {"widest": 0.92, "tallest": 0.9, "look": 0.67, "ground": 0.94, "pull_to_ground": 0.6, "max_enlarge": 1.25, "line": 0.925, "above": 0.04, "nudge": [0, 0.5, -1, 1.5, -2], "square": 1.12, "square_to": 0.3}
+ "frame": {"widest": 0.92, "tallest": 0.9, "look": 0.67, "ground": 0.94, "pull_to_ground": 0.6, "max_enlarge": 1.25, "low": 0.805, "low_to": 0.56, "tall_from": 0.64, "loose": 0.9, "nudge": [0, 0.5, -1, 1.5, -2], "square": 1.12, "square_to": 0.3}
 }

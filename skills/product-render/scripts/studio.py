@@ -3,8 +3,9 @@
 
 studio.py --out DIR --lock FILE [NAME ...]
 
-FILE: {"products": {NAME: {"master": path, "master_sha256": digest, "size": 1.0, "loose": false, "width": 1.0}}}. ``size`` is only for two sizes of one
-product, ``loose`` for goods without a pack, ``width`` corrects a master whose print is wider or narrower than on the real pack.
+FILE: {"products": {NAME: {"master": path, "master_sha256": digest, "size": 1.0, "loose": false, "width": 1.0, "clear": false}}}. ``size`` is only for two sizes of one
+product, ``loose`` for goods without a pack, ``width`` corrects a master whose print is wider or narrower than on the real pack,
+``clear`` is for clear boxes with round corners.
 A master is made once per photo and kept. This script never calls an image model and changes no print.
 Exit 0: all made. Exit 1: at least one was held (its .json says why; no .webp). Exit 2: wrong use, or a master is not the locked one: nothing is made.
 """
@@ -144,14 +145,35 @@ def outline(im, model, cache):
     return cv2.GaussianBlur(full.astype(np.float32), (0, 0), .8), m
 
 
+def round_corners(o, rgb):
+    """The outline carries the sides straight down to the foot; under a round, clear corner that is bare ground. Ground-coloured pixels there, joined to the outside, go."""
+    lab = cv2.cvtColor(np.float32(rgb) / 255, cv2.COLOR_RGB2LAB)
+    far = cv2.GaussianBlur(np.linalg.norm(lab - ground_of(lab)[0], axis=2), (0, 0), 1.2)
+    ys, xs = np.nonzero((o > .5).any(1))[0], np.nonzero((o > .5).any(0))[0]
+    zone = np.zeros(o.shape, bool)
+    zone[int(ys.max() - .10 * np.ptp(ys)):, :] = True
+    zone[:, int(xs.min() + .16 * np.ptp(xs)):int(xs.max() - .16 * np.ptp(xs))] = False
+    bare = zone & (o > .5) & (far < 6)
+    open_ = bare | (zone & (o <= .5))
+    _, lb = cv2.connectedComponents(cv2.morphologyEx(open_.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)))
+    out = np.unique(lb[zone & (o <= .5)])
+    gone = np.isin(lb, out[out > 0]) & (o > .5)
+    keep = cv2.morphologyEx(((o > .5) & ~gone).astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    new = cv2.GaussianBlur(cv2.erode(keep, np.ones((3, 3), np.uint8)).astype(np.float32), (0, 0), .8)
+    return np.where(cv2.dilate(gone.astype(np.uint8), np.ones((13, 13), np.uint8)) > 0, np.minimum(o, new), o).astype(np.float32)
+
+
 def frame(f, o, size, nudge=0):
-    """The frame for this pack: feet on the line all packs share, or a bar floats beside a jar; a tall one keeps ``above`` free and stands a little
-    lower. A square pack (a coffee bag) is shown up to ``square`` larger, or it looks farther away than a jar."""
+    """The frame for this pack. Low ones (bars, an egg carton) stand together on ``low``, tall ones on their own line, those between in between: on one
+    common line an outside judge gave twelve low packs 7.4 instead of 8.1 ("sits too low, empty above"). A square pack (a coffee bag) is shown up to ``square`` larger, or it looks farther away than a jar."""
     ys, xs = np.nonzero(o > .5)
     w, h = xs.max() + 1 - xs.min(), ys.max() + 1 - ys.min()
     look = f["look"] * size * (1 + (f["square"] - 1) * max(0.0, 1 - abs(float(np.log(w / h))) / f["square_to"]))
     k = min(f["widest"] / w, f["tallest"] / h, look / float(np.sqrt((o > .5).sum())), f["max_enlarge"])
-    return f | {"pull_to_ground": 1.0, "ground": round(max(f["line"], min(f["ground"], f["above"] + h * k)) + nudge / 1080, 6), "look": look}
+    mid = .5 + h * k / 2
+    tall = mid + f["pull_to_ground"] * max(0, f["ground"] - mid)
+    share = min(1.0, max(0.0, (h * k - f["low_to"]) / (f["tall_from"] - f["low_to"])))
+    return f | {"pull_to_ground": 1.0, "ground": round(max(mid, f["low"] + share * (tall - f["low"])) + nudge / 1080, 6), "look": look}
 
 
 def ground(al, st):
@@ -176,23 +198,23 @@ def encode(col, al, st):
     return buf.getvalue()
 
 
-def finish(data, st, model, cache=None, size=1.0, loose=False, width=1.0):
+def finish(data, st, model, cache=None, size=1.0, loose=False, width=1.0, clear=False):
     """The picture on its line. WebP works in blocks and swallows more or less fine print by where a line lies: when only that check fails, the pack
     moves by up to two pixels, in a fixed order, to the first place that keeps the print. The limit stays."""
     if width != 1.0:
         im, b = Image.open(io.BytesIO(data)).convert("RGB"), io.BytesIO()
         im.resize((round(im.width * width), im.height), Image.Resampling.LANCZOS).save(b, "PNG")
-        webp, note = finish(b.getvalue(), st, model, cache, size, loose)
+        webp, note = finish(b.getvalue(), st, model, cache, size, loose, clear=clear)
         return webp, note | {"master_sha256": sha(data), "width": width}
     tries = []
     for px in st["frame"]["nudge"]:
-        tries.append(at(data, st, model, cache, size, loose, px))
+        tries.append(at(data, st, model, cache, size, loose, clear, px))
         if tries[-1][1]["fails"] != ["fine print differs from the photo"]:
             return tries[-1]
     return tries[0]
 
 
-def at(data, st, model, cache, size, loose, nudge):
+def at(data, st, model, cache, size, loose, clear, nudge):
     """(webp bytes, record). Raises render.Held when the master cannot meet the standard."""
     im = Image.open(io.BytesIO(data)).convert("RGB")
     if min(im.size) < st["min_photo_px"]:
@@ -203,8 +225,10 @@ def at(data, st, model, cache, size, loose, nudge):
     first, own = outline(im, model, cache)
     if loose:      # the outline from the plain ground keeps patches of shadow between stems and roots
         first = own
+    if clear:
+        first = round_corners(first, rgb)
     render.whole(first)
-    st = st | {"busy": True, "frame": frame(st["frame"], first, size, nudge)}      # the goods only, edge colours from the goods
+    st = st | {"busy": True, "frame": frame(st["frame"], first, size * (st["frame"]["loose"] if loose else 1), nudge)}      # the goods only, edge colours from the goods
     mask = render.tidy(np.clip((first - .25) / .75, 0, 1))
     col, al, mat, _ = render.place(rgb, mask, st)
     col = render.sharpen(col, al, st)
@@ -245,7 +269,7 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
     for n in names:
         try:
-            webp, note = finish(masters[n], st, args.model, args.cache, products[n].get("size", 1.0), products[n].get("loose", False), products[n].get("width", 1.0))
+            webp, note = finish(masters[n], st, args.model, args.cache, products[n].get("size", 1.0), products[n].get("loose", False), products[n].get("width", 1.0), products[n].get("clear", False))
         except render.Held as e:
             webp, note = b"", {"result": "fail", "style": st["version"], "master_sha256": sha(masters[n]), "fails": [str(e)]}
         target = out / f"{n}.webp"

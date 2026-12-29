@@ -13,7 +13,9 @@ UNSAFE = re.compile(r"\b(?:don['’]?t|do not|never|not|instead of|maybe|if|unle
                     r"(?:on|this) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b"
                     r"|[%€£¥₹]", re.I)
 OTHER_PRICE = re.compile(r"^\s*(?:what|how much|is|do we|are we|check|compare)\b|\b(?:website|web\s+price|online)\b", re.I)
-PRICE_CUE = re.compile(r"(?:\b(?:to|at|for|is|should be|price|priced)\s*[:=]?|[:=])\s*$", re.I)
+PRICE_TARGET = re.compile(r"(?:\b(?:to|at|new price(?:\s+is)?|should be)\s*[:=]?|[:=])\s*$", re.I)
+PRICE_INFORMATION = re.compile(r"\b(?:current|existing|old|original|previous|was|cost|listed|says)\b", re.I)
+SELL_PRICE_CUE = re.compile(r"\b(?:to|at|for|is|should be)\s*[:=]?\s*$", re.I)
 RELATIVE = re.compile(r"\b(?:by|from|between|up to|at most|at least|no more than)\b", re.I)
 NON_MONEY = re.compile(r"\s*(?:am|pm|oz|lbs?|kg|units?|cases?|packs?|cents?|%)\b", re.I)
 BUY = re.compile(r"\b(?:bought|paid|spent|purchase[ds]?|picked up|got|ordered|cost(?:s| me)?|wholesale)\b", re.I)
@@ -54,7 +56,8 @@ def price_change_amount(text, item_span, item_unit):
     outside_item = text[:item_span.start()] + " " * len(item_span[0]) + text[item_span.end():]
     numbers = list(NUMBER.finditer(outside_item))
     if (len(numbers) != 1 or not PRICE_ACTION.search(outside_item) or UNSAFE.search(outside_item)
-            or OTHER_PRICE.search(outside_item) or RELATIVE.search(outside_item)):
+            or OTHER_PRICE.search(outside_item) or RELATIVE.search(outside_item)
+            or PRICE_INFORMATION.search(outside_item)):
         return None
     value = numbers[0]
     suffix = outside_item[value.end():]
@@ -64,7 +67,7 @@ def price_change_amount(text, item_span, item_unit):
     if set(WORD.findall((suffix[unit.end():] if unit else suffix).casefold())) - PRICE_SUFFIX_WORDS:
         return None
     bare_after_item = value.start() >= item_span.end() and not text[item_span.end():value.start()].strip()
-    if not bare_after_item and not PRICE_CUE.search(outside_item[:value.start()]):
+    if not bare_after_item and not PRICE_TARGET.search(outside_item[:value.start()]):
         return None
     return cents(value)
 
@@ -107,8 +110,8 @@ def listing_values(text, title):
         return None
     sale, clause, _ = values["sell"][0]
     suffix = clause[sale.end():]
-    if (NON_MONEY.match(suffix) or PRICE_CUE.search(suffix)
-            or not (sale["currency"] or PRICE_CUE.search(clause[:sale.start()]) or PER_ITEM.search(suffix)
+    if (NON_MONEY.match(suffix) or SELL_PRICE_CUE.search(suffix)
+            or not (sale["currency"] or SELL_PRICE_CUE.search(clause[:sale.start()]) or PER_ITEM.search(suffix)
                     or re.match(r"\s*each\b", suffix, re.I))):
         return None
     price = cents(sale)

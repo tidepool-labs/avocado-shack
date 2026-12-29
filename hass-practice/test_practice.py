@@ -58,6 +58,8 @@ class PracticeTests(unittest.TestCase):
             ("Set Small Jam 8 oz to -7, receipt says $6", price()),
             ("Set Small Jam 8 oz to 6, correction seven dollars", price()),
             ("Next week, set Small Jam 8 oz to 6", price()),
+            ("Set Small Jam 8 oz, the current price is $6", price()),
+            ("Set Small Jam 8 oz, old price $6", price()),
         ):
             with self.subTest(message=message, proposal=proposal):
                 self.assertNotIn("preview", self.shop.turn(message, proposal))
@@ -65,7 +67,7 @@ class PracticeTests(unittest.TestCase):
         self.assertEqual(self.shop.db.execute("SELECT count(*) FROM change").fetchone()[0], 0)
 
     def test_apply_restart_retry_and_undo(self):
-        request = "Set Small Jam 8 oz to $6"
+        request = "Set Small Jam 8 oz, new price is 6"
         preview = self.shop.turn(request, price())
         self.assertEqual(preview["facts"][0]["date"], "2026-12-28")
         self.assertEqual(self.shop.db.execute("SELECT price FROM item WHERE key='register:1'").fetchone()[0], 550)

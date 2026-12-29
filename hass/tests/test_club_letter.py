@@ -196,7 +196,7 @@ class MailTheLetter(ConversationTestCase):
 
     def test_only_one_version_of_a_days_letter(self):
         """The service keeps the first words it gets for a day, also when nobody is on the list. So other words are never offered."""
-        for said, had in (({"sent": 75, "waiting": 5, "unsure": 5}, "counts 75 readers, but I didn't always get a clear answer, so some of them may not have it"),
+        for said, had in (({"sent": 75, "waiting": 5, "unsure": 5}, "marks the letter as sent to 75 readers, but I didn't always get a clear answer, so some of them may not have it"),
                           ({"sent": 0, "waiting": 0, "unsure": 0}, "0 readers on the list had it.")):
             with self.subTest(said=said):
                 self.now += timedelta(days=1)
@@ -244,8 +244,43 @@ class MailTheLetter(ConversationTestCase):
         self.assertEqual([self.round(hours=2), self.http.seen], [[], []])
         self.approved()
         club_letter.changed(self.conv)   # something else was changed
-        with mock.patch.object(club_letter, "_letter", side_effect=OSError): club_letter.changed(self.conv)   # never in the way of his change
         self.assertIn("3 readers", self.round()[0])
+
+    def test_a_letter_that_cannot_be_checked_after_a_change_is_stopped(self):
+        self.approved()
+        with mock.patch.object(club_letter, "_letter", side_effect=OSError): club_letter.changed(self.conv)   # never in the way of his change
+        [said] = self.replies()
+        self.assertIn("couldn't check the letter", said)
+        self.assertEqual([self.round(hours=2), self.http.seen], [[], []])
+
+    def test_an_open_code_ends_with_a_change_and_with_a_stop(self):
+        def change():
+            self.letter("Other words.")
+            club_letter.changed(self.conv)
+            self.letter("Good evening from Cambria.", "Michael")
+            club_letter.changed(self.conv)
+
+        def unreadable():
+            with mock.patch.object(club_letter, "_letter", side_effect=OSError): club_letter.changed(self.conv)
+
+        def off():
+            self.turn(None)
+            self.assertIn("doesn't work any more", self.text("stop mailing")[1])
+            self.turn({"keyFile": str(self.key), "letters": True})
+        for end in (change, unreadable, off, lambda: self.assertIn("doesn't work any more", self.text("stop mailing")[1])):
+            code = re.search(r"mail (\d{6})", self.text("mail the newsletter")[1])[1]
+            end()
+            self.replies()
+            self.assertIn("isn't open any more", self.text(f"mail {code}")[1])
+            self.assertEqual((self.round(), self.http.seen), ([], []))
+        self.assertIn("No letter is going out", self.text("stop mailing")[1])
+
+    def test_a_letter_that_reaches_nobody_is_told_once(self):
+        self.approved()
+        self.http.says = [(200, {"sent": 0, "waiting": 9, "unsure": 0, "stopped": "invalid_api_key"})] * 2
+        self.assertIn("Nobody on the list has the letter yet", self.round()[0])
+        self.assertEqual(self.round(hours=1), [])
+        self.assertIn("3 readers", self.round(hours=1)[0])
 
     def test_a_key_that_cannot_be_read_is_not_a_missing_answer(self):
         self.approved()
@@ -255,6 +290,7 @@ class MailTheLetter(ConversationTestCase):
         self.assertEqual(self.http.seen, [])
         self.assertIn("Nothing has gone out yet", self.text("mail the newsletter")[1])
         self.key.chmod(0o600)
+        with mock.patch.object(club_letter, "_block", side_effect=ValueError), self.assertLogs("hass.club", "ERROR"): self.assertEqual(self.round(hours=2), [])   # his answers go on
         self.assertIn("Everybody", self.round(hours=25)[0])
 
     def test_a_call_that_fails_after_his_stop_is_told(self):

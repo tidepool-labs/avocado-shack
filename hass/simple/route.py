@@ -266,6 +266,7 @@ def _waiting(conv, chat, now) -> list:
 REMOVAL_QUESTION = "Do you mean taking it off the website or the till? Either change can be undone."
 REMOVE_ITEM = re.compile(r"(?:please )?(?:delete|remove) (?:the )?(.{1,80}?)(?: please)?[.!]?", re.I)
 CHOOSE_WHERE = re.compile(r"(?:(?:from|off|on) )?(?:the )?(website|site|till|clover|register|pos|inventory)(?: please)?[.!]?", re.I)
+REMOVE_DESTINATION = re.compile(r"\b(?:from|off|on|in) (?:the )?(website|site|till|clover|register|pos|inventory)\b", re.I)
 
 
 def _removal_question(conv, text, action, products, now, state):
@@ -283,9 +284,14 @@ def _removal_question(conv, text, action, products, now, state):
     else:
         choice = None
     request = REMOVE_ITEM.fullmatch(text)
+    if not request:
+        return None
     # "Clover honey" can be a product name. "Honey from Clover" names a destination.
-    if not request or re.search(r"\b(?:listing|(?:from|off|on|in) (?:the )?(?:website|site|till|clover|register|pos|inventory))\b",
-                                request[1], re.I):
+    destinations = {place.lower() for place in REMOVE_DESTINATION.findall(request[1])}
+    website = destinations & {"website", "site"}
+    if name == "remove_product" and action["action"] == "playbook" and destinations - website:
+        return REMOVAL_QUESTION if website else "Which item should I take off the till?"
+    if destinations or re.search(r"\blisting\b", request[1], re.I):
         return None
     from hass.clover import reads
     from hass.clover.mapper import norm_name

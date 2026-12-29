@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import shutil
 import tempfile
 import unittest
@@ -59,27 +60,37 @@ class ShelfPublishTests(unittest.TestCase):
 
     def test_foods_the_shelf_leaves_out_for_want_of_a_picture(self):
         def missing():
-            return sitegen.without_picture(self.content.products, self.repo)
+            return sitegen.off_shelf(self.content.products, self.repo)
 
         held = [hashlib.sha256((self.site / r["image"]).read_bytes()).hexdigest() for r in (self.food, self.hidden)]
         path = self.templates / sitegen.MARKET
         self.write(path, json.dumps({**json.loads(path.read_text()), "heldPictures": held}).encode())
-        self.assertEqual(missing(), (set(), set()))  # the older look still lists them by name
+        self.assertEqual(missing(), {})  # the older look still lists them by name
         self.enable_shelf()
-        self.assertEqual(missing(), ({self.food["id"]}, set()))
+        self.assertEqual(missing(), {self.food["id"]: "picture"})
 
         other = self.site / self.produce["image"]  # one lost picture says nothing about the other foods
         kept = other.read_bytes()
         other.unlink()
-        self.assertEqual(missing(), ({self.food["id"]}, {self.produce["id"]}))
+        self.assertEqual(missing(), {self.food["id"]: "picture", self.produce["id"]: "unknown"})
         other.write_bytes(kept)
         good = path.read_bytes()
         path.write_bytes(b"{")
-        self.assertEqual(missing(), (set(), {r["id"] for r in self.content.active_products()}))
+        self.assertEqual(missing(), {r["id"]: "unknown" for r in self.content.active_products()})
         path.write_bytes(good)
 
         (self.site / self.food["image"]).write_bytes(b"a better photo")
-        self.assertEqual(missing(), (set(), set()))
+        self.assertEqual(missing(), {})
+
+    def test_hass_and_the_shop_page_agree_on_what_it_lists(self):
+        self.enable_shelf()
+        bread = {**self.food, "id": "photo-product-900", "name": "Fixture bread", "category": "bread"}
+        held_back = {**self.food, "id": "photo-product-008", "name": "Fixture jam"}
+        self.content = replace(self.content, products=[*self.content.products, bread, held_back])
+        listed = {r["id"] for r in json.loads(re.search(rb"const wares=(.*?);\n", self.build()["wares.js"])[1])}
+        why = sitegen.off_shelf(self.content.products, self.repo)
+        self.assertEqual(why, {bread["id"]: "shelf", held_back["id"]: "shelf"})
+        self.assertEqual(listed, {r["id"] for r in self.content.active_products()} - why.keys())
 
     def test_older_writer_ignores_shelf_assets_and_keeps_every_byte(self):
         legacy = self.build()

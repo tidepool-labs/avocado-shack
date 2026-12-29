@@ -229,13 +229,17 @@ def _web(conv, sha):
 
 
 # -- what the model sees -----------------------------------------------------------------------------------------------
+NOT_SEEN = {"picture": "customers see it only once it has a picture", "shelf": "the shop page does not list it",
+            "unknown": "its picture cannot be read now; do not say whether customers see it"}
+
+
 def shop(conv, now) -> tuple:
     """(summary for the model, Content). Only public website facts plus product ids; no cost, stock counts or contacts."""
     from hass import editor as editor_mod, sitegen
     root = editor_mod._load(str(conv.sdir))[2]
     content = load_content(root / "hass" / "content")
     today = shop_today(now)
-    products, (unseen, unsure) = [], sitegen.without_picture(content.products, root)
+    products, unseen = [], sitegen.off_shelf(content.products, root)
     for p in content.products:
         if p.get("status") not in ("active", "hidden") or not isinstance(p.get("name"), str):
             continue
@@ -244,10 +248,8 @@ def shop(conv, now) -> tuple:
             row["brand"] = p["brand"]
         if p.get("status") == "hidden":
             row["hidden"] = True
-        elif p["id"] in unseen:
-            row["not_on_website"] = "customers see it only once it has a picture"
-        elif p["id"] in unsure:
-            row["website_unknown"] = "its picture cannot be read now; do not say whether customers see it"
+        elif why := unseen.get(p["id"]):
+            row["website_unknown" if why == "unknown" else "not_on_website"] = NOT_SEEN[why]
         if p.get("available"):
             row["available"] = p["available"]
         if p.get("sellingPrice"):
@@ -1129,11 +1131,13 @@ def _act(conv, msg, now, action, state, content, *, originals, earlier_batch=())
             retry_caption = words
         if (sale or PHOTO_TURN.fullmatch(ctx["said"])) and (listed := _listed_product(action, content.products)):
             from hass import editor as editor_mod, sitegen
-            unseen, unsure = sitegen.without_picture(content.products, editor_mod._load(str(conv.sdir))[2])
-            if listed["id"] in unseen:
+            why = sitegen.off_shelf(content.products, editor_mod._load(str(conv.sdir))[2]).get(listed["id"])
+            if why == "picture":
                 conv._reply(f'{listed["name"]} has no picture yet, so the website does not show it. '
                             f'Send its photo with the words "new photo for {listed["name"]}" and I\'ll make a preview.')
-            elif listed["id"] in unsure:
+            elif why == "shelf":
+                conv._reply(f'The website does not list {listed["name"]} right now. I can help with its till price or stock.')
+            elif why:
                 conv._reply(f'I can\'t tell right now whether the website shows {listed["name"]}. I can help with its till price or stock.')
             else:
                 conv._reply(f'{listed["name"]} is already on the site. I can help with its till price or stock.')

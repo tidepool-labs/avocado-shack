@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <title>Hass · Avocado Shack</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="page.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="shell masthead">
+      <div class="title"><span class="shop">Avocado Shack</span><h1>Hass</h1></div>
+      <p class="notice"><span aria-hidden="true"></span> Practice copy, nothing changes in the shop</p>
+    </div>
+  </header>
+  <main class="shell">
+    <div id="welcome" class="welcome">
+      <h2>What are you working on?</h2>
+      <p>Look up a product, check the website copy, or try a register price change.</p>
+      <div class="examples" aria-label="Try a question">
+        <button type="button" data-example="What's on the website?">Website pages</button>
+        <button type="button" data-example="What are yesterday's sales?">Yesterday’s sales</button>
+      </div>
+    </div>
+    <ol id="conversation" aria-label="Conversation with Hass" aria-live="polite"></ol>
+    <p id="status" role="status"></p>
+  </main>
+  <footer>
+    <form id="compose" class="shell">
+      <label for="message">Ask Hass</label>
+      <div class="composer">
+        <textarea id="message" rows="2" maxlength="1200" placeholder="Ask about the shop…" required></textarea>
+        <button id="send" type="submit">Send</button>
+      </div>
+      <div class="attachment">
+        <label class="photo-button" for="file">Add product photo</label>
+        <input id="file" type="file" accept="image/*" aria-label="Add a product photo">
+        <span>Use photos without people or personal details.</span>
+      </div>
+    </form>
+  </footer>
+</body>
+</html>

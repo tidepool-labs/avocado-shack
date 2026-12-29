@@ -1,0 +1,185 @@
+"""AGE-10269: `mail the newsletter` in the chat. Invented words, a temporary folder, an injected clock, a stand-in service on this machine; nothing is mailed.
+Run: python3 -B -m unittest hass.tests.test_club_letter
+
+Believable bugs caught: a letter mailed on the yes for the website, on an old code, for a stranger, or twice; other words mailed than those he approved; the
+rest still going out after an undo, a stop or a pause; "everybody has it" when readers still wait; a service that is down asked every second, or forgotten.
+"""
+import json
+import re
+from datetime import timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest import mock
+import threading
+
+from hass import club, club_letter, editor
+from hass.tests.test_conversation import ConversationTestCase, GROUP
+
+MIKE, OTHER = "mike@shop.example", "other@shop.example"
+MCHAT = f"iMessage;-;{MIKE}"
+KEY = "not-a-real-key-" * 3
+
+
+class Service(BaseHTTPRequestHandler):
+    def do_POST(self):  # noqa: N802
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.seen.append((self.path, self.headers["Authorization"], body))
+        status, said = self.server.says.pop(0) if self.server.says else (200, {"sent": 3, "waiting": 0, "unsure": 0, "stopped": None})
+        self.send_response(status)
+        self.end_headers()
+        self.wfile.write(json.dumps(said).encode())
+
+    def log_message(self, *args): pass
+
+
+class MailTheLetter(ConversationTestCase):
+    def setUp(self):
+        super().setUp()
+        self.interp.interpret = lambda text, *a, **kw: {"unsupported": "Sorry, I can't do that yet."}
+        self.http = HTTPServer(("127.0.0.1", 0), Service)
+        self.http.seen, self.http.says = [], []
+        thread = threading.Thread(target=self.http.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        for undo in (thread.join, self.http.server_close, self.http.shutdown): self.addCleanup(undo)
+        patch = mock.patch.object(club, "SERVICE", f"http://127.0.0.1:{self.http.server_port}")
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.key = self.repo.state / "club-key"
+        self.key.write_text(KEY + "\n", "ascii")
+        self.key.chmod(0o600)
+        self.today = self.now.date().isoformat()
+        self.letter("Good evening from Cambria.", "Michael")
+        self.turn({"keyFile": str(self.key), "letters": True})
+
+    def turn(self, block):
+        self.set_settings({"ownerSenders": [MIKE], "ownerChats": [MCHAT], "approvalTtlSeconds": 600, **({"club": block} if block else {})})
+        self.conv = self.open()
+
+    def letter(self, *paragraphs, day=None):
+        path = editor._load(str(self.repo.state))[2] / "hass" / "content" / "store.json"
+        path.write_text(json.dumps({**json.loads(path.read_text("utf-8")), "newsletters": [{"date": day or self.today, "paragraphs": list(paragraphs)}] if paragraphs else []}), "utf-8")
+
+    def text(self, words, who=MIKE, chat=None, **kw):
+        kind = self.say(words, sender=who, chat=chat or f"iMessage;-;{who}", **kw)
+        return kind, " ".join(self.replies())
+
+    def round(self, **later):
+        self.now += timedelta(**later)
+        club_letter.tick(self.conv)
+        return self.replies()
+
+    def approved(self):
+        code = re.search(r"mail (\d{4})", self.text("Mail the newsletter")[1])[1]
+        kind, said = self.text(f"mail {code}")
+        self.assertIn("going out now", said)
+        return code
+
+    def test_his_two_words_and_then_everybody_once(self):
+        for words in ("mail the newsletter", "Email the letter to the readers.", "mail out my newsletter to everyone"):
+            kind, said = self.text(words)
+            self.assertEqual(kind, "club-letter", words)
+        for part in ("Good evening from Cambria.", "everyone who signed up", "can't be taken back"): self.assertIn(part, said)
+        self.assertEqual((self.round(), self.http.seen), ([], []))   # asked, not approved
+        code = self.approved()
+        self.assertEqual(self.http.seen, [])   # not inside his message's transaction
+        self.http.says = [(200, {"sent": 75, "waiting": 30, "unsure": 0, "stopped": None}), (200, {"sent": 75, "waiting": 30, "unsure": 0, "stopped": None}),
+                          (200, {"sent": 75, "waiting": 0, "unsure": 30, "stopped": "no clear answer"}), (200, {"sent": 105, "waiting": 0, "unsure": 0, "stopped": None})]
+        self.assertEqual([self.round(), self.round(seconds=59), len(self.http.seen)], [[], [], 1])
+        self.assertEqual([self.round(seconds=1), self.round(minutes=59), len(self.http.seen)], [[], [], 2])   # no step forward: an hour
+        self.assertEqual([self.round(minutes=1), len(self.http.seen)], [[], 3])
+        [said] = self.round(hours=1)
+        self.assertIn("went to 105 readers", said)
+        self.assertEqual([self.round(hours=9), len(self.http.seen)], [[], 4])
+        body = {"list": "newsletter", "id": self.today, "text": "Good evening from Cambria.\n\nMichael", "subject": self.http.seen[0][2]["subject"]}
+        self.assertRegex(body["subject"], r"^A letter from Michael, [A-Z][a-z]+ \d+, \d{4}$")
+        self.assertEqual(self.http.seen, [("/hass/issue", f"Bearer {KEY}", body)] * 4)
+        self.assertIn("already went to 105 readers", self.text("mail the newsletter")[1])
+        self.assertIn("isn't open any more", self.text(f"mail {code}")[1])
+        self.assertEqual([self.round(hours=1), len(self.http.seen)], [[], 4])
+
+    def test_nobody_else_no_old_code_and_not_the_yes_for_the_website(self):
+        code = re.search(r"mail (\d{4})", self.text("mail the newsletter")[1])[1]
+        wrong = "1000" if code != "1000" else "1001"
+        self.assertNotEqual(self.text("mail the newsletter", who=OTHER)[0], "club-letter")
+        self.assertNotEqual(self.text("mail the newsletter", who=OTHER, chat=MCHAT)[0], "club-letter")
+        for words, how in ((f"mail {code}", {"who": OTHER}), (f"mail {code}", {"who": OTHER, "chat": MCHAT}), (f"mail {code}", {"chat": GROUP}), (f"mail {code}", {"kind": "edited"}), (f"mail {code}", {"from_me": True}),
+                           (f"yes {code}", {}), ("yes", {}), (code, {}), (f"mail {wrong}", {}), (f"mail {code} please don't", {})):
+            with self.subTest(words=words, how=how):
+                self.text(words, **how)
+                self.assertEqual((self.round(), self.http.seen), ([], []))
+        self.now += timedelta(seconds=601)
+        self.assertIn("isn't open any more", self.text(f"mail {code}")[1])
+        self.assertEqual((self.round(), self.http.seen), ([], []))
+        for block in (None, {"keyFile": str(self.key)}, {"keyFile": str(self.key), "letters": "yes"}):   # off
+            self.turn(block)
+            self.assertNotEqual(self.text("mail the newsletter")[0], "club-letter")
+
+    def test_only_the_words_he_approved(self):
+        code = re.search(r"mail (\d{4})", self.text("mail the newsletter")[1])[1]
+        self.letter("Other words.")
+        self.assertIn("has changed", self.text(f"mail {code}")[1])
+        self.assertEqual((self.round(), self.http.seen), ([], []))
+        self.approved()
+        self.http.says = [(200, {"sent": 75, "waiting": 5, "unsure": 0, "stopped": None})]
+        self.round()
+        self.letter()   # he undid it on the website
+        [said] = self.round(minutes=1)
+        self.assertIn("had gone to 75 readers", said)
+        self.assertEqual([self.round(hours=2), len(self.http.seen)], [[], 1])
+        self.assertIn("no newsletter from you", self.text("mail the newsletter")[1])
+        self.letter("Old.", day="2026-01-01")
+        self.assertIn("within 14 days", self.text("mail the newsletter")[1])
+
+    def test_stop_pause_and_switched_off(self):
+        self.approved()
+        self.http.says = [(200, {"sent": 75, "waiting": 5, "unsure": 0, "stopped": None})] * 2
+        self.round()
+        self.assertIn("still going out", self.text("mail the newsletter")[1])
+        self.text("pause changes")
+        self.assertEqual([self.round(hours=2), len(self.http.seen)], [[], 1])
+        self.text("resume changes")
+        self.turn(None)
+        self.assertEqual([self.round(hours=2), len(self.http.seen)], [[], 1])
+        self.turn({"keyFile": str(self.key), "letters": True})
+        self.assertIn("gone to 75 readers", self.text("stop mailing")[1])
+        self.assertEqual([self.round(hours=2), len(self.http.seen)], [[], 1])
+        self.assertIn("No letter is going out", self.text("stop mailing")[1])
+        self.approved()   # he may go on: the service knows who has it
+        self.http.says = [(200, {"sent": 80, "waiting": 9, "unsure": 0}), (200, {"sent": 89, "waiting": 0, "unsure": 0})]
+        call = club_letter._call
+
+        def meanwhile(*args):   # he stops it while a call is on its way
+            self.assertFalse(self.conv.db.in_transaction)
+            self.text("stop mailing")
+            return call(*args)
+        with mock.patch.object(club_letter, "_call", meanwhile): self.assertEqual(self.round(), [])
+        self.assertEqual([self.round(hours=2), len(self.http.seen)], [[], 2])
+        self.approved()
+        self.assertIn("went to 89 readers", self.round()[0])
+
+    def test_a_service_that_is_down_refuses_or_talks_nonsense(self):
+        self.approved()
+        self.http.says = [(503, {"error": "no"}), (404, {}), (200, {"sent": "all"}), (200, {}), (200, {"sent": -1, "waiting": 0, "unsure": 0})]
+        with self.assertLogs("hass.club", "ERROR") as log:
+            [said] = self.round()
+            self.assertIn("isn't going out right now", said)
+            self.assertEqual([self.round(minutes=59), len(self.http.seen)], [[], 1])
+            for n in range(2, 6): self.assertEqual([self.round(hours=1), len(self.http.seen)], [[], n])   # said once
+        self.assertFalse([line for line in log.output if KEY in line])
+        self.assertIn("went to 3 readers", self.round(hours=1)[0])
+        self.letter("The next one.", day=(self.now.date() + timedelta(days=1)).isoformat())
+        self.now += timedelta(days=1)
+        self.approved()
+        self.http.says = [(409, {"error": "other words"})]
+        with self.assertLogs("hass.club", "ERROR"): self.assertIn("refused the letter", self.round()[0])
+        self.assertEqual([self.round(hours=2), len(self.http.seen)], [[], 7])
+        self.approved()
+        self.http.says = [(200, {"sent": 0, "waiting": 0, "unsure": 0})]
+        self.assertIn("went to nobody", self.round()[0])
+
+    def test_it_ends_after_fourteen_days_and_says_so(self):
+        self.approved()
+        self.http.says = [(200, {"sent": 75, "waiting": 5, "unsure": 0, "stopped": None})]
+        self.round()
+        [said] = self.round(days=15)
+        self.assertIn("Not everybody got it", said)
+        self.assertEqual([self.round(days=1), len(self.http.seen)], [[], 1])

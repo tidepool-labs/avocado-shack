@@ -24,7 +24,7 @@ from pathlib import Path
 
 if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hass import answer_reader, bridge, cloud_codex, club, conversation, editor as editor_mod, inbox as inbox_mod, interpreter_local, interpreter_prompt  # noqa: E402
+from hass import answer_reader, bridge, cloud_codex, club, club_letter, conversation, editor as editor_mod, inbox as inbox_mod, interpreter_local, interpreter_prompt  # noqa: E402
 from hass import label_reader, nl_prep, preview, receiver, relay, relay_photos, sandbox, stagelog  # noqa: E402
 from hass.content_model import Content, load_content  # noqa: E402
 from hass.ops import load_registry  # noqa: E402
@@ -395,6 +395,7 @@ class Worker:
         if hasattr(self.conv.editor, "reconcile"): self.conv.editor.reconcile()
         if hasattr(self.conv, "retry_previews"): self.conv.retry_previews()  # HASS-CHAT-1: a picture that failed 30 s ago
         self.conv.flush(self.sender)
+        club_letter.tick(self.conv)  # AGE-10269: last, for it can wait for the club service; its words go out in the next round
 
     sleep = staticmethod(time.sleep)  # tests replace it
 

@@ -92,7 +92,7 @@ class HermesRunnerTests(unittest.TestCase):
         cases = {"auth": [dict(status=401), dict(status=403), dict(token=None)], "rate": [dict(status=429)],
                  "model": [dict(status=400, lines=['{"error": {"code": "model_not_found"}}'])],
                  "api": [dict(status=500), dict(lines=['data: {"type": "response.failed"}']), dict(lines=["data: {bad"]), dict(lines=[])],
-                 "timeout": [dict(post=timeout)], "usage": [dict(raw="{}"), dict(raw=request(timeout=21)), dict(raw=request(text="", images=[]))]}
+                 "timeout": [dict(post=timeout)], "usage": [dict(raw="{}"), dict(raw=request(timeout=21, images=[])), dict(raw=request(timeout=41, images=["data:image/jpeg;base64,AA"])), dict(raw=request(text="", images=[]))]}
         for code, kws in cases.items():
             for kw in kws:
                 with self.subTest(code=code, kw=kw):

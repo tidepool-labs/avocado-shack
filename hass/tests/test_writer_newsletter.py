@@ -157,6 +157,9 @@ class OwnerLetters(unittest.TestCase):
     def test_letter_text(self):
         chat, brain = self.shop()
         before = (chat.kit.wt / "hass/content/store.json").read_bytes()
+        result, instructions = self.say(chat, "Newsletter")
+        self.assertEqual(result, "question")
+        self.assertIn("Newsletter:", instructions[-1])
         words = "Good evening, friends.\n\nThank you for the lemons & limes."
         status, replies = self.say(chat, "Newsletter: " + words)
         self.assertEqual(status, "proposed", replies)

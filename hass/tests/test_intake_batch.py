@@ -228,6 +228,20 @@ class IntakeTests(unittest.TestCase):
                     self.assertIn("10 oz", row["why"])
                     self.assertIn("5 oz", row["why"])
 
+    def test_shared_barcode_with_fluid_and_plain_ounces_needs_review(self):
+        fluid = {**FRONT, "size": "10 fl oz"}
+        front = {"photo": "front.jpg", "sha": "front", "codes": [JAM], "label": FRONT}
+        back = {"photo": "back.jpg", "sha": "back", "codes": [JAM], "label": fluid}
+        saved_back = {**back, "label": FRONT, "earlier_label": fluid}
+        for panel, reason in ((back, "conflicting package sizes: 10 fl oz / 10 oz"),
+                              (saved_back, "the saved label readings may disagree")):
+            for looks in ([front, panel], [panel, front]):
+                with self.subTest(saved=panel is saved_back, first=looks[0]["photo"]):
+                    row, = intake.run(looks, TILL, [], {})["products"]
+                    self.assertEqual(row["photos"], [look["photo"] for look in looks])
+                    self.assertEqual((row["verdict"], row["till"], row["draft"]), ("ask", [], None), row["why"])
+                    self.assertIn(reason, row["why"])
+
     def test_a_size_in_any_view_has_to_agree(self):
         """Bug: only the chosen view's size was compared, so "Boysenberry preserves 16 oz" on the back went along with a 10 oz front."""
         for back, say in (({"name": "Boysenberry preserves 16 oz"}, "ask"), ({"name": "Boysenberry preserves 16 oz", "brand": "Linn's"}, "ask"),

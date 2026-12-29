@@ -304,7 +304,16 @@ def one_size(labels):
     if raw_clash and any(lab.get("size") and not amounts(lab["size"]) for lab in labels):
         return False
     measured = [one for one in given if one]
-    return all(compare_amounts(a, b) is True for i, a in enumerate(measured) for b in measured[:i + 1])
+    for i, one in enumerate(measured):
+        if compare_amounts(one, one) is not True:
+            return False
+        for other in measured[:i]:
+            # Across photos, a bare ounce does not establish a fluid measure.
+            if any({a[0], b[0]} == {"oz", "fluid"} for a in one for b in other):
+                return False
+            if compare_amounts(one, other) is not True:
+                return False
+    return True
 
 
 def same_size(label, name):

@@ -20,7 +20,7 @@ from hass.ops import catalog, hikes, load_registry  # noqa: E402
 from hass.interpreter_prompt import DESIGN_UNSUPPORTED  # noqa: E402
 from hass.social_message import classify_social  # noqa: E402
 from hass import audit as audit_mod, corrlog, hike_chat, hike_lookup, live_policy, nl_prep, voice  # noqa: E402
-from hass import capabilities, club, console_words, photo_polish, stagelog, transcript  # noqa: E402
+from hass import capabilities, club, club_letter, console_words, photo_polish, stagelog, transcript  # noqa: E402
 from hass.stagelog import short as _short  # noqa: E402
 from hass.skills import dispatch as dispatch_mod, intake_llm, intake_simple, item_intake, openreq  # noqa: E402
 from hass.simple import route as simple_route  # noqa: E402  AGE-2036: the simple, playbook-driven owner path
@@ -1602,6 +1602,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             return "duplicate", None
         if (done := console_words.take(self, msg)) is not None: return done, None  # AGE-8149: `console`, `sign out everywhere`; off without its settings
         if self._coming is not None: return club.take(self, msg, self._coming), None
+        if (mailed := club_letter.take(self, msg)) is not None: return mailed, None  # AGE-10269: `mail the newsletter`, off without its setting
         if (g := self._for_g(msg)) is not None: return g, None
         owner = self._is_owner(msg)
         if owner and not msg.from_me and msg.kind in ("edited", "reaction"):  # AV1737-03: never read, never approves
@@ -3019,6 +3020,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         if result in ("applied", "already-applied"):
             self._move(row, "applied", commit=out.get("commit"))
             self._audit("undone" if _is_undo(row) else "applied", row, commit=out.get("commit"))  # AVB-10
+            club_letter.changed(self)  # AGE-10269: a mailing ends when its letter changes
             if not _is_undo(row):  # HASS-INTAKE-2: his private intake record is saved now, not before his yes
                 if self.dispatch is not None: self.dispatch.intake_applied(row["code"], now)
                 elif self.npp is not None: item_intake.save_applied(self.db, self.sdir, row["code"], now)  # listing jobs run without skills

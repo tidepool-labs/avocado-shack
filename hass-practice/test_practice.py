@@ -65,6 +65,9 @@ class PracticeTests(unittest.TestCase):
             ("Set Small Jam 8 oz, it is already at $6", price()),
             ("Set Small Jam 8 oz to 6€", price()),
             ("Set Small Jam 8 oz to 6%", price()),
+            ("Set Small Jam 8 oz to $6 -$2", price()),
+            ("Set Small Jam 8 oz to $6 +$2", price()),
+            ("Set Small Jam 8 oz to $6 × 2", price()),
         ):
             with self.subTest(message=message, proposal=proposal):
                 self.assertNotIn("preview", self.shop.turn(message, proposal))
@@ -87,7 +90,7 @@ class PracticeTests(unittest.TestCase):
                          [(550, 2), (800, 0)])
 
     def test_stale_preview_and_undo_are_refused(self):
-        old = self.shop.turn("Set Small Jam 8 oz to $6", price())
+        old = self.shop.turn("Set Small Jam 8 oz to $6 per jar", price())
         new = self.shop.turn("Set Small Jam 8 oz to $7", price(cents=700))
         self.assertNotIn("undo", self.shop.act("yes", old["preview"]))
         self.shop.act("yes", new["preview"])

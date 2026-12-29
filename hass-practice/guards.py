@@ -29,8 +29,9 @@ WRITTEN_MONEY = re.compile(r"\b(?:a|an|half)\s+(?:dollars?|bucks)\b", re.I)
 PER_ITEM = re.compile(r"\b(?:(?:for\s+)?each|per)\s+(?:item|unit)\b", re.I)
 DIGIT = re.compile(r"[0-9]")
 WORD = re.compile(r"[^\W\d_]+")
-PRICE_SUFFIX_WORDS = {"at", "copy", "dollar", "dollars", "each", "for", "in", "please", "practice", "register",
-                      "the", "till"}
+PRICE_SUFFIX = re.compile(r"\s*(?:dollars?\b\s*)?(?:each\b\s*)?"
+                          r"(?:(?:at|in)\s+(?:the\s+)?(?:till|register|practice copy)\b\s*)?"
+                          r"(?:,?\s*please\b\s*)?[.?!]?\s*", re.I)
 LEAD_WORDS = {"a", "and", "at", "hey", "hi", "i", "it", "please", "the", "them", "this", "we", "would", "you"}
 MONEY_WORDS = LEAD_WORDS | {
     "are", "as", "be", "bucks", "can", "could", "dollar", "dollars", "each", "for", "is", "like", "now", "of", "should",
@@ -69,7 +70,7 @@ def price_change_amount(text, item_span, item_unit):
     unit = re.match(r"\s*(?:per\s+|/\s*)([a-zA-Z]+)", suffix, re.I)
     if (unit and unit[1].casefold() != (item_unit or "").casefold()) or NON_MONEY.match(suffix):
         return None
-    if set(WORD.findall((suffix[unit.end():] if unit else suffix).casefold())) - PRICE_SUFFIX_WORDS:
+    if not PRICE_SUFFIX.fullmatch(suffix[unit.end():] if unit else suffix):
         return None
     return cents(value)
 

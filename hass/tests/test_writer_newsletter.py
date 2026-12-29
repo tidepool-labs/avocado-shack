@@ -179,6 +179,21 @@ class OwnerLetters(unittest.TestCase):
         self.assertEqual(before, (chat.kit.wt / "hass/content/store.json").read_bytes())
         self.assertFalse(brain.calls)
 
+    def test_subscriber_questions_stay_with_normal_chat(self):
+        chat, brain = self.shop()
+        words = "I don't have a subscriber count."
+        questions = ("Newsletter list: how many subscribers do we have?", "newsletter subscribers how many?",
+                     "Newsletter: how many subscribers do we have?")
+        for question in questions:
+            with self.subTest(question=question):
+                brain.raws = [owner.act("ask_owner", say=words)]
+                result, replies = self.say(chat, question)
+                self.assertEqual(result, "question", replies)
+                self.assertEqual(replies[-1], words)
+                self.assertFalse(self.waiting(chat))
+        self.assertEqual(len(brain.calls), len(questions))
+        self.assertFalse(chat.drafts())
+
     def test_one_edition_per_day_even_on_repeated_yes(self):
         """A delayed yes, a replacement text and a direct write must all preserve the approved edition."""
         from hass.ops import OpContext, Refused, load_registry

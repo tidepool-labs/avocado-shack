@@ -338,6 +338,14 @@ class Evidence(unittest.TestCase):
                         store._replace(records=store.records[:4]), store._replace(records=[{}]),
                         history(unitQty=250, unitName="lb")):
             self.assertEqual(source.activity(changed, (item(),), links, NOW), {})
+        for fields in ({"currency": "CAD"}, {"source": "another-source"}, {"units": "1"},
+                       {"at": NOW.replace(tzinfo=None)}, {"order": None}, {"merchandise_cents": -1},
+                       {"customer": "fixture-private"}):
+            records = [*store.records[:-1], dict(store.records[-1], **fields)]
+            with self.subTest(fields=fields):
+                self.assertEqual(source.activity(store._replace(records=records), (item(),), links, NOW), {})
+        duplicate = store._replace(records=[*store.records, store.records[-1]])
+        self.assertEqual(source.activity(duplicate, (item(),), links, NOW), {})
         for changed in (item(hidden=True), item(available=False), item(price_type="VARIABLE")):
             self.assertEqual(source.activity(store, (changed,), links, NOW), {})
         for changed in ({}, {"b": {"sku": ITEM}}, dict(links, b=links["a"])):

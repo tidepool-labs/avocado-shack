@@ -134,6 +134,7 @@ def clover(path, output, manifest, review):
             "SELECT id, name, price_cents, price_type, unit_name, stock, stock_modified, hidden, available FROM items"
         ).fetchall()
         ids = {}
+        known_units = set()
         for upstream_id, name, cents, price_type, unit, stock, stock_ms, hidden, available in rows:
             safe_name = label(name)
             if hidden or not available or not review.covers("register item", safe_name):
@@ -143,21 +144,27 @@ def clover(path, output, manifest, review):
             stock_at = when
             if type(stock_ms) is int and 0 < stock_ms <= 4_102_444_800_000:
                 stock_at = datetime.fromtimestamp(stock_ms / 1000, timezone.utc).isoformat(timespec="seconds")
-            valid_price = type(cents) is int and 0 <= cents <= 10_000_000 and price_type in {"FIXED", "PER_UNIT"}
             safe_unit = label(unit, 40)
+            if not review.covers("unit", safe_unit):
+                safe_unit = None
+            unit_known = price_type != "PER_UNIT" or safe_unit is not None
+            valid_price = (type(cents) is int and 0 <= cents <= 10_000_000
+                           and price_type in {"FIXED", "PER_UNIT"} and unit_known)
+            if unit_known:
+                known_units.add(upstream_id)
             output.execute("INSERT INTO item VALUES (?,?,?,?,?,?,?,?,?,?)",
-                           (key, safe_name, safe_unit if review.covers("unit", safe_unit) else None,
-                            cents if valid_price else None, amount(stock), when,
+                           (key, safe_name, safe_unit, cents if valid_price else None,
+                            amount(stock) if unit_known else None, when,
                             stock_at, "Register cache", None, 0))
         history_sql = "SELECT taken, id, stock FROM snapshots ORDER BY taken"
         history = [(ids[key], stamp, count) for taken, key, stock in raw.execute(history_sql)
-                   if key in ids and (stamp := timestamp(taken)) and (count := amount(stock)) is not None]
+                   if key in known_units and (stamp := timestamp(taken)) and (count := amount(stock)) is not None]
         output.executemany("INSERT INTO stock_history VALUES (?,?,?)", history)
     put_entry(manifest, "Register items", path, when, len(ids),
               "Merchant/environment, item IDs, SKUs, categories and hidden/unavailable rows. "
               f"{len(rows) - len(ids)} unreviewed, restricted or invalid rows.")
     put_entry(manifest, "Register stock history", path, when, len(history),
-              "Restricted items and sync marker rows. Stock observations are not sales.")
+              "Restricted items, unknown per-unit measures and sync marker rows. Stock observations are not sales.")
 
 
 def website(path, site_name, prefix, output, manifest, review):

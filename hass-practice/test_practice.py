@@ -115,7 +115,9 @@ class PracticeTests(unittest.TestCase):
         packet = self.directory / "review.json"
         packet.write_text(json.dumps({
             "reviewed_at": "2026-12-28", "allowed": [
-                review_digest("register item", "Apricot jam"), review_digest("listing photo", b"reviewed pixels")
+                review_digest("register item", "Apricot jam"), review_digest("listing photo", b"reviewed pixels"),
+                review_digest("register item", "Fresh pears"), review_digest("register item", "Fresh peaches"),
+                review_digest("unit", "lb"),
             ]
         }))
         packet.chmod(0o600)
@@ -130,15 +132,21 @@ class PracticeTests(unittest.TestCase):
                 CREATE TABLE items(id,name,price_cents,price_type,unit_name,stock,stock_modified,hidden,available);
                 INSERT INTO items VALUES('a','Apricot jam',600,'FIXED','jar','9',NULL,0,1);
                 INSERT INTO items VALUES('b','Customer One',800,'FIXED','jar','15',NULL,0,1);
+                INSERT INTO items VALUES('c','Fresh pears',400,'PER_UNIT','box','15',NULL,0,1);
+                INSERT INTO items VALUES('d','Fresh peaches',400,'PER_UNIT','lb','12',NULL,0,1);
                 CREATE TABLE snapshots(taken,id,stock);
                 INSERT INTO snapshots VALUES('2026-12-28','a','9');
                 INSERT INTO snapshots VALUES('2026-12-28','b','15');
+                INSERT INTO snapshots VALUES('2026-12-28','c','15');
+                INSERT INTO snapshots VALUES('2026-12-28','d','12');
             """)
         with closing(sqlite3.connect(":memory:")) as projected:
             projected.executescript(SCHEMA)
             clover(source, projected, {"sources": []}, review)
-            self.assertEqual(projected.execute("SELECT name,unit FROM item").fetchall(), [("Apricot jam", None)])
-            self.assertEqual(projected.execute("SELECT count(*) FROM stock_history").fetchone()[0], 1)
+            self.assertEqual(projected.execute("SELECT name,unit,price,stock FROM item").fetchall(),
+                             [("Apricot jam", None, 600, "9"), ("Fresh pears", None, None, None),
+                              ("Fresh peaches", "lb", 400, "12")])
+            self.assertEqual(projected.execute("SELECT count(*) FROM stock_history").fetchone()[0], 2)
 
 
 if __name__ == "__main__":

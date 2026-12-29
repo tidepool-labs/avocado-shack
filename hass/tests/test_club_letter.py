@@ -260,7 +260,7 @@ class MailTheLetter(ConversationTestCase):
 
     def test_there_is_always_a_code_left(self):
         self.text("mail the newsletter")
-        self.conv.db.executemany("INSERT OR IGNORE INTO club_letter_code(code) VALUES(?)", [(str(n),) for n in range(1000, 10000)])
+        with self.conv._tx(): self.conv.db.executemany("INSERT OR IGNORE INTO club_letter_code(code) VALUES(?)", [(str(n),) for n in range(1000, 10000)])
         self.approved()
 
     def test_a_refusal_after_his_stop_is_told(self):

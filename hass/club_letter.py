@@ -123,7 +123,7 @@ def _offer(conv, msg):
                     " chat=excluded.chat, body=excluded.body, code=excluded.code, until=excluded.until, state='asked', told=0",   # sent and doubt stay: other words come here only while there are none
                     (day.isoformat(), msg.chat, body, code, (now + timedelta(seconds=conv.settings["approvalTtlSeconds"])).isoformat(), now.isoformat()))
     mail = json.loads(body)   # he reads all of it: his yes is for these words
-    return (f"This mails the letter of {_day(day)} to everyone on the newsletter list. Whoever signs up after the mailing began gets the next one.\n\n{mail['subject']}\n\n{mail['text']}\n\n"
+    return (f"This mails the letter of {_day(day)} to everyone on the newsletter list. Whoever confirms after the mailing began gets the next one.\n\n{mail['subject']}\n\n{mail['text']}\n\n"
             f"A mail can't be taken back. To send it, reply {voice.quote('mail ' + code)}.")
 
 

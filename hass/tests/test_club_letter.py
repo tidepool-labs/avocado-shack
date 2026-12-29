@@ -83,7 +83,7 @@ class MailTheLetter(ConversationTestCase):
         for words in ("mail the newsletter", "Email the letter to the readers.", "mail out my newsletter to everyone"):
             kind, said = self.text(words)
             self.assertEqual(kind, "club-letter", words)
-        for part in ("Good evening from Cambria.\n\nMichael", "A letter from Michael, ", "everyone on the newsletter list", "after the mailing began gets the next one", "can't be taken back"): self.assertIn(part, said)
+        for part in ("Good evening from Cambria.\n\nMichael", "A letter from Michael, ", "everyone on the newsletter list", "confirms after the mailing began gets the next one", "can't be taken back"): self.assertIn(part, said)
         self.assertEqual((self.round(), self.http.seen), ([], []))   # asked, not approved
         code = self.approved()
         self.assertEqual(self.http.seen, [])   # not inside his message's transaction

@@ -339,27 +339,45 @@ test("an issue: who leaves and comes back while it goes out doesn't get it twice
     await join("ann@example.com"); await join("new@example.com");
   });
   let got; for (const d of [1, 2]) await at(d, async () => { got = await send(s); });
-  assert.deepEqual([once(s), got.sent, got.waiting, got.unsure], [102, 101, 0, 0]);   // ann, late and the hundred; ann's new entry isn't counted
-  assert.deepEqual([s.issues.some((m) => m.to[0] === "late@example.com"), s.issues.some((m) => m.to[0] === "new@example.com")], [true, false]);
+  assert.deepEqual([once(s), got.sent, got.waiting, got.unsure], [101, 100, 0, 0]);   // ann and the hundred; ann's new entry isn't counted
+  assert.deepEqual([s.issues.some((m) => m.to[0] === "late@example.com"), s.issues.some((m) => m.to[0] === "new@example.com")], [false, false]);
   await at(3, async () => {
+    await join("gone@example.com");
+    assert.equal((await s.ask("/hass/forget", { method: "POST", headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" }, body: JSON.stringify({ email: "gone@example.com" }) })).status, 200);
     await worker.scheduled({}, s.env);
     assert.ok(s.rows("came").some((r) => r.k === "newsletter/" + LETTER.id));   // the night keeps the beginning: the issue may still be going out
     const known = new Set(s.rows("readers").map((r) => r.k));
-    for (const table of ["had", "came"]) assert.ok(s.rows(table).every((r) => known.has(r.k) || r.k === "newsletter/" + LETTER.id), table);
+    for (const table of ["had", "came"]) assert.ok(s.rows(table).every((r) => known.has(r.k.split(":")[0]) || r.k === "newsletter/" + LETTER.id), table);
     await send(s, { id: new Date().toISOString().slice(0, 10), text: "The next one" });
   });
   await at(4, () => send(s, { id: new Date(Date.now() - DAY).toISOString().slice(0, 10), text: "The next one" }));
   for (const who of ["ann", "new", "late"]) assert.equal(s.issues.filter((m) => m.to[0] === who + "@example.com" && m.text.includes("The next one")).length, 1, who);
 });
 
-test("an issue: a sign-up that hangs while the first batch goes out and she leaves is a new entry all the same", async () => {
-  const s = shop(), post = () => s.post("subscriptions", { email: "ann@example.com", newsletter: true });
-  await post(); const ann = s.link(); await s.press(ann, "Yes"); readers(s, 100);
+test("an issue: a yes that hangs while the first batch goes out is for the next one", async () => {
+  const s = shop();
+  await s.post("subscriptions", { email: "zoe@example.com", newsletter: true }); const zoe = s.link(); readers(s, 100);
   const real = s.env.DB.batch;
-  s.env.DB.batch = async (all) => { s.env.DB.batch = real; await at(0.001, () => send(s)); assert.ok(s.issues.some((m) => m.to[0] === "ann@example.com")); await s.press(ann, "Leave, and delete"); return real(all); };
-  await post(); await s.press(s.link(), "Yes");
-  await at(1, () => send(s));
-  assert.equal(once(s), 101);
+  s.env.DB.batch = async (all) => { s.env.DB.batch = real; await at(0.001, () => send(s)); assert.ok(s.issues.length > 0); return real(all); };
+  await s.press(zoe, "Yes");
+  await at(1, async () => assert.deepEqual([(await send(s)).waiting, s.issues.some((m) => m.to[0] === "zoe@example.com")], [0, false]));
+  assert.equal(once(s), 100);
+});
+
+test("an issue: who was on the other list only and joins this one while it goes out gets the next; leaving one list and coming back changes nothing", async () => {
+  for (const [list, other, leave] of [["newsletter", "hikes", "Leave the newsletter"], ["hikes", "newsletter", "Leave the hiking news"]]) {
+    const s = shop(), ask = async (email, ...lists) => { await s.post("subscriptions", { email, ...Object.fromEntries(lists.map((l) => [l, true])) }); await s.press(s.link(), "Yes"); return s.link(); };
+    await ask("late@example.com", other); const both = await ask("both@example.com", list, other); readers(s, 100, list); await ask("last@example.com", list);
+    await at(0.001, async () => { assert.ok((await send(s, { list })).waiting > 0); assert.ok(s.issues.some((m) => m.to[0] === "both@example.com")); });
+    await at(0.002, async () => { await ask("late@example.com", list); await s.press(both, leave); await ask("both@example.com", list);
+      assert.ok(!s.issues.some((m) => m.to[0] === "last@example.com")); await ask("last@example.com", other); });   // the other list takes nothing from this one
+    let got; for (const d of [1, 2]) await at(d, async () => { got = await send(s, { list }); });
+    assert.deepEqual([once(s), got.waiting, s.issues.some((m) => m.to[0] === "late@example.com")], [102, 0, false], list);
+    assert.ok(s.issues.some((m) => m.to[0] === "last@example.com"), list);
+    await at(3, async () => { await worker.scheduled({}, s.env); await send(s, { list, id: new Date().toISOString().slice(0, 10), text: "The next one" }); });
+    await at(4, () => send(s, { list, id: new Date(Date.now() - DAY).toISOString().slice(0, 10), text: "The next one" }));
+    for (const who of ["late", "both"]) assert.equal(s.issues.filter((m) => m.to[0] === who + "@example.com" && m.text.includes("The next one")).length, 1, who);
+  }
 });
 
 test("an issue: who signed up in the same millisecond as it began, but before it, isn't left out", async () => {

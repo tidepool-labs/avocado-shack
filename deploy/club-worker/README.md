@@ -22,7 +22,7 @@ It replaces the local [community-server.py](../../storefront-mockup/community-se
 | What | Why | How long |
 | --- | --- | --- |
 | Address and chosen lists | To send what was asked for | Until the person leaves. If never confirmed, 7 days |
-| Which issue a reader had last, and a running number of the entry | So that no issue comes twice | Until the person leaves |
+| Which issue a reader had last, and a running number of the yes to each list | So that no issue comes twice | Until the person leaves |
 | Name, address and group size for a hike | To keep the place and know who comes | 14 days after the hike. If the list of hikes can't be read, after the day we last read for it |
 | A fingerprint (SHA-256) of the address and a number | At most three of our mails a day and six a week to one address | Seven days |
 
@@ -45,7 +45,7 @@ Hass repeats the same call until `waiting` and `unsure` are 0. Each reader who s
 - **Free plan:** an issue fills a day up to 75 mails, so that sign-ups still get theirs. The rest waits: call again the next day (Resend's day starts at midnight UTC). An issue can go out until 14 days after its date, about 1,000 readers. On Resend's paid plan raise `all` and `news` in `MAILS`; one call still sends at most 100.
 - **`stopped`** is mostly Resend's own word for a no, for example `daily_quota_exceeded`. After the first try of a batch nobody in it got it, and they are `waiting` again; after a second try they stay `unsure`.
 - **`unsure`:** no clear answer came. Call again within 23 hours: Resend doesn't send the same batch twice. An hour after that it counts as sent, so somebody may miss an issue, but nobody gets it twice.
-- **Signed up after it began:** the next issue. So who leaves, is forgotten and comes back never gets one twice, and we keep no trace of who left. An issue begins with its first batch, not while nobody is on the list.
+- **Said yes to that list after it began:** the next issue. So who leaves, is forgotten and comes back never gets one twice, and we keep no trace of who left. An issue begins with its first batch, not while nobody is on the list.
 - **Once begun, the words are fixed.** Another text under the same date is refused, and so is an older issue.
 - **One issue after the other:** while a batch of an earlier issue has no clear answer, the newer one waits (`stopped` says so). Call the earlier one again; without that the newer one waits 24 hours. That nobody gets an issue twice is the promise here; the order is kept as far as we can see it. If Resend handled a call more than an hour late, after giving no answer for a day, somebody could read the two the wrong way round.
 - This service can't know that Mike said yes. Hass must hold his yes to exactly these words before it calls.

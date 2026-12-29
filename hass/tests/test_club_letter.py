@@ -275,10 +275,22 @@ class MailTheLetter(ConversationTestCase):
             self.assertEqual((self.round(), self.http.seen), ([], []))
         self.assertIn("No letter is going out", self.text("stop mailing")[1])
 
+    def test_a_pause_holds_an_open_code_until_its_time_is_over(self):
+        for wait, said in ((60, "going out now"), (601, "isn't open any more")):
+            code = re.search(r"mail (\d{6})", self.text("mail the newsletter")[1])[1]
+            self.text("pause changes")
+            self.assertIn("Changes are paused", self.text(f"mail {code}")[1])
+            self.assertEqual((self.round(), self.http.seen), ([], []))
+            self.now += timedelta(seconds=wait)
+            self.text("resume changes")
+            self.assertEqual((self.round(), self.http.seen), ([], []))   # resuming alone starts nothing
+            self.assertIn(said, self.text(f"mail {code}")[1])
+            self.text("stop mailing")
+
     def test_a_letter_that_reaches_nobody_is_told_once(self):
         self.approved()
         self.http.says = [(200, {"sent": 0, "waiting": 9, "unsure": 0, "stopped": "invalid_api_key"})] * 2
-        self.assertIn("Nobody on the list has the letter yet", self.round()[0])
+        self.assertIn("marks the letter as sent to nobody so far", self.round()[0])
         self.assertEqual(self.round(hours=1), [])
         self.assertIn("3 readers", self.round(hours=1)[0])
 

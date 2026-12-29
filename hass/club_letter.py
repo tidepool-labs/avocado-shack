@@ -2,8 +2,8 @@
 
 On with `"club": {"keyFile": "/path", "letters": true}` in Hass's settings; without it these are words like any others. Only for an owner, from his own address
 in his own private chat. To put a letter on the website is one yes and can be undone. To mail it is another, `mail <code>`, and can't. His yes holds for exactly
-the words that stood on the website then: when they change or are undone, the rest doesn't go out. The service sends to each reader once however often it is
-asked, so Hass repeats the same call until nobody waits (deploy/club-worker/README.md, "Sending an issue"). Hass gets counts, never an address.
+the words that stood on the website then: when they change or are undone, the rest doesn't go out. The service sends once to each sign-up however often it is
+asked (who leaves every list is forgotten, so somebody who then signs up again can get the letter again), so Hass repeats the same call until nobody waits (deploy/club-worker/README.md, "Sending an issue"). Hass gets counts, never an address.
 """
 import json
 import logging
@@ -219,7 +219,7 @@ def tick(conv):
                                           f"I'm done mailing the letter of {_day(day)}. {_had(sent, doubt)}" if doubt else
                                           f"Everybody on the newsletter list has the letter of {_day(day)} now: {_people(sent)}.")
             elif not sent and not unsure and not told:
-                told, words = 1, "Nobody on the list has the letter yet. I'll keep trying every hour."
+                told, words = 1, "Our newsletter sign-up marks the letter as sent to nobody so far. I'll keep trying every hour."
             pause = SOON if sent > (row["sent"] or 0) else LATER   # no step forward: the day's mails are used up, or no clear answer came
     except Exception as exc:  # noqa: BLE001 - the kind only, never what the service wrote
         code = exc.code if isinstance(exc, urllib.error.HTTPError) else None

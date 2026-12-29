@@ -46,7 +46,7 @@ Hass repeats the same call until `waiting` and `unsure` are 0. Each reader who s
 - **`stopped`** is mostly Resend's own word for a no, for example `daily_quota_exceeded`. After the first try of a batch nobody in it got it, and they are `waiting` again; after a second try they stay `unsure`.
 - **`unsure`:** no clear answer came. Call again within 23 hours: Resend doesn't send the same batch twice. An hour after that it counts as sent, so somebody may miss an issue, but nobody gets it twice.
 - **Once begun, the words are fixed.** Another text under the same date is refused, and so is an older issue.
-- **One issue after the other:** while a batch of an earlier issue has no clear answer, the newer one waits (`stopped` says so). Call the earlier one again; without that the newer one waits 24 hours. That nobody gets an issue twice is the promise here; the order is kept as far as we can see it. If Resend handled a call more than an hour late, after giving no answer for a day, somebody could read the two the wrong way round.
+- **One issue after the other:** while a batch of an earlier issue has no clear answer, the newer one waits (`stopped` says so). Call the earlier one again; without that the newer one waits 24 hours. That no sign-up gets an issue twice is the promise here (who leaves every list is forgotten, as the page promises; if he signs up and confirms again while the issue is still going out, he can get it again); the order is kept as far as we can see it. If Resend handled a call more than an hour late, after giving no answer for a day, somebody could read the two the wrong way round.
 - This service can't know that Mike said yes. Hass must hold his yes to exactly these words before it calls.
 
 ## Deploying

@@ -161,6 +161,28 @@ class MailTheLetter(ConversationTestCase):
         self.approved()
         self.assertIn("went to 89 readers", self.round()[0])
 
+    def test_a_stop_counts_also_while_it_is_switched_off(self):
+        self.approved()
+        self.turn(None)
+        self.assertIn("Stopped", self.text("stop mailing")[1])
+        self.assertNotEqual(self.text("stop mailing")[0], "club-letter")   # nothing to stop: words like any others
+        self.turn({"keyFile": str(self.key), "letters": True})
+        self.assertEqual([self.round(hours=2), self.http.seen], [[], []])
+
+    def test_an_answer_for_other_words_says_nothing_about_these(self):
+        """While a call is on its way he stops, changes the letter of the same day, and approves the new words."""
+        self.approved()
+        call = club_letter._call
+
+        def meanwhile(*args):
+            self.text("stop mailing")
+            self.letter("Other words.")
+            self.approved()
+            return call(*args)
+        with mock.patch.object(club_letter, "_call", meanwhile): self.assertEqual(self.round(), [])
+        self.assertIn("went to 3 readers", self.round()[0])
+        self.assertEqual([seen[2]["text"] for seen in self.http.seen], ["Good evening from Cambria.\n\nMichael", "Other words."])
+
     def test_one_letter_at_a_time(self):
         """Two are asked for before either is approved: the second yes has to wait, and a stop leaves nothing that starts again."""
         def code(): return re.search(r"mail (\d{4})", self.text("mail the newsletter")[1])[1]

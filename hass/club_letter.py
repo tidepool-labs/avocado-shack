@@ -65,7 +65,10 @@ def take(conv, msg):
     word = " ".join((msg.text or "").split()).rstrip("?.! ").casefold()
     yes = YES.fullmatch(word)
     if (not (yes or ASK.fullmatch(word) or STOP.fullmatch(word)) or msg.from_me or msg.kind != "new" or msg.attachments > 0
-            or not conv._is_owner(msg) or not console_words._his(conv, msg) or _block(conv) is None):
+            or not conv._is_owner(msg) or not console_words._his(conv, msg)):
+        return None
+    # A stop counts also while this is switched off: else the letter would go on with the switch.
+    if _block(conv) is None and not (STOP.fullmatch(word) and _row(conv, "state='going'")):
         return None
     conv._reply(_stop(conv) if STOP.fullmatch(word) else _approve(conv, msg, yes[1]) if yes else _offer(conv, msg), long_ok=True)
     conv._record(msg, "club-letter")
@@ -163,6 +166,6 @@ def tick(conv):
     if state == "going":
         now += pause
     with conv._tx(), conv._answer_to(row["chat"]):
-        # He may have stopped it meanwhile: then only the count is news.
-        if conv.db.execute("UPDATE club_letter SET sent=?, state=?, next_at=?, told=? WHERE date=? AND state='going'", (sent, state, now.isoformat(), told, row["date"])).rowcount and words:
+        # He may have stopped it meanwhile, or approved other words for the same day: then this answer is about neither.
+        if conv.db.execute("UPDATE club_letter SET sent=?, state=?, next_at=?, told=? WHERE date=? AND body=? AND state='going'", (sent, state, now.isoformat(), told, row["date"], row["body"])).rowcount and words:
             conv._reply(words, long_ok=True)

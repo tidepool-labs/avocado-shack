@@ -669,6 +669,7 @@ _MARKET_KEYS = {"opening", "produceOpening", "heldPictures", "shopPhotos"}
 _SHOP_PHOTO = re.compile(r"<!-- shop-photo ([a-z]+) -->")  # goes in at publish time; "photos" in the choices names each one
 _SHOP_MARK = re.compile(r"<!--\s*shop-photo", re.I)  # anything meant as a marker; one the line above does not read stops the build
 _SHOP_WIDTHS = (640, 1200)
+_SHOP_INSIDE = "inside"  # the choices name this photo when the writer holds the standard wide picture in these widths
 # Optional: true also takes the files of held pictures off the website. Without it no page or list names them, but the files stay
 # public as they are, because a release that removes more than ten files stays open until a person resolves it, and so does its undo.
 _MARKET_WITHDRAW = "withdrawHeld"
@@ -703,6 +704,15 @@ def _shop_photo(name: str, photo: dict) -> str:
     sizes = "(max-width: 1290px) 92vw, 1200px" if photo["shelf"] else "(max-width: 720px) 92vw, 620px"
     return (f'<img{shelf} loading="lazy" src="{files[-1]}" srcset="{", ".join(f"{f} {w}w" for f, w in zip(files, _SHOP_WIDTHS))}" '
             f'sizes="{sizes}" alt="{html.escape(photo["alt"])}" width="{_SHOP_WIDTHS[-1]}" height="{photo["height"]}">')
+
+
+def _light_hero(page: bytes) -> bytes:
+    """Offer the standard wide picture in the widths of the shop photos. A picture the owner chose is never covered by it.
+    On a phone the photo is a low strip, where the small width is sharp enough and arrives first: hence 50vw."""
+    whole = _hero_image(None).encode("utf-8")
+    cuts = ", ".join(f"/assets/shop/{_SHOP_INSIDE}-{w}.webp {w}w" for w in _SHOP_WIDTHS)
+    return page.replace(whole, f'<source type="image/webp" srcset="{cuts}" sizes="(min-width: 800px) 58vw, 50vw">'.encode("ascii")
+                        + whole.replace(b"<img ", b'<img fetchpriority="high" ', 1))
 
 
 def _market_shelf(products: list, opening: list, market: dict, site: Path) -> list[dict]:
@@ -849,6 +859,8 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
     images += [f"assets/shop/{name}-{w}.webp" for name in shop_photos for w in _SHOP_WIDTHS]
     if has_shelf:
         files, shelf_images = _publish_shelf(content, files, site, template_dir, market, today)
+        if not home and _SHOP_INSIDE in shop_photos:
+            files["index.html"] = _light_hero(files["index.html"])
         images += [*SHELF_ASSETS, *shelf_images]
     withdrawn = set(market["heldPictures"]) if market and market.get(_MARKET_WITHDRAW) else set()
     for rel in PUBLISH_STATIC + PUBLISH_ASSETS + tuple(images):

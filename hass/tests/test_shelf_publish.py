@@ -89,6 +89,26 @@ class ShelfPublishTests(unittest.TestCase):
         self.assertNotIn("assets/shelf/never-referenced.webp", files)
         self.assertFalse(any(b"fixture-private-cost" in data for data in files.values()))
 
+    def test_wide_photo_gets_its_lighter_cuts_but_never_covers_the_owners_picture(self):
+        self.enable_shelf()
+        whole = sitegen._hero_image(None).encode()
+        self.assertIn(whole, self.build()["index.html"])
+        choices = json.loads((self.templates / sitegen.MARKET).read_text())
+        choices["photos"]["inside"] = {"alt": "Inside", "height": 675, "shelf": ""}
+        self.write(self.templates / sitegen.MARKET, json.dumps(choices).encode())
+        for width in (640, 1200):
+            self.write(self.site / f"assets/shop/inside-{width}.webp", b"cut %d" % width)
+        files = self.build()
+        self.assertIn(b'srcset="/assets/shop/inside-640.webp 640w, /assets/shop/inside-1200.webp 1200w"', files["index.html"])
+        self.assertIn(b'src="assets/store.jpg"', files["index.html"])
+        self.assertEqual(files["assets/shop/inside-640.webp"], b"cut 640")
+
+        home = {"image": self.food["image"], "imageAlt": "The owner's own picture"}
+        self.content = replace(self.content, store={**self.content.store, "homeImage": home})
+        page = self.build()["index.html"]
+        self.assertNotIn(b"inside-640", page)
+        self.assertIn(b'<img class="hero-image" src="/' + self.food["image"].encode(), page)
+
     def test_required_writer_assets_are_published_and_missing_ones_are_refused(self):
         self.enable_shelf()
         files = self.build()

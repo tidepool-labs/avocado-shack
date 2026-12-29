@@ -6,6 +6,8 @@ description: Use when a product photo goes on the site. Floats it.
 
 One photo in, one picture out: the product alone on the site's page colour, no photo box, nothing added. On plain paper the photo's own soft shadow fades out close round it. The label comes from the photo and is never redrawn.
 
+A photo from the shelf (tilted, half covered, shop light) cannot become such a picture. For those there is a second way with stricter rules: "Studio pictures" below.
+
 **The photo must be a real one.** This tool only promises that the picture's label is the same as in the photo it was given. The site's old product pictures (`photo-product-NNN`) were made by an image model and some of their labels are wrong: 070 says Boca Roots, the real tray says Jayleaf. For a labelled pack, use a real photo from the shop, or compare every readable word with one before release. `labels.csv` holds what was compared.
 
 The standard is version `floating-3`, chosen in five blind review rounds (AGE-7674). [PRODUCT-RENDER-STYLE.md](PRODUCT-RENDER-STYLE.md) says what each value is for.
@@ -31,7 +33,7 @@ Release only through the gate:
 
 Without `--into` it only counts. It prints a `held` line with the reason for each item that stays, copies the ready ones, and ends with `ready N, held N`; exit 0 when something is ready, 1 when nothing is, 2 when the record is unusable. It copies a picture only when its checks passed, its bytes are unchanged, its style is the current one, and `labels.csv` says `same` (with the real photo it was compared with), `real photo` or `no label` for exactly this source photo. `no label` means someone looked and saw no print, not that the item is fruit: a bouquet, a melon and a net of shallots carry stickers.
 
-`skills/product-render/labels.csv` has one row per item: `item` (the picture's name), `product`, `result`, `photo_sha256` (of the source photo, `sha256sum PHOTO`), `compared_with` (the real photo, needed for `same`). To add or change an item: look at the picture next to the real pack, read every word, then write the row. `real photo` is for a photo taken of the pack itself. Everything else (`wrong words`, `words missing`, `cannot tell`, `not compared`) stays held.
+`skills/product-render/labels.csv` has one row per item: `item` (the picture's name), `product`, `result`, `photo_sha256` (of the source photo, `sha256sum PHOTO`), `compared_with` (the real photo, needed for `same`). For a studio picture `photo_sha256` holds the master's sha256. To add or change an item: look at the picture next to the real pack, read every word, then write the row. `real photo` is for a photo taken of the pack itself. Everything else (`wrong words`, `words missing`, `cannot tell`, `not compared`) stays held.
 
 Before a release a person or an independent reviewer looks at every new picture at full size for the points under "What it does not check". The gate cannot do that.
 
@@ -45,6 +47,26 @@ Same photo, same `style.json`, same model file: same picture bytes on the versio
 ## Plain paper or a busy place
 
 The skill measures how plain the background is (`plain` in the `.json`: studio pictures 0.74 and up, shop photos 0; from 0.5 it counts as plain, `plain_from` in `style.json`). On plain paper it matches the paper to the page and lets the photo's own soft shadow fade out. In a busy place (a shelf, a kitchen) it keeps the goods only and takes edge colours from the goods. Clear plastic and glass show what is behind them, so they need plain paper; no check enforces that.
+
+## Studio pictures
+
+For a real shop photo that is tilted, badly lit or partly behind a tag. An image model turns it into a straight studio picture once. That picture, the **master**, is kept; everything after it is calculated.
+
+    python3 -B skills/product-render/scripts/studio.py --out OUT --lock LOCK.json [NAME ...]
+
+`LOCK.json`: `{"products": {NAME: {"master": path, "master_sha256": digest, "size": 1.0, "loose": false, "width": 1.0}}}`. Same master, same `studio.json`, same model file: same picture bytes. A master that is not the locked one stops the whole run (exit 2). `size` is only for two sizes of one product, `loose` for goods without a pack (berries, shallots), `width` corrects a master's proportion. Then release through the gate above; the row in `labels.csv` carries the sha256 of the **master** in `photo_sha256`, and only `same` or `no label` counts.
+
+This script never calls an image model. A master is made by `make()` in `scripts/studio_master.py`: read the pack, draw, finish, measure the width, two readers, keep or try again with the faults named. The caller hands in the image model and the reader (its docstring says how); the module holds no key and opens no connection. A record with `width_measured: false` (round packs, photos without lens data, little print) needs a person's look at the proportion. The rules it keeps, each learned from a wrong picture; 5, 7 and packs of one kind in 6 are still for a person:
+
+1. Start from an original shop photo of that product, never from a prepared or older picture of it.
+2. First read the pack at full size and write down each word, and each place nobody can read. The model gets both lists. What no photo shows is not drawn as words.
+3. A quantity that no photo shows clearly means: no picture. Never guess it, never blur it.
+4. A reader who did not make the picture compares it with the photo, enlarged: words, capital and small letters (`oz` is not `OZ`: compare the height with the digits), seals, number of pieces, shape. A second one looks only for print the photo does not show.
+5. Readers are wrong too. Before believing or refusing a fault, enlarge the clearest photo of the same print, also on another box of the same maker.
+6. Set the width by calculation from the photo's own **print**, never from the pack's outline: a photo from above or a shelf tag makes the outline too wide, and readers do not notice (once 21 packs were 2 to 13 percent off, one 19). Match details between picture and photo; for a flat front the lens data in the photo give the true proportion from any angle. Round seals must be round. Packs of one kind get one proportion.
+7. A QR code must say the same in the photo and in the master.
+8. A fold that swallows a digit stays, or 1901 becomes 191.
+9. Never make a kept master again. A new one only for a refused picture or a better photo.
 
 ## What it checks
 
@@ -71,7 +93,7 @@ The skill measures how plain the background is (`plain` in the `.json`: studio p
 
 ## When a photo is held
 
-- "runs out of the photo" or "the outline is not sure": take the photo again, with space all round and nothing right behind or beside the pack. Do not repair it with an image model: that is how the old pictures got wrong words.
+- "runs out of the photo" or "the outline is not sure": take the photo again, with space all round and nothing right behind or beside the pack. Do not repair it with an image model outside "Studio pictures": that is how the old pictures got wrong words.
 - "fine print differs from the photo": the print of the goods alone is compared, what stands behind them does not count. Look at the words in both; do not raise the limit.
 - A pass in front of a shelf or a kitchen is not proof that the whole pack is there: only an unsure outline is caught (`outline_width`), a clean bite is not. Compare photo and picture each time.
 - "a part of the product was cut away": compare photo and picture. Do not raise the limit to get one photo through.

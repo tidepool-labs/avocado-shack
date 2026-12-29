@@ -68,7 +68,7 @@ This script never calls an image model. A master is made by `make()` in `scripts
 8. A fold that swallows a digit stays, or 1901 becomes 191.
 9. Never make a kept master again. A new one only for a refused picture or a better photo.
 10. A pack that shows a real person one could recognise: first ask whether that person agrees. Until the answer is yes, no studio picture and no release.
-11. Loose goods are the same pieces in the same places, or it is another picture: a model likes to arrange a basket of berries anew. Three shallots worked, berries did not.
+11. Loose goods are the same pieces in the same places, or it is another picture: a model likes to arrange a basket of berries anew. Three shallots worked, berries did not. The same goes for loose leaves in a clear box: the model fills the gaps between the stems, six of six tries were refused for it. Pasta, granola and chips behind a window came out as in the photo.
 
 ## What it checks
 

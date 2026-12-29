@@ -201,13 +201,14 @@ async function issue(env, { list, id, subject, text }) {
   await db.prepare("INSERT INTO issues VALUES (?, ?, ?) ON CONFLICT DO NOTHING").bind(list, id, words).run();
   if ((await db.prepare("SELECT words FROM issues WHERE list = ? AND id = ?").bind(list, id).first()).words !== words) throw new Told(409, "This issue began to go out with other words. Nothing was sent now.");
   // A batch without a clear answer is tried again first, under its own key: Resend sends one key once within 24 hours. After that it counts as sent, for once is better than twice.
-  await db.prepare("UPDATE had SET sure = 1 WHERE at < ?").bind(now - 23 * DAY / 24).run();
+  // For another issue that is so five minutes later: then no last try of it can still be on its way.
+  await db.prepare("UPDATE had SET sure = 1 WHERE at < ?1 - 300000 * (list <> ?2 OR id <> ?3)").bind(now - 23 * DAY / 24, list, id).run();
   let { batch } = await db.prepare("SELECT batch FROM had WHERE list = ? AND id = ? AND NOT sure").bind(list, id).first() || {};
   if (batch) await db.prepare("UPDATE had SET again = 1 WHERE batch = ?").bind(batch).run();
   else {
-    batch = newKey();   // the readers are taken and counted in one transaction, before anything goes out: at most 100, as Resend takes them, and none once a newer issue has begun
+    batch = newKey();   // the readers are taken and counted in one transaction, before anything goes out: at most 100, as Resend takes them, and none once a newer issue has begun, or while a batch of another one is on its way
     await db.batch([db.prepare(`INSERT INTO had SELECT k, ?1, ?2, ?3, ?4, 0, 0 FROM readers WHERE ${list} AND k NOT IN (SELECT k FROM had WHERE list = ?1 AND id = ?2)
-      AND NOT EXISTS (SELECT 1 FROM issues WHERE list = ?1 AND id > ?2) LIMIT MAX(0, MIN(100, ?5 - COALESCE((SELECT n FROM mails WHERE day = ?6 AND who = 'all'), 0))) ON CONFLICT(k, list) DO UPDATE SET id = ?2, batch = ?3, at = ?4, again = 0, sure = 0`).bind(list, id, batch, now, MAILS.news, day),
+      AND NOT EXISTS (SELECT 1 FROM issues WHERE list = ?1 AND id > ?2) AND NOT EXISTS (SELECT 1 FROM had WHERE list = ?1 AND id <> ?2 AND NOT sure) LIMIT MAX(0, MIN(100, ?5 - COALESCE((SELECT n FROM mails WHERE day = ?6 AND who = 'all'), 0))) ON CONFLICT(k, list) DO UPDATE SET id = ?2, batch = ?3, at = ?4, again = 0, sure = 0`).bind(list, id, batch, now, MAILS.news, day),
     db.prepare("INSERT INTO mails SELECT ?1, 'all', (SELECT COUNT(*) FROM had WHERE batch = ?2) WHERE true ON CONFLICT DO UPDATE SET n = n + excluded.n").bind(day, batch)]);
   }
   const { results: to } = await db.prepare(`SELECT email, readers.k FROM had JOIN readers ON readers.k = had.k WHERE batch = ? AND ${list} ORDER BY readers.k`).bind(batch).all();
@@ -236,6 +237,7 @@ async function issue(env, { list, id, subject, text }) {
   } else {
     await db.prepare("UPDATE had SET sure = 1 WHERE batch = ?").bind(batch).run();   // all of them left before it was tried again
     if (await db.prepare("SELECT 1 AS newer FROM issues WHERE list = ? AND id > ?").bind(list, id).first()) throw new Told(409, "A newer issue has begun to go out. Nothing was sent now.");
+    if (await db.prepare("SELECT 1 AS other FROM had WHERE list = ? AND id <> ? AND NOT sure").bind(list, id).first()) stopped = "an earlier issue is still going out";
   }
   const n = await db.prepare(`SELECT COUNT(CASE WHEN sure THEN 1 END) AS sent, COUNT(CASE WHEN NOT sure THEN 1 END) AS unsure, COUNT(CASE WHEN sure IS NULL THEN 1 END) AS waiting
     FROM readers LEFT JOIN had ON had.k = readers.k AND had.list = ?1 AND had.id = ?2 WHERE ${list}`).bind(list, id).first();

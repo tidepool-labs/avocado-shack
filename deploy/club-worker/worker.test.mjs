@@ -25,6 +25,7 @@ function shop({ hikes = [HIKE], ...more } = {}) {
       const key = how.headers["idempotency-key"], all = JSON.parse(how.body);
       here.tries = (here.tries || 0) + 1;
       const mode = Array.isArray(here.batch) ? here.batch.shift() : here.batch;   // a list: one for each try
+      if (typeof mode === "function") await mode();   // something else happens while the batch is on its way
       if (mode === "refuses") return Response.json({ name: "daily_quota_exceeded" }, { status: 429 });
       if (mode === "is down") return new Response("<html>", { status: 503 });
       if (keys.has(key) && keys.get(key) !== how.body) return Response.json({ name: "invalid_idempotent_request" }, { status: 409 });
@@ -393,6 +394,29 @@ test("yesterday's issue and today's at the same moment: nobody gets one twice, o
     if (!s.issues.some((m) => m.text.includes("old"))) assert.equal(old.status, 409, `step ${step}`);
   }
   assert.ok(held >= 6, "the calls must meet: " + held);
+});
+
+test("a newer issue waits while a batch of an earlier one is on its way or without a clear answer", async () => {
+  const older = { id: new Date(Date.now() - DAY).toISOString().slice(0, 10), text: "The old one" }, newer = { text: "The new one" };
+  const WAITS = { status: 200, sent: 0, unsure: 0, waiting: 3, stopped: "an earlier issue is still going out" };
+  const order = (s) => s.issues.map((m) => /The (old|new) one/.exec(m.text)[1]).join();
+  let s = shop(), meanwhile;
+  await s.ask("/api"); readers(s, 3);
+  s.here.batch = [async () => { meanwhile = await send(s, newer); }];
+  assert.equal((await send(s, older)).sent, 3);
+  assert.deepEqual([meanwhile, order(s)], [WAITS, "old,old,old"]);
+  assert.deepEqual([(await send(s, newer)).sent, order(s)], [3, "old,old,old,new,new,new"]);
+
+  s = shop(); await s.ask("/api"); readers(s, 3);   // no clear answer: until the earlier one was tried again, or nobody can try it any more
+  s.here.batch = "is down"; await send(s, older); s.here.batch = "";
+  assert.deepEqual([await send(s, newer), order(s)], [WAITS, ""]);
+  assert.deepEqual([await at((23 * 60 + 2) / 1440, () => send(s, newer)), order(s)], [WAITS, ""]);   // a last try can have begun just before the 23 hours were over
+  assert.equal((await send(s, older)).sent, 3);
+  assert.deepEqual([(await send(s, newer)).sent, order(s)], [3, "old,old,old,new,new,new"]);
+
+  s = shop(); await s.ask("/api"); readers(s, 3);
+  s.here.batch = "is down"; await send(s, older); s.here.batch = "";
+  assert.deepEqual([(await at((23 * 60 + 6) / 1440, () => send(s, newer))).sent, order(s)], [3, "new,new,new"]);
 });
 
 test("an issue on the paid plan goes in batches of a hundred, the most Resend takes at once", async () => {

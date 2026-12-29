@@ -11,7 +11,7 @@ const HIKE = { id: "bluff", title: "Bluff Trail", status: "scheduled", rsvpEnabl
 // What the Worker uses of D1, on SQLite. A batch is one transaction, as there.
 function d1() {
   const db = new DatabaseSync(":memory:");
-  const go = (sql, args) => (/^SELECT/.test(sql) ? { results: db.prepare(sql).all(...args) } : { meta: { changes: Number(db.prepare(sql).run(...args).changes) } });
+  const go = (sql, args) => (/^SELECT|RETURNING/.test(sql) ? { results: db.prepare(sql).all(...args) } : { meta: { changes: Number(db.prepare(sql).run(...args).changes) } });
   const wrap = (sql, args = []) => ({ go: () => go(sql, args), bind: (...a) => wrap(sql, a), run: async () => go(sql, args), first: async () => db.prepare(sql).get(...args) ?? null, all: async () => go(sql, args) });
   return { db, prepare: (sql) => wrap(sql), batch: async (all) => { if (!all.length) throw new Error("D1_ERROR: No SQL statements detected."); db.exec("BEGIN"); try { const got = all.map((one) => one.go()); db.exec("COMMIT"); return got; } catch (e) { db.exec("ROLLBACK"); throw e; } } };
 }
@@ -323,6 +323,39 @@ test("an issue: only with the key, open, with fixed words, in its time; a wrong 
   assert.equal(s.here.tries, undefined);
   assert.equal((await send(s)).sent, 2);
   assert.deepEqual([(await send(s, { text: "Other words" })).status, (await send(s, { id: day(-3) })).status, once(s)], [409, 409, 2]);
+});
+
+test("an issue: who leaves and comes back while it goes out doesn't get it twice, and nothing is kept of who left", async () => {
+  const s = shop(), join = async (email) => { await s.post("subscriptions", { email, newsletter: true }); await s.press(s.link(), "Yes"); return s.link(); };
+  const ann = await join("ann@example.com");
+  await s.post("subscriptions", { email: "late@example.com", newsletter: true });   // asked before it began, says yes while it goes out
+  const late = s.link();
+  readers(s, 100);
+  await at(0.001, async () => { const got = await send(s); assert.ok(got.sent > 0 && got.waiting > 0); });
+  await at(0.002, async () => {
+    if (!s.issues.some((m) => m.to[0] === "ann@example.com")) assert.fail("the test needs her in the first batch");
+    await s.press(ann, "Leave, and delete"); await s.press(late, "Yes");
+    assert.equal(s.rows("readers").some((r) => r.email === "ann@example.com"), false);
+    await join("ann@example.com"); await join("new@example.com");
+  });
+  let got; for (const d of [1, 2]) await at(d, async () => { got = await send(s); });
+  assert.deepEqual([once(s), got.sent, got.waiting, got.unsure], [102, 101, 0, 0]);   // ann, late and the hundred; ann's new entry isn't counted
+  assert.deepEqual([s.issues.some((m) => m.to[0] === "late@example.com"), s.issues.some((m) => m.to[0] === "new@example.com")], [true, false]);
+  await at(3, async () => {
+    await worker.scheduled({}, s.env);
+    const known = new Set(s.rows("readers").map((r) => r.k));
+    for (const table of ["had", "since"]) assert.ok(s.rows(table).every((r) => known.has(r.k)), table);
+    await send(s, { id: new Date().toISOString().slice(0, 10), text: "The next one" });
+  });
+  await at(4, () => send(s, { id: new Date(Date.now() - DAY).toISOString().slice(0, 10), text: "The next one" }));
+  for (const who of ["ann", "new", "late"]) assert.equal(s.issues.filter((m) => m.to[0] === who + "@example.com" && m.text.includes("The next one")).length, 1, who);
+});
+
+test("an issue that found nobody goes to those who come later", async () => {
+  const s = shop();
+  assert.deepEqual(await send(s), { status: 200, sent: 0, unsure: 0, waiting: 0, stopped: null });
+  await at(0.01, async () => { await s.post("subscriptions", { email: "ann@example.com", newsletter: true }); await s.press(s.link(), "Yes"); });
+  await at(0.02, async () => assert.equal((await send(s)).sent, 1));
 });
 
 test("an issue leaves room for sign-ups, goes on the next day, and two calls at once send nobody two", async () => {

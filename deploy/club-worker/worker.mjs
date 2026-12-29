@@ -13,6 +13,9 @@ const TABLES = [
   "CREATE TABLE IF NOT EXISTS mails (day TEXT NOT NULL, who TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, who))",
   "CREATE TABLE IF NOT EXISTS issues (list TEXT NOT NULL, id TEXT NOT NULL, words TEXT NOT NULL, PRIMARY KEY (list, id))",
   "CREATE TABLE IF NOT EXISTS had (k TEXT NOT NULL, list TEXT NOT NULL, id TEXT NOT NULL, batch TEXT NOT NULL, at INTEGER NOT NULL, again INTEGER NOT NULL, sure INTEGER NOT NULL, PRIMARY KEY (k, list))",   // the last issue each reader got
+  // An issue goes to the entries that were there when its first batch was taken. Who leaves is forgotten; if he comes back, his new entry is for the next issue, so he never gets one twice.
+  "CREATE TABLE IF NOT EXISTS since (k TEXT PRIMARY KEY, at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS begun (list TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (list, id))",
 ];
 const SAFE = { "cache-control": "no-store", "x-content-type-options": "nosniff", "x-robots-tag": "noindex, nofollow", "referrer-policy": "no-referrer" };
 const NOT_SURE = "We can’t tell whether that was saved. Please try again in a few minutes.";
@@ -99,10 +102,11 @@ function address(value) {
 async function join(env, data, home) {
   const to = address(data.email), letter = +(data.newsletter === true), hikes = +(data.hikes === true);
   if (!letter && !hikes) throw new Told(400, "Choose at least one kind of update.");
-  const row = await (await store(env)).prepare(`INSERT INTO readers (email, k, ask_newsletter, ask_hikes, asked, ask_words) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+  const db = await store(env), k = newKey(), now = Date.now();   // since goes in with the entry, never after it. For an address we know, this k is nobody's and goes in the night
+  const [, { results: [row] }] = await db.batch([db.prepare("INSERT INTO since VALUES (?, ?)").bind(k, now), db.prepare(`INSERT INTO readers (email, k, ask_newsletter, ask_hikes, asked, ask_words) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
     ON CONFLICT(email) DO UPDATE SET ask_newsletter = MAX(ask_newsletter AND asked >= ?7, ?3) AND NOT newsletter, ask_hikes = MAX(ask_hikes AND asked >= ?7, ?4) AND NOT hikes,
       asked = CASE WHEN (ask_newsletter OR ask_hikes) AND asked >= ?7 THEN asked ELSE ?5 END, ask_words = ?6 RETURNING *`)   // to ask again doesn't start the seven days again; what is older is gone, also before the night
-    .bind(to, newKey(), letter, hikes, Date.now(), WORDS, Date.now() - KEEP.asked * DAY).first();
+    .bind(to, k, letter, hikes, now, WORDS, now - KEEP.asked * DAY)]);
   const link = `${home}/you?k=${row.k}`;
   const sent = await mail(env, to, ...(row.ask_newsletter || row.ask_hikes
     ? ["Please confirm: news from the Avocado Shack", ["Somebody, we hope you, asked us to send this address:", ...lists(row, "ask_").map((l) => `- ${l}`), "", "To say yes, open this link and press the button:", link, "",
@@ -191,6 +195,8 @@ async function same(a, b) {
 
 const LISTS = { newsletter: "Michael's newsletter", hikes: "news of the North Coast Hiking Club" };
 
+const THERE = "NOT EXISTS (SELECT 1 FROM since JOIN begun ON since.at >= begun.at WHERE since.k = readers.k AND begun.list = ?1 AND begun.id = ?2)";   // the entry was there when the issue began
+
 async function issue(env, { list, id, subject, text }) {
   // One call sends one batch, and Hass calls again until nobody is left. Twice the same call never sends twice.
   if (env.OPEN !== "yes" || !env.RESEND_KEY) throw new Told(503, "The club service isn't open. Nothing was sent.");
@@ -208,9 +214,10 @@ async function issue(env, { list, id, subject, text }) {
   if (batch) await db.prepare("UPDATE had SET again = 1 WHERE batch = ?").bind(batch).run();
   else {
     batch = newKey();   // the readers are taken and counted in one transaction, before anything goes out: at most 100, as Resend takes them, and none once a newer issue has begun, or while a batch of another one is on its way
-    await db.batch([db.prepare(`INSERT INTO had SELECT k, ?1, ?2, ?3, ?4, 0, 0 FROM readers WHERE ${list} AND k NOT IN (SELECT k FROM had WHERE list = ?1 AND id = ?2)
+    await db.batch([db.prepare(`INSERT INTO had SELECT k, ?1, ?2, ?3, ?4, 0, 0 FROM readers WHERE ${list} AND ${THERE} AND k NOT IN (SELECT k FROM had WHERE list = ?1 AND id = ?2)
       AND NOT EXISTS (SELECT 1 FROM issues WHERE list = ?1 AND id > ?2) AND NOT EXISTS (SELECT 1 FROM had WHERE list = ?1 AND id <> ?2 AND NOT sure) LIMIT MAX(0, MIN(100, ?5 - COALESCE((SELECT n FROM mails WHERE day = ?6 AND who = 'all'), 0))) ON CONFLICT(k, list) DO UPDATE SET id = ?2, batch = ?3, at = ?4, again = 0, sure = 0`).bind(list, id, batch, now, MAILS.news, day),
-    db.prepare("INSERT INTO mails SELECT ?1, 'all', (SELECT COUNT(*) FROM had WHERE batch = ?2) WHERE true ON CONFLICT DO UPDATE SET n = n + excluded.n").bind(day, batch)]);
+    db.prepare("INSERT INTO mails SELECT ?1, 'all', (SELECT COUNT(*) FROM had WHERE batch = ?2) WHERE true ON CONFLICT DO UPDATE SET n = n + excluded.n").bind(day, batch),
+    db.prepare("INSERT INTO begun SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM had WHERE batch = ?4) ON CONFLICT DO NOTHING").bind(list, id, now, batch)]);
   }
   const { results: to } = await db.prepare(`SELECT email, readers.k FROM had JOIN readers ON readers.k = had.k WHERE batch = ? AND ${list} ORDER BY readers.k`).bind(batch).all();
   let stopped = null;
@@ -242,7 +249,7 @@ async function issue(env, { list, id, subject, text }) {
     if (await db.prepare("SELECT 1 AS other FROM had WHERE list = ? AND id <> ? AND NOT sure").bind(list, id).first()) stopped = "an earlier issue is still going out";
   }
   const n = await db.prepare(`SELECT COUNT(CASE WHEN sure THEN 1 END) AS sent, COUNT(CASE WHEN NOT sure THEN 1 END) AS unsure, COUNT(CASE WHEN sure IS NULL THEN 1 END) AS waiting
-    FROM readers LEFT JOIN had ON had.k = readers.k AND had.list = ?1 AND had.id = ?2 WHERE ${list}`).bind(list, id).first();
+    FROM readers LEFT JOIN had ON had.k = readers.k AND had.list = ?1 AND had.id = ?2 WHERE ${list} AND ${THERE}`).bind(list, id).first();
   return json({ ...n, stopped });
 }
 
@@ -325,6 +332,7 @@ export default {
       db.prepare("DELETE FROM readers WHERE NOT newsletter AND NOT hikes AND asked < ?").bind(now - KEEP.asked * DAY),
       db.prepare("UPDATE readers SET ask_newsletter = 0, ask_hikes = 0 WHERE asked < ?").bind(now - KEEP.asked * DAY),
       db.prepare("DELETE FROM had WHERE k NOT IN (SELECT k FROM readers)"),
+      db.prepare("DELETE FROM since WHERE k NOT IN (SELECT k FROM readers)"),
       db.prepare("DELETE FROM mails WHERE day <= ?").bind(new Date(now - 7 * DAY).toISOString().slice(0, 10))]);
     // First the hikes' own days: one that was moved must not lose its guests. Without the list the day we last read counts: 14 days are 14 days.
     let events = [], failed = null;

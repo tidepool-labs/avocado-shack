@@ -93,7 +93,7 @@ class MailTheLetter(ConversationTestCase):
         self.assertEqual([self.round(seconds=1), self.round(minutes=59), len(self.http.seen)], [[], [], 2])   # no step forward: an hour
         self.assertEqual([self.round(minutes=1), len(self.http.seen)], [[], 3])
         [said] = self.round(hours=1)
-        self.assertIn("Everybody on the newsletter list has the letter of", said)
+        self.assertIn("Everybody who was on the newsletter list when it began has the letter of", said)
         self.assertEqual([self.round(hours=9), len(self.http.seen)], [[], 4])
         body = {"list": "newsletter", "id": self.today, "text": "Good evening from Cambria.\n\nMichael", "subject": self.http.seen[0][2]["subject"]}
         self.assertRegex(body["subject"], r"^A letter from Michael, [A-Z][a-z]+ \d+, \d{4}$")
@@ -172,7 +172,7 @@ class MailTheLetter(ConversationTestCase):
         code = self.approved()
         self.assertIn("isn't finished yet", self.text(f"mail {code}")[1])
         self.http.says = [(200, {"sent": 0, "waiting": 0, "unsure": 0})]
-        self.assertIn("Nobody is on the newsletter list", self.round()[0])
+        self.assertIn("nobody to send the letter", self.round()[0])
         code = self.approved()   # somebody may have signed up since
         self.assertIn("3 readers", self.round()[0])
         self.letter("Another.", day=(self.now.date() + timedelta(days=1)).isoformat())
@@ -231,7 +231,7 @@ class MailTheLetter(ConversationTestCase):
                 self.conv = self.open()
                 self.assertIn("some readers may have it", self.text("mail the newsletter")[1])
                 said = self.round(hours=hours)[0]
-                self.assertEqual(("Everybody on the newsletter list" in said, "may not have it" in said), (sure, not sure), said)
+                self.assertEqual(("Everybody who was on the newsletter list" in said, "may not have it" in said), (sure, not sure), said)
 
     def test_a_change_ends_the_mailing_also_when_it_is_undone_at_once(self):
         self.approved()
@@ -326,7 +326,7 @@ class MailTheLetter(ConversationTestCase):
             self.assertIn("only one version", self.text("mail the newsletter")[1])
             return call(*args)
         with mock.patch.object(club_letter, "_call", meanwhile): [said] = self.round()
-        self.assertIn("already on its way when you stopped the letter. Everybody on the newsletter list has the letter of", said)
+        self.assertIn("already on its way when you stopped the letter. Everybody who was on the newsletter list when it began has the letter of", said)
         self.assertEqual([self.round(hours=2), len(self.http.seen)], [[], 1])
 
     def test_he_sees_the_whole_letter_and_it_can_be_handed_over(self):
@@ -356,7 +356,7 @@ class MailTheLetter(ConversationTestCase):
         self.http.says = [(200, {"sent": 75, "waiting": 5, "unsure": 0}), (200, {"sent": 40, "waiting": 0, "unsure": 0})]
         self.round()
         [said] = self.round(minutes=1)
-        self.assertRegex(said, r"^Everybody on the newsletter list has the letter of .* now: 40 readers\.$")
+        self.assertRegex(said, r"^Everybody who was on the newsletter list when it began has the letter of .* now: 40 readers\.$")
 
     def test_no_free_code_no_offer(self):
         self.enterContext(mock.patch.object(club_letter.secrets, "randbelow", return_value=234))
@@ -425,7 +425,7 @@ class MailTheLetter(ConversationTestCase):
         self.assertEqual([self.round(hours=2), len(self.http.seen)], [[], 7])
         self.approved()
         self.http.says = [(200, {"sent": 0, "waiting": 0, "unsure": 0})]
-        self.assertIn("Nobody is on the newsletter list right now", self.round()[0])
+        self.assertIn("nobody to send the letter", self.round()[0])
 
     def test_it_ends_after_fourteen_days_and_says_so(self):
         self.approved()

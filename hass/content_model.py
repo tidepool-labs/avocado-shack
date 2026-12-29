@@ -70,7 +70,7 @@ PHONE_DIGITS = 10  # US number: area code, exchange, line; LIMITS.md cites it
 PHONE_RE = re.compile(rf"[2-9][0-9]{{2}}[2-9][0-9]{{{PHONE_DIGITS - 4}}}", re.ASCII)
 STORE_FIELDS = ("schemaVersion", "name", "streetAddress", "town", "hours")
 STORE_OPTIONAL = ("selection_checked_on", "intro", "headline", "story", "homeImage", "notice", "phone", "specials", "homeSections", "banner",
-                  "pageAbout", "pageGettingHere", "pagePolicies", "pageFaq")  # all absent by default
+                  "pageAbout", "pageGettingHere", "pagePolicies", "pageFaq", "newsletters")  # all absent by default
 # AVO-SPECIALS-1: store.specials, a list of weekly specials (absent = none; the saved files do not change).
 SPECIAL_FIELDS = ("id", "title", "deal", "start", "end", "order")
 SPECIAL_OPTIONAL = ("product", "picture")  # product: an existing product id; picture: true reuses that product's picture
@@ -771,6 +771,10 @@ def validate_store(problems, store, today: date | None = None, product_ids=None)
         validate_banner(problems, store["banner"])
     if "specials" in store:
         validate_specials(problems, store["specials"], product_ids, today)
+    if "newsletters" in store:
+        from hass.newsletter import valid
+        if not valid(store["newsletters"]):
+            problems.append("store.newsletters: expected public letters in descending date order")
     for field in ("name", "streetAddress", "town"):
         _text(problems, f"store.{field}", store.get(field))
     for field in ("streetAddress", "town"):

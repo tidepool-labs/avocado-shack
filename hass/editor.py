@@ -28,6 +28,7 @@ HOME_PARTS = tuple(f"hass/templates/home/{n}.html" for n in (  # AVB-19-B1: the 
 INFO_PATHS = tuple(page + "/index.html" for page in sitegen.INFO_PAGES)
 REVISION_PATHS = tuple(sorted(CONTENT_PATHS + HOME_PARTS + ("hass/templates/index.html", "hass/templates/hike/index.html",
                                                         "hass/templates/info/index.html")))
+NEWSLETTER_OUTPUT = sitegen.SITE_PREFIX + sitegen.NEWSLETTER_PAGE
 GENERATED_PATHS = tuple(sitegen.SITE_PREFIX + n for n in (
     "catalog-products.js", "producers.js", "producers.json", "community.json", "index.html", "hike/index.html") + INFO_PATHS)
 OWNED_PATHS = CONTENT_PATHS + GENERATED_PATHS
@@ -226,6 +227,12 @@ def _compute(ops, wt: Path, settings, registry, now, sdir=None, *, photo_attempt
         if rest := [p for p in exc.problems if not any(p.endswith(m) for m in missing_photo)]:
             raise ContentError(rest) from None
     files = sitegen.render(new, wt / "hass" / "templates")
+    if os.path.lexists(wt / NEWSLETTER_OUTPUT) or content.store.get("newsletters") != new.store.get("newsletters"):
+        # Older writers start without this generated file. The first letter creates it.
+        try:
+            files.update(sitegen.newsletter_preview(new, wt, sitegen.shop_today(ctx.now)))
+        except (OSError, ValueError):
+            return {"result": "refused", "reason": "the newsletter page is unavailable"}
     generated = sitegen.diff_paths(files, wt)
     names = sorted({COLLECTION_FILE[r["collection"]] for r in records})
     writes = {f"hass/content/{n}.json": _serialize(new, n) for n in names}
@@ -417,10 +424,12 @@ def _file_writer_lock(sdir: Path, create):
     finally:
         os.close(fd)
 
-def _drop_new_assets(wt: Path, paths) -> None:
-    """Undo photo files a failed apply wrote: restore one HEAD has, else unstage and unlink it (no stray file left)."""
+def _restore_optional_outputs(wt: Path, paths) -> None:
+    """Restore optional generated files an apply wrote. Remove files absent from its preimage."""
     site = sitegen.SITE_PREFIX
-    for p in (p for p in paths or () if isinstance(p, str) and p.startswith(site) and IMAGE_RE.fullmatch(p[len(site):])):
+    for p in paths or ():
+        if p != NEWSLETTER_OUTPUT and not (isinstance(p, str) and p.startswith(site) and IMAGE_RE.fullmatch(p[len(site):])):
+            continue
         if _git(wt, "cat-file", "-e", f"HEAD:{p}").returncode == 0: _git(wt, "checkout", "HEAD", "--", p)
         else:
             _git(wt, "rm", "-q", "--cached", "--ignore-unmatch", "--", p)
@@ -475,7 +484,7 @@ def _recover_locked(sdir: Path, wt: Path, now, guard=None) -> dict:
             if journal.get("kind") == "design":  # only the interrupted apply's own files are taken back
                 if problems := _design_undo_problems(wt, journal, draft): return {"result": "refused", "problems": problems}
             else: _git(wt, "checkout", "HEAD", "--", *OWNED_PATHS)
-            _drop_new_assets(wt, journal.get("paths"))
+            _restore_optional_outputs(wt, journal.get("paths"))
             rec = {"state": "failed", "change_id": cid, "problems": ["interrupted; needs a new approval"],
                    "failed_at": _now(now)}
         else:
@@ -492,12 +501,18 @@ def recover(*, state=None, now=None, guard=None) -> dict:
     with _writer_lock(sdir) as held:
         return _recover_locked(sdir, wt, now, guard) if held else {"result": "busy"}
 
-def _post_checks(wt: Path) -> list[str]:
+def _post_checks(wt: Path, *, newsletter_day=None) -> list[str]:
     try:
         content = load_and_validate(wt / "hass" / "content", wt / "storefront-mockup")
         stale = sitegen.stale_paths(content, wt)
     except ContentError as exc:
         return list(exc.problems)
+    if newsletter_day is not None:
+        try:
+            page = sitegen.newsletter_preview(content, wt, newsletter_day)
+            stale.extend(sitegen.diff_paths(page, wt))
+        except (OSError, ValueError):
+            return ["the newsletter page is unavailable"]
     return [f"generated file out of date: {p}" for p in stale] + migration_check.run_checks(wt)[0]
 
 def apply(change_id, draft_hash, *, state=None, registry=None, now=None, guard=None, recovery_guard=None) -> dict:
@@ -546,7 +561,8 @@ def _apply_locked(sdir, cfg, wt, change_id, draft_hash, registry, now, guard=Non
         problems = ["git could not apply the look change"] if failed else _post_checks(wt)
     else:
         sitegen.write_files(out["writes"], wt)
-        problems = _post_checks(wt)
+        newsletter_day = sitegen.shop_today(now) if NEWSLETTER_OUTPUT in out["files"] else None
+        problems = _post_checks(wt, newsletter_day=newsletter_day)
     if not problems:
         _git(wt, "add", "--", *paths)
         message = ["-m", f"hass content: {change_id}", "-m", "\n".join(out["summary"])]
@@ -554,7 +570,7 @@ def _apply_locked(sdir, cfg, wt, change_id, draft_hash, registry, now, guard=Non
     if problems:
         _git(wt, "checkout", "HEAD", "--", *OWNED_PATHS)
         if design: _git(wt, "reset", "-q", "--hard", "HEAD")  # the worktree was checked clean: takes back only this apply's files
-        _drop_new_assets(wt, paths)
+        _restore_optional_outputs(wt, paths)
         _write_json(rec_path, {"state": "failed", "change_id": change_id, "problems": problems, "failed_at": _now(now)})
         journal.unlink()
         return {"result": "failed", "problems": problems}

@@ -2624,6 +2624,10 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             result = {**result, "revises": None}  # a closed draft has nothing left to revise; an unknown code still asks
         result = interpret_check.check(result, self._registry(), codes,
                                        from_intake=not legacy and bool(getattr(self, "_intake_listing", None)))
+        if any(c["op"] == "store.add_newsletter" for c in result.get("ops", [])):
+            from hass import newsletter
+            self._reply(newsletter.ASK)  # Only the owner's text or the checked page reader supplies the full letter.
+            return "question"
         if (said := self._weekday_conflict(msg, now, result, earlier)) is not None:  # AV2007-10: asked before any draft side effect
             result = {"question": said, "revises": result.get("revises")}
         if legacy and "question" in result:
@@ -3093,6 +3097,12 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         change = self.editor.show(row["change_id"]).get("change") or {}
         if not change.get("records"): return None, "no change record"
         files = {p: (wt / p).read_bytes() for p in editor_mod.GENERATED_PATHS}  # the committed files
+        from hass import newsletter
+        if any(newsletter.changed(r) for r in change["records"]):
+            try:
+                files.update(sitegen.newsletter_preview(content, wt, shop_today()))
+            except (ValueError, OSError):
+                return None, "newsletter page unavailable"
         picked, png, unshown = [], None, []  # AV1737-08: each touched record with a distinct target, in order
         for record in change["records"]:
             target = preview_mod.target_for(record, shop_today(), store=content.store)  # the store the committed files were generated from

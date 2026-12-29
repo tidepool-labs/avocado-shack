@@ -559,6 +559,7 @@ def newsletter_sources(template_dir, site):
 
 
 def _newsletter_page(content, template_dir, today):
+    from hass.newsletter import insert
     text = (template_dir / NEWSLETTER_PAGE).read_bytes().decode("utf-8")
     parts = front_parts(content.store, template_dir, NEWSLETTER_PAGE)
     signup = (template_dir / "home/newsletter.html").read_bytes().decode("utf-8")
@@ -566,7 +567,16 @@ def _newsletter_page(content, template_dir, today):
     for key, value in parts.items():
         text = text.replace("{{" + key + "}}", value)
     slots = {**store_slots(content.store, today), **front_banner(content.store, template_dir, NEWSLETTER_PAGE, today)}
-    return _mark_no_club_service(NEWSLETTER_PAGE, info_footer(content.store, render_template(text, slots)).encode("utf-8"))
+    page = info_footer(content.store, render_template(text, slots))
+    return _mark_no_club_service(NEWSLETTER_PAGE, insert(page, content.store.get("newsletters", [])).encode("utf-8"))
+
+
+def newsletter_preview(content, repo, today):
+    """The same optional writer page as publish_files, overlaid only on the isolated preview."""
+    templates = repo / "hass/templates"
+    if not newsletter_sources(templates, repo / SITE_PREFIX):
+        raise ValueError("the writer has no newsletter page")
+    return {SITE_PREFIX + NEWSLETTER_PAGE: _newsletter_page(content, templates, today)}
 
 
 def counter_card_layout(site: Path) -> dict[str, bytes]:
@@ -765,6 +775,8 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
     if newsletter_sources(template_dir, site):
         files[NEWSLETTER_PAGE] = _newsletter_page(content, template_dir, today)
         files[NEWSLETTER_CSS] = (site / NEWSLETTER_CSS).read_bytes()
+    elif content.store.get("newsletters"):
+        raise ValueError("missing newsletter template")
     for path, (key, _) in INFO_PAGES.items():
         if content.store.get(key, {}).get("shown"):
             files[path + "/index.html"] = rendered[SITE_PREFIX + path + "/index.html"]

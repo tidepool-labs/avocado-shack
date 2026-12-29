@@ -200,9 +200,10 @@ def owner_found(data, needles):
     return bool(digits) and any(d in re.sub(r'\D', '', m.group()) for m in DIGIT_RUN.finditer(text) for d in digits)
 
 
-def privacy(files, baseline, message, forbidden=()):
+def privacy(files, baseline, message, forbidden=(), *, letter_change=None):
     """Compare values per path, never counts. Binary files are scanned too, with the stricter binary email rule above.
     Reserved example addresses are not personal."""
+    from hass.newsletter import same_archive
     found = set()
     for path, data in {**{p: b for p, b in files.items() if baseline.get(p) != b}, '<commit>': message.encode()}.items():
         text, old = data.decode('latin1'), baseline.get(path, b'').decode('latin1') if path != '<commit>' else ''
@@ -212,9 +213,10 @@ def privacy(files, baseline, message, forbidden=()):
     # identity is prohibited even in unchanged files (HASS-SEC-2, M3).
     needles = owner_needles(forbidden)
     for path, data in {**files, '<commit>': message.encode()}.items():
-        if path == sitegen.NEWSLETTER_PAGE and data == baseline.get(path):
-            # This carries forward the approved business mailbox without expanding
-            # the permitted locations or approving any change to the letter.
+        if path == sitegen.NEWSLETTER_PAGE and (data == baseline.get(path) or
+                same_archive(baseline.get(path), data, letter_change)):
+            # Only the unchanged business address in the original published bytes.
+            # Dynamic articles cannot contain an address. Keep scanning all other owner values.
             data = SCREEN_EMAIL.sub(lambda hit: ' ' if hit.group().casefold() == 'mike@theavocadoman.com'
                                     else hit.group(), data.decode('latin1')).encode('latin1')
         if owner_found(data, needles):
@@ -1209,6 +1211,9 @@ class LiveEditor(conversation.Editor):
                 allowed = set(DESIGN_SITE) if design else {'community.json'}
                 if collections & {'products', 'store'}: allowed |= {'index.html', 'catalog-products.js', 'hike/index.html'}
                 if 'store' in collections: allowed |= {'about/index.html', 'getting-here/index.html', 'policies/index.html', 'faq/index.html', sitegen.SITEMAP}
+                from hass.newsletter import changed as letter_changed
+                letter = any(letter_changed(r) for r in record.get('records', []))
+                if letter: allowed.add(sitegen.NEWSLETTER_PAGE)
                 if 'makers' in collections: allowed |= {'index.html', 'producers.js', 'catalog-products.js'}
                 if collections & {'events', 'routeIdeas', 'club'}: allowed |= {'index.html', 'hike/index.html'}
                 for touched in record.get('records', []):
@@ -1217,10 +1222,15 @@ class LiveEditor(conversation.Editor):
                             image = value.get('image') or (value.get('homeImage') or {}).get('image')
                             if image: allowed.add(image)
                 changed = {p for p in before.keys() | files.keys() if before.get(p) != files.get(p)}
+                if letter and (len(record['records']) != 1 or design or changed != {sitegen.NEWSLETTER_PAGE}):
+                    raise ValueError('mixed newsletter change')
                 if any(p not in allowed and (design or not (p.startswith('assets/products/photo-') and p not in before)) for p in changed):
                     raise ValueError('unexplained-diff')
             scan = baseline_privacy if j['kind'] == 'baseline' else privacy
-            if scan(files, old, self.message(j), self.private_values()): raise ValueError('privacy')
+            carry = {}
+            if j['kind'] != 'baseline' and letter and before.get(sitegen.NEWSLETTER_PAGE) == old.get(sitegen.NEWSLETTER_PAGE):
+                carry["letter_change"] = record["records"][0]
+            if scan(files, old, self.message(j), self.private_values(), **carry): raise ValueError('privacy')
             manifest = {p: sha(b) for p, b in files.items() if old.get(p) != b}
             removed = sorted(old.keys() - files.keys())  # e.g. an undo's photo no page refers to any more
             if not manifest and not removed: raise ValueError('empty-build')

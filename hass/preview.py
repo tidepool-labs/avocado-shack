@@ -107,6 +107,13 @@ def target_for(record: dict, today=None, *, store=None) -> dict:
                 "place": after.get("place") or "", "hidden": "hidden" in after}
     if collection == "store":
         from hass.content_model import INFO_PAGES
+        from hass import newsletter
+        if newsletter.changed(record):
+            letters = after.get("newsletters", [])
+            if not newsletter.valid(letters):
+                return {"kind": "unreadable"}
+            return {"kind": "store", "page": sitegen.NEWSLETTER_PAGE,
+                    "letter": letters[0] if letters else None, "dates": [row["date"] for row in letters]}
         for path, (key, _) in INFO_PAGES.items():
             if (record.get("before") or {}).get(key) != after.get(key):
                 value = after.get(key, {})
@@ -368,7 +375,10 @@ class Previewer:
                                 "OUT": str(shot), "VIEWPORT": name,
                                 **{k: self.env[k] for k in PASS_THROUGH if self.env.get(k)}}
                     try:
-                        script = SCRIPT.with_name("specials_screenshot.cjs") if "specialDays" in target else SCRIPT
+                        letter = target.get("kind") == "store" and target.get("page") == sitegen.NEWSLETTER_PAGE
+                        script = SCRIPT.with_name("newsletter_screenshot.cjs") if letter else SCRIPT
+                        if "specialDays" in target:
+                            script = SCRIPT.with_name("specials_screenshot.cjs")
                         proc = subprocess.run([self.env.get("NODE") or "node", str(script)], env=node_env, cwd=tmp, capture_output=True,
                                               text=True, timeout=CAPTURE_TIMEOUT)
                         ran = not proc.returncode and shot.is_file()

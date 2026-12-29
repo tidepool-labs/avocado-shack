@@ -94,7 +94,7 @@ class GeneratorTests(unittest.TestCase):
         code, out = _quiet(sitegen.main, ["--write", "--repo", str(repo.root)])
         self.assertEqual(code, 0, out)
         page = (repo.root / "storefront-mockup" / "index.html").read_text("utf-8")
-        self.assertIn("<p>Monday–Friday 9am–6pm<br>Saturday &amp; Sunday 10am–4pm</p>", page)
+        self.assertRegex(page, r'<p(?: class="visit-hours")?>Monday–Friday 9am–6pm<br>Saturday &amp; Sunday 10am–4pm</p>')
         self.assertEqual(_quiet(sitegen.main, ["--check", "--repo", str(repo.root)])[0], 0)
 
     def test_hidden_and_held_products_are_not_emitted(self):

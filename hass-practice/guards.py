@@ -39,6 +39,7 @@ SELLING_LINK = set("at for it them these this one each a item price is should be
 REGISTER_LINK = set("to at down up the new register price is should be needs".split())
 REGISTER_TAIL = set("each per for item unit the register till practice copy please now".split())
 SELLING_TAIL = set("each per for item unit please now apiece retail".split())
+PURCHASE_TAIL = set("it them at for each item unit items units pieces total of and a the cost was per".split())
 RELATIVE_CHANGE = {"bump", "raise", "lower", "reduce", "increase", "drop"}
 REQUEST_LEAD = {"hey", "hi", "please", "can", "could", "will", "would", "you", "we", "let's", "go", "ahead",
                 "in", "the", "practice", "copy", "register", "actually", "instead", "correction"}
@@ -188,9 +189,24 @@ def money_role(text, span):
     return role
 
 
-def selling_amount(text, price, remainder, waiting):
+def selling_amount(text, price, remainder, waiting, purchases):
     role = money_role(text, price)
-    tail = words(CLAUSE.split(text[price.end():])[0])
-    return role == "selling" and tail <= SELLING_TAIL or role is None and (
-        words(remainder) <= BARE_PRICE_WORDS
-        or waiting and CORRECTION.search(remainder) and words(remainder) <= CORRECTION_WORDS)
+    if role is None:
+        return (words(remainder) <= BARE_PRICE_WORDS
+                or waiting and CORRECTION.search(remainder) and words(remainder) <= CORRECTION_WORDS)
+    if role != "selling":
+        return False
+    start = price.end()
+    purchase_text = redact_quotes(text, purchases)
+    breaks = [split.span() for split in CLAUSE.finditer(purchase_text, start)]
+    for end, next_start in [*breaks, (len(text), len(text))]:
+        clause = text[start:end]
+        if not words(clause) <= SELLING_TAIL:
+            cue = MONEY_ROLE.search(clause)
+            if (not cue or cue.lastgroup != "purchase" or words(clause[:cue.start()]) - {"and", "we", "i", "also"}
+                    or not words(purchase_text[start + cue.end():end]) <= PURCHASE_TAIL
+                    or not any(span and start + cue.end() <= span.start() < span.end() <= end
+                               for span in purchases)):
+                return False
+        start = next_start
+    return True

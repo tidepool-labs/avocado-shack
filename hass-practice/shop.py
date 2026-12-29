@@ -451,7 +451,7 @@ class Shop:
         remainder = without_quotes(text, [title_in_text, *spans])
         if spans[1] and money_role(text, spans[1]) == "selling":
             return self.listing_question(photo, "What purchase amount should I record?")
-        if spans[2] and not selling_amount(text, spans[2], remainder, note):
+        if spans[2] and not selling_amount(text, spans[2], remainder, note, spans[:2]):
             return self.listing_question(photo, ASK["price"])
         if uncovered(remainder):
             return self.listing_question(photo, "Which figures should I use for this listing?")

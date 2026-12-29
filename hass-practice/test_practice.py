@@ -176,7 +176,11 @@ class PracticeTests(unittest.TestCase):
                         "Fig jam. The vendor’s invoice shows $2.",
                         "Fig jam, sell it, the invoice is $2",
                         "Fig jam, sell it and the bill is $2",
-                        "Fig jam, sell it for $2 more"):
+                        "Fig jam, sell it for $2 more",
+                        "Fig jam, sell it for $2, wait that's the cost",
+                        "Fig jam, sell it for $2, per case",
+                        "Fig jam, sell it for $2, at closing",
+                        "Fig jam, sell it for $2; per case, paid $1"):
             result = self.shop.turn(caption, listing("Fig jam", "$2", 200), b"pixels")
             self.assertEqual(result["text"], "What should one item sell for?")
             self.assertNotIn("preview", result)
@@ -186,6 +190,10 @@ class PracticeTests(unittest.TestCase):
         right = listing("Fig jam", "five dollars", 500, cost=["two dollars", 200])
         saved = self.shop.turn(caption, right, b"pixels")
         self.assertEqual([fact["value"] for fact in saved["facts"]], ["Fig jam", "$5.00", "$2.00"])
+        reversed_order = self.shop.turn("Fig jam, sell it for five dollars; paid two dollars.", right, b"pixels")
+        self.assertEqual([fact["value"] for fact in reversed_order["facts"]], ["Fig jam", "$5.00", "$2.00"])
+        misleading = "Fig jam, sell it for five dollars; paid two dollars wait that is the cost."
+        self.assertNotIn("preview", self.shop.turn(misleading, right, b"pixels"))
 
     def test_receipt_lookup_does_not_approve_and_disambiguates_tables(self):
         price_card = self.shop.turn("Set Small Jam 8 oz to $6", price())

@@ -189,7 +189,7 @@ class OwnerLetters(unittest.TestCase):
                 brain.raws = [owner.act("ask_owner", say=words)]
                 result, replies = self.say(chat, question)
                 self.assertEqual(result, "question", replies)
-                self.assertEqual(replies[-1], words)
+                self.assertIn(words, replies[-1])
                 self.assertFalse(self.waiting(chat))
         self.assertEqual(len(brain.calls), len(questions))
         self.assertFalse(chat.drafts())

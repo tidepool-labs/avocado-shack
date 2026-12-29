@@ -42,7 +42,7 @@ Undo: `undo <code>` brings it back (history.revert).
 Status: "<name> is off the website now." Or, if it is not off yet, say what is waiting.
 
 ## Change log
-- 1.2.1 2026-12-28: "Listing" means the website, so no question about the till.
+- 1.2.1 2026-12-28: "Listing" normally means the website. Honor any explicit till destination.
 - 1.2.0 2026-12-11: Clarify where a removal belongs before suggesting a change.
 - 1.1.0 2026-12-08: Brief 12 sections (Use when, Does NOT do, Examples, linked tests).
 - 1.0.0 2026-12-08: first version (AGE-2036).

@@ -208,13 +208,55 @@ class PhotoTests(harness.HostCase):
         self.assertEqual([r["state"] for r in self.inbound_rows()], ["pending"])
         self.assertEqual(self.drafts(), [])
         data = (REPO_ROOT / item.JAR).read_bytes()
-        self.assertEqual(self.post(srv, "/v1/photo", self.sealed(self.body(guid="late-photo", data=data)))[0], 200)
+        retry = self.inbox._retry
+
+        def arrive_before_backoff(provider_id, tries):
+            self.assertEqual(self.post(srv, "/v1/photo", self.sealed(self.body(guid=provider_id, data=data)))[0], 200)
+            retry(provider_id, tries)
+
+        self.now += timedelta(seconds=30)
+        with mock.patch.object(self.inbox, "_retry", side_effect=arrive_before_backoff):
+            work.cycle()
         self.assertEqual(self.conv.photos.fetch_for_inbox("late-photo", 1), [data])
         self.now += timedelta(seconds=1)
         work.cycle()
         self.assertEqual([r["state"] for r in self.inbound_rows()], ["done"])
         self.assertEqual([r["state"] for r in self.drafts()], ["needs-details"])
         self.assertEqual(self.relay_rows(), [conversation.PHOTO_QUESTION])
+
+    def test_only_fresh_complete_upload_or_refusal_wakes_parked_batch(self):
+        srv, _ = self.photo_server()
+        self.conv.photos = self.source()
+        work = self.worker(False)
+        guid = "parked-batch"
+        self.inbound(srv, self.seal(self.event_from("new-message", guid=guid, text="", attachments=[{}, {}, {}])))
+        work.cycle()
+
+        def next_retry():
+            return self.inbox.db.execute("SELECT next_try_at FROM inbound WHERE provider_id = ?", (guid,)).fetchone()[0]
+
+        self.now += timedelta(seconds=1)
+        scheduled = next_retry()
+        partial = self.body(guid=guid, idx=0, count=3)
+        for _ in range(2):
+            self.assertEqual(self.post(srv, "/v1/photo", self.sealed(partial))[0], 200)
+            self.assertEqual(next_retry(), scheduled)
+        work.cycle()
+        self.assertEqual(self.inbox.state(guid), "pending")
+        self.assertEqual(self.relay_rows(), [])
+
+        # One part is still absent. The refusal by itself must wake the worker.
+        refused = dict(op="photo-refused", guid=guid, idx=1, count=3, code="too-large")
+        self.assertEqual(self.post(srv, "/v1/photo", self.sealed(refused))[0], 200)
+        awakened = next_retry()
+        self.assertNotEqual(awakened, scheduled)
+        self.now += timedelta(seconds=1)
+        self.assertEqual(self.post(srv, "/v1/photo", self.sealed(refused))[0], 200)
+        self.assertEqual(next_retry(), awakened)
+        work.cycle()
+        self.assertEqual(self.inbox.state(guid), "done")
+        self.assertEqual(len(self.relay_rows()), 1)
+        self.assertIn(media.REPLIES["too-large"], self.relay_rows()[0])
 
     def test_parked_photo_lets_reads_pass_but_keeps_actions_in_order_after_restart(self):
         srv, _ = self.photo_server()

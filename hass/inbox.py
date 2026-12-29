@@ -173,7 +173,9 @@ class Inbox:
     def _retry(self, provider_id: str, tries: int) -> None:
         wait = BACKOFF_S[min(tries, len(BACKOFF_S)) - 1]
         with self._tx():
-            self.db.execute("UPDATE inbound SET tries = ?, next_try_at = ? WHERE provider_id = ? AND state = 'pending'",
+            # A complete arrival can set a due time while the worker is attempting the fetch.
+            self.db.execute("UPDATE inbound SET tries = ?, next_try_at = COALESCE(next_try_at, ?)"
+                            " WHERE provider_id = ? AND state = 'pending'",
                             (tries, _iso(self.clock() + timedelta(seconds=wait)), provider_id))
 
     def _mark(self, provider_id: str, disposition: str) -> None:
@@ -203,6 +205,11 @@ class Inbox:
                     break
                 after = (row["received_at"], row["provider_id"])
                 continue
+            if row["next_try_at"] is not None:
+                # Clear the due time before fetching so a new arrival can wake this attempt.
+                with self._tx():
+                    self.db.execute("UPDATE inbound SET next_try_at = NULL WHERE provider_id = ? AND state = 'pending'",
+                                    (row["provider_id"],))
             try:  # last_try only on the last try, so a plain handle(msg) stand-in still works
                 photos = getattr(getattr(conversation, "conversation", conversation), "photos", None)
                 lifetime = getattr(photos, "retry_seconds", 0) if msg is not None and msg.attachments else 0

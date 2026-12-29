@@ -196,7 +196,7 @@ class MailTheLetter(ConversationTestCase):
 
     def test_only_one_version_of_a_days_letter(self):
         """The service keeps the first words it gets for a day, also when nobody is on the list. So other words are never offered."""
-        for said, had in (({"sent": 75, "waiting": 5, "unsure": 5}, "marked it as sent to 75 readers on the list, but I didn't always get a clear answer, so some of them may not have it"),
+        for said, had in (({"sent": 75, "waiting": 5, "unsure": 5}, "marked it as sent to 75 readers on the list, but I didn't always get a clear answer, so fewer or more readers may have it"),
                           ({"sent": 0, "waiting": 0, "unsure": 0}, "marked it as sent to 0 readers on the list.")):
             with self.subTest(said=said):
                 self.now += timedelta(days=1)
@@ -231,7 +231,7 @@ class MailTheLetter(ConversationTestCase):
                 self.conv = self.open()
                 self.assertIn("some readers may have it", self.text("mail the newsletter")[1])
                 said = self.round(hours=hours)[0]
-                self.assertEqual(("I'm done mailing" in said, "may not have it" in said), (True, not sure), said)
+                self.assertEqual(("I'm done mailing" in said, "fewer or more" in said), (True, not sure), said)
 
     def test_a_change_ends_the_mailing_also_when_it_is_undone_at_once(self):
         self.approved()
@@ -304,6 +304,18 @@ class MailTheLetter(ConversationTestCase):
         self.key.chmod(0o600)
         with mock.patch.object(club_letter, "_block", side_effect=ValueError), self.assertLogs("hass.club", "ERROR"): self.assertEqual(self.round(hours=2), [])   # his answers go on
         self.assertIn("I'm done mailing", self.round(hours=25)[0])
+
+    def test_an_unanswered_call_after_a_clear_count(self):
+        """The lost call can have mailed more readers than the last count says."""
+        for n in (0, 75):
+            with self.subTest(n=n), self.assertLogs("hass.club", "ERROR"):
+                self.now += timedelta(days=1)
+                self.letter(f"Letter {n}.", day=self.now.date().isoformat())
+                self.approved()
+                self.http.says = [(200, {"sent": n, "waiting": 9, "unsure": 0}), (503, {})]
+                self.round()
+                self.round(hours=1)
+                self.assertIn(f"sent to {n} readers on the list, but I didn't always get a clear answer, so fewer or more readers may have it.", self.text("stop mailing")[1])
 
     def test_a_stop_just_before_the_call(self):
         self.approved()

@@ -61,7 +61,7 @@ def _had(n, doubt):
     if n is None:   # no answer yet to any call
         return "I never got a clear answer, so some readers may have it." if doubt else "Nothing has gone out yet."
     return (f"When I last asked, our newsletter sign-up had marked it as sent to {_people(n)} on the list"
-            + (", but I didn't always get a clear answer, so some of them may not have it." if doubt else "."))
+            + (", but I didn't always get a clear answer, so fewer or more readers may have it." if doubt else "."))
 
 
 def _row(conv, where, *args):

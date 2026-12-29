@@ -1,13 +1,17 @@
 """An existing writer's newsletter survives a runtime-only upgrade."""
 
 import datetime
+import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
 
-from hass import editor, publish_live, sitegen
+from hass import editor, live_policy, newsletter, preview, publish_live, sitegen
 from hass.content_model import REPO_ROOT, load_and_validate
+from hass.skills import testkit
+from hass.tests import test_simple_brain as owner
 
 DAY = datetime.date(2026, 12, 2)
 PAGE = sitegen.NEWSLETTER_PAGE
@@ -95,3 +99,302 @@ class WriterNewsletter(unittest.TestCase):
         mixed = approved + other_mailbox
         self.assertIn('owner', scan({PAGE: mixed}, {PAGE: mixed}, 'listing', forbidden))
         self.assertIn('owner', scan({PAGE: approved}, {PAGE: approved}, MAILBOX, forbidden))
+
+    def test_contact_retained_only_for_a_byte_exact_edition_and_its_inverse(self):
+        original = f'<article class="newsletter-letter" id="letter"><p>{MAILBOX}</p></article>'
+        one = dict(date="2026-12-26", paragraphs=["Hello friends."])
+        two = dict(date="2026-12-27", paragraphs=["And welcome back."])
+        owner_marker = "PRIVATE-FIXTURE-MARKER"
+        forbidden = (MAILBOX, owner_marker)
+
+        def check(old, new, *, tamper=lambda b: b, extra=None, message="edition", claim=None):
+            record = dict(collection="store", key="store", before={"newsletters": old}, after={"newsletters": new})
+            prior = {PAGE: newsletter.insert(original, old).encode()}
+            output = {PAGE: tamper(newsletter.insert(original, new).encode()), **(extra or {})}
+            return publish_live.privacy(output, prior, message, forbidden, letter_change=claim or record)
+
+        for old, new in (([], [one]), ([one], [two, one]), ([two, one], [one]), ([one], [])):
+            self.assertEqual(check(old, new), [])
+            for change in (lambda b: b + b" ", lambda b: b + MAILBOX.encode(),
+                           lambda b: b.replace(b"<p>" + MAILBOX.encode(), b"<aside>" + MAILBOX.encode()),
+                           lambda b: b.replace(b"friends", b"everyone") + b"<!-- drift -->"):
+                self.assertIn("owner", check(old, new, tamper=change))
+            self.assertIn("owner", check(old, new, extra={"other.html": MAILBOX.encode()}))
+            self.assertIn("owner", check(old, new, message=MAILBOX))
+            self.assertIn("owner", check(old, new, claim={"collection":"store", "before": {}, "after": {}}))
+            self.assertIn("owner", check(old, new, claim={"collection":"store",
+                          "before": {"newsletters": old}, "after": {"newsletters": new, "phone": "changed"}}))
+        self.assertIn("owner", check([], [two, one]))  # never apply two editions at once
+        self.assertIn("owner", check([one], [two]))  # never drop the preceding edition
+        self.assertIn("owner", check([], [dict(one, paragraphs=[owner_marker])]))
+        self.assertIn("owner", check([], [one], tamper=lambda b: b.replace(b"Hello friends.", MAILBOX.encode())))
+
+
+def add_archive(wt, contact=""):
+    templates = wt / "hass/templates"
+    (templates / PAGE).parent.mkdir()
+    (templates / PAGE).write_text(
+        '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+        '<link rel="stylesheet" href="/newsletter.css"></head><body><main><h1>Our newsletter</h1>'
+        f'<article class="newsletter-letter" id="letter"><h2>Previous letter</h2><p>Our first letter.</p>{contact}</article>'
+        '{{newsletter.signupHtml}}</main></body></html>')
+    for part in ("nav", "footer"):
+        (templates / f"home/newsletter-{part}.html").write_text("<span>Shop</span>")
+    (wt / sitegen.SITE_PREFIX / CSS).write_text(".letter-body{max-width:58ch} article{padding:16px}")
+    testkit._git(wt, "add", "hass/templates", sitegen.SITE_PREFIX + CSS)
+    testkit._git(wt, "commit", "-q", "-s", "-m", "Fixture newsletter archive")
+
+
+class OwnerLetters(unittest.TestCase):
+    say, waiting = owner.Simple.say, owner.Simple.waiting
+
+    def shop(self, *answers):
+        chat, brain = owner.Simple.chat(self, *answers)
+        add_archive(chat.kit.wt)
+        chat.conv.settings["liveSite"] = "fixture.example.invalid"
+        return chat, brain
+
+    def test_letter_text(self):
+        from hass import install
+
+        chat, brain = self.shop()
+        before = (chat.kit.wt / "hass/content/store.json").read_bytes()
+        result, instructions = self.say(chat, "Newsletter")
+        self.assertEqual(result, "question")
+        self.assertIn("Newsletter:", instructions[-1])
+        words = "Good evening, friends.\n\nThank you for the lemons & limes."
+        status, replies = self.say(chat, "Newsletter: " + words)
+        self.assertEqual(status, "proposed", replies)
+        card, = self.waiting(chat)
+        self.assertIn(words, replies[-1])
+        self.assertIn("yes " + card["code"], replies[-1])
+        self.assertEqual(before, (chat.kit.wt / "hass/content/store.json").read_bytes())
+        draft = chat.conv.editor.show(card["change_id"])["draft"]
+        self.assertFalse(live_policy.check(draft))
+        rendered = chat.conv.editor.render_draft(card["change_id"])["files"]
+        rel = sitegen.SITE_PREFIX + PAGE
+        writer_page = chat.kit.wt / rel
+        self.assertFalse(writer_page.exists())
+        page = rendered[rel].decode()
+        self.assertLess(page.index("lemons &amp; limes"), page.index("Our first letter"))
+        self.assertEqual(page.count('id="letter"'), 1)
+        self.assertEqual(page.count('id="community-newsletter"'), 1)
+        self.say(chat, "yes " + card["code"])
+        self.assertTrue(writer_page.is_file(), "approval must materialize the newsletter page in the writer")
+        self.assertEqual(writer_page.read_bytes(), rendered[rel])
+        commit = testkit._git(chat.kit.wt, "rev-parse", "HEAD").strip()
+        self.assertEqual(install._site_paths(chat.kit.wt, commit), ([rel], None))
+        store = json.loads((chat.kit.wt / "hass/content/store.json").read_text())
+        self.assertEqual(store["newsletters"][0]["paragraphs"], words.split("\n\n"))
+        self.say(chat, "undo")
+        self.say(chat, "yes " + chat.drafts()[-1]["code"])
+        self.assertEqual(before, (chat.kit.wt / "hass/content/store.json").read_bytes())
+        content = load_and_validate(chat.kit.wt / "hass/content", chat.kit.wt / sitegen.SITE_PREFIX)
+        restored = sitegen.newsletter_preview(content, chat.kit.wt, sitegen.shop_today(chat.now))[rel]
+        self.assertEqual(writer_page.read_bytes(), restored)
+        self.assertFalse(brain.calls)
+
+    def test_mismatched_writer_page_rolls_back_the_first_letter(self):
+        from unittest.mock import patch
+
+        chat, _ = self.shop()
+        wt = chat.kit.wt
+        rel = sitegen.SITE_PREFIX + PAGE
+        store = wt / "hass/content/store.json"
+        before = store.read_bytes()
+        write = sitegen.write_files
+
+        def mismatch(files, root, only=None):
+            result = write(files, root, only)
+            if Path(root) == wt and rel in result:
+                (wt / rel).write_bytes(b"incomplete page")
+            return result
+
+        self.assertEqual(self.say(chat, "Newsletter: Hello from the garden.")[0], "proposed")
+        card, = self.waiting(chat)
+        with patch.object(sitegen, "write_files", side_effect=mismatch):
+            self.say(chat, "yes " + card["code"])
+        record = chat.conv.editor.show(card["change_id"])["change"]
+        self.assertIn(f"generated file out of date: {rel}", record["problems"])
+        self.assertEqual(store.read_bytes(), before)
+        self.assertFalse((wt / rel).exists())
+        self.assertFalse(testkit._git(wt, "status", "--porcelain"))
+
+    def test_subscriber_questions_stay_with_normal_chat(self):
+        chat, brain = self.shop()
+        words = "I don't have a subscriber count."
+        questions = ("Newsletter list: how many subscribers do we have?", "newsletter subscribers how many?",
+                     "Newsletter: how many subscribers do we have?")
+        for question in questions:
+            with self.subTest(question=question):
+                brain.raws = [owner.act("ask_owner", say=words)]
+                result, replies = self.say(chat, question)
+                self.assertEqual(result, "question", replies)
+                self.assertIn(words, replies[-1])
+                self.assertFalse(self.waiting(chat))
+        self.assertEqual(len(brain.calls), len(questions))
+        self.assertFalse(chat.drafts())
+
+    def test_one_edition_per_day_even_on_repeated_yes(self):
+        """A delayed yes, a replacement text and a direct write must all preserve the approved edition."""
+        from hass.ops import OpContext, Refused, load_registry
+
+        chat, brain = self.shop()
+        wt = chat.kit.wt
+        path = wt / "hass/content/store.json"
+        self.assertEqual(self.say(chat, "Newsletter: Hello from the garden.")[0], "proposed")
+        card, = self.waiting(chat)
+        approval = "yes " + card["code"]
+        self.say(chat, approval)
+        saved = path.read_bytes()
+        head = testkit._git(wt, "rev-parse", "HEAD")
+        edition, = json.loads(saved)["newsletters"]
+        self.assertEqual(edition["paragraphs"], ["Hello from the garden."])
+        self.assertEqual(self.say(chat, approval)[0], "no-target")
+        status, replies = self.say(chat, "Newsletter: A different letter.")
+        self.assertEqual(status, "question")
+        self.assertIn("already a newsletter for today", replies[-1])
+        self.assertFalse(self.waiting(chat))
+        self.assertEqual(len(chat.drafts()), 1)
+        self.assertEqual((path.read_bytes(), testkit._git(wt, "rev-parse", "HEAD")), (saved, head))
+        self.assertFalse(brain.calls)
+
+        # The operation also refuses these writes if a caller never went through chat.
+        content = load_and_validate(wt / "hass/content", wt / sitegen.SITE_PREFIX)
+        tomorrow = chat.now + datetime.timedelta(days=1)
+        ctx = OpContext(tomorrow, wt / sitegen.SITE_PREFIX, {})
+        op = load_registry()[newsletter.OP]
+        day = datetime.date.fromisoformat(edition["date"])
+        for delta, words in ((0, ["Replacement."]), (-1, ["Older."]), (1, edition["paragraphs"])):
+            args = {"date": (day + datetime.timedelta(days=delta)).isoformat(), "paragraphs": words}
+            self.assertIsInstance(op.apply(content, args, ctx), Refused)
+            self.assertEqual(content.store, json.loads(saved))
+
+    def test_letter_ad(self):
+        chat, brain = self.shop()
+        for text in ("Advertisement: shop now", "Sponsored by a neighbour.", "Today only, 2 for 7!",
+                     "my cost and margin", "Write to us at sample@example.invalid",
+                     "Our inventory for tomorrow", "We have 15 bottles left", "<em>Extra</em>", "[unreadable]"):
+            result, _ = self.say(chat, "Newsletter: Hello friends.\n" + text + "\nWith gratitude.")
+            self.assertEqual(result, "question", text)
+        self.assertFalse(brain.calls)
+        self.assertFalse(chat.drafts())
+        self.assertFalse(chat.conv.db.execute("SELECT 1 FROM approvals").fetchone())
+
+    def test_letter_pages(self):
+        from unittest.mock import patch
+        chat, brain = self.shop()
+        lines = ["Hello dear friends.", "We picked lemons yesterday.", "See you on Saturday."]
+        with patch("hass.simple.letters.transcribe", side_effect=[[s] for s in lines]) as read:
+            result, replies = self.say(chat, "Newsletter", owner.base.JAR, owner.base.BAG, owner.base.TILTED)
+        self.assertEqual(result, "proposed", replies)
+        self.assertEqual(read.call_count, 3)
+        self.assertIn("\n\n".join(lines), replies[-1])
+        card, = self.waiting(chat)
+        op, = json.loads(card["ops_json"])
+        self.assertEqual(op, {"op": newsletter.OP, "args": {"date": "2026-11-08", "paragraphs": lines}})
+        self.assertFalse(brain.calls)
+
+    def test_letter_unreadable(self):
+        from unittest.mock import patch
+        chat, _ = self.shop()
+        with patch("hass.simple.letters.transcribe", side_effect=[["First page."], None]):
+            self.assertEqual(self.say(chat, "Newsletter 1 of 3", owner.base.JAR)[0], "question")
+            self.assertEqual(self.say(chat, "Newsletter 2 of 3", owner.base.BAG)[0], "question")
+            result, replies = self.say(chat, "Newsletter 3 of 3", owner.base.TILTED)
+        self.assertEqual(result, "question")
+        self.assertIn("page 2", replies[-1])
+        self.assertFalse(self.waiting(chat))
+
+    def test_missing_template_or_duplicate_page(self):
+        chat, _ = owner.Simple.chat(self)
+        result, replies = self.say(chat, "Newsletter: The garden is open.")
+        self.assertNotEqual(result, "proposed", replies)
+        self.assertFalse(self.waiting(chat))
+        chat, _ = self.shop()
+        for text, images in (("Newsletter 2 of 3", [owner.base.BAG]),
+                             ("Newsletter", [owner.base.BAG, owner.base.BAG])):
+            self.assertEqual(self.say(chat, text, *images)[0], "question")
+            self.assertFalse(self.waiting(chat))
+
+    @unittest.skipUnless(shutil.which("tesseract"), "requires local Tesseract")
+    def test_real_photo_or_blur(self):
+        """The same photo passes from inbox to media to OCR, with no model supplying missing words."""
+        import io
+        from unittest.mock import patch
+        from PIL import Image, ImageDraw, ImageFilter, ImageFont
+        page = Image.new("RGB", (1200, 620), "white")
+        words = "Hello friends.\nOur lemons are ready.\nSee you on Sunday."
+        ImageDraw.Draw(page).multiline_text((100, 100), words, "black",
+                                            font=ImageFont.truetype("DejaVuSans.ttf", 51), spacing=16)
+        chat, brain = self.shop()
+        for image, expect in ((page.filter(ImageFilter.GaussianBlur(16)), "question"), (page, "proposed")):
+            data = io.BytesIO()
+            image.save(data, "JPEG", quality=94)
+            with patch.object(chat.photos, "fetch", return_value=[data.getvalue()]):
+                status, replies = self.say(chat, "Newsletter", "fixture")
+            self.assertEqual(status, expect, replies)
+            if expect == "question":
+                self.assertFalse(self.waiting(chat))
+                self.assertIn("page 1", replies[-1])
+        card, = self.waiting(chat)
+        paragraphs = json.loads(card["ops_json"])[0]["args"]["paragraphs"]
+        self.assertEqual(" ".join(paragraphs), " ".join(words.splitlines()))
+        self.assertFalse(brain.calls)
+
+    def test_two_letters_release_and_undo_with_local_readback(self):
+        """A real journal and local bare site catch wrong release paths, missing archive and stale readback."""
+        from types import SimpleNamespace
+        from hass.ops import load_registry
+        from hass.tests.test_publish_live import ReleaseCase, git, _req
+        case = ReleaseCase()
+        self.addCleanup(case.doCleanups)
+
+        def build(commit, today, cid, label, checks=False):
+            if cid == "seed":
+                add_archive(case.repo.wt, f'<a href="mailto:{MAILBOX}">{MAILBOX}</a>')
+            content = SimpleNamespace(store=json.loads(git(case.repo.wt, "show", commit + ":hass/content/store.json")))
+            return {"index.html": b"Fixture home", "community.json": b"{}", CSS: b"body{}",
+                    PAGE: sitegen._newsletter_page(content, case.repo.wt / "hass/templates",
+                                                   datetime.date.fromisoformat(today))}
+
+        case.fixture_build = build
+        case.setUp()
+        original_needles = case.live.private_values
+        case.live.private_values = lambda: (*original_needles(), MAILBOX)
+        case.live.registry[newsletter.OP] = load_registry()[newsletter.OP]
+
+        def release(op, args):
+            draft = editor.prepare(_req((op, args)), state=case.repo.state, registry=case.live.registry)
+            self.assertEqual(draft["result"], "ok", draft)
+            result = case.apply(draft["draft"])
+            self.assertEqual(result["result"], "applied", result)
+            case.settle()
+            self.assertEqual(case.entry()["state"], "live", case.entry())
+            self.assertEqual(set(case.entry()["manifest"]), {PAGE})
+            case.wait(90)
+            return git(case.bare, "show", "main:" + PAGE)
+
+        today = datetime.date.fromisoformat(case.live.day())
+        yesterday = (today - datetime.timedelta(days=1)).isoformat()
+        guarded = editor.prepare(_req((newsletter.OP, {"date": yesterday, "paragraphs": ["Greetings from the farm."]})),
+                                 state=case.repo.state, registry=case.live.registry)
+        self.assertIn("protected sentences: origin/organic", live_policy.check(guarded["draft"]))
+        previous = release(newsletter.OP, {"date": yesterday, "paragraphs": ["Greetings, friends."]})
+        latest = release(newsletter.OP, {"date": today.isoformat(), "paragraphs": ["Welcome to the garden."]})
+        self.assertLess(latest.index("Welcome to the garden"), latest.index("Greetings, friends."))
+        self.assertLess(latest.index("Greetings, friends."), latest.index("Our first letter"))
+        self.assertEqual(latest.count(MAILBOX), 2)
+        self.assertEqual(release("history.revert", {"changeId": case.entry()["change_id"]}), previous)
+
+    @unittest.skipUnless(os.environ.get("PLAYWRIGHT_MODULE"), "requires installed browser")
+    def test_letter_screenshot_checks_the_words_in_the_article(self):
+        chat, _ = self.shop()
+        self.say(chat, "Newsletter: We are happy to see you again.")
+        card, = self.waiting(chat)
+        draft = chat.conv.editor.render_draft(card["change_id"])
+        target = preview.target_for(draft["records"][0])
+        self.assertEqual(target["page"], PAGE)
+        shot = preview.Previewer(chat.kit.wt).capture(draft["files"], target, chat.kit.repo.state / "letter.png")
+        self.assertTrue(shot["ok"], shot)
+        self.assertTrue(shot["checks"]["letterWords"])

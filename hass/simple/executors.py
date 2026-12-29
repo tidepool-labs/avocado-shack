@@ -135,6 +135,14 @@ def store_special(f, ctx):
     return {"ops": [{"op": "specials.add", "args": args}]}
 
 
+def store_letter(f, ctx):
+    from hass import newsletter
+    # Model output, even with a matching cue, is never evidence of the letter's actual words.
+    if not f or f != ctx.get("source_letter") or newsletter.problem(f.get("paragraphs")):
+        return {"reply": newsletter.ASK}
+    return {"ops": [{"op": newsletter.OP, "args": f}]}
+
+
 def store_faq(f, ctx):
     if f["action"] == "remove":
         return {"ops": [{"op": "store.remove_faq", "args": {"question": f["question"]}}]}
@@ -202,4 +210,4 @@ def control(f, ctx):
 
 
 EXECUTORS = {fn.__name__: fn for fn in (product_add, product_hide, product_availability, price_change, product_text, product_photo,
-                                        store_hours, store_notice, store_special, store_faq, store_page, till, till_read, control)}
+                                        store_hours, store_notice, store_special, store_letter, store_faq, store_page, till, till_read, control)}

@@ -23,6 +23,7 @@ PENDING_UNLISTED = {"product.set_restock"}  # in the registry, in neither table:
 # AGE-899 (G, 2026-12-05): the built website skills (hours, notice, banner, Questions, pages, home, story, makers), each with
 # the exact arguments it may carry live (every argument the op takes: a missing one would leave the skill unusable from chat).
 AGE_899 = {
+    "store.add_newsletter": {"date", "paragraphs"},
     "store.set_hours": {"hours"}, "store.set_notice": {"text", "until", "from"}, "store.clear_notice": set(),
     "store.set_banner": {"text", "start", "end", "link"}, "store.clear_banner": set(),
     "store.set_faq": {"question", "answer"}, "store.remove_faq": {"question"},
@@ -228,6 +229,8 @@ class WebsiteSkillsOnRealDrafts(unittest.TestCase):
         return next(iter(json.loads((self.repo.wt / "hass/content/makers.json").read_text())["makers"]))
 
     def test_each_op_with_every_live_argument_passes_the_live_gate(self):
+        from hass.tests.test_writer_newsletter import add_archive
+        add_archive(self.repo.wt)
         notice = op("store.set_notice", text="We close at 3 today.", **{"from": "2026-11-08"}, until="2026-11-09")
         banner = op("store.set_banner", text="Fresh bread on Saturday", start="2026-11-08", end="2026-11-15", link="visit")
         faq = op("store.set_faq", question="Do you take cards?", answer="Yes, every card.")
@@ -238,6 +241,7 @@ class WebsiteSkillsOnRealDrafts(unittest.TestCase):
         key = self.maker_key()
         hide = op("maker.hide", key=key, withProducts=True)
         cases = (  # (op under test, apply it after the check so the next op has something to clear, remove, hide, reset or restore)
+            (op("store.add_newsletter", date="2026-11-08", paragraphs=["Hello, neighbours.", "Thank you for visiting."]), False),
             (op("store.set_hours", hours=["Monday–Friday 9am–6pm", "Saturday 9am–4pm · Closed Sunday"]), False),
             (notice, True), (op("store.clear_notice"), False),
             (banner, True), (op("store.clear_banner"), False),

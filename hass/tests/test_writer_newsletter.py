@@ -182,7 +182,7 @@ class OwnerLetters(unittest.TestCase):
         self.say(chat, "yes " + card["code"])
         self.assertTrue(writer_page.is_file(), "approval must materialize the newsletter page in the writer")
         self.assertEqual(writer_page.read_bytes(), rendered[rel])
-        commit = testkit._git(chat.kit.wt, "rev-parse", "HEAD")
+        commit = testkit._git(chat.kit.wt, "rev-parse", "HEAD").strip()
         self.assertEqual(install._site_paths(chat.kit.wt, commit), ([rel], None))
         store = json.loads((chat.kit.wt / "hass/content/store.json").read_text())
         self.assertEqual(store["newsletters"][0]["paragraphs"], words.split("\n\n"))

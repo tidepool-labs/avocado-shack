@@ -57,6 +57,17 @@ class ReleaseTests(unittest.TestCase):
         self.picture("x")
         self.assertIn("which real photo", self.held(("x", "", "same", "a" * 64, " "))[1]["x"])
 
+    def test_a_studio_picture_needs_its_own_master_compared(self):
+        """Its label is drawn by a model: the photo's row, or ``real photo``, proves nothing about it."""
+        for item in ("ok", "photo", "claim", "old"):
+            self.picture(item, style="old" if item == "old" else "studio", master_sha256="m" * 64)
+        rows = [("ok", "", "same", "m" * 64, "IMG_1"), ("photo", "", "same", "a" * 64, "IMG_1"), ("claim", "", "real photo", "m" * 64, ""), ("old", "", "same", "m" * 64, "IMG_1")]
+        ready, held = release.sort_out(self.dir / "p", release.read_record(self.record(*rows)), VERSION, "studio")
+        self.assertEqual(ready, {"ok.webp": b"ok"})
+        self.assertIn("another master", held["photo"])
+        self.assertIn("never a photo", held["claim"])
+        self.assertIn("made with style old", held["old"])
+
     def test_failed_old_style_or_changed_pictures_are_held(self):
         self.picture("failed", result="held", fails=["edge"])
         self.picture("old", style="floating-0")

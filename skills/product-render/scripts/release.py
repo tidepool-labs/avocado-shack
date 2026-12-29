@@ -5,6 +5,8 @@
 ``--pictures`` is a folder render.py wrote. ``labels.csv`` says for each item what a person or a reader saw when the pack in the photo was
 compared with the real pack: ``same`` (every readable word), ``real photo`` (the photo is a photo of the pack itself) or ``no label`` (loose
 goods). Anything else, or no row at all, holds the item. The row names the photo by its sha256, so another photo needs another comparison.
+A studio picture (studio.py) has its label drawn by an image model. Its row names the kept master instead of the photo, and ``real photo`` never
+counts for it: every master needs its own comparison.
 Without ``--into`` it only counts. Each picture is read once: the bytes that were checked are the bytes that are written, whatever happens to
 the file meanwhile. Exit 0: something is ready and copied or countable. Exit 1: nothing is ready. Exit 2: the record is unusable, or another
 release is writing to the same folder.
@@ -39,8 +41,11 @@ def read_record(path):
     return rows
 
 
-def why_held(note, row, data, version):
-    """None when the picture may go out, else the reason in plain words."""
+def why_held(note, row, data, version, studio=None):
+    """None when the picture may go out, else the reason in plain words. ``studio``: the style version of pictures made from a kept master."""
+    master = note.get("master_sha256")
+    if master:
+        version = studio
     if note.get("result") != "pass" or note.get("fails"):
         return "the picture failed its checks: " + "; ".join(note.get("fails") or ["no result"])
     if note.get("style") != version:
@@ -51,20 +56,22 @@ def why_held(note, row, data, version):
         return "nobody compared its label with the real pack"
     if row["result"] not in GOOD:
         return f"label comparison: {row['result']}"
-    if row["photo_sha256"] != note.get("photo_sha256"):
-        return "the label was compared for another photo"
+    if master and row["result"] == "real photo":
+        return "a studio picture is never a photo of the pack: its label must be compared"
+    if row["photo_sha256"] != (master or note.get("photo_sha256")):
+        return "the label was compared for another " + ("master" if master else "photo")
     if row["result"] == "same" and not row["compared_with"].strip():
         return "the record does not say which real photo it was compared with"
     return None
 
 
-def sort_out(pictures, record, version):
+def sort_out(pictures, record, version, studio=None):
     """({file name: its checked bytes}, {item: reason})."""
     ready, held = {}, {}
     for path in sorted(Path(pictures).glob("*.json")):
         note, picture = json.loads(path.read_text("utf-8")), path.with_suffix(".webp")
         data = picture.read_bytes() if picture.is_file() else None
-        reason = why_held(note, record.get(path.stem), data, version)
+        reason = why_held(note, record.get(path.stem), data, version, studio)
         if reason:
             held[path.stem] = reason
         else:
@@ -105,6 +112,7 @@ def main(argv=None):
     ap.add_argument("--into")
     ap.add_argument("--record", default=str(HERE / "labels.csv"))
     ap.add_argument("--style", default=str(HERE / "style.json"))
+    ap.add_argument("--studio", default=str(HERE / "studio.json"))
     args = ap.parse_args(argv)
     if not args.into:
         return release(args)
@@ -123,7 +131,8 @@ def release(args):
     except (OSError, ValueError) as e:
         print(f"label record: {e}", file=sys.stderr)
         return 2
-    ready, held = sort_out(args.pictures, record, json.loads(Path(args.style).read_text("utf-8"))["version"])
+    version, studio = (json.loads(Path(f).read_text("utf-8"))["version"] for f in (args.style, args.studio))
+    ready, held = sort_out(args.pictures, record, version, studio)
     for item, reason in held.items():
         print(f"held  {item}: {reason}")
     if args.into:

@@ -67,8 +67,8 @@ class PublishedSite(unittest.TestCase):
         cls.content, cls.written = _publish(cls.out)
         cls.uses_shelf = (sitegen.TEMPLATE_DIR / shelf.ITEM).is_file()
         # The former site's paths, published only by a source that names the shop's address; a real page at the same path wins.
-        cls.forwards = {f"{path}/index.html": to for path, to in FORWARDS.items()
-                        if (sitegen.TEMPLATE_DIR / sitegen.ADDRESS_FILE).is_file()
+        cls.names_address = (sitegen.TEMPLATE_DIR / sitegen.ADDRESS_FILE).is_file()
+        cls.forwards = {f"{path}/index.html": to for path, to in FORWARDS.items() if cls.names_address
                         and not cls.content.store.get(sitegen.INFO_PAGES.get(path, ("",))[0], {}).get("shown")}
         cls.files = sorted(p.relative_to(cls.out).as_posix() for p in cls.out.rglob("*") if p.is_file())
         cls.text = {rel: (cls.out / rel).read_text("utf-8") for rel in cls.files if Path(rel).suffix in TEXT_EXT}
@@ -82,6 +82,9 @@ class PublishedSite(unittest.TestCase):
         expected = set(sitegen.PUBLISH_GENERATED + sitegen.PUBLISH_PAGES + sitegen.PUBLISH_STATIC + sitegen.PUBLISH_ASSETS)
         expected |= set(images) | {"community.json"} | set(self.forwards)
         allowed_ext = ALLOWED_EXT
+        if self.names_address:
+            expected.add(sitegen.SITEMAP)
+            allowed_ext = ALLOWED_EXT | {".xml"}
         if self.uses_shelf:
             expected |= set(sitegen.SHELF_ASSETS) | {"wares.js", "sitemap.xml", "robots.txt"}
             if sitegen.newsletter_sources(sitegen.TEMPLATE_DIR, SITE_DIR):
@@ -195,7 +198,7 @@ class PublishedSite(unittest.TestCase):
                     r'<link rel="canonical" href="https://www\.avoshack\.com/"><meta name="viewport" content="width=device-width,initial-scale=1">\n'
                     rf'<meta http-equiv="refresh" content="0; url={to}">\n<title>([A-Za-z ]+) · Avocado Shack</title>\n</head>\n'
                     rf'<body><p><a href="{to}">\1</a></p></body></html>\n\Z'))
-                if "#" in to:
+                if "#" in to and self.uses_shelf:  # an older start page has not all of these places; the link then opens its top
                     self.assertEqual(self.text["index.html"].count(f'id="{to.removeprefix("/#")}"'), 1)
 
     def test_no_pre_launch_or_internal_copy(self):

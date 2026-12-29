@@ -385,6 +385,57 @@ class SyncTests(CliCase):
         answers[ITEMS] = (200, {}, {"elements": [{**item, "modifiedTime": 5}, {**item, **whole, "modifiedTime": 5}]})   # a tie: the first listed
         self.assertEqual(self.run_cli("sync", transport=ReplayTransport(answers))[1]["categoriesUnknown"], 1)
 
+    def test_coverage_only_counts_the_retained_copy_and_emits_no_values(self):
+        for reverse in (False, True):
+            answers = good()
+            base = answers[ITEMS][2]["elements"][0]
+            first = {**base, "modifiedTime": 1, "cost": 918273, "expiryDate": "2027-04-01"}
+            newer = {**base, "modifiedTime": 2, "cost": 0, "expiryDate": "broken"}
+            others = [{**base, "id": "FAKEITEM00002", "cost": 876543, "bestBy": "2027-01-04"},
+                      {**base, "id": "FAKEITEM00003", "cost": True, "expirationDate": "2027-02-29"},
+                      {**base, "id": "FAKEITEM00004", "cost": -1},
+                      {**base, "id": "FAKEITEM00005", "cost": None},
+                      {"cost": 123, "expires": "2026-12-29"}]
+            rows = [first, newer, *others]
+            answers[ITEMS] = (200, {}, {"elements": rows[::-1] if reverse else rows})
+            stocks = [{"item": {"id": "FAKEITEM00004"}, "modifiedTime": 1, "expires": "2027-01-08"},
+                      {"item": {"id": "FAKEITEM00004"}, "modifiedTime": 2},
+                      {"item": {"id": "FAKEITEM00005"}, "bestBefore": 1798761600000}]
+            answers[STOCKS] = (200, {}, {"elements": stocks[::-1] if reverse else stocks})
+            transport = ReplayTransport(answers)
+            code, doc, text = self.run_cli("sync", transport=transport)
+            self.assertEqual((code, len(transport.seen)), (0, 2))
+            self.assertEqual([doc[k] for k in ("examined", "costReported", "withCost", "expiryField", "withExpiry", "skipped")],
+                             [5, 2, 1, 4, 2, 2])
+            cache_bytes = cache.path_for(self.state).read_bytes()
+            for marker in ("918273", "876543", "2027-01-04", "1798761600000", "2027-04-01", "broken"):
+                self.assertNotIn(marker, text)
+                self.assertNotIn(marker.encode(), cache_bytes)
+
+    def test_no_items_and_failed_read_are_different(self):
+        empty = {k: (200, {}, {"elements": []}) for k in (ITEMS, STOCKS)}
+        code, doc, _ = self.run_cli("sync", transport=ReplayTransport(empty))
+        self.assertEqual((code, doc["examined"], doc["withCost"], doc["withExpiry"]), (0, 0, 0, 0))
+        self.now = T0 + timedelta(minutes=15)
+        failed = good()
+        failed[STOCKS] = (503, {}, {})
+        code, doc, _ = self.run_cli("sync", transport=ReplayTransport(failed))
+        self.assertEqual(code, 1)
+        self.assertTrue({"examined", "costReported", "withCost", "expiryField", "withExpiry"}.isdisjoint(doc))
+
+    def test_equal_versions_keep_the_first_and_never_parse_free_text(self):
+        answers = good()
+        item = {**answers[ITEMS][2]["elements"][0], "modifiedTime": 2}
+        some = {**item, "cost": 187643, "itemStock": {"expirationTime": "2027-01-07T15:00:00Z"}}
+        unknown = {**item, "cost": "187643", "note": "expires 2027-01-01", "itemStock": {}}
+        answers[STOCKS] = (200, {}, {"elements": []})
+        for ordered, want in (([some, unknown], 1), ([unknown, some], 0)):
+            answers[ITEMS] = (200, {}, {"elements": ordered})
+            code, doc, text = self.run_cli("sync", transport=ReplayTransport(answers))
+            self.assertEqual((code, doc["examined"], doc["withCost"], doc["withExpiry"]), (0, 1, want, want))
+            self.assertNotIn("187643", text)
+            self.assertNotIn("2027-01", text)
+
     def test_sync_fills_the_private_cache_from_items_and_item_stocks(self):
         transport = ReplayTransport(good())
         code, doc, text = self.run_cli("sync", transport=transport)

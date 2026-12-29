@@ -17,7 +17,7 @@ class ClubWorker(unittest.TestCase):
     def test_the_worker(self):
         ran = subprocess.run(["node", "--test", "--test-reporter=tap", str(TEST)], capture_output=True, text=True, timeout=120)
         self.assertEqual(ran.returncode, 0, ran.stdout[-3000:] + ran.stderr[-1000:])
-        self.assertIn("# pass 20", ran.stdout)   # a file with no test in it would pass too
+        self.assertIn("# pass 28", ran.stdout)   # a file with no test in it would pass too
 
     def test_the_settings_open_one_name_and_hold_no_secret(self):
         text = TEST.with_name("wrangler.jsonc").read_text(encoding="utf-8")

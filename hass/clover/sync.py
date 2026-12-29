@@ -8,6 +8,7 @@ Nothing else from a response is kept (no cost, no tax, no employee or order refe
 """
 import json
 import re
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
 from hass.clover import mapper
@@ -41,7 +42,31 @@ def _stock_text(value):
         return None
 
 
-def stock_by_item(stock_elements):
+_DATES = frozenset(("expiry", "expirydate", "expires", "expiresat", "expiration", "expirationdate",
+                    "expirationtime", "bestbefore", "bestbeforedate", "bestby", "bestbydate",
+                    "useby", "usebydate", "sellby", "sellbydate"))
+
+
+def _expiry(record):
+    """Two bits only. A field in the returned inventory is not evidence of a usable lot date."""
+    seen = False
+    if isinstance(record, dict):
+        for key, value in record.items():
+            if not isinstance(key, str) or key.lower().replace("_", "").replace("-", "") not in _DATES:
+                continue
+            seen = True
+            if type(value) is int and 946684800000 <= value < 4102444800000:  # milliseconds, 2000–2099
+                return True, True
+            if isinstance(value, str) and re.fullmatch(r"(?:20\d\d)-\d\d-\d\d(?:T.{1,32})?", value):
+                try:
+                    date.fromisoformat(value) if len(value) == 10 else datetime.fromisoformat(value)
+                except ValueError:
+                    continue
+                return True, True
+    return seen, False
+
+
+def stock_by_item(stock_elements, dates=None):
     """{item id: (quantity text or None, modifiedTime or None)} from GET /item_stocks elements."""
     out = {}
     for el in stock_elements:
@@ -53,15 +78,18 @@ def stock_by_item(stock_elements):
             # a repeated item keeps the greater modifiedTime (None lowest); a tie keeps the first listed
             if iid not in out or (mod is not None and (out[iid][1] is None or mod > out[iid][1])):
                 out[iid] = (_stock_text(el.get("quantity")), mod)
+                if dates is not None:
+                    dates[iid] = _expiry(el)
     return out
 
 
-def rows(item_elements, stock_elements, partial=None):
+def rows(item_elements, stock_elements, partial=None, coverage=None):
     """(cache rows, skipped): one row per item id; a malformed element or a repeated id's dropped copy is counted, never fatal, never echoed.
     A repeated id (a paged list can return an item twice when it is edited mid-pull) keeps the greater modifiedTime, a tie the first listed.
     `partial`, a set, gets the ids whose kept copy came without its whole category list."""
     partial = set() if partial is None else partial
-    stocks = stock_by_item(stock_elements)
+    dates, flags = {}, {}
+    stocks = stock_by_item(stock_elements, dates)
     out, skipped, seen = [], 0, {}
     for raw in item_elements:
         try:
@@ -84,20 +112,30 @@ def rows(item_elements, stock_elements, partial=None):
         if item.id not in seen:
             seen[item.id] = (len(out), mod)
             out.append(row)
-            partial.update([item.id] if item.category_ids is None else [])
-            continue
-        skipped += 1   # the dropped copy is counted, never kept
-        at, kept = seen[item.id]
-        if mod is not None and (kept is None or mod > kept):   # None lowest; a tie keeps the first listed
+        else:
+            skipped += 1
+            at, kept = seen[item.id]
+            if mod is None or (kept is not None and mod <= kept):
+                continue
             out[at] = row
-            (partial.add if item.category_ids is None else partial.discard)(item.id)
             seen[item.id] = (at, mod)
+        (partial.add if item.category_ids is None else partial.discard)(item.id)
+        if coverage is not None:
+            # Use the exact same winning item and stock versions as the cache, never the discarded copy.
+            item_date = _expiry(raw)
+            stock_date = dates[item.id] if item.id in dates else _expiry(raw.get("itemStock"))
+            flags[item.id] = (item.cost_cents is not None, bool(item.cost_cents),
+                              item_date[0] or stock_date[0], item_date[1] or stock_date[1])
+    if coverage is not None:
+        coverage["examined"] = len(out)
+        for i, name in enumerate(("costReported", "withCost", "expiryField", "withExpiry")):
+            coverage[name] = sum(row[i] for row in flags.values())
     return out, skipped
 
 
-def pull(client):
+def pull(client, coverage=None):
     """Ask the till for every item and every stock record. Raises the client's CloverError on any failure (nothing is half-written).
     Returns (cache rows, skipped, how many items came without their whole category list)."""
     items = client.list_items()
     stocks, partial = client.list_stocks(), set()
-    return *rows(items, stocks, partial), len(partial)
+    return *rows(items, stocks, partial, coverage), len(partial)

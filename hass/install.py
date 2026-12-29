@@ -44,7 +44,9 @@ def _site_paths(wt: Path, commit: str) -> tuple[list[str], str | None]:
     paths = []
     for line in out.stdout.splitlines():
         status, _, rel = line.partition("\t")
-        if status not in ("A", "M") or not (rel in editor.GENERATED_PATHS or IMAGE_RE.fullmatch(rel[len(PREFIX):])):
+        allowed = (rel in editor.GENERATED_PATHS or rel == editor.NEWSLETTER_OUTPUT
+                   or IMAGE_RE.fullmatch(rel[len(PREFIX):]))
+        if status not in ("A", "M") or not allowed:
             return [], f"the change commit has an unexpected site change: {status} {rel}"
         paths.append(rel)
     return sorted(paths), None if paths else "the change commit has no site files"

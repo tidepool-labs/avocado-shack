@@ -155,6 +155,8 @@ class OwnerLetters(unittest.TestCase):
         return chat, brain
 
     def test_letter_text(self):
+        from hass import install
+
         chat, brain = self.shop()
         before = (chat.kit.wt / "hass/content/store.json").read_bytes()
         result, instructions = self.say(chat, "Newsletter")
@@ -170,17 +172,53 @@ class OwnerLetters(unittest.TestCase):
         draft = chat.conv.editor.show(card["change_id"])["draft"]
         self.assertFalse(live_policy.check(draft))
         rendered = chat.conv.editor.render_draft(card["change_id"])["files"]
-        page = rendered[sitegen.SITE_PREFIX + PAGE].decode()
+        rel = sitegen.SITE_PREFIX + PAGE
+        writer_page = chat.kit.wt / rel
+        self.assertFalse(writer_page.exists())
+        page = rendered[rel].decode()
         self.assertLess(page.index("lemons &amp; limes"), page.index("Our first letter"))
         self.assertEqual(page.count('id="letter"'), 1)
         self.assertEqual(page.count('id="community-newsletter"'), 1)
         self.say(chat, "yes " + card["code"])
+        self.assertTrue(writer_page.is_file(), "approval must materialize the newsletter page in the writer")
+        self.assertEqual(writer_page.read_bytes(), rendered[rel])
+        commit = testkit._git(chat.kit.wt, "rev-parse", "HEAD").strip()
+        self.assertEqual(install._site_paths(chat.kit.wt, commit), ([rel], None))
         store = json.loads((chat.kit.wt / "hass/content/store.json").read_text())
         self.assertEqual(store["newsletters"][0]["paragraphs"], words.split("\n\n"))
         self.say(chat, "undo")
         self.say(chat, "yes " + chat.drafts()[-1]["code"])
         self.assertEqual(before, (chat.kit.wt / "hass/content/store.json").read_bytes())
+        content = load_and_validate(chat.kit.wt / "hass/content", chat.kit.wt / sitegen.SITE_PREFIX)
+        restored = sitegen.newsletter_preview(content, chat.kit.wt, sitegen.shop_today(chat.now))[rel]
+        self.assertEqual(writer_page.read_bytes(), restored)
         self.assertFalse(brain.calls)
+
+    def test_mismatched_writer_page_rolls_back_the_first_letter(self):
+        from unittest.mock import patch
+
+        chat, _ = self.shop()
+        wt = chat.kit.wt
+        rel = sitegen.SITE_PREFIX + PAGE
+        store = wt / "hass/content/store.json"
+        before = store.read_bytes()
+        write = sitegen.write_files
+
+        def mismatch(files, root, only=None):
+            result = write(files, root, only)
+            if Path(root) == wt and rel in result:
+                (wt / rel).write_bytes(b"incomplete page")
+            return result
+
+        self.assertEqual(self.say(chat, "Newsletter: Hello from the garden.")[0], "proposed")
+        card, = self.waiting(chat)
+        with patch.object(sitegen, "write_files", side_effect=mismatch):
+            self.say(chat, "yes " + card["code"])
+        record = chat.conv.editor.show(card["change_id"])["change"]
+        self.assertIn(f"generated file out of date: {rel}", record["problems"])
+        self.assertEqual(store.read_bytes(), before)
+        self.assertFalse((wt / rel).exists())
+        self.assertFalse(testkit._git(wt, "status", "--porcelain"))
 
     def test_subscriber_questions_stay_with_normal_chat(self):
         chat, brain = self.shop()

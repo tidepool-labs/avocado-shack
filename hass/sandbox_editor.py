@@ -45,12 +45,13 @@ class SiteEditor(conversation.Editor):
 
     def sync_settings(self, settings):
         try:
-            cfg = sandbox.policy(self.gate.source())
-            live = 'site' in cfg['live'] and not cfg['hold'] and not cfg['lock']
-        except (ValueError, OSError):
+            source = self.gate.source()
+            cfg = sandbox.policy(source)
+            live = 'site' in cfg['live'] and not cfg['hold'] and not cfg['lock'] and source['release']['liveUrl']
+        except (KeyError, ValueError, OSError):
             live = False
         if live:
-            settings['liveSite'] = 'theavocadoman.com'
+            settings['liveSite'] = live.removeprefix('https://')
         else:
             settings.pop('liveSite', None)
 

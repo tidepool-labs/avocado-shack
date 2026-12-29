@@ -180,10 +180,10 @@ class PostedLinkTests(unittest.TestCase):
         change = editor.show(change_id, state=str(repo.state))['change']
         [key] = [r['key'] for r in change['records'] if r['collection'] == 'products']
         _, _, replies = npp.assets()
-        line = posted(replies, key)
+        line = posted(replies, key, 'https://www.avoshack.com')
         self.assertTrue(line.startswith('Posted: '))
         url = line.split()[1]
-        self.assertEqual(url, f'https://theavocadoman.com/?item={key}#market')
+        self.assertEqual(url, f'https://www.avoshack.com/?item={key}#market')
         return repo, change_id, key, url
 
     def _node22(self):

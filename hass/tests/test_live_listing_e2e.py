@@ -403,7 +403,8 @@ class FirstRealListing(la.LiveAddEndToEnd):
         self.assertEqual(self.entry()["state"], "live")
         self.settle()
         self.run_job()
-        self.assertEqual(self.posted(), [f"Posted: https://theavocadoman.com/?item={pid}#market (say undo to take it down)"])
+        # The writer's settings still name the former address here: `release.liveUrl` alone decides.
+        self.assertEqual(self.posted(), [f"Posted: https://www.avoshack.com/?item={pid}#market (say undo to take it down)"])
         # chat undo + its coded yes: one more push and the whole website is the baseline again
         self.now += timedelta(seconds=61)
         self.assertEqual(self.say("undo"), "proposed")

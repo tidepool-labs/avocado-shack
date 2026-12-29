@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><link rel="icon" type="image/png" href="/assets/favicon.png">
+<title>North Coast Hiking Club · Avocado Shack</title>
+<meta name="description" content="Walk the Central Coast with Michael Wolfe and the North Coast Hiking Club. Check the schedule for local walks.">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/hiking.css">
+<link rel="stylesheet" href="/trail-explorer.css">
+</head>
+<body class="catalog-only hike-page">
+<a class="skip-link" href="#hikes">Skip to the hiking club</a>
+<header class="market-header"><a class="brand" href="/" aria-label="Avocado Shack home"><img src="/assets/logo-header.png" alt="" width="148" height="116"><span>AVOCADO SHACK</span></a><nav aria-label="Main">{{home.navHtml}}</nav></header>
+{{front.bannerHtml}}
+<main>
+<section id="hikes" class="hiking-club" aria-labelledby="hiking-heading">
+  <div id="upcoming-hikes" aria-live="polite"><p class="club-now">No hike is planned right now. Check back soon.</p></div>
+  <div class="club-intro">
+    <div><p class="label">GOOD FOOD IS ONLY HALF THE STORY</p><h1 id="hiking-heading">North Coast<br><em>Hiking Club.</em></h1><div class="club-host"><img src="/assets/michael.jpg" alt="Michael Wolfe, who leads the North Coast Hiking Club" width="1200" height="900" loading="lazy"><p>Out on the trail with<br><strong>Michael Wolfe</strong></p></div></div>
+    <div class="club-intro-copy"><p class="club-manifesto">{{club.introHtml}}</p><p>At the Shack, we care about what feeds us. That includes getting outside. Michael’s North Coast Hiking Club brings neighbors together for local walks, a little exercise, and a closer look at this place we call home.</p><p>Bring a friend, or come on your own. We’ll leave time for the view.</p></div>
+  </div>
+<!-- club-hikes -->
+    <section class="hike-history" hidden aria-labelledby="past-heading"><div class="trail-section-heading"><div><p class="label">THE CLUB’S TRAIL JOURNAL</p><h2 id="past-heading">A look back along the trail.</h2></div><p id="history-context" class="club-small"></p></div><div id="past-hikes"></div></section>
+</section>
+</main>
+<footer><strong>AVOCADO SHACK</strong><p>Good food, close to home.</p>{{home.footerLinksHtml}}<button data-policy>Privacy</button></footer>
+<dialog id="dialog"><button class="close" aria-label="Close details">×</button><div id="dialog-content"></div></dialog>
+<script src="/script.js"></script><script src="/trail-explorer.js"></script><script src="/community.js"></script>
+{{front.bannerScript}}</body></html>

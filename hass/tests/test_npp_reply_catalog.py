@@ -71,7 +71,7 @@ class ReplyCatalogTests(unittest.TestCase):
             "| brackets | parts.a | example claim | 13 |",
             "| brackets | parts.z | Example Brand | 13 |",
             "| guards | hold | Wait. | 5 |",
-            "| confirm | posted | https://theavocadoman.com/?item=example#market | 46 |",
+            "| confirm | posted | https://www.avoshack.com/?item=example#market | 45 |",
             "| edits | source | Example Source | 14 |",
             "| existing | retake | existing | — |",
         ])

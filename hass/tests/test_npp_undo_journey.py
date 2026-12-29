@@ -150,8 +150,8 @@ class NppUndoJourneyTests(unittest.TestCase):
         self.assertIn(path, self.repo.committed())
         self.assertEqual("sha256:" + hashlib.sha256(self.repo.read(path)).hexdigest(), draft["assets"][public["image"]])
         self.assertIn(MAKER["key"], json.loads(self.repo.read(PRODUCERS)))
-        self.assertEqual(self.conv.npp_posted(self.change),
-                         f"Posted: https://theavocadoman.com/?item={self.pid}#market (say undo to take it down)")
+        self.assertEqual(self.conv.npp_posted(self.change, "https://www.avoshack.com"),
+                         f"Posted: https://www.avoshack.com/?item={self.pid}#market (say undo to take it down)")
         self.posted_head = self.repo.head()
 
     def draft_hide(self):

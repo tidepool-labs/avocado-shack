@@ -495,6 +495,11 @@ def _public_community_json(content: Content) -> bytes:
 # do answer /api/community, never carry it; a host that adds the service drops this marker.
 NO_CLUB_SERVICE_MARKER = '<meta name="club-service" content="none">'
 NO_CLUB_SERVICE_PAGES = ("index.html", "hike/index.html")
+# AGE-10269: this file in the release source opens the forms it names, "news", "hikes" or both. Without it a page's form markers are taken out and nothing else changes.
+CLUB = "home/club.json"
+CLUB_SERVICE = "https://club.avoshack.com"   # deploy/club-worker; the only address a page may send a form to
+_CLUB_OPEN = '<meta name="club-open" content="yes">'   # with it script.js shows what is kept of a sign-up
+_CLUB_FORM = re.compile(r"<!-- club-(news|hikes|top) -->\n")
 VERSION_HOME_ASSETS = b"<!-- version-home-assets -->"
 HOME_ASSET_LINK = re.compile(rb'(?P<link>(?:href|src)=")(?P<asset>style\.css|(?:catalog-products|producers|script|shop|community)\.js)"')
 
@@ -504,6 +509,42 @@ def _mark_no_club_service(rel: str, page: bytes) -> bytes:
     if text.count(anchor) != 1 or NO_CLUB_SERVICE_MARKER in text:
         raise ValueError(f"publish: cannot place the club-service marker in {rel}")
     return text.replace(anchor, anchor + NO_CLUB_SERVICE_MARKER).encode("utf-8")
+
+
+def _club_forms(files: dict[str, bytes], template_dir: Path) -> None:
+    """Put the sign-up forms where the pages have a marker for them, if the release source opens them; else take the markers out."""
+    path = template_dir / CLUB
+    if any(_linked(template_dir, rel) for rel in (CLUB, "home/club-news.html", "home/club-hikes.html", "home/club-top.html")):
+        raise ValueError("publish: the club switch and forms must not be symlinks")
+    opens = set()
+    if path.exists():
+        switch = json.loads(path.read_text(encoding="utf-8"))
+        if switch not in [{"service": CLUB_SERVICE, "forms": forms} for forms in (["news"], ["hikes"], ["news", "hikes"])]:
+            raise ValueError("publish: the club switch does not read")
+        opens = set(switch["forms"])
+    shown = opens | ({"top"} if "news" in opens else set())   # the link to the newsletter's form goes with it
+    placed = set()
+    for rel in [rel for rel in files if rel.endswith(".html")]:
+        page = files[rel].decode("utf-8")
+        if not _CLUB_FORM.search(page):
+            continue
+        here = shown.intersection(_CLUB_FORM.findall(page))
+        placed |= here
+        page = _CLUB_FORM.sub(lambda m: (template_dir / f"home/club-{m[1]}.html").read_text(encoding="utf-8") if m[1] in shown else "", page)
+        if here:
+            for old, new in ((NO_CLUB_SERVICE_MARKER, NO_CLUB_SERVICE_MARKER.replace("none", CLUB_SERVICE)), ("connect-src 'self';", f"connect-src 'self' {CLUB_SERVICE};")):
+                if page.count(old) != 1:
+                    raise ValueError(f"publish: cannot open the forms in {rel}")
+                page = page.replace(old, new)
+        files[rel] = page.encode("utf-8")
+    if opens:
+        if not opens <= placed or files["script.js"].count(b'meta[name="club-open"]') != 1:
+            raise ValueError("publish: the forms are open, but the pages have no place or no privacy words for them")
+        for rel in [rel for rel in files if rel.endswith(".html") and (rel != NEWSLETTER_PAGE or "news" in opens)]:
+            # The page with Michael's letter stays byte for byte while its own form is closed: the privacy screen lets his address through only so.
+            if files[rel].count(b"</head>") != 1:
+                raise ValueError(f"publish: cannot open the forms in {rel}")
+            files[rel] = files[rel].replace(b"</head>", _CLUB_OPEN.encode("ascii") + b"\n</head>")
 
 
 def newsletter_sources(template_dir, site):
@@ -562,6 +603,41 @@ def counter_card_layout(site: Path) -> dict[str, bytes]:
     return changes
 
 
+# The shop's public address (G, December 28, 2026). A release source opts in with ADDRESS_FILE, which holds exactly this
+# address; a source without it builds byte for byte as before, so an older release can still be rebuilt and undone.
+ADDRESS = "https://www.avoshack.com"
+ADDRESS_FILE = "home/address.txt"
+SITEMAP = "sitemap.xml"
+# Pages of the former site at this address: where each one leads now, and the words of its link. Small pages and not a
+# Pages _redirects file, because the live check proves a release by reading back the bytes of every published file.
+OLD_PATHS = {"hours": ("/#store-details", "Hours and location"), "about": ("/#visit", "About the shop"),
+             "inventory": ("/#market", "The food"), "gallery": ("/", "The shop"), "coming-soon": ("/", "The shop")}
+
+
+def _add_address(files: dict[str, bytes], template_dir: Path) -> None:
+    """Name each page's own address in it, and add the site map and the former site's paths. A page we publish wins over an old path."""
+    if _linked(template_dir, ADDRESS_FILE):
+        raise ValueError("publish: the address file must not be a symlink")
+    if not (template_dir / ADDRESS_FILE).exists():
+        return
+    if (template_dir / ADDRESS_FILE).read_bytes().strip() != ADDRESS.encode("ascii"):
+        raise ValueError("publish: the address file does not hold the shop's address")
+    pages = {rel: f"{ADDRESS}/{rel.removesuffix('index.html')}" for rel in sorted(files) if ("/" + rel).endswith("/index.html")}
+    for rel, url in pages.items():
+        head, anchor, rest = files[rel].partition(b'<meta charset="utf-8">')
+        if not anchor or anchor in rest or b'rel="canonical"' in rest:
+            raise ValueError(f"publish: cannot place the address in {rel}")
+        files[rel] = head + anchor + f'<link rel="canonical" href="{url}">'.encode("ascii") + rest
+    files[SITEMAP] = ('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+                      + "".join(f"<url><loc>{url}</loc></url>\n" for url in pages.values()) + "</urlset>\n").encode("ascii")
+    for path, (target, words) in OLD_PATHS.items():
+        files.setdefault(f"{path}/index.html", (
+            '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">'
+            f'<link rel="canonical" href="{ADDRESS}/"><meta name="viewport" content="width=device-width,initial-scale=1">\n'
+            f'<meta http-equiv="refresh" content="0; url={target}">\n<title>{words} · Avocado Shack</title>\n</head>\n'
+            f'<body><p><a href="{target}">{words}</a></p></body></html>\n').encode("utf-8"))
+
+
 CATALOG_CARD = "home/catalog-card.html"
 _CATALOG_GRID = re.compile(br'(<div class="products" id="catalog-grid">)</div>\s*<noscript><p class="micro">[^<]*(?:<a [^>]+>[^<]*</a>[^<]*)?</p></noscript>')
 _COUNTER_SHELVES = {"pantry", "dairy", "drinks", "eggs", "meat"}
@@ -569,9 +645,70 @@ _COUNTER_HOLDS = {"photo-product-008", "photo-product-009", "photo-product-010",
 _COUNTER_OPENING = ("photo-product-002", "photo-product-082", "photo-product-018", "photo-product-087")
 
 
-def _public_catalog(page: bytes, card_template: str, content: Content) -> tuple[bytes, bytes]:
+# The two-shelf market opts in with this file: which listings open each shelf and which pictures wait for a better photo.
+MARKET = "home/market.json"
+_MARKET_KEYS = {"opening", "produceOpening", "heldPictures", "shopPhotos"}
+_SHOP_PHOTO = re.compile(r"<!-- shop-photo ([a-z]+) -->")  # goes in at publish time; "photos" in the choices names each one
+_SHOP_MARK = re.compile(r"<!--\s*shop-photo", re.I)  # anything meant as a marker; one the line above does not read stops the build
+_SHOP_WIDTHS = (640, 1200)
+# Optional: true also takes the files of held pictures off the website. Without it no page or list names them, but the files stay
+# public as they are, because a release that removes more than ten files stays open until a person resolves it, and so does its undo.
+_MARKET_WITHDRAW = "withdrawHeld"
+_MARKET_FIELDS = ("id", "category", "name", "image", "imageAlt", "brand", "displayBrand", "description", "producerKey", "supplier")
+_MARKET_ASSET = re.compile(rb'((?:href|src)="/?)([\w.-]+\.(?:css|js))"')
+
+
+def _market(template_dir: Path) -> dict | None:
+    """The market choices of this release source, or None for an older source without them. A file that does not read stops the build."""
+    path = template_dir / MARKET
+    if _linked(template_dir, MARKET):
+        raise ValueError("publish: market choices must not be a symlink")
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or set(data) - {_MARKET_WITHDRAW, "photos"} != _MARKET_KEYS or not all(
+            isinstance(data[k], list) and all(isinstance(x, str) for x in data[k]) for k in _MARKET_KEYS) or type(
+            data.get(_MARKET_WITHDRAW, False)) is not bool:
+        raise ValueError("publish: market choices do not read")
+    photos = data.setdefault("photos", {})
+    if not isinstance(photos, dict) or not all(
+            re.fullmatch("[a-z]+", name) and isinstance(p, dict) and set(p) == {"alt", "height", "shelf"} and type(p["height"]) is int
+            and isinstance(p["alt"], str) and p["alt"].strip() and p["shelf"] in ("", "food", "produce") for name, p in photos.items()):
+        raise ValueError("publish: shop photos do not read")
+    return data
+
+
+def _shop_photo(name: str, photo: dict) -> str:
+    """One picture of the shop. A shelf picture starts hidden; shop.js puts the open shelf's one between the products."""
+    files = [f"/assets/shop/{name}-{w}.webp" for w in _SHOP_WIDTHS]
+    shelf = f' class="shelf-photo" data-shelf-photo="{photo["shelf"]}" hidden' if photo["shelf"] else ""
+    sizes = "(max-width: 1290px) 92vw, 1200px" if photo["shelf"] else "(max-width: 720px) 92vw, 620px"
+    return (f'<img{shelf} loading="lazy" src="{files[-1]}" srcset="{", ".join(f"{f} {w}w" for f, w in zip(files, _SHOP_WIDTHS))}" '
+            f'sizes="{sizes}" alt="{html.escape(photo["alt"])}" width="{_SHOP_WIDTHS[-1]}" height="{photo["height"]}">')
+
+
+def _market_shelf(products: list, opening: list, market: dict, site: Path) -> list[dict]:
+    """The public records of one shelf in page order: checked pictures first, then words only. No price, cost or stock.
+    A picture is held by its digest, so a new picture of the same listing shows without an edit of the choices."""
+    order = {pid: i for i, pid in enumerate(opening)}
+    rows = []
+    for p in products:
+        if _linked(site, p["image"]) or not (site / p["image"]).is_file():
+            raise OSError(errno.ENOENT, f"publish source missing or a symlink: {p['image']}")
+        digest = hashlib.sha256((site / p["image"]).read_bytes()).hexdigest()
+        row = {k: p[k] for k in _MARKET_FIELDS if k in p and k not in ("image", "imageAlt")}
+        if digest not in market["heldPictures"]:
+            real = HOME_IMAGE_RE.fullmatch(p["image"]) or digest in market["shopPhotos"]
+            row.update(image=p["image"], imageAlt=(p.get("imageAlt") or p["name"]) + ("" if real else " (illustration)"))
+        held = "image" not in row
+        rows.append((held, order.get(p["id"], len(order)), held or "addedOn" not in p, row))  # a new listing follows the opening row
+    return [row for *_, row in sorted(rows, key=lambda r: r[:3])]
+
+
+def _public_catalog(page: bytes, card_template: str, content: Content, market=None, site=None) -> tuple[bytes, bytes]:
     """Render the public grid and the browser data together; the compact counter has narrower shelf rules."""
     products = content.active_products()
+    produce = [p for p in products if p["category"] in ("fruit", "vegetables") and p["id"] != "photo-product-018"]
     ordered = products
     if re.search(br'<body class="[^"\n]*\bcounter-home\b', page):
         # Match the existing compact counter's public shelves and package holds.
@@ -581,8 +718,13 @@ def _public_catalog(page: bytes, card_template: str, content: Content) -> tuple[
         ordered = sorted(products, key=lambda p: opening.get(p["id"], len(opening)))
         if products:
             page = page.replace(b'id="gallery-empty">', b'id="gallery-empty" hidden>', 1)
+    script = _catalog_js(content, public=True, products=products)
+    if market is not None:
+        ordered = _market_shelf(products, market["opening"], market, site)
+        lists = {"catalog": ordered, "produceList": _market_shelf(produce, market["produceOpening"], market, site)}
+        script = "".join(f"const {name}={json.dumps(rows, ensure_ascii=False)};\n" for name, rows in lists.items()).encode("utf-8")
     if b'id="catalog-grid"' not in page:  # the owner can hide the market section
-        return page, _catalog_js(content, public=True, products=products)
+        return page, script
     if len(_CATALOG_GRID.findall(page)) != 1:
         raise ValueError("publish: expected one empty catalog grid with a fallback note")
 
@@ -595,12 +737,16 @@ def _public_catalog(page: bytes, card_template: str, content: Content) -> tuple[
         maker = makers.get(p.get("producerKey")) or {}
         brand = p.get("displayBrand") or p["brand"]
         alt = p.get("imageAlt") or p["name"]
+        if market is None:
+            alt += "" if HOME_IMAGE_RE.fullmatch(p["image"]) else " (illustration)"
+        image = escape(p.get("image", ""))
         origin = ("From " + p["supplier"] if p.get("supplier") else
                   "Based in " + maker["place"] if maker.get("place") else "")
         cards.append(render_template(card_template, {
             "id": escape(p["id"]), "category": escape(p["category"]),
-            "name": escape(p["name"]), "description": escape(p["description"]), "image": escape(p["image"]),
-            "alt": escape(alt + ("" if HOME_IMAGE_RE.fullmatch(p["image"]) else " (illustration)")),
+            "name": escape(p["name"]), "description": escape(p["description"]), "image": image, "alt": escape(alt),
+            "picture": (f'<div class="product-image"><img itemprop="image" loading="lazy" width="800" height="800" src="{image}" alt="{escape(alt)}"></div>'
+                        if image else ""),
             "brand": (f'<p class="product-meta" itemprop="brand" itemscope itemtype="https://schema.org/Brand">'
                       f'<span itemprop="name">{escape(brand)}</span></p>'
                       if brand not in ("Producer not identified", "From the market") else ""),
@@ -612,7 +758,7 @@ def _public_catalog(page: bytes, card_template: str, content: Content) -> tuple[
         }))
     grid_body = ("\n" + "".join(cards)).encode("utf-8") if cards else b""
     page = _CATALOG_GRID.sub(lambda m: m[1] + grid_body + b"</div>", page, count=1)
-    return page, _catalog_js(content, public=True, products=products)
+    return page, script
 
 
 def publish_files(content: Content, repo: Path, template_dir: Path | None = None, today=None, *,
@@ -641,24 +787,39 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
     card_template = template_dir / CATALOG_CARD
     if _linked(template_dir, CATALOG_CARD):
         raise ValueError("publish: catalog card template must not be a symlink")
+    market = _market(template_dir)
+    if market is not None and not card_template.exists():
+        raise ValueError("publish: market choices need the catalog card template")
     if card_template.exists():
         if not card_template.is_file():
             raise ValueError("publish: catalog card template must be a regular file")
         files["index.html"], files["catalog-products.js"] = _public_catalog(
-            files["index.html"], card_template.read_text(encoding="utf-8"), content)
+            files["index.html"], card_template.read_text(encoding="utf-8"), content, market, site)
     files["community.json"] = _public_community_json(content)
     for rel in PUBLISH_PAGES:
         files[rel] = render_template((Path(template_dir or repo / "hass" / "templates") / rel).read_bytes().decode("utf-8"), {}).encode("utf-8")
     home = content.store.get("homeImage")
     images = sorted({p["image"] for p in content.active_products()} | ({home["image"]} if home else set()))
     layout = {} if preserve_counter else counter_card_layout(site)
+    page = files["index.html"].decode("utf-8")
+    used = _SHOP_PHOTO.findall(page)
+    if set(used) - set((market or {}).get("photos", ())) or _SHOP_MARK.search(_SHOP_PHOTO.sub("", page)):
+        raise ValueError("publish: a page names a shop photo the market choices do not have")
+    if used:
+        files["index.html"] = _SHOP_PHOTO.sub(lambda m: _shop_photo(m[1], market["photos"][m[1]]), page).encode("utf-8")
+        images += [f"assets/shop/{name}-{w}.webp" for name in used for w in _SHOP_WIDTHS]
+    withdrawn = set(market["heldPictures"]) if market and market.get(_MARKET_WITHDRAW) else set()
     for rel in PUBLISH_STATIC + PUBLISH_ASSETS + tuple(images):
         if rel in layout:
             files[rel] = layout[rel]
             continue
         if _linked(site, rel) or not (site / rel).is_file():
             raise OSError(errno.ENOENT, f"publish source missing or a symlink: {rel}")
-        files[rel] = (site / rel).read_bytes()
+        data = (site / rel).read_bytes()
+        if rel.startswith("assets/products/") and not (home and rel == home["image"]) and hashlib.sha256(data).hexdigest() in withdrawn:
+            continue
+        files[rel] = data
+    _club_forms(files, template_dir)
     if VERSION_HOME_ASSETS in files["index.html"]:
         # Opt-in preserves exact rebuilds of old releases. Use the public bytes
         # so every version bypasses browser caches holding pre-release assets.
@@ -668,6 +829,15 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
             return match["link"] + asset + b"?v=" + version + b'"'
 
         files["index.html"] = HOME_ASSET_LINK.sub(version_link, files["index.html"]).replace(VERSION_HOME_ASSETS, b"")
+    if market is not None:
+        # Every page shares the new menu and stylesheet, so none may run on a cached older copy.
+        def pin(match):
+            data = files.get(match[2].decode("ascii"))
+            return match[0] if data is None else match[1] + match[2] + b"?v=" + hashlib.sha256(data).hexdigest()[:16].encode("ascii") + b'"'
+
+        for rel in [rel for rel in files if rel.endswith(".html")]:
+            files[rel] = _MARKET_ASSET.sub(pin, files[rel])
+    _add_address(files, template_dir)
     return files
 
 

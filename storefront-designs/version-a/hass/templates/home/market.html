@@ -1,0 +1,29 @@
+<section id="market" class="market" tabindex="-1">
+<div class="counter-intro">
+  <div class="shelf-title"><h2>From our shelves</h2>
+    <label class="maker-field" hidden><span class="maker-copy" aria-hidden="true">By maker</span><span aria-hidden="true">›</span>
+    <select id="maker-filter" aria-label="Filter by maker"><option value="">All makers</option></select></label>
+  </div>
+  <div class="shelf-choices" role="group" aria-label="Choose shelves" hidden>
+    <button type="button" data-shelf="food" aria-pressed="true">Packaged goods</button>
+    <button type="button" data-shelf="produce" aria-pressed="false">Fresh produce</button>
+  </div>
+  <div class="counter-find" hidden>
+    <label class="sr-only" for="counter-search">Find a food or maker</label>
+    <input id="counter-search" type="search" maxlength="100" autocomplete="off" placeholder="Find a food or maker">
+  </div>
+  <p id="season" hidden>What’s on our shelves changes with the season. Ask us what’s in today.</p>
+  <button id="maker-reset" type="button" hidden></button>
+</div>
+<!-- shop-photo packaged --><!-- shop-photo fresh -->
+<a class="counter-back text-link" href="/#market" hidden>Back to the food</a>
+<div class="gallery-empty" id="gallery-empty">
+<p>Visit us in Morro Bay for the current selection.</p>
+<a class="counter-cta" href="#visit">See hours &amp; location</a>
+</div>
+<p id="catalog-count" class="sr-only" aria-live="polite"></p>
+<div class="products" id="catalog-grid"></div>
+<noscript><p class="micro">Enable JavaScript to browse the gallery, or <a href="#visit">see our hours and location</a>.</p></noscript>
+<div id="catalog-sentinel" class="micro" role="status"></div>
+<button type="button" id="more-products" class="text-link" hidden>See more food</button>
+</section>

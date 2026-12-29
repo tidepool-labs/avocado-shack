@@ -79,7 +79,7 @@ class Drill(pl.ReleaseCase):
 
     # 1 ------------------------------------------------------------------------------------------------------------
     def test_1_apply_publish_and_verify(self):
-        mode = {'approvals': 'live', 'live': ['site'], 'hostDir': str(self.hostdir)}
+        mode = {'approvals': 'live', 'live': ['site'], 'hostDir': str(self.hostdir), 'release': dict(self.cfg)}
         gate = sandbox.Gate(lambda: mode, lambda: {('site', 'live'): str(self.site)})
         site = sandbox_editor.SiteEditor(self.repo.state, gate, lambda: self.live,
                                          registry=self.live.registry, clock=lambda: self.now)

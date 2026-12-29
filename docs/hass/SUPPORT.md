@@ -194,6 +194,7 @@ When the complete problem set is empty, each health run appends a `HASS-HEALTH <
 ### `release-open`
 - **Means:** a release journal is not closed (`live`, `not-applied`, `reverted`, `closed`). Detail: the state(s) only: `not-published`, `unknown`, `unconfirmed`, or an in-progress state older than 15 min.
 - **Stop and ask:** always (a G card). Do not publish by hand while a release is open; the next change is refused until it is settled.
+- **One exception, attended `baseline` only:** `publish_live.py status` names the release in `kept_copies`. Then it waits only for Cloudflare's own copies of files it removed (the list shows which are still served; up to a week; a cache purge does not clear them). The next attended baseline may go out, changes from chat stay refused, and the release stays open until both addresses of every removed file answer 404 or 410.
 
 ### `release-books`
 - **Means:** `publish.json` or a journal in `releases/` fails the PUBLISH-1 checks (missing, linked, wrong mode, damaged, out of order). Every release is refused.

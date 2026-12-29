@@ -8,7 +8,7 @@ import re
 import sqlite3
 from time import time
 
-from guards import CENT_LIMIT, PRIVACY, REGISTER_CONFLICT, evidence, mention, money_role, uncovered
+from guards import CENT_LIMIT, PRIVACY, evidence, mention, money_role, register_change, selling_amount, uncovered, without_quotes
 
 
 UNKNOWN = "I do not know from this copy."
@@ -284,10 +284,10 @@ class Shop:
                                          for alias in (row["name"], row["sku"]) if alias)):
             return reply("Which register item should change? Give its exact name or SKU.")
         price = evidence(text, proposed["price"], kind="money", unit=row["unit"])
-        if (not price or REGISTER_CONFLICT.search(text)
+        if (not price
                 or any(match and price.start() < match.end() and match.start() < price.end()
                              for _, match in matches)
-                or uncovered(text, [price, *(match for _, match in matches)])):
+                or not register_change(without_quotes(text, [price, *(match for _, match in matches)]), pending)):
             return reply("What single new price should I use for this register item?")
         if (row["unit"] and row["unit"].casefold() in {"lb", "lbs", "pound", "kg", "oz", "g", "gram"}
                 and re.search(r"\b(?:each|apiece)\b", text[price.end():], re.I)):
@@ -449,11 +449,12 @@ class Shop:
                 question = ("How many pieces did you buy?", "What purchase amount should I record?",
                             ASK["price"])[i]
                 return self.listing_question(photo, question)
-        for index, expected_role in ((1, "purchase"), (2, "selling")):
-            if spans[index] and money_role(text, spans[index]) not in {None, expected_role}:
-                question = "What purchase amount should I record?" if index == 1 else ASK["price"]
-                return self.listing_question(photo, question)
-        if uncovered(text, [title_in_text, *spans]):
+        remainder = without_quotes(text, [title_in_text, *spans])
+        if spans[1] and money_role(text, spans[1]) == "selling":
+            return self.listing_question(photo, "What purchase amount should I record?")
+        if spans[2] and not selling_amount(text, spans[2], remainder, note):
+            return self.listing_question(photo, ASK["price"])
+        if uncovered(remainder):
             return self.listing_question(photo, "Which figures should I use for this listing?")
         quantity, cost, price = [entry[1] if entry else note[field] if note else None
                                  for field, entry in zip(("quantity", "cost", "price"), amounts)]

@@ -21,14 +21,19 @@ AMOUNT_TOKEN = re.compile(r"(?<![\w])(?:\$?\s*" + NUMBER + r"|"
                           + "|".join(NUMBERS) + r"|hundred|thousand|dollars?|bucks?|cents?)\b", re.I)
 RISKY_MATH = re.compile(r"[%€£¥₹+×÷=]|\b(?:minus|negative|plus|times)\b|(?:\d|\$)\s*[-–−/]\s*(?:\d|\$)", re.I)
 STOP = re.compile(
-    r"\b(?:don['’]t|do not|never|unless|if|maybe|between|tomorrow|tonight|later|next \w+"
-    r"|(?:on|this) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b", re.I)
+    r"\b(?:don['’]t|not|never|unless|if|maybe|between|tomorrow|tonight|later|next \w+"
+    r"|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", re.I)
 REGISTER_CONFLICT = re.compile(
     r"^\s*(?:what|how|is|are|was|were|did|does|should (?:i|we))\b"
     r"|\b(?:worth|currently|already|current price|old price|used to|online|website)\b", re.I)
+REGISTER_CHANGE = re.compile(
+    r"\b(?:set|change|update|bump|raise|lower|adjust|mark|reduce|increase|drop|put|make)\b", re.I)
+CORRECTION = re.compile(r"\b(?:actually|instead|scratch that|correction)\b", re.I)
 MONEY_ROLE = re.compile(
-    r"\b(?P<purchase>bought|buy|paid|purchase|cost|wholesale|picked up|got)\b"
-    r"|\b(?P<selling>sell(?:ing)?|retail|list(?:ing)?|charge|put (?:it|them) out)\b", re.I)
+    r"\b(?P<purchase>bought|buy|paid|purchas(?:e[ds]?|ing)|cost|wholesale|supplier|picked up|got)\b"
+    r"|\b(?P<selling>sell(?:ing)?|retail|list|charge(?!\s+(?:me|us))|put (?:it|them) out)\b", re.I)
+BARE_PRICE = re.compile(
+    r"(?:[\s.,:!?]+|\b(?:at|for|each|please|this|that|one|make|it|now|actually)\b)*", re.I)
 
 
 def mention(text, label):
@@ -111,15 +116,23 @@ def evidence(text, entry, *, kind, unit=None):
     return span
 
 
-def uncovered(text, spans):
-    """Reject additional numeric choices and arithmetic, after removing verified quotes."""
+def without_quotes(text, spans):
     residue = list(text)
     for span in spans:
         if span:
             residue[span.start():span.end()] = " " * len(span[0])
-    remainder = re.sub(r"\b(?:each|one) (?:item|jar|bottle|bag|pack|bar|piece)\b|\b(?:each|this|that) one\b",
-                       " ", "".join(residue), flags=re.I)
+    return re.sub(r"\b(?:each|one) (?:item|jar|bottle|bag|pack|bar|piece)\b|\b(?:each|this|that) one\b",
+                  " ", "".join(residue), flags=re.I)
+
+
+def uncovered(remainder):
     return bool(AMOUNT_TOKEN.search(remainder) or RISKY_MATH.search(remainder) or STOP.search(remainder))
+
+
+def register_change(remainder, pending):
+    """Require change evidence in addition to the exact item and amount."""
+    return (not REGISTER_CONFLICT.search(remainder) and not uncovered(remainder)
+            and (REGISTER_CHANGE.search(remainder) or pending and CORRECTION.search(remainder)))
 
 
 def money_role(text, span):
@@ -132,3 +145,9 @@ def money_role(text, span):
     if suffix:
         return "selling" if suffix[1].casefold() == "retail" else "purchase"
     return role
+
+
+def selling_amount(text, price, remainder, waiting):
+    role = money_role(text, price)
+    return role == "selling" or role is None and (
+        BARE_PRICE.fullmatch(remainder) or waiting and CORRECTION.search(remainder))

@@ -65,7 +65,10 @@ class PracticeTests(unittest.TestCase):
             ("Set Small Jam 8 oz to minus six dollars", price(quote="six dollars")),
             ("Set Small Jam 8 oz to NINE dollars and 6 cents", price(quote="9")),
             ("What is Small Jam 8 oz worth at $6?", price()),
+            ("Could you tell me the price of Small Jam 8 oz at $6?", price()),
             ("Change Small Jam 8 oz to $6 next Friday", price()),
+            ("Change Small Jam 8 oz to $6 Friday", price()),
+            ("Change Small Jam 8 oz to $6 starting Monday", price()),
             ("Set Small Jam 8 oz, current price is $6", price()),
             ("Change the website price of Small Jam 8 oz to $6", price()),
         ):
@@ -158,10 +161,12 @@ class PracticeTests(unittest.TestCase):
         self.assertEqual([fact["value"] for fact in finished["facts"]], ["Fig jam", "$5.00"])
 
     def test_purchase_cost_cannot_supply_the_listing_selling_price(self):
-        caption = "Fig jam. Bought it for $2; tell me the selling price later."
-        result = self.shop.turn(caption, listing("Fig jam", "$2", 200), b"pixels")
-        self.assertEqual(result["text"], "What should one item sell for?")
-        self.assertNotIn("preview", result)
+        for caption in ("Fig jam. Bought it for $2; tell me the selling price later.",
+                        "Fig jam. I purchased it for $2.", "Fig jam. The supplier charged me $2.",
+                        "Fig jam. The vendor’s invoice shows $2."):
+            result = self.shop.turn(caption, listing("Fig jam", "$2", 200), b"pixels")
+            self.assertEqual(result["text"], "What should one item sell for?")
+            self.assertNotIn("preview", result)
         caption = "Fig jam. Paid two dollars, sell it for five dollars."
         wrong = listing("Fig jam", "two dollars", 200, cost=["five dollars", 500])
         self.assertNotIn("preview", self.shop.turn(caption, wrong, b"pixels"))

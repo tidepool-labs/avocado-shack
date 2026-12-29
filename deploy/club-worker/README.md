@@ -51,7 +51,7 @@ The first deploy makes the database and the DNS name; later ones find them by na
 
 **Undo:** in the dashboard, Deployments, Rollback; or take off the domain `club.avoshack.com`. The pages then say that sign-up isn't open. The data stays.
 
-**Opening:** first this service, then the pages. Deploy, check that `/api` says `"acceptsSubmissions":true` and that the `workers.dev` address is gone, and only then publish the website with `club.json`.
+**Opening:** first this service, then the pages. Deploy, check that `/api` says `"acceptsSubmissions":true` (it does so only with `RESEND_KEY`; whether Resend takes the key, only a real entry shows) and that the `workers.dev` address is gone, and only then publish the website with `club.json`.
 
 **Closing:** the other way round, first the pages. In a hurry the service alone: `"OPEN": "no"` and deploy. The forms then say that sign-up isn't open; links in mails that are out still work.
 

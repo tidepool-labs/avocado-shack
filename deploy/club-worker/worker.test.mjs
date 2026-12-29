@@ -283,7 +283,18 @@ test("closed: the forms say so and keep nothing, the links in old mails still wo
   assert.equal((await s.ask(dev + "/api/rsvps", { ...go, body: '{"eventId":"test-hike","email":"t@example.com","name":"T"}' })).status, 200);
   assert.ok(s.link().startsWith(dev + "/place?k="));
   s.env.OPEN = "yes"; s.env.RESEND_KEY = undefined;   // open, but it can't write to anybody
-  assert.equal((await s.post("subscriptions", { email: "eve@example.com", newsletter: true })).status, 503);
+  for (const key of [undefined, ""]) {
+    s.env.RESEND_KEY = key;
+    for (const base of [HOME, dev]) {
+      const now = JSON.parse((await s.ask(base + "/api")).text);
+      assert.deepEqual([now.acceptsSubmissions, now.emailConnected, now.events[0].rsvpOpen], [false, false, false], base);
+    }
+    for (const path of ["subscriptions", "rsvps"]) assert.equal((await s.post(path, { eventId: "bluff", name: "Eve", partySize: 1, email: "eve@example.com", newsletter: true })).status, 503);
+  }
+  assert.equal(s.rows("places").some((r) => r.email === "eve@example.com") || s.rows("readers").some((r) => r.email === "eve@example.com"), false);
+  s.env.RESEND_KEY = "test";
+  const now = JSON.parse((await s.ask("/api")).text);
+  assert.deepEqual([now.acceptsSubmissions, now.emailConnected, now.events[0].rsvpOpen], [true, true, true]);
 });
 
 test("each link deletes what its page says, and only that", async () => {

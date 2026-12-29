@@ -50,6 +50,12 @@ class ShelfPublishTests(unittest.TestCase):
     def build(self):
         return sitegen.publish_files(self.content, self.repo, today=date(2026, 12, 29))
 
+    def enable_shelf(self):
+        self.write(self.templates / shelf.ITEM, b'<html><head><meta charset="utf-8"><title>[[item.title]]</title>'
+                   b'</head><body>[[item.stage]]<h1>[[item.title]]</h1>{{store.addressLine}}</body></html>')
+        for rel in sitegen.SHELF_ASSETS:
+            self.write(self.site / rel, b"shelf fixture")
+
     def test_older_writer_ignores_shelf_assets_and_keeps_every_byte(self):
         legacy = self.build()
         self.assertIn(b"<!-- shelf food -->", legacy["index.html"])
@@ -62,10 +68,7 @@ class ShelfPublishTests(unittest.TestCase):
         legacy = self.build()
         home = self.templates / "index.html"
         home.write_bytes(home.read_bytes().replace(b"<!-- shop-photo entrance -->", b""))
-        self.write(self.templates / shelf.ITEM, b'<html><head><meta charset="utf-8"><title>[[item.title]]</title>'
-                   b'</head><body>[[item.stage]]<h1>[[item.title]]</h1>{{store.addressLine}}</body></html>')
-        for rel in sitegen.SHELF_ASSETS:
-            self.write(self.site / rel, b"shelf fixture")
+        self.enable_shelf()
         cut = f"assets/shelf/{shelf.digest(self.site, self.food['image'])}-480.webp"
         self.write(self.site / cut, b"current cut")
         self.write(self.site / "assets/shelf/never-referenced.webp", b"not public")
@@ -85,3 +88,41 @@ class ShelfPublishTests(unittest.TestCase):
         self.assertNotIn(shelf.address(self.hidden).lstrip("/") + "index.html", files)
         self.assertNotIn("assets/shelf/never-referenced.webp", files)
         self.assertFalse(any(b"fixture-private-cost" in data for data in files.values()))
+
+    def test_required_writer_assets_are_published_and_missing_ones_are_refused(self):
+        self.enable_shelf()
+        files = self.build()
+        for rel in sitegen.SHELF_ASSETS:
+            with self.subTest(asset=rel):
+                self.assertEqual(files[rel], (self.site / rel).read_bytes())
+                (self.site / rel).unlink()
+                try:
+                    with self.assertRaisesRegex(OSError, rel):
+                        self.build()
+                finally:
+                    self.write(self.site / rel, files[rel])
+
+    def test_hidden_hike_idea_is_absent_from_the_page_and_public_data(self):
+        self.enable_shelf()
+        ideas = self.content.community["routeIdeas"]
+        hidden = {**ideas[0], "title": "Fixture hidden route", "status": "hidden"}
+        self.content = replace(self.content, community={**self.content.community, "routeIdeas": [*ideas, hidden]})
+        hike = self.templates / "hike/index.html"
+        hike.write_bytes(hike.read_bytes().replace(b"</main>", b"<!-- walks --></main>"))
+        files = self.build()
+        self.assertIn(shelf.esc(ideas[0]["title"]).encode(), files["hike/index.html"])
+        self.assertNotIn(b"Fixture hidden route", files["hike/index.html"])
+        self.assertNotIn(b"Fixture hidden route", files["community.json"])
+
+    def test_shelf_uses_the_opted_in_address_for_canonical_share_and_sitemap(self):
+        self.enable_shelf()
+        self.write(self.templates / sitegen.ADDRESS_FILE, sitegen.ADDRESS.encode())
+        files = self.build()
+        rel = shelf.address(self.food)
+        canonical = sitegen.ADDRESS + rel
+        page = files[rel.lstrip("/") + "index.html"].decode()
+        self.assertIn(f'<meta charset="utf-8"><link rel="canonical" href="{canonical}">', page)
+        self.assertIn(f'<meta property="og:url" content="{canonical}">', page)
+        self.assertEqual(files[sitegen.SITEMAP].count(f"<loc>{canonical}</loc>".encode()), 1)
+        self.assertNotIn(b"theavocadoman.com", files[sitegen.SITEMAP])
+        self.assertIn(f"Sitemap: {sitegen.ADDRESS}/sitemap.xml".encode(), files["robots.txt"])

@@ -226,10 +226,14 @@ def _producers_json(content: Content) -> bytes:
     return json.dumps(_visible_makers(content), indent=2).encode("utf-8")
 
 
+def _public_route_ideas(content: Content) -> list[dict]:
+    return [idea for idea in content.community["routeIdeas"] if idea["status"] == "idea"]
+
+
 def _community_json(content: Content) -> bytes:
     data = dict(content.community["club"])
     data["events"] = content.community["events"]
-    data["routeIdeas"] = [i for i in content.community["routeIdeas"] if i["status"] == "idea"]  # AV1322-03: not hidden
+    data["routeIdeas"] = _public_route_ideas(content)  # AV1322-03: not hidden
     return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
@@ -483,6 +487,7 @@ PUBLISH_STATIC = ("style.css", "hiking.css", "trail-explorer.css", "script.js", 
 PUBLISH_ASSETS = ("assets/logo-header.png", "assets/favicon.png", "assets/store.jpg", "assets/michael.jpg", "assets/trails/point-buchon.json",
                   "assets/trails/point-buchon-coast.webp", "assets/trails/point-buchon-aerial.webp",
                   "assets/trails/point-buchon-topo.webp")
+# Required storefront files supplied by the approved writer release alongside home/item.html.
 SHELF_ASSETS = (
     "site.js", "assets/search.svg", "assets/down.svg", "assets/fonts/besley-latin.woff2",
     "assets/fonts/libre-franklin-latin.woff2", "assets/fonts/OFL-Besley.txt", "assets/fonts/OFL-Libre-Franklin.txt",
@@ -785,7 +790,7 @@ def _publish_shelf(content: Content, files: dict[str, bytes], site: Path, templa
     slots = {**store_slots(content.store, today), **front_banner(content.store, template_dir, shelf.ITEM, today)}
     template = render_template((template_dir / shelf.ITEM).read_text(encoding="utf-8"), slots)
     base = ADDRESS if (template_dir / ADDRESS_FILE).exists() else "https://theavocadoman.com"
-    return shelf.pages(content, files, site, template, food, produce, _visible_makers(content),
+    return shelf.pages(files, site, template, food, produce, _visible_makers(content), _public_route_ideas(content),
                        _home_picture(content.store.get("homeImage")), base=base)
 
 

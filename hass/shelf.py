@@ -217,8 +217,8 @@ def item_page(template: str, row: dict, makers: dict, site: Path) -> tuple[str, 
     return re.sub(r"\[\[item\.([a-z]+)\]\]", lambda m: slots[m[1]], template), files
 
 
-def pages(content, files: dict[str, bytes], site: Path, template: str, food: list[dict], produce: list[dict], makers: dict,
-          share: tuple[str, str], *, base: str) -> tuple[dict[str, bytes], list[str]]:
+def pages(files: dict[str, bytes], site: Path, template: str, food: list[dict], produce: list[dict], makers: dict,
+          ideas: list[dict], share: tuple[str, str], *, base: str) -> tuple[dict[str, bytes], list[str]]:
     """Fill the rendered pages. Returns them and the extra pictures they use."""
     out, assets = dict(files), []
     parts = {}
@@ -236,7 +236,7 @@ def pages(content, files: dict[str, bytes], site: Path, template: str, food: lis
             page = page.replace(f'src="{esc(row["image"])}"', f'src="/{cut[0]}"')
             assets += cut
     out["index.html"] = page.encode("utf-8")
-    out["hike/index.html"] = files["hike/index.html"].replace(b"<!-- walks -->", walks(content.community.get("routeIdeas", [])).encode("utf-8"))
+    out["hike/index.html"] = files["hike/index.html"].replace(b"<!-- walks -->", walks(ideas).encode("utf-8"))
     # Share metadata belongs to the HTML pages. Existing scripts and other
     # assets remain part of the publish set for clients holding older pages.
     for rel in [r for r in out if r == "index.html" or r.endswith("/index.html")]:

@@ -2,7 +2,7 @@
 and makes no cloud connection: CodexTransport hands the chat request to cloud_codex_hermes.py (run by the Hermes Python) and the
 text back in the chat shape for the unchanged openai parser. A failure is _Failed("codex-<code>") plus `ALERTS hass-cloud: <code>`
 (once per code per hour); never a prompt, image, body or credential. Check: python3 -B hass/cloud_codex.py check --host H."""
-import json, logging, os, re, shutil, subprocess, sys, threading, time  # noqa: E401
+import base64, io, json, logging, os, re, shutil, subprocess, sys, threading, time  # noqa: E401
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -94,12 +94,32 @@ def observe_limits(record):
         _limit_observer.reset(scope)
 
 
+PHOTO_SIDE = 2048  # as the photo intake reads labels (intake_batch.LONG_SIDE)
+
+
+def smaller(url):
+    """A photo as the model needs it. Two phone photos in full, 6 MB, took the whole 20 seconds of a call; at this size 9."""
+    try:
+        from PIL import Image, ImageOps  # noqa: PLC0415 - Pillow is optional for Hass
+        im = Image.open(io.BytesIO(base64.b64decode(url.partition(",")[2])))
+        if max(im.size) <= PHOTO_SIDE:
+            return url
+        im = ImageOps.contain(ImageOps.exif_transpose(im).convert("RGB"), (PHOTO_SIDE, PHOTO_SIDE))
+        out = io.BytesIO()
+        im.save(out, "JPEG", quality=90)
+        return "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode("ascii")
+    except Exception:  # noqa: BLE001 - no Pillow, or not readable here: the model gets the photo as it is
+        return url
+
+
 class Runner:
     """runner(request) -> the runner's one JSON line as a dict (one subprocess per call; request on stdin, never argv)."""
     def __init__(self, launcher=None):
         self.launcher, self.found = launcher, None
 
     def __call__(self, request):
+        if request.get("images"):
+            request = {**request, "images": [smaller(url) for url in request["images"]]}
         result = self._run(request)
         record = _limit_observer.get()
         if record is not None and isinstance(result, dict):

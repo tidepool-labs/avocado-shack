@@ -61,6 +61,14 @@ class RelayPhotos:
             db.execute("INSERT INTO photo_in VALUES (?, ?, ?, ?, ?, ?, ?)",
                        (body["guid"], body["idx"], *receipt[:2], data, receipt[2], now))
             db.execute("INSERT INTO photo_receipt VALUES (?,?,?,?,?,?)", (body["guid"], body["idx"], *receipt, now))
+            if self.inbox_path is not None:
+                parts = db.execute("SELECT COUNT(*) FROM photo_in WHERE guid = ?", (body["guid"],)).fetchone()[0]
+                if receipt[2] is not None or parts == body["count"]:
+                    # Wake a parked message only for a fresh complete arrival or explicit refusal.
+                    # Fetch still verifies the count, positions and bytes. Duplicate uploads cannot wake it.
+                    due = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="microseconds")
+                    db.execute("UPDATE inbox.inbound SET next_try_at = ? WHERE provider_id = ? AND state = 'pending'",
+                               (due, body["guid"]))
 
     def fetch(self, guid, n):
         return self._fetch(guid, n, consume=True)

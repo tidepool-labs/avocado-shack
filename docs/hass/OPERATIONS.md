@@ -37,11 +37,13 @@ Prepared parts are stored before posting; retries reuse those bytes with a fresh
 minute budget survives a restart. Busy workers leave jobs queued; failures back off 30 seconds up to five minutes.
 Conversion timeouts retry three times before a fixed refusal. Jobs expire after 30 minutes, recording `expired` and
 erasing prepared bytes; completed metadata is pruned after a day on subsequent photo intake. A full queue retains the
-inbound message for retry rather than accepting text and losing its photos. The relay-photo inbox waits up to one hour
-(in order; other messages can wait too), not only two retries. Its existing durable conversation/outbox reports one
-terminal failure if parts never arrive; the Mac does not send a competing failure notice. Exact part retries succeed
-without reinserting consumed bytes; conflicting digests/counts are refused. Host digest-only receipts last at least one
-day (longer while the inbox is pending). No photo/text/ID/URL/secret is added to logs. Deployment remains attended.
+inbound message for retry. The host saves each arriving part at once. A complete arrival or a refusal can wake the parked
+photo early. In backoff, the worker can answer consecutive standalone reads such as status and help. The first later
+request that could depend on the photo or change state keeps its place, along with everything behind it. The worker checks
+the one-hour timeout on retry and queues one failure answer if the parts never arrive. Each fetch uses that message's
+own parts. Exact part retries succeed without reinserting consumed bytes. Conflicting digests or counts are refused.
+Host digest-only receipts last at least one day (longer while the inbox is pending). The existing Mac tapback is the
+intake receipt when the settings and connection allow it. Deployment remains attended.
 
 ## Cloud reads through Codex (HASS-CLOUD-CODEX-1)
 

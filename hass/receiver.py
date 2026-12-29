@@ -135,7 +135,7 @@ class Receiver:
         return early or _result("queued", "stored; the next drain handles it")
 
     def drain(self) -> list:
-        """HASS-RCV-1: hand every pending message to handle(), in order; [(provider_id, disposition)]."""
+        """Hand pending messages to handle(), allowing independent reads past a photo in backoff."""
         self._codes = {}
         photos = getattr(self.conversation, "photos", None)
         reconcile = getattr(photos, "reconcile", None)
@@ -147,7 +147,7 @@ class Receiver:
     def receive(self, raw, *, secret, now) -> dict:
         """One sealed envelope (JSON text, bytes or dict) -> {result, draft_id, reason, disposition}. result is
         drafted | duplicate | history | rejected | ignored | handled (owner message, no new draft) | queued (stored,
-        waiting for a photo retry: its own or an earlier message's). draft_id is the new draft's code (None if a
+        waiting for a photo retry: its own or an earlier message's in-order work). draft_id is the new draft's code (None if a
         repeat reused a waiting draft). A crash in drain propagates: the message stays queued and the next
         receive() drains it first (Inbox order; Conversation answers `duplicate` for one it already recorded).
         A str/bytes envelope over MAX_ENVELOPE_BYTES is rejected unread (nonce untouched); a dict is not measured."""
@@ -155,7 +155,7 @@ class Receiver:
         if early: return early
         handled = dict(self.drain())  # self.handle: draft-only, one code per message
         if msg.provider_id not in handled:
-            return _result("queued", "stored; it waits behind an earlier message and is handled by the next drain")
+            return _result("queued", "stored; it will be handled when the work it is waiting for is ready")
         disposition = handled[msg.provider_id]
         if disposition == "duplicate": return _result("duplicate", "already handled; nothing new", None, disposition)
         if disposition in IGNORED: return _result("ignored", IGNORED[disposition], None, disposition)

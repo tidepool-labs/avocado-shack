@@ -1,0 +1,22 @@
+{
+  "source": "Approved shelf writer release (SHOP-LOOK-1229 and SHOP-NOW-1229)",
+  "assets": {
+    "site.js": "storefront-mockup/site.js",
+    "assets/search.svg": "storefront-mockup/assets/search.svg",
+    "assets/down.svg": "storefront-mockup/assets/down.svg",
+    "assets/fonts/besley-latin.woff2": "storefront-mockup/assets/fonts/besley-latin.woff2",
+    "assets/fonts/libre-franklin-latin.woff2": "storefront-mockup/assets/fonts/libre-franklin-latin.woff2",
+    "assets/fonts/OFL-Besley.txt": "storefront-mockup/assets/fonts/OFL-Besley.txt",
+    "assets/fonts/OFL-Libre-Franklin.txt": "storefront-mockup/assets/fonts/OFL-Libre-Franklin.txt",
+    "assets/shop/front-800.avif": "storefront-mockup/assets/shop/front-800.avif",
+    "assets/shop/front-1600.avif": "storefront-mockup/assets/shop/front-1600.avif",
+    "assets/shop/front-800.webp": "storefront-mockup/assets/shop/front-800.webp",
+    "assets/shop/front-1600.webp": "storefront-mockup/assets/shop/front-1600.webp",
+    "assets/shop/michael-560.webp": "storefront-mockup/assets/shop/michael-560.webp",
+    "assets/shop/michael-900.webp": "storefront-mockup/assets/shop/michael-900.webp",
+    "assets/shop/coast-800.avif": "storefront-mockup/assets/shop/coast-800.avif",
+    "assets/shop/coast-1600.avif": "storefront-mockup/assets/shop/coast-1600.avif",
+    "assets/shop/coast-800.webp": "storefront-mockup/assets/shop/coast-800.webp",
+    "assets/shop/coast-1600.webp": "storefront-mockup/assets/shop/coast-1600.webp"
+  }
+}

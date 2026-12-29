@@ -102,6 +102,11 @@ class ShelfPublishTests(unittest.TestCase):
                 finally:
                     self.write(self.site / rel, files[rel])
 
+    def test_manifest_tracks_required_writer_sources(self):
+        manifest = Path(__file__).parent / "fixtures" / "shelf_writer_assets.json"
+        sources = json.loads(manifest.read_text(encoding="utf-8"))["assets"]
+        self.assertEqual(sources, {path: "storefront-mockup/" + path for path in sitegen.SHELF_ASSETS})
+
     def test_hidden_hike_idea_is_absent_from_the_page_and_public_data(self):
         self.enable_shelf()
         ideas = self.content.community["routeIdeas"]

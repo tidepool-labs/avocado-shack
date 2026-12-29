@@ -13,8 +13,8 @@ is busy. Try later. A complete or partial report has a matching digest in progre
 Rules, in this order:
   1. Photos belong together when they show the same barcode, or the same maker, name and size, all three read. Nothing else joins them: a
      photo with only a barcode, or only a front, is asked about with its neighbours in the folder, never joined by guess. When the barcode
-     is on exactly one till item and one front in the folder says exactly that item, they are asked about together, as one row, in any
-     order; that never links or drafts, because a barcode can be saved on the wrong till item. The same maker
+     is on exactly one till item and one front in the folder says exactly that item, or fits that one better than any other, they are asked
+     about together, as one row, in any order; that never links or drafts, because a barcode can be saved on the wrong till item. The same maker
      and name with a size that was not read, or the same words in another order (12 x 6 oz and 6 x 12 oz, milk chocolate and chocolate
      milk), may be one product or two: that is asked. One exception: two nearly identical
      pictures (a burst) with the same words and nothing that speaks against it are one product.
@@ -25,8 +25,8 @@ Rules, in this order:
   3. A name never links. It only lists till items to choose from.
   4. A shelf photo with several products is reported, never split and never joined to anything.
   5. A draft needs a readable maker, product, size and barcode, with no open question or possible website listing. Each view is
-     identified by its bytes so a new photo with the same filename cannot become the picture of an earlier product. Prefer a
-     complete view without a barcode for the picture. Only a person can confirm which side is the front.
+     identified by its bytes so a new photo with the same filename cannot become the picture of an earlier product. The picture is a
+     complete view without a barcode; a barcode side alone is never drafted. Only a person can confirm which side is the front.
 Verdicts: ``linked`` | ``ask`` | ``not on the till``. A product without a readable name is always ``ask``.
 """
 import argparse
@@ -147,9 +147,9 @@ def group(seen):
         s = seen[n]
         marks = [("code", c) for c in s["codes"]]
         lab = s["label"]
-        label = tuple(norm_name(str(lab.get(k) or "")) for k in ("brand", "name", "size"))
-        if all(label):
-            marks.append(("label", *label))
+        brand, name, size = (norm_name(str(lab.get(k) or "")) for k in ("brand", "name", "size"))
+        if brand and name and size:   # a front often repeats the maker before the name
+            marks.append(("label", brand, name.removeprefix(brand + " "), size))
         for m in marks:
             if m in first:
                 parent[root(n)] = root(first[m])
@@ -192,6 +192,21 @@ UNITS = {"fl": ("fluid", False, 1), "ml": ("fluid", True, 1), "l": ("fluid", Tru
 PLAIN = frozenset("net wt weight vol volume contents e jar bottle bag box can".split())   # what may stand beside a size and leave it clear
 
 
+def best_fits(label, till):
+    """The till items a front speaks for when none has exactly its words: the maker, a word of the product, no other size, and no item that fits better."""
+    who, own = tokens(label.get("brand")), words(label.get("name")) - words(label.get("brand"))
+    return [t for t in till if who and who[0] in tokens(t.name) and own & words(t.name)
+            and same_size(label, t.name) is not False and not fits_better(label, t, till)]
+
+
+def may_be_one(one, two):
+    """Could two sides of one pack say this? The back often names the company (Linn's, Linn's Fruit Bin) and the kind (jam, preserves).
+    A line that wasn't read says nothing. Good for asking, never as proof."""
+    a, b = tokens(one.get("brand")), tokens(two.get("brand"))
+    mine, theirs = (words(x.get("name")) - words(one.get("brand"), two.get("brand")) for x in (one, two))
+    return (not a or not b or a[:len(b)] == b or b[:len(a)] == a) and (not mine or not theirs or bool(mine & theirs))
+
+
 def pair_up(groups, seen, till):
     """(groups, {first photo: (verdict, reason, [till item])}): a front without a barcode and a barcode side without a whole label, put in one
     row when each of them alone points at the same single till item, and there is one of each. Only a question: the till may be wrong."""
@@ -203,7 +218,7 @@ def pair_up(groups, seen, till):
             hits = [t for t in till if t.code and check_digit(t.code) and key(t.code) in codes]
             side = backs
         elif not codes and whole and not any(seen[n]["has_barcode"] for n in members):
-            hits = [t for t in till if same_name(whole[0], t.name) and same_size(whole[0], t.name)]
+            hits = [t for t in till if same_name(whole[0], t.name) and same_size(whole[0], t.name)] or best_fits(whole[0], till)
             side = fronts
         else:
             continue
@@ -214,11 +229,13 @@ def pair_up(groups, seen, till):
         if len(fronts[item]) > 1 or len(backs[item]) > 1:
             continue
         (front, one, hit), (back, two, _) = fronts[item][0], backs[item][0]
-        if not one_size(one + two) or any(disagree(a, b) for a in one for b in two):
+        if not one_size(one + two) or not all(may_be_one(a, b) for a in one for b in two):
             continue
         both = [n for n in seen if n in front or n in back]
         joined.update({front[0]: both, back[0]: both})
-        asked[both[0]] = ("ask", f"the barcode photo ({', '.join(back)}) and the front ({', '.join(front)}) both point to {hit.name}; are they the same product?", [hit])
+        label = next(lab for lab in one if all(lab.get(k) for k in ("brand", "name", "size")))
+        says = "" if same_name(label, hit.name) else f", which says {label['brand']} {label['name']},"
+        asked[both[0]] = ("ask", f"the barcode photo ({', '.join(back)}) and the front ({', '.join(front)}){says} both point to {hit.name}; are they the same product?", [hit])
     out = []
     for members in groups:
         both = joined.get(members[0], members)
@@ -387,15 +404,10 @@ def verdict(codes, label, till, links):
 
 
 def picture_views(members, seen):
-    """The group already agrees on maker, name and size. Require all three in the picture itself.
-
-    A separate barcode panel can identify a product but should never replace a damaged label. When all complete
-    views show a code, keep a private preview and flag the side for inspection. Break ties by content, not arrival.
-    """
-    complete = sorted((n for n in members if all(seen[n]["label"].get(k) for k in ("brand", "name", "size"))),
-                      key=lambda n: seen[n]["sha"])
-    plain = [n for n in complete if not seen[n]["has_barcode"]]
-    return plain or complete, not plain
+    """The group already agrees on maker, name and size. Require all three in the picture itself, and no barcode: a barcode panel can
+    identify a product, but it is not its front. Break ties by content, not arrival."""
+    return sorted((n for n in members if all(seen[n]["label"].get(k) for k in ("brand", "name", "size")) and not seen[n]["has_barcode"]),
+                  key=lambda n: seen[n]["sha"])
 
 
 def size_words(labels):
@@ -459,7 +471,7 @@ def run(looks, till, site, links, makers=()):
         got = set().union(*(seen[n]["codes"] for n in members))
         labels = [seen[n]["label"] for n in members]
         sizes = size_words(labels)
-        apart = next(((a, b) for i, a in enumerate(members) for b in members[:i] if disagree(seen[a]["label"], seen[b]["label"])), None)
+        apart = None if members[0] in asked else next(((a, b) for i, a in enumerate(members) for b in members[:i] if disagree(seen[a]["label"], seen[b]["label"])), None)
         clash = len(sizes) > 1 or not one_size(labels)
         earlier = [seen[n]["earlier_label"] or lab for n, lab in zip(members, labels)]
         # Discarded text can keep an old conflict on hold, but can never support a match or appear in the report.
@@ -503,11 +515,15 @@ def run(looks, till, site, links, makers=()):
             say, why = "ask", "the product name is not readable; a clear photo of the front is needed"
         elif say != "ask" and not (brand and label.get("size")):
             why += "; no draft until the maker and package size are readable"
-        elif say in ("linked", "not on the till") and len(got) == 1 and not already and not maybe:
-            views, check_front = picture_views(members, seen)
+        elif say != "ask" and len(got) == 1 and not already and not maybe and not (views := picture_views(members, seen)):
+            why += "; no draft until a photo shows the front without the barcode"
+        elif say != "ask" and len(got) == 1 and not already and not maybe:
+            said = title.split()
+            if norm_name(" ".join(said[:len(brand.split())])) == norm_name(brand):   # the website shows the maker by itself
+                title = " ".join(said[len(brand.split()):]) or title
             draft = {"name": title, "maker": known.get(norm_name(brand or ""), brand),
                      "maker_known": norm_name(brand or "") in known, "size": label.get("size"), "category": label.get("category"),
-                     "photo": views[0], "picture_photos": views, "check_front": check_front,
+                     "photo": views[0], "picture_photos": views, "check_front": False,   # the renderer still asks for it
                      "photo_sha256": {n: seen[n]["sha"] for n in members},
                      "check": label.get("printed_claims", [])}
         rows.append({"photos": members, "name": label.get("name"), "brand": brand, "size": label.get("size"), "barcode": sorted(got),
@@ -706,7 +722,6 @@ def page(out, looks, now):
             d = r["draft"]
             notes.append(f"Draft: {d['name']}" + (f", {d['size']}" if d["size"] else "") + (f". Maker {d['maker']}" + ("" if d["maker_known"] else " (new)") if d["maker"] else ". Maker not readable") + ".")
             if d["check"]: notes.append("Words to check before use: " + "; ".join(d["check"]) + ".")
-            if d.get("check_front"): notes.append("Check that the picture shows the front. Every complete label view includes a barcode.")
         return (f"<article><h3>{esc(shown)}</h3>" + "".join(f'<img alt="{esc(p)}" src="data:image/jpeg;base64,{thumbs[p]}">' for p in r["photos"] if thumbs.get(p))
                 + "".join(f"<p>{esc(n)}</p>" for n in notes) + f"<small>{esc(', '.join(r['photos']))}</small></article>")
 

@@ -1,6 +1,7 @@
 """RF1120-8: each listed unit has one BUILD_LEDGER.md section with a 40-hex merge SHA, a test command naming existing
 test files and no phone, e-mail or message text (RF1058-11 canaries)."""
 
+import functools
 import re
 import subprocess
 import unittest
@@ -51,8 +52,18 @@ GIT_HEX = re.compile(r"\b(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b")  # commit ids are 
 PRIVATE = re.compile("|".join([r"\+?\d{3}[ .)-]+\d{3}[ .-]\d{4}", r"\w+-canary-\d+", *map(re.escape, CANARIES)]))
 
 
+@functools.lru_cache(maxsize=2)
+def headed(text):  # split once per ledger, not once per unit
+    return [(p.split("\n", 1)[0], p) for p in re.split(r"^(?=## )", text, flags=re.M) if p.startswith("## ")]
+
+
+@functools.cache
+def exists(tests, name):  # the test files don't change while this module runs
+    return any(tests.glob(name))
+
+
 def sections(text, unit):
-    return [p for p in re.split(r"^(?=## )", text, flags=re.M) if re.match(rf"## [^\n]*\({re.escape(unit)}\)", p)]
+    return [p for heading, p in headed(text) if f"({unit})" in heading]
 
 
 def problems(text, tests=REPO_ROOT / "hass" / "tests"):
@@ -63,7 +74,7 @@ def problems(text, tests=REPO_ROOT / "hass" / "tests"):
         mods = [f"{m}.py" for m in re.findall(r"hass\.tests\.(test_\w+)", body)] + re.findall(r"-p '([^']+)'", body)
         out += [f"{u}: {len(found)} headings"] * (len(found) != 1) + [f"{u}: no merge sha"] * (not SHA.search(body))
         site = re.findall(r"storefront-mockup/[\w-]+-qa\.(?:py|cjs)\b", body)  # site units: their QA scripts
-        out += [f"{u}: no test command"] * (not (mods + site)) + [f"{u}: missing {m}" for m in mods if not any(tests.glob(m))]
+        out += [f"{u}: no test command"] * (not (mods + site)) + [f"{u}: missing {m}" for m in mods if not exists(tests, m)]
         out += [f"{u}: missing {s}" for s in site if not (tests.parents[1] / s).is_file()]
         out += [f"{u}: limit wording?"] * (not all(s in body for s in WORDS.get(u, ())))
         out += [f"{u}: private data"] * bool(private_data(clean) or PRIVATE.search(clean))
@@ -100,7 +111,7 @@ def av0222_problems(text, tests=REPO_ROOT / "hass" / "tests"):
             # The cited report lives in the private reports archive, not in Git: check the citation, not the file.
             out += [f"{u}: no source report"] * (not re.search(r"`reports/[\w./-]+\.md`", body))
         else:
-            out += [f"{u}: no test command"] * (not mods) + [f"{u}: missing {m}" for m in mods if not any(tests.glob(m))]
+            out += [f"{u}: no test command"] * (not mods) + [f"{u}: missing {m}" for m in mods if not exists(tests, m)]
             out += [f"{u}: no result"] * (not re.search(r"\d+ tests, OK", body))
         out += [f"{u}: no limits"] * (not re.search(r"^Limits: \S", body, flags=re.M))
         out += [f"{u}: limit wording?"] * (not all(s in body for s in AV0222_WORDS.get(u, ())))

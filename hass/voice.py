@@ -221,11 +221,12 @@ REASONS = (  # (regex on the lower-cased technical text, log code, plain sentenc
     (r"out of date; check the selection", "shelf-check-old",
      "That date is too old. I need a fresh shelf check first. Tell me what's on the shelves today."),
     (r"is longer than|too long", "too-long", "That's too long for the website. Could you make it a bit shorter?"),
+    (r"is already past", "day-passed", "That day has already passed. Which day do you mean?"),  # before "is already"
     (r"already (?:has|says|shows|called|hidden|marked|scheduled)|is already|already the same|nothing to change|no change",
      "already-so", "That's already how it is, so nothing changed."),
     (r"guest count unavailable", "guest-count-missing",
      "I can't see how many guests have signed up, so I can't change this safely. Nothing changed."),
-    (r"start is in the past|is already past|already past", "time-passed", "That time has already passed. What day and time should it be?"),
+    (r"start is in the past|already past", "time-passed", "That time has already passed. What day and time should it be?"),
     (r"below \d+ confirmed|confirmed guests", "guests-over-limit",
      "More guests than that have already signed up. What limit should it be?"),
     (r"^held:|held product|on hold", "on-hold", "That product is on hold until someone has looked at it, so I can't change it yet. Nothing changed."),

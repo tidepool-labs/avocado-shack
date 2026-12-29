@@ -12,7 +12,9 @@ Executors never write, approve or publish anything.
 from __future__ import annotations
 
 import re
-from datetime import timedelta
+from datetime import date, timedelta
+
+from hass.content_model import MAX_NOTICE_DAYS
 
 PLACEHOLDER = "Producer not identified"
 NO_PRICE_EDIT = ("I can't change the website price of a product that is already listed yet, so nothing changed. "
@@ -83,6 +85,19 @@ def store_hours(f, ctx):
     return {"ops": [{"op": "store.set_hours", "args": {"hours": f["hours"]}}]}
 
 
+def _coming(day, today):
+    """The day itself, or for a past one the same day this or next year if that is near: over New Year the model writes the old year."""
+    if day and day < today.isoformat():
+        for year in (today.year, today.year + 1):
+            try:
+                near = date.fromisoformat(day).replace(year=year)
+            except ValueError:  # February 29
+                continue
+            if 0 <= (near - today).days <= MAX_NOTICE_DAYS:
+                return near.isoformat()
+    return day
+
+
 def store_notice(f, ctx):
     banner = f.get("kind") == "banner"
     if f["action"] == "clear":
@@ -90,12 +105,12 @@ def store_notice(f, ctx):
     if not f.get("text"):
         return {"reply": "What should the notice say?"}
     today = ctx["today"]
-    until = f.get("until") or (today + timedelta(days=7)).isoformat()
+    start, until = _coming(f.get("start"), today), _coming(f.get("until"), today) or (today + timedelta(days=7)).isoformat()
     if banner:
-        return {"ops": [{"op": "store.set_banner", "args": {"text": f["text"], "start": f.get("start") or today.isoformat(), "end": until}}]}
+        return {"ops": [{"op": "store.set_banner", "args": {"text": f["text"], "start": start or today.isoformat(), "end": until}}]}
     args = {"text": f["text"], "until": until}
-    if f.get("start") and f["start"] > today.isoformat():
-        args["from"] = f["start"]
+    if start and start > today.isoformat():
+        args["from"] = start
     return {"ops": [{"op": "store.set_notice", "args": args}]}
 
 
@@ -114,6 +129,7 @@ def store_special(f, ctx):
     today = ctx["today"]
     if not f.get("end"):
         return {"reply": weekly.ASK_END}
+    f = {**f, "start": _coming(f.get("start"), today), "end": _coming(f["end"], today)}
     args = {"title": f["title"], "deal": f["deal"], "end": f["end"]}
     said = ctx.get("said", "")
     if weekly.PRICE.fullmatch(f["deal"]) or re.search(r"\$|\d +for\b", said, re.I):

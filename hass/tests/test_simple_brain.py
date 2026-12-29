@@ -963,6 +963,53 @@ class Simple(unittest.TestCase):
         self.assertEqual(disposition, "proposed", said)
         self.assertEqual(len(self.waiting(chat)), 1)
 
+    def test_an_explicit_till_destination_cannot_prepare_a_website_hide(self):
+        chat, brain = self.chat()
+        product = self.listed(chat)
+        self.till(chat, (product["name"], "3"))
+        listing = f"the {product['name']} listing"
+        requests = (f"Remove {listing} from the till", f"Remove {listing} from Clover",
+                    f"Remove {listing} from the site or from Clover", f"Take {listing} off the till",
+                    f"Pull {listing} off the till", f"Drop {listing} from Clover", f"Remove {listing} from my till",
+                    f"Remove {listing} at the till", f"Remove {listing} from the cash register")
+        for request in requests:
+            with self.subTest(request=request):
+                brain.raws = [act(playbook="remove_product", product=product["id"])]
+                result, replies = self.say(chat, request)
+                self.assertEqual(result, "question", replies)
+                self.assertFalse(self.waiting(chat))
+        self.assertFalse(chat.drafts())
+
+    def test_a_till_that_keeps_the_item_is_not_the_place_to_remove_it_from(self):
+        product = {"id": "fixture-figs", "name": "Figs"}
+        action = json.loads(act(playbook="remove_product", product=product["id"]))
+        for text in ("take figs off the website, keep them on the till", "Take the figs off the site but leave them in Clover",
+                     "take the figs off the website, not the till", "take the figs off the site, not from Clover",
+                     "Remove the figs listing, leave the register alone"):
+            with self.subTest(text=text):
+                self.assertIsNone(route._removal_question(None, text, action, [product], None, {}))
+        for text in ("Keep the site but remove the figs from the till", "Not the website, the till: take the figs off",
+                     "Not the website but the till: take the figs off", "Take the figs off the site, don't keep them on the till",
+                     "Take the figs off the site and leave nothing on the till", "Take the figs off the till, keep them on the website"):
+            with self.subTest(text=text):
+                self.assertEqual(route._removal_question(None, text, action, [product], None, {}), route.REMOVAL_QUESTION)
+
+    def test_till_as_until_does_not_name_the_till(self):
+        product = {"id": "fixture-figs", "name": "Figs"}
+        action = json.loads(act(playbook="remove_product", product=product["id"]))
+        self.assertIsNone(route._removal_question(None, "Take the figs listing off the site till Friday", action, [product], None, {}))
+        self.assertEqual(route._removal_question(None, "Take the figs listing off our till till Friday", action, [product], None, {}),
+                         "Should I take it off the till?")
+
+    def test_clover_in_the_product_name_does_not_name_the_till(self):
+        product = {"id": "fixture-honey", "name": "Clover honey"}
+        action = json.loads(act(playbook="remove_product", product=product["id"]))
+        self.assertIsNone(route._removal_question(None, "Remove the Clover honey listing", action, [product], None, {}))
+        other = [{"id": product["id"], "name": "Wildflower honey"}]
+        self.assertIsNone(route._removal_question(None, "Drop the clover honey listing", action, other, None, {}))
+        self.assertEqual(route._removal_question(None, "Remove the Clover honey listing from Clover", action, [product], None, {}),
+                         "Should I take it off the till?")
+
     def test_a_new_photo_for_a_listed_product_is_previewed_as_its_own_card_and_asking_again_keeps_the_code(self):
         chat, brain = self.chat()
         p = self.listed(chat)

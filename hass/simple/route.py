@@ -266,6 +266,15 @@ def _waiting(conv, chat, now) -> list:
 REMOVAL_QUESTION = "Do you mean taking it off the website or the till? Either change can be undone."
 REMOVE_ITEM = re.compile(r"(?:please )?(?:delete|remove) (?:the )?(.{1,80}?)(?: please)?[.!]?", re.I)
 CHOOSE_WHERE = re.compile(r"(?:(?:from|off|on) )?(?:the )?(website|site|till|clover|register|pos|inventory)(?: please)?[.!]?", re.I)
+REMOVE_DESTINATION = re.compile(r"\b(?:from|off|on|in) (?:the )?(website|site|till|clover|register|pos|inventory)\b", re.I)
+# "Off the till" names a place, "off the site till Friday" a time. "From Clover" names a place, "clover honey" food.
+TILL_PLACE = (r"\b(?:(?:the|my|our|your|this) (?:tills?|inventory)|"
+              r"(?:from|off|on|in|at|out of) (?:(?:the|my|our) )?(?:clover|inventory)|registers?|pos|point of sale)\b")
+TILL_DESTINATION_WORD = re.compile(TILL_PLACE, re.I)
+# "Keep them on the till" and "not the till" say that the till stays. "Don't keep them on the till" doesn't.
+TILL_STAYS = re.compile(r"(\b(?:don['\u2019]?t|do not|never|no longer|stop) )?\b(?:(?:keep|keeping|leave|leaving)"
+                        r"(?: (?!(?:but|and|then|website|site|off|from|remove|delete|take|pull|drop|nothing|none|no|not)\b)[\w'\u2019-]+){0,6}?"
+                        r"|not(?: (?:from|off|on|in|at))?) " + TILL_PLACE, re.I)
 
 
 def _removal_question(conv, text, action, products, now, state):
@@ -275,6 +284,18 @@ def _removal_question(conv, text, action, products, now, state):
             action["say"] == brain_mod.EVIDENCE_ASK or re.search(r"\b(till|clover|register)\b", action["say"], re.I))):
         return None
     text = " ".join(text.split())
+    if name == "remove_product" and action["action"] == "playbook":
+        product = next((p for p in products if p["id"] == action["fields"].get("product")), None)
+        destination = text
+        if product:
+            # Exclude one literal product name such as "Clover honey". A second "Clover" can still name the till.
+            label = re.escape(" ".join(product["name"].split()))
+            destination = re.sub(rf"(?<!\w){label}(?!\w)", "", destination, count=1, flags=re.I)
+        rest = TILL_STAYS.sub(lambda m: m[0] if m[1] else "", destination)
+        if re.search(r"\b(?:website|site|listing)\b", rest, re.I):
+            destination = rest
+        if TILL_DESTINATION_WORD.search(destination):
+            return REMOVAL_QUESTION if re.search(r"\b(?:website|site)\b", destination, re.I) else "Should I take it off the till?"
     choice = CHOOSE_WHERE.fullmatch(text) if state.get("question") == REMOVAL_QUESTION else None
     if choice and action["action"] == "playbook" and (_last(state) or "").endswith(REMOVAL_QUESTION):
         # A place alone can resolve the preceding question, never change the target or make removal permanent.
@@ -283,9 +304,9 @@ def _removal_question(conv, text, action, products, now, state):
     else:
         choice = None
     request = REMOVE_ITEM.fullmatch(text)
-    # "Clover honey" can be a product name. "Honey from Clover" names a destination.
-    if not request or re.search(r"\b(?:listing|(?:from|off|on|in) (?:the )?(?:website|site|till|clover|register|pos|inventory))\b",
-                                request[1], re.I):
+    if not request:
+        return None
+    if REMOVE_DESTINATION.search(request[1]) or re.search(r"\blisting\b", request[1], re.I):
         return None
     from hass.clover import reads
     from hass.clover.mapper import norm_name

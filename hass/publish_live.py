@@ -1332,6 +1332,57 @@ class LiveEditor(conversation.Editor):
                 except (OSError, ValueError): return False
         return matched and (limit is None or max(len(paths), len(removed)) <= limit)
 
+    @staticmethod
+    def standing(j, entries):
+        """What proves every changed file of j today: (j with the newest released bytes of each, those a later release removed, whether
+        any release landed later, whether each release that replaced or removed one is live). No file ever leaves the proof."""
+        manifest, gone, settled = dict(j['manifest']), set(), True
+        later = [e for e in entries if e['seq'] > j['seq'] and e['state'] in journal.LANDED]  # entries come in release order
+        for e in later:
+            for rel in j['manifest']:
+                if rel in e['manifest']:
+                    manifest[rel] = e['manifest'][rel]
+                    gone.discard(rel)
+                elif rel in e.get('removed', ()):
+                    manifest.pop(rel, None)
+                    gone.add(rel)
+                else: continue
+                settled = settled and e['state'] == 'live'
+        return {**j, 'manifest': manifest}, sorted(gone), bool(later), settled
+
+    def proved(self, j, entries, visitor, limit=PROOF_FILES):
+        """live_matches for j as it should be served today; once a release landed later, always at both addresses."""
+        now, gone, followed, settled = self.standing(j, entries)
+        return settled and self.live_matches({**now, 'removed': [*j.get('removed', ()), *gone]}, visitor=visitor or followed, limit=limit)
+
+    def kept_copies(self, j, entries):
+        """The removed files the visitor address still serves, when an unconfirmed release waits only for its host to drop such kept
+        copies; None when anything else is open or a check cannot be made, so None holds the next release. Cloudflare Pages serves
+        a removed file at its exact old address for up to a week, per data centre, and no cache purge clears it. Proof: every
+        changed file is right at both addresses, each removed file is gone at the probe address, and the visitor address answers
+        gone or exactly the old bytes. The release itself stays open until live_matches sees both addresses gone."""
+        removed = j.get('removed') or []
+        if j['state'] != 'unconfirmed' or not removed or max(len(removed), len(j['manifest'])) > PROOF_FILES: return None
+        now, gone, _followed, _settled = self.standing(j, entries)  # a later release that is still open is judged here by itself
+        if not self.live_matches({**now, 'removed': gone}, visitor=True): return None
+        served = []
+        for rel in removed:
+            probe = self.live_url(rel, j)
+            for url in (probe, probe.partition('?')[0]):
+                try: data = self.fetch(url, self.cfg['liveUrl'])
+                except urllib.error.HTTPError as exc:
+                    with exc:
+                        if exc.code not in (404, 410): return None
+                    continue
+                except (OSError, ValueError): return None
+                if url == probe: return None
+                try: old = subprocess.run(['git', '-C', str(self.site), '--no-replace-objects', 'cat-file', 'blob', f"{j['site_before']}:{rel}"],
+                                          capture_output=True, check=True, timeout=60).stdout
+                except (OSError, subprocess.SubprocessError): return None
+                if data != old: return None
+                served.append(rel)
+        return served
+
     def _reverted_matches(self, j):
         """Build the reverse proof from pinned Git objects, not mutable checkout bytes or forward digests."""
         before, after = j['site_before'], j['site_commit']
@@ -1401,7 +1452,7 @@ class LiveEditor(conversation.Editor):
                     if notify: self.notify(j)
                     continue
                 age = (self.clock() - journal.instant(j.get('pushed_at', j['at']))).total_seconds()
-                facts['matches'] = self.live_matches(j) if age <= 72 * 3600 else False
+                facts['matches'] = self.proved(j, entries, visitor=False) if age <= 72 * 3600 else False
                 facts['expired'] = age >= self.cfg['verifyMinutes'] * 60
                 fields['checked_at'] = self.clock().isoformat()
                 fields['unchecked'] = sorted(j['manifest'])[PROOF_FILES:]
@@ -1524,9 +1575,12 @@ class LiveEditor(conversation.Editor):
             if not (command == 'resolve' and resolution in ('live', 'reverted')):
                 self._reconcile()
             books, entries = self.load()
-            if command == 'status': return {'result': 'ok', **books, 'caps_used': self.cap_used(books), 'open': [{'change_id': j['change_id'], 'state': j['state']} for j in entries if j['state'] not in journal.CLOSED]}
+            waiting = [j for j in entries if j['state'] not in journal.CLOSED]
+            kept = {j['change_id']: self.kept_copies(j, entries) for j in waiting} if command in ('status', 'baseline') else {}
+            if command == 'status': return {'result': 'ok', **books, 'caps_used': self.cap_used(books), 'open': [{'change_id': j['change_id'], 'state': j['state']} for j in waiting],
+                                            'kept_copies': {cid: served for cid, served in kept.items() if served is not None}}
             if command == 'baseline':
-                if self.stopped() or any(j['state'] not in journal.CLOSED for j in entries): return {'result': 'held'}
+                if self.stopped() or None in kept.values(): return {'result': 'held'}
                 if self.cap_used(books) >= self.cfg['dailyCap']: return {'result': 'cap'}
                 if confirm:
                     self.interval(books)
@@ -1534,6 +1588,7 @@ class LiveEditor(conversation.Editor):
                 self.site_state(books['last_site_commit'])
                 head = self.git('rev-parse', 'HEAD', cwd=self.wt)
                 files = self.build(head, self.day(), 'baseline', 'baseline', checks=True, **({'keep_layout': True} if keep_layout else {}))
+                if any(rel in files for j in waiting for rel in j['removed']): return {'result': 'held'}  # its absence could never be proved
                 manifest = manifest_code(files)
                 old = self.tree()
                 risks = baseline_privacy(files, old, 'hass baseline: ' + head, self.private_values())
@@ -1546,6 +1601,7 @@ class LiveEditor(conversation.Editor):
                     changed, removed = sum(old.get(rel) != data for rel, data in files.items()), len(old.keys() - files.keys())
                     return {'result': 'preview', 'paths': len(files), 'privacy': risks, 'manifest': manifest, 'preview_dir': str(shown), 'writer_head': head,
                             'changed': changed, 'removed': removed, 'needs_resolve': max(changed, removed) > PROOF_FILES,  # True: it stays open until `resolve`
+                            'kept_copies': kept,  # releases that stay open, each with the removed files its host still serves
                             'new_layout': not keep_layout and self._pending_counter(self.wt)}  # True: a card layout nobody released yet rides along
                 cid = 'chg-' + sha((head + manifest + self.clock().isoformat()).encode())[:12]
                 j = dict(change_id=cid, code=manifest, kind='baseline', orig=None, draft_hash=manifest, writer_before=head,
@@ -1582,8 +1638,9 @@ class LiveEditor(conversation.Editor):
                     self.site_state(j['site_before'])  # Git may have drifted while serving the proof.
                 else:
                     try:
-                        confirmed = (self.remote() == j['site_commit'] and self.live_matches(j, visitor=True, limit=None)
-                                     and self.remote() == j['site_commit'])
+                        head = j['site_commit']
+                        if any(e['site_before'] == head and e['state'] in journal.LANDED for e in entries): head = books['last_site_commit']
+                        confirmed = self.remote() == head and self.proved(j, entries, visitor=True, limit=None) and self.remote() == head
                     except (OSError, ValueError, IndexError, subprocess.SubprocessError): confirmed = False
                     if not confirmed: return {'result': 'unconfirmed', 'change_id': cid}
                 self.books.write(j, 'live' if resolution == 'live' else 'reverted')

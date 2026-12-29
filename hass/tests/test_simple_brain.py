@@ -963,6 +963,18 @@ class Simple(unittest.TestCase):
         self.assertEqual(disposition, "proposed", said)
         self.assertEqual(len(self.waiting(chat)), 1)
 
+    def test_an_explicit_till_destination_cannot_prepare_a_website_hide(self):
+        chat, brain = self.chat()
+        product = self.listed(chat)
+        self.till(chat, (product["name"], "3"))
+        for destination in ("the till", "Clover", "the site or from Clover"):
+            with self.subTest(destination=destination):
+                brain.raws = [act(playbook="remove_product", product=product["id"])]
+                result, replies = self.say(chat, f"Remove the {product['name']} listing from {destination}")
+                self.assertEqual(result, "question", replies)
+                self.assertFalse(self.waiting(chat))
+        self.assertFalse(chat.drafts())
+
     def test_a_new_photo_for_a_listed_product_is_previewed_as_its_own_card_and_asking_again_keeps_the_code(self):
         chat, brain = self.chat()
         p = self.listed(chat)

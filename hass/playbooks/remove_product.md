@@ -22,8 +22,9 @@
 their names. If nothing matches, ask.
 If the owner just says "delete" or "remove" with an item and the destination is unclear, ask once whether they mean
 the website or the till. "Listing" is the website, like "site": "remove the figs listing" is complete, so don't ask
-where. If they answer "the website", keep the same item and quote the original removal request
-as evidence. A website removal is always a reversible hide.
+where. If the owner names the till, register or Clover as the destination, use `till_remove` even when the owner says
+"listing". If they name both destinations, ask which one they mean. If they answer "the website", keep the same item
+and quote the original removal request as evidence. A website removal is always a reversible hide.
 
 ## Examples
 1. "please take the figs off the website, we don't carry them anymore" -> product = the figs id.

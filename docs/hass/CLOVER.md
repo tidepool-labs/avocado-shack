@@ -157,7 +157,27 @@ G's standing fleet rule is that no agent handles credentials; this design keeps 
   by it. So the file is owned by that service user, mode 600 (root can still read it; no other account can). If G wants a root-owned file, the alternative
   is a systemd `LoadCredential=` unit setting, which needs root and a decision from G; it is not chosen here.
 
-## Scope since 2026-12-22 (Graham)
+## Sales access from December 28, 2026
+
+For sales the owner creates **one** dedicated key with Read checked for
+Inventory, Merchant, Orders and Payments. Leave Customers, Employees and
+every Write box clear. This supersedes broader plans below. Use the dedicated
+`clover.salesTokenFile` setting, separate from both inventory files.
+
+The owner runs `hass/clover/sales_setup.py` in a private terminal after the
+operator configures that path. `save` prompts with echo disabled and refuses
+overwrites. `check` reads one short order window and reports only success or a
+fixed reason. It saves no orders. It cannot certify which other boxes the
+owner selected. `remove` removes only the dedicated local copy. Revoke access
+at Clover as well when retiring the key. Never pass a key as an argument.
+
+The [orders request](https://docs.clover.com/dev/reference/ordergetorders)
+asks for line items and refunds. Only named sales fields cross the JSON reader.
+The inventory client remains unchanged. The sales client has no direct payments,
+customer or staff call and no write method. Only an explicit private sync
+can populate its event database. Installation configures no timer or public feed.
+
+## Earlier scope from December 22, 2026
 
 Graham, 2026-12-22: "I want Hass to have full read/write access to everything in clover", and a console where Mike "can see all of the store details and sales and
 everything". This section wins where older text below says "inventory only".
@@ -170,8 +190,7 @@ everything". This section wins where older text below says "inventory only".
   Removing something stays "hide" or "switch off"; a permanent delete needs its own decision.
 * **Still out, until Graham decides separately: anything that moves money.** Taking, changing or refunding a payment, voids, stored cards, making, changing, discounting
   or deleting an order, payment types, gift cards, subscriptions. The boxes *Orders: Write*, *Payments: Write* and *Ecommerce* are never ticked.
-* **Keys:** one more key with every Read box, one more with the Write boxes for Customers, Employees, Inventory and Merchant. Mike makes them; each goes into its own private
-  file under the credential rule above. The key for sales can't write, so a mistake in the sales code can't change an order.
+* **Keys:** use the December 28 sales scope above. No additional grants follow from this plan.
 * **Where it shows:** the owner's private chat and a console behind a sign-in for Mike and Graham. The public pages never show a cost, a count, a sale, a customer or an
   employee. Customer and employee details are never sent to a model; card details are never read.
 * **Nothing opens by this text.** The client still refuses every path that is not in its list. Each feature adds only its own paths, in its own reviewed PR, with a test that the
@@ -397,8 +416,9 @@ unchanged. "Got more honey in" with a linked product asks "How many came in?" (a
 * **When Clover is unreachable** (network down, 5xx after retries, 429 after retries, 401 after the token is revoked or expired): reads answer from the cache with the label above; **writes are refused** ("I can't reach the till, so nothing
   was changed") and a 401 is reported as a health problem to the operator by reason word only (the token is never mentioned). The site and the rest of Hass are unaffected.
 * **Privacy:** only the read endpoints above are ever called (HASS-CLOVER-2: the allow-list is exactly the merchant's basic record, items, item stocks,
-  categories, item labels (`/tags`) and sets of choices (`/modifier_groups`); a test pins it) (the client refuses `/orders`, `/payments`, `/customers`, `/employees`, `/refunds`, anything else, any other method, any other host). `hass/clover/sales.py` has a client of its own that can GET `/orders` and nothing else, with a key of its own (`salesTokenFile`, one that can't write). `cli.py sales sync` puts the sales events in `<state>/clover/sales/` (0700/0600, not in the nightly backup). There is no key yet, and no timer, chat or page uses it. Sales and customer data are not
-  requested today ("Scope since 2026-12-22" says what may be added, one reviewed PR at a time); nothing leaves the box except the HTTPS requests to the Clover host, and no model is involved (section 4). Logs carry the path template and the status number only. `status` shows counts of items, never prices.
+  categories, item labels and sets of choices). Only the dedicated client above can read orders.
+  `cli.py sales sync` keeps projected events in `<state>/clover/sales/` (0700/0600, excluded from nightly backups).
+  Logs carry the path template and status number only. No model is involved.
 
 ## 7. Rollout and who does what
 

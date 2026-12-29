@@ -255,6 +255,8 @@ def sales_cmd(args, transport=None, sleep=time.sleep, monotonic=time.monotonic, 
             raise Stop({"result": "sales", "problem": "since"})
         if _same_file(clover.sales_token_file, clover.effective_write_token_file):   # two names for the key that can write; it is not opened
             raise Stop({"result": "token", "problem": "write-key"})
+        if _same_file(clover.sales_token_file, clover.token_file):
+            raise Stop({"result": "token", "problem": "inventory-key"})
         try:
             token = credential.load_token(clover.sales_token_file)
         except credential.CredentialError as exc:

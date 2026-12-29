@@ -245,11 +245,22 @@ class SalesCommandTests(StoreCase):
         self.assertEqual(self.run_cli("sales", "sync", "--since", "2026-11-01", transport=register)[:2], (2, {"result": "token", "problem": "write-key"}))
         self.assertEqual(register.seen, [])
 
+    def test_sales_refuses_an_inventory_alias_before_reading(self):
+        alias = self.secret_dir / "second-name"
+        os.link(self.sales_file, alias)
+        block = self.block(salesTokenFile=str(self.sales_file))
+        block["tokenFile"] = str(alias)
+        self.write_host(block)
+        register = Register([])
+        outcome = self.run_cli("sales", "sync", transport=register)
+        self.assertEqual(outcome[:2], (2, {"result": "token", "problem": "inventory-key"}))
+        self.assertEqual(register.seen, [])
+
     def test_the_setting(self):
         block = self.block(writeTokenFile="/keys/write")
         self.assertEqual(from_settings({**block, "salesTokenFile": "/keys/sales"}).sales_token_file, "/keys/sales")
         self.assertEqual(from_settings(block).sales_token_file, "")
-        for bad in ("keys/sales", "/keys/write", "", 5, None):
+        for bad in ("keys/sales", "/keys/write", block["tokenFile"], "", 5, None):
             with self.subTest(bad=bad), self.assertRaises(ConfigProblem) as caught:
                 from_settings({**block, "salesTokenFile": bad})
             self.assertEqual(caught.exception.fields, ("salesTokenFile",))

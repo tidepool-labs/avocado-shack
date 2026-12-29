@@ -25,17 +25,14 @@
 /storefront-mockup/assets/catalog/
 /storefront-mockup/assets/products/*.png
 
-# Local backup and migration output
-/reports/hermes-handoff/transfer-*.log
-/reports/hermes-handoff/private-*
-
-# Retained locally, not part of the public checkout. Keep source and QA scripts tracked.
-/reports/hass-chaos/
-/reports/hermes-handoff/OWNER_AND_PRODUCT_BRIEF.txt
-/reports/hermes-handoff/archive-verification.json
-/reports/hermes-handoff/migration-api-verification.json
-/reports/hiking-club/catalog-hike-installed-20261028.json
-/reports/hiking-club/catalog-hike-qa-20261028.json
-/reports/hiking-club/map-private-installation-20261027.json
-/reports/hiking-club/map-upgrade-qa-20261027.json
-/reports/hiking-club/qa-20261027.json
+# Reports are local only, not part of the public checkout. The five kept here are used by a test or a working instruction.
+/reports/*
+!/reports/site-contrast-2026-11.md
+!/reports/hermes-handoff/
+/reports/hermes-handoff/*
+!/reports/hermes-handoff/backup-community.py
+!/reports/hiking-club/
+/reports/hiking-club/*
+!/reports/hiking-club/TRAIL_MAP_SOURCES.txt
+!/reports/hiking-club/build-trail-data.py
+!/reports/hiking-club/map-qa.cjs

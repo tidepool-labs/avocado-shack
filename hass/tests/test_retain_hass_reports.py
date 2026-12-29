@@ -9,7 +9,8 @@ import tempfile
 import unittest
 
 HELPER = Path(__file__).resolve().parents[2] / "tools" / "retain_hass_reports.py"
-REPORTS = runpy.run_path(str(HELPER))["REPORTS"]
+KEPT = runpy.run_path(str(HELPER))["KEPT"]
+REPORTS = ("reports/a page.md", "reports/hass/cards/one.png", "reports/hermes-handoff/old.json")
 
 
 class RetainHassReportsTests(unittest.TestCase):
@@ -28,7 +29,10 @@ class RetainHassReportsTests(unittest.TestCase):
             report = self.repo / name
             report.parent.mkdir(parents=True, exist_ok=True)
             report.write_bytes(content)
-        self.git("add", "--", *REPORTS)
+        for name in KEPT:
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / name).write_text("stays tracked\n")
+        self.git("add", "--", *REPORTS, *KEPT)
         self.git("commit", "-qm", "tracked synthetic reports")
 
     def git(self, *args):
@@ -42,8 +46,11 @@ class RetainHassReportsTests(unittest.TestCase):
         base = self.git("rev-parse", "HEAD").decode().strip()
         self.git("switch", "-qc", "report-removal")
         self.git("rm", "-q", "--", *REPORTS)
+        (self.repo / "tools").mkdir()
+        (self.repo / "tools" / HELPER.name).write_bytes(HELPER.read_bytes())
         (self.repo / ".gitignore").write_text("\n".join(REPORTS) + "\n")
-        self.git("add", ".gitignore")
+        (self.repo / KEPT[0]).write_text("stays tracked, newer\n")  # an ordinary change, needs no archive
+        self.git("add", ".gitignore", KEPT[0], "tools")
         self.git("commit", "-qm", "stop tracking synthetic reports")
         target = self.git("rev-parse", "HEAD").decode().strip()
         self.git("switch", "-qc", "existing-clean-checkout", base)
@@ -58,10 +65,18 @@ class RetainHassReportsTests(unittest.TestCase):
             "python3": sys.executable,
             "PRIVATE_DIR/retain_hass_reports.py": str(HELPER),
             "CHECKOUT_ROOT": str(self.repo),
-            "PRIVATE_DIR/reports-before-996": str(self.backup),
+            "PRIVATE_DIR/reports-archive": str(self.backup),
             "APPROVED_TARGET_SHA": target,
         }
         return subprocess.run([substitutions.get(arg, arg) for arg in args], capture_output=True, text=True)
+
+    def test_the_page_takes_the_helper_from_the_target(self):
+        # An older helper knows only the 19 names of #996: it checks those and lets the update delete every other report.
+        _, target = self.prepare_report_removal()
+        page = (HELPER.parents[1] / "docs/hass/REPORT-RETENTION.md").read_text()
+        command, = (part for part in page.split("`") if part.startswith("git show "))
+        git, *args = shlex.split(command.replace("APPROVED_TARGET_SHA", target))
+        self.assertEqual(self.git(*args), HELPER.read_bytes())
 
     def test_plain_fast_forward_removes_unarchived_reports(self):
         _, target = self.prepare_report_removal()
@@ -99,6 +114,8 @@ class RetainHassReportsTests(unittest.TestCase):
         self.assertIn(f"verifying {len(REPORTS)} affected", result.stdout)
         self.assertEqual(self.git("rev-parse", "HEAD").decode().strip(), target)
         self.assertEqual(self.git("ls-files", "--", *REPORTS), b"")
+        self.assertEqual(self.git("ls-files", "--", "reports").decode().split(), sorted(KEPT))
+        self.assertEqual((self.repo / KEPT[0]).read_text(), "stays tracked, newer\n")
         self.assertTrue((self.backup / "COMPLETE").is_file())
         for name, content in self.data.items():
             with self.subTest(name=name):
@@ -153,6 +170,10 @@ class RetainHassReportsTests(unittest.TestCase):
         self.assertFalse(self.backup.exists())
         source.symlink_to(self.repo / REPORTS[0])
         self.assertNotEqual(self.retain().returncode, 0)
+        self.assertFalse(self.backup.exists())
+        source.unlink()
+        self.git("rm", "-q", "--cached", "--", REPORTS[-1])  # a removal that is not committed yet: reconcile first
+        self.assertIn("reconcile", self.retain().stderr)
         self.assertFalse(self.backup.exists())
 
 

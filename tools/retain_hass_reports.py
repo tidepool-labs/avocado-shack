@@ -9,26 +9,12 @@ import subprocess
 import sys
 
 
-REPORTS = (
-    "reports/hass-chaos/CHAOS-REPORT.md",
-    "reports/hass-chaos/FIX-PLAN.md",
-    "reports/hass-chaos/cards/approve-yes-please-t2.png",
-    "reports/hass-chaos/cards/edit-no-wait-t2.png",
-    "reports/hass-chaos/cards/edit-source-miners-t2.png",
-    "reports/hass-chaos/cards/intake-glue-caption-t1.png",
-    "reports/hass-chaos/cards/intake-jam-organic-t1.png",
-    "reports/hass-chaos/cards/intake-nonfood-candle-t1.png",
-    "reports/hass-chaos/transcripts-compact.txt",
-    "reports/hass-chaos/transcripts-full.txt",
-    "reports/hass-chaos/transcripts-text-openers.txt",
-    "reports/hermes-handoff/OWNER_AND_PRODUCT_BRIEF.txt",
-    "reports/hermes-handoff/archive-verification.json",
-    "reports/hermes-handoff/migration-api-verification.json",
-    "reports/hiking-club/catalog-hike-installed-20261028.json",
-    "reports/hiking-club/catalog-hike-qa-20261028.json",
-    "reports/hiking-club/map-private-installation-20261027.json",
-    "reports/hiking-club/map-upgrade-qa-20261027.json",
-    "reports/hiking-club/qa-20261027.json",
+KEPT = (  # used by a test or a working instruction; everything else under reports/ is local only
+    "reports/hermes-handoff/backup-community.py",
+    "reports/hiking-club/TRAIL_MAP_SOURCES.txt",
+    "reports/hiking-club/build-trail-data.py",
+    "reports/hiking-club/map-qa.cjs",
+    "reports/site-contrast-2026-11.md",
 )
 
 
@@ -38,6 +24,11 @@ class RetentionError(Exception):
 
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL)
+
+
+def report_paths(listing):
+    """The report names in a NUL-separated Git listing, without the files that stay tracked."""
+    return sorted(set(filter(None, map(os.fsdecode, listing.split(b"\0")))) - set(KEPT))
 
 
 def same_bytes(source, copy):
@@ -78,15 +69,15 @@ def regular_file(path):
 def backup(worktree, destination):
     repo = checkout_root(worktree)
     target = private_destination(repo, destination)
-    tracked = git(repo, "ls-files", "-z", "--", *REPORTS).split(b"\0")
-    if sorted(tracked) != sorted([b"", *(os.fsencode(path) for path in REPORTS)]):
-        raise RetentionError("Expected all 19 paths tracked; stop and reconcile the checkout before updating.")
-    for path in REPORTS:
+    paths = report_paths(git(repo, "ls-files", "-z", "--", "reports"))
+    if not paths or paths != report_paths(git(repo, "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", "reports")):
+        raise RetentionError("Expected the committed report paths tracked; stop and reconcile the checkout before updating.")
+    for path in paths:
         regular_file(repo / path)
 
     target.mkdir(mode=0o700)  # exclusive: never overwrite a prior or incomplete backup
     os.umask(0o077)
-    for path in REPORTS:
+    for path in paths:
         dest = target / path
         dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(repo / path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -99,6 +90,7 @@ def backup(worktree, destination):
                 if not same_bytes(source, copy):
                     raise RetentionError("A backup file did not match the working file.")
     (target / "COMPLETE").touch(exist_ok=False)
+    return len(paths)
 
 
 def advance(worktree, destination, revision):
@@ -111,9 +103,9 @@ def advance(worktree, destination, revision):
     if git(repo, "status", "--porcelain=v1", "--untracked-files=no"):
         raise RetentionError("Reconcile tracked changes before updating.")
     # Protect changes to currently tracked report paths, including removals and renames.
-    tracked = set(git(repo, "ls-tree", "-r", "--name-only", "-z", head, "--", *REPORTS).split(b"\0"))
-    changed = set(git(repo, "diff", "--no-renames", "--name-only", "-z", head, target, "--", *REPORTS).split(b"\0"))
-    affected = sorted(os.fsdecode(path) for path in (tracked & changed) if path)
+    tracked = report_paths(git(repo, "ls-tree", "-r", "--name-only", "-z", head, "--", "reports"))
+    changed = report_paths(git(repo, "diff", "--no-renames", "--name-only", "-z", head, target, "--", "reports"))
+    affected = sorted(set(tracked) & set(changed))
     if affected:
         archive = private_destination(repo, destination)
         marker = archive / "COMPLETE"
@@ -144,7 +136,7 @@ def main():
             count = advance(args.worktree, args.archive_directory, args.advance)
             print(f"Advanced to the approved commit after verifying {count} affected local reports.")
             return 0
-        backup(args.worktree, args.archive_directory)
+        count = backup(args.worktree, args.archive_directory)
     except RetentionError as exc:
         print(f"Backup not verified; do not update. {exc}", file=sys.stderr)
         return 1
@@ -152,7 +144,7 @@ def main():
         print("Backup not verified; do not update. Check the inputs and use a new destination for any retry.",
               file=sys.stderr)
         return 1
-    print(f"Verified {len(REPORTS)} local report copies; COMPLETE written. Checkout unchanged.")
+    print(f"Verified {count} local report copies; COMPLETE written. Checkout unchanged.")
     return 0
 
 

@@ -44,7 +44,7 @@ Hass repeats the same call until `waiting` and `unsure` are 0. Each reader who s
 
 - **Free plan:** an issue fills a day up to 75 mails, so that sign-ups still get theirs. The rest waits: call again the next day (Resend's day starts at midnight UTC). An issue can go out until 14 days after its date, about 1,000 readers. On Resend's paid plan raise `all` and `news` in `MAILS`; one call still sends at most 100.
 - **`stopped`** is mostly Resend's own word for a no, for example `daily_quota_exceeded`. After the first try of a batch nobody in it got it, and they are `waiting` again; after a second try they stay `unsure`.
-- **`unsure`:** no clear answer came. Call again within 23 hours: Resend doesn't send the same batch twice. Later it counts as sent, so somebody may miss an issue, but nobody gets it twice.
+- **`unsure`:** no clear answer came. Call again within 23 hours: Resend doesn't send the same batch twice. Five minutes after that it counts as sent, so somebody may miss an issue, but nobody gets it twice.
 - **Once begun, the words are fixed.** Another text under the same date is refused, and so is an older issue.
 - **One issue after the other:** while a batch of an earlier issue has no clear answer, the newer one waits (`stopped` says so). Call the earlier one again; without that the newer one waits 23 hours and 5 minutes.
 - This service can't know that Mike said yes. Hass must hold his yes to exactly these words before it calls.

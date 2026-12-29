@@ -414,6 +414,12 @@ test("a newer issue waits while a batch of an earlier one is on its way or witho
   assert.equal((await send(s, older)).sent, 3);
   assert.deepEqual([(await send(s, newer)).sent, order(s)], [3, "old,old,old,new,new,new"]);
 
+  s = shop(); await s.ask("/api"); readers(s, 3);   // the last try is on its way when the 23 hours end, and both issues are called meanwhile
+  s.here.batch = ["is down", async () => { mock.timers.setTime(Date.now() + 3 * 60e3); meanwhile = [await send(s, older), await send(s, newer)]; }];
+  await send(s, older);
+  await at((23 * 60 - 1) / 1440, () => send(s, older));
+  assert.deepEqual([meanwhile, order(s), s.here.tries], [[{ ...WAITS, unsure: 3, waiting: 0, stopped: null }, WAITS], "old,old,old", 2]);
+
   s = shop(); await s.ask("/api"); readers(s, 3);
   s.here.batch = "is down"; await send(s, older); s.here.batch = "";
   assert.deepEqual([(await at((23 * 60 + 6) / 1440, () => send(s, newer))).sent, order(s)], [3, "new,new,new"]);

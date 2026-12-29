@@ -200,10 +200,11 @@ async function issue(env, { list, id, subject, text }) {
   const db = await store(env), words = await print(JSON.stringify([subject, text]));
   await db.prepare("INSERT INTO issues VALUES (?, ?, ?) ON CONFLICT DO NOTHING").bind(list, id, words).run();
   if ((await db.prepare("SELECT words FROM issues WHERE list = ? AND id = ?").bind(list, id).first()).words !== words) throw new Told(409, "This issue began to go out with other words. Nothing was sent now.");
-  // A batch without a clear answer is tried again first, under its own key: Resend sends one key once within 24 hours. After that it counts as sent, for once is better than twice.
-  // For another issue that is so five minutes later: then no last try of it can still be on its way.
-  await db.prepare("UPDATE had SET sure = 1 WHERE at < ?1 - 300000 * (list <> ?2 OR id <> ?3)").bind(now - 23 * DAY / 24, list, id).run();
-  let { batch } = await db.prepare("SELECT batch FROM had WHERE list = ? AND id = ? AND NOT sure").bind(list, id).first() || {};
+  // A batch without a clear answer is tried again first, under its own key: Resend sends one key once within 24 hours. So it is tried for 23 hours. Five minutes later, when no last try can still
+  // be on its way, it counts as sent, whoever calls: once is better than twice.
+  const last = now - 23 * DAY / 24;
+  await db.prepare("UPDATE had SET sure = 1 WHERE at < ?").bind(last - 300000).run();
+  let { batch } = await db.prepare("SELECT batch FROM had WHERE list = ? AND id = ? AND NOT sure AND at >= ?").bind(list, id, last).first() || {};
   if (batch) await db.prepare("UPDATE had SET again = 1 WHERE batch = ?").bind(batch).run();
   else {
     batch = newKey();   // the readers are taken and counted in one transaction, before anything goes out: at most 100, as Resend takes them, and none once a newer issue has begun, or while a batch of another one is on its way

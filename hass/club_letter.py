@@ -25,7 +25,7 @@ TIMEOUT = 25   # seconds; the service itself waits up to 20 for the mail service
 SOON, LATER = timedelta(minutes=1), timedelta(hours=1)
 DAYS = 14   # the service takes a letter until then
 TABLE = ("CREATE TABLE IF NOT EXISTS club_letter(date TEXT PRIMARY KEY, chat TEXT NOT NULL, body TEXT NOT NULL, code TEXT NOT NULL, until TEXT NOT NULL,"
-         " state TEXT NOT NULL, next_at TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0, told INTEGER NOT NULL DEFAULT 0)")
+         " state TEXT NOT NULL, next_at TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0, told INTEGER NOT NULL DEFAULT 0, doubt TEXT)")
 ONE = "CREATE UNIQUE INDEX IF NOT EXISTS club_letter_one ON club_letter(state) WHERE state='going'"   # one letter at a time; stop and tick count on it
 
 
@@ -50,8 +50,8 @@ def _day(day):
     return f"{day:%B} {day.day}, {day.year}"
 
 
-def _people(n):
-    return "1 reader" if n == 1 else f"{n} readers"
+def _people(n, doubt=None):
+    return ("1 reader" if n == 1 else f"{n} readers") + (", but I got no clear answer for some of them" if doubt else "")
 
 
 def _row(conv, where, *args):
@@ -90,15 +90,15 @@ def _offer(conv, msg):
     if busy := _busy(conv):
         return busy
     if (row := _row(conv, "date=? AND state='done'", day.isoformat())):
-        return f"The letter of {_day(day)} already went to {_people(row['sent'])}."
+        return f"The letter of {_day(day)} already went to {_people(row['sent'], row['doubt'])}."
     code = f"{secrets.randbelow(9000) + 1000}"
     conv.db.execute(TABLE)
     conv.db.execute(ONE)
     conv.db.execute("INSERT INTO club_letter(date, chat, body, code, until, state, next_at) VALUES(?,?,?,?,?,'asked',?) ON CONFLICT(date) DO UPDATE SET"
                     " chat=excluded.chat, body=excluded.body, code=excluded.code, until=excluded.until, state='asked', told=0",
                     (day.isoformat(), msg.chat, body, code, (now + timedelta(seconds=conv.settings["approvalTtlSeconds"])).isoformat(), now.isoformat()))
-    first = json.loads(body)["text"].split("\n")[0]
-    return (f"This mails the letter of {_day(day)} to everyone who signed up for the newsletter. It begins:\n{voice.quote(first[:200])}\n"
+    mail = json.loads(body)   # he reads all of it: his yes is for these words
+    return (f"This mails the letter of {_day(day)} to everyone who signed up for the newsletter:\n\n{mail['subject']}\n\n{mail['text']}\n\n"
             f"A mail can't be taken back. To send it, reply {voice.quote('mail ' + code)}.")
 
 
@@ -121,7 +121,7 @@ def _stop(conv):
     if row is None:
         return "No letter is going out right now."
     conv.db.execute("UPDATE club_letter SET state='stopped' WHERE date=?", (row["date"],))
-    return f"Stopped. The letter had gone to {_people(row['sent'])}. What went out can't be taken back."
+    return f"Stopped. The letter had gone to {_people(row['sent'], row['doubt'])}. What went out can't be taken back."
 
 
 def _call(key, body):
@@ -142,30 +142,36 @@ def tick(conv):
     if row is None or datetime.fromisoformat(row["next_at"]) > now or conv._paused():
         return
     block, day, sent, state, words, told = _block(conv), date.fromisoformat(row["date"]), row["sent"], "going", None, row["told"]
+    doubt = row["doubt"]   # since when there is no clear answer. The service counts such a batch as sent after 24 hours, also when nobody got it
     if block is None:
         return
     try:
         if (_letter(conv) or (None, None))[1] != row["body"]:
-            state, words = "stopped", f"The letter on the website has changed, so I stopped mailing it. It had gone to {_people(sent)}."
+            state, words = "stopped", f"The letter on the website has changed, so I stopped mailing it. It had gone to {_people(sent, doubt)}."
         elif (shop_today(now) - day).days > DAYS:
-            state, words = "stopped", f"I stopped mailing the letter of {_day(day)} after {DAYS} days. It went to {_people(sent)}. Not everybody got it."
+            state, words = "stopped", f"I stopped mailing the letter of {_day(day)} after {DAYS} days. It went to {_people(sent, doubt)}. Not everybody got it."
         else:
             before = sent
             sent, waiting, unsure = _call(load_token(block["keyFile"]), row["body"])
+            sent = max(sent, before)   # it counts those who are on the list now; who got the letter and left was reached too
+            if unsure:
+                doubt = doubt or now.isoformat()
+            elif doubt and now - datetime.fromisoformat(doubt) < timedelta(hours=22):
+                doubt = None   # cleared up by a second try, not by the passing of time
             if not waiting and not unsure:
-                state, words = "done", f"The letter of {_day(day)} went to {_people(sent)}." if sent else "Nobody has signed up for the newsletter yet, so the letter went to nobody."
+                state, words = "done", f"The letter of {_day(day)} went to {_people(sent, doubt)}." if sent else "Nobody is on the newsletter list right now."
             pause = SOON if sent > before else LATER   # no step forward: the day's mails are used up, or no clear answer came
     except Exception as exc:  # noqa: BLE001 - the kind only, never what the service wrote
         code = exc.code if isinstance(exc, urllib.error.HTTPError) else None
         logging.getLogger("hass.club").error("mailing the letter: %s", code or type(exc).__name__)
-        pause = LATER
+        pause, doubt = LATER, doubt or now.isoformat()
         if code in (400, 409, 413):   # it will never take this one
-            state, words = "stopped", f"Our newsletter sign-up refused the letter, so I stopped. It had gone to {_people(sent)}. Please tell Graham."
+            state, words = "stopped", f"Our newsletter sign-up refused the letter, so I stopped. It had gone to {_people(sent, row['doubt'])}. Please tell Graham."
         elif not told:
             told, words = 1, "The letter isn't going out right now, because I get no clear answer from our newsletter sign-up. I'll keep trying every hour."
     if state == "going":
         now += pause
     with conv._tx(), conv._answer_to(row["chat"]):
         # He may have stopped it meanwhile, or approved other words for the same day: then this answer is about neither.
-        if conv.db.execute("UPDATE club_letter SET sent=?, state=?, next_at=?, told=? WHERE date=? AND body=? AND state='going'", (sent, state, now.isoformat(), told, row["date"], row["body"])).rowcount and words:
+        if conv.db.execute("UPDATE club_letter SET sent=?, state=?, next_at=?, told=?, doubt=? WHERE date=? AND body=? AND state='going'", (sent, state, now.isoformat(), told, doubt, row["date"], row["body"])).rowcount and words:
             conv._reply(words, long_ok=True)

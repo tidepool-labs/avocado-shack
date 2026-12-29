@@ -4,6 +4,7 @@ Run: python3 -B -m unittest hass.tests.test_club_letter
 Believable bugs caught: a letter mailed on the yes for the website, on an old code, for a stranger, or twice; other words mailed than those he approved; the
 rest still going out after an undo, a stop or a pause; "everybody has it" when readers still wait; a service that is down asked every second, or forgotten.
 """
+import contextlib
 import json
 import re
 import sqlite3
@@ -13,7 +14,7 @@ from unittest import mock
 import threading
 import unittest
 
-from hass import club, club_letter, editor
+from hass import club, club_letter, editor, relay
 from hass.skills import testkit
 from hass.tests import test_simple_brain as owner
 from hass.tests.test_conversation import ConversationTestCase, GROUP
@@ -82,7 +83,7 @@ class MailTheLetter(ConversationTestCase):
         for words in ("mail the newsletter", "Email the letter to the readers.", "mail out my newsletter to everyone"):
             kind, said = self.text(words)
             self.assertEqual(kind, "club-letter", words)
-        for part in ("Good evening from Cambria.", "everyone who signed up", "can't be taken back"): self.assertIn(part, said)
+        for part in ("Good evening from Cambria.\n\nMichael", "A letter from Michael, ", "everyone who signed up", "can't be taken back"): self.assertIn(part, said)
         self.assertEqual((self.round(), self.http.seen), ([], []))   # asked, not approved
         code = self.approved()
         self.assertEqual(self.http.seen, [])   # not inside his message's transaction
@@ -183,6 +184,33 @@ class MailTheLetter(ConversationTestCase):
         self.assertIn("went to 3 readers", self.round()[0])
         self.assertEqual([seen[2]["text"] for seen in self.http.seen], ["Good evening from Cambria.\n\nMichael", "Other words."])
 
+    def test_he_sees_the_whole_letter_and_it_can_be_handed_over(self):
+        self.letter(*["word " * 199 + "end."] * 4)   # 4,000 characters, the longest that Hass takes
+        said = self.text("mail the newsletter")[1]
+        self.assertEqual(said.count("end."), 4)
+        self.assertLess(len(said), relay.MAX_TEXT)
+
+    def test_no_clear_answer_is_not_reported_as_delivered(self):
+        """The service counts a batch without an answer as sent after 24 hours. Only an answer before that shows that it went."""
+        unsure, fine = (200, {"sent": 75, "waiting": 0, "unsure": 5}), (200, {"sent": 80, "waiting": 0, "unsure": 0})
+        for first, hours, doubt in ((unsure, 1, False), (unsure, 25, True), ((503, {}), 25, True)):
+            with self.subTest(first=first[0], hours=hours):
+                self.now += timedelta(days=1)
+                self.letter(f"Letter {hours} {first[0]}.", day=self.now.date().isoformat())
+                self.approved()
+                self.http.says = [first, fine]
+                with self.assertLogs("hass.club", "ERROR") if first[0] == 503 else contextlib.nullcontext(): self.round()
+                said = self.round(hours=hours)[0]
+                self.assertIn("went to 80 readers", said)
+                self.assertEqual("no clear answer for some of them" in said, doubt)
+                self.assertEqual("no clear answer for some of them" in self.text("mail the newsletter")[1], doubt)
+
+    def test_readers_who_left_since_were_still_reached(self):
+        self.approved()
+        self.http.says = [(200, {"sent": 75, "waiting": 5, "unsure": 0}), (200, {"sent": 0, "waiting": 0, "unsure": 0})]
+        self.round()
+        self.assertIn("went to 75 readers", self.round(minutes=1)[0])
+
     def test_one_letter_at_a_time(self):
         """Two are asked for before either is approved: the second yes has to wait, and a stop leaves nothing that starts again."""
         def code(): return re.search(r"mail (\d{4})", self.text("mail the newsletter")[1])[1]
@@ -219,7 +247,7 @@ class MailTheLetter(ConversationTestCase):
         self.assertEqual([self.round(hours=2), len(self.http.seen)], [[], 7])
         self.approved()
         self.http.says = [(200, {"sent": 0, "waiting": 0, "unsure": 0})]
-        self.assertIn("went to nobody", self.round()[0])
+        self.assertIn("Nobody is on the newsletter list right now", self.round()[0])
 
     def test_it_ends_after_fourteen_days_and_says_so(self):
         self.approved()

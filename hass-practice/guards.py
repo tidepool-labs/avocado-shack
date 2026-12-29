@@ -5,18 +5,21 @@ import re
 
 CENT_LIMIT = 1_000_000
 NUMBER = re.compile(r"(?<![\w$.,+/\-])(?P<currency>\$\s*)?(?P<value>[0-9]+(?:[.,][0-9]+)*)(?![\w/+-]|[.,]\d)")
-PRICE_ACTION = re.compile(r"\b(?:set|change|make|update|bump(?:ed)?|raise|lower|drop|adjust|mark|reduce|increase|bring)\b"
-                          r"|\bput\s+(?:the\s+)?price\b"
-                          r"|^\s*(?:(?:please|can you|could you)\s+)?price\b", re.I)
 UNSAFE = re.compile(r"\b(?:don['’]?t|do not|never|not|instead of|maybe|if|unless|or|between|tomorrow|percent|"
                     r"correction|corrected|later|tonight|next (?:week|month|year)|"
                     r"(?:on|this) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b"
                     r"|[%€£¥₹]", re.I)
-OTHER_PRICE = re.compile(r"^\s*(?:what|how much|is|do we|are we|check|compare)\b|\b(?:website|web\s+price|online)\b", re.I)
-PRICE_TARGET = re.compile(r"(?:\b(?:to|at|new price(?:\s+is)?|should be)\s*[:=]?|[:=])\s*$", re.I)
-PRICE_INFORMATION = re.compile(r"\b(?:current|existing|old|original|previous|was|cost|listed|says)\b", re.I)
+PRICE_ACTION = re.compile(
+    r"\s*(?:please[, ]+)?(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?)?"
+    r"(?:set|change|make|update|bump|raise|lower|drop|adjust|mark|reduce|increase|bring|price"
+    r"|put(?=\s+(?:the\s+)?(?:register\s+)?price\b))\s+"
+    r"(?:(?:the\s+)?(?:register\s+)?price\s+(?:(?:of|for|on)\s+)?)?"
+    r"(?:(?:the|sku|item(?:\s+sku)?)\s+)?", re.I)
+PRICE_TARGET = re.compile(
+    r"\s*(?:(?:to|at|down to|should be|needs to be)\s+"
+    r"|,?\s*new\s+(?:register\s+)?price(?:\s+(?:is|of))?\s*[:=]?\s*"
+    r"|[:=]\s*)?", re.I)
 SELL_PRICE_CUE = re.compile(r"\b(?:to|at|for|is|should be)\s*[:=]?\s*$", re.I)
-RELATIVE = re.compile(r"\b(?:by|from|between|up to|at most|at least|no more than)\b", re.I)
 NON_MONEY = re.compile(r"\s*(?:am|pm|oz|lbs?|kg|units?|cases?|packs?|cents?|%)\b", re.I)
 BUY = re.compile(r"\b(?:bought|paid|spent|purchase[ds]?|picked up|got|ordered|cost(?:s| me)?|wholesale)\b", re.I)
 PAID_AMOUNT = re.compile(r"(?:paid|spent|cost(?:s| me)?|wholesale)", re.I)
@@ -53,21 +56,20 @@ def cents(number):
 
 
 def price_change_amount(text, item_span, item_unit):
-    outside_item = text[:item_span.start()] + " " * len(item_span[0]) + text[item_span.end():]
-    numbers = list(NUMBER.finditer(outside_item))
-    if (len(numbers) != 1 or not PRICE_ACTION.search(outside_item) or UNSAFE.search(outside_item)
-            or OTHER_PRICE.search(outside_item) or RELATIVE.search(outside_item)
-            or PRICE_INFORMATION.search(outside_item)):
+    before, after = text[:item_span.start()], text[item_span.end():]
+    numbers = list(NUMBER.finditer(after))
+    if len(numbers) != 1 or not PRICE_ACTION.fullmatch(before) or UNSAFE.search(after):
         return None
     value = numbers[0]
-    suffix = outside_item[value.end():]
+    # Require the whole phrase to express a change to this exact item. An
+    # amount mentioned later as background does not supply the target.
+    if not PRICE_TARGET.fullmatch(after[:value.start()]):
+        return None
+    suffix = after[value.end():]
     unit = re.match(r"\s*(?:per\s+|/\s*)([a-zA-Z]+)", suffix, re.I)
     if (unit and unit[1].casefold() != (item_unit or "").casefold()) or NON_MONEY.match(suffix):
         return None
     if set(WORD.findall((suffix[unit.end():] if unit else suffix).casefold())) - PRICE_SUFFIX_WORDS:
-        return None
-    bare_after_item = value.start() >= item_span.end() and not text[item_span.end():value.start()].strip()
-    if not bare_after_item and not PRICE_TARGET.search(outside_item[:value.start()]):
         return None
     return cents(value)
 

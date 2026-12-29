@@ -20,7 +20,15 @@ EACH = r"(?:each(?: (?:item|unit))?|for each(?: (?:item|unit))?|apiece|per (?:it
 AMOUNT_TOKEN = re.compile(r"(?<![\w])(?:\$?\s*" + NUMBER + r"|"
                           + "|".join(NUMBERS) + r"|hundred|thousand|dollars?|bucks?|cents?)\b", re.I)
 RISKY_MATH = re.compile(r"[%€£¥₹+×÷=]|\b(?:minus|negative|plus|times)\b|(?:\d|\$)\s*[-–−/]\s*(?:\d|\$)", re.I)
-STOP = re.compile(r"\b(?:don['’]t|do not|never|unless|if|maybe|between|tomorrow|next (?:week|month|year))\b", re.I)
+STOP = re.compile(
+    r"\b(?:don['’]t|do not|never|unless|if|maybe|between|tomorrow|tonight|later|next \w+"
+    r"|(?:on|this) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b", re.I)
+REGISTER_CONFLICT = re.compile(
+    r"^\s*(?:what|how|is|are|was|were|did|does|should (?:i|we))\b"
+    r"|\b(?:worth|currently|already|current price|old price|used to|online|website)\b", re.I)
+MONEY_ROLE = re.compile(
+    r"\b(?P<purchase>bought|buy|paid|purchase|cost|wholesale|picked up|got)\b"
+    r"|\b(?P<selling>sell(?:ing)?|retail|list(?:ing)?|charge|put (?:it|them) out)\b", re.I)
 
 
 def mention(text, label):
@@ -112,3 +120,15 @@ def uncovered(text, spans):
     remainder = re.sub(r"\b(?:each|one) (?:item|jar|bottle|bag|pack|bar|piece)\b|\b(?:each|this|that) one\b",
                        " ", "".join(residue), flags=re.I)
     return bool(AMOUNT_TOKEN.search(remainder) or RISKY_MATH.search(remainder) or STOP.search(remainder))
+
+
+def money_role(text, span):
+    """Recognize adjacent role evidence so a quoted purchase cannot be used as retail."""
+    role = None
+    start = max(text.rfind(mark, 0, span.start()) for mark in (";", "\n", ". ")) + 1
+    for cue in MONEY_ROLE.finditer(text, start, span.start()):
+        role = cue.lastgroup
+    suffix = re.match(r"\s+(retail|wholesale|(?:purchase )?cost)\b", text[span.end():], re.I)
+    if suffix:
+        return "selling" if suffix[1].casefold() == "retail" else "purchase"
+    return role

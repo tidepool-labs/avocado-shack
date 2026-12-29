@@ -21,7 +21,7 @@ TODAY = "2026-01-15"
 PRODUCT = "Fixture Canary Pear"
 STORE = "Fixture Canary Market"
 ADDRESS = "Example Orchard Lane"
-ITEM_LINK = "https://theavocadoman.com/?item=invented-pilot-9#market"
+ITEM_LINK = "https://www.avoshack.com/?item=invented-pilot-9#market"
 
 
 class RenderedAnchorCheckTests(unittest.TestCase):

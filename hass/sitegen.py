@@ -593,6 +593,41 @@ def counter_card_layout(site: Path) -> dict[str, bytes]:
     return changes
 
 
+# The shop's public address (G, December 28, 2026). A release source opts in with ADDRESS_FILE, which holds exactly this
+# address; a source without it builds byte for byte as before, so an older release can still be rebuilt and undone.
+ADDRESS = "https://www.avoshack.com"
+ADDRESS_FILE = "home/address.txt"
+SITEMAP = "sitemap.xml"
+# Pages of the former site at this address: where each one leads now, and the words of its link. Small pages and not a
+# Pages _redirects file, because the live check proves a release by reading back the bytes of every published file.
+OLD_PATHS = {"hours": ("/#store-details", "Hours and location"), "about": ("/#visit", "About the shop"),
+             "inventory": ("/#market", "The food"), "gallery": ("/", "The shop"), "coming-soon": ("/", "The shop")}
+
+
+def _add_address(files: dict[str, bytes], template_dir: Path) -> None:
+    """Name each page's own address in it, and add the site map and the former site's paths. A page we publish wins over an old path."""
+    if _linked(template_dir, ADDRESS_FILE):
+        raise ValueError("publish: the address file must not be a symlink")
+    if not (template_dir / ADDRESS_FILE).exists():
+        return
+    if (template_dir / ADDRESS_FILE).read_bytes().strip() != ADDRESS.encode("ascii"):
+        raise ValueError("publish: the address file does not hold the shop's address")
+    pages = {rel: f"{ADDRESS}/{rel.removesuffix('index.html')}" for rel in sorted(files) if ("/" + rel).endswith("/index.html")}
+    for rel, url in pages.items():
+        head, anchor, rest = files[rel].partition(b'<meta charset="utf-8">')
+        if not anchor or anchor in rest or b'rel="canonical"' in rest:
+            raise ValueError(f"publish: cannot place the address in {rel}")
+        files[rel] = head + anchor + f'<link rel="canonical" href="{url}">'.encode("ascii") + rest
+    files[SITEMAP] = ('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+                      + "".join(f"<url><loc>{url}</loc></url>\n" for url in pages.values()) + "</urlset>\n").encode("ascii")
+    for path, (target, words) in OLD_PATHS.items():
+        files.setdefault(f"{path}/index.html", (
+            '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">'
+            f'<link rel="canonical" href="{ADDRESS}/"><meta name="viewport" content="width=device-width,initial-scale=1">\n'
+            f'<meta http-equiv="refresh" content="0; url={target}">\n<title>{words} · Avocado Shack</title>\n</head>\n'
+            f'<body><p><a href="{target}">{words}</a></p></body></html>\n').encode("utf-8"))
+
+
 CATALOG_CARD = "home/catalog-card.html"
 _CATALOG_GRID = re.compile(br'(<div class="products" id="catalog-grid">)</div>\s*<noscript><p class="micro">[^<]*(?:<a [^>]+>[^<]*</a>[^<]*)?</p></noscript>')
 _COUNTER_SHELVES = {"pantry", "dairy", "drinks", "eggs", "meat"}
@@ -790,6 +825,7 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
 
         for rel in [rel for rel in files if rel.endswith(".html")]:
             files[rel] = _MARKET_ASSET.sub(pin, files[rel])
+    _add_address(files, template_dir)
     return files
 
 

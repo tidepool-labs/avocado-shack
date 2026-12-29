@@ -129,14 +129,15 @@ def load_host(path, allow_port_zero=False) -> dict:
         except ConfigProblem as exc: bad += [f"clover.{f}" if f != "clover" else "clover" for f in exc.fields]
     if not bad and not peers and not _listen(raw["listen"], allow_port_zero)[0].is_loopback: bad.append("allowedPeers")
     if raw.get("approvals") == "live" or isinstance(raw.get('live'), list) and "site" in raw['live']:
-        from hass.publish_live import release_config
+        from hass.publish_live import LIVE_URLS, release_config
         try: raw["release"] = release_config(raw.get("release"))
         except ValueError as exc: bad.append(str(exc))
         for name in ("previewer", "pictures"):
             if raw.get(name) is not True: bad.append(name)
         try:
             settings = conversation.load_settings(Path(raw["state"]))
-            if settings.get("liveSite") != "theavocadoman.com": bad.append("liveSite")
+            # Says that the website is live, by either shop address. The checks and links use `release.liveUrl` alone, so one file switches.
+            if f"https://{settings.get('liveSite')}" not in LIVE_URLS: bad.append("liveSite")
             if settings.get("approvalNeedsCode") is not True: bad.append("approvalNeedsCode")
         except (conversation.ConfigError, KeyError, TypeError): bad.append("state")
     if bad: raise HostConfigError(bad)

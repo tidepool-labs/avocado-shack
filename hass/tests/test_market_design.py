@@ -8,6 +8,7 @@ import unittest
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from xml.etree import ElementTree
 
 from hass import publish_live, sitegen
 from hass.content_model import REPO_ROOT, SITE_DIR, load_and_validate
@@ -182,6 +183,54 @@ class Pages(unittest.TestCase):
     def test_the_card_layout_is_released_not_pending(self):
         # A pending layout makes the live writer refuse every product change (publish_live._pending_counter).
         self.assertEqual(sitegen.counter_card_layout(self.repo / "storefront-mockup"), {})
+
+    def with_address(self, content=None, text=sitegen.ADDRESS + "\n"):
+        opt_in = self.repo / "hass/templates" / sitegen.ADDRESS_FILE
+        self.addCleanup(opt_in.unlink, missing_ok=True)
+        opt_in.write_text(text, encoding="utf-8")
+        return sitegen.publish_files(content or self.content, self.repo, today=date(2026, 12, 28))
+
+    def test_the_address_adds_its_own_files_and_one_line_per_page_and_nothing_else(self):
+        files, own = self.with_address(), "https://www.avoshack.com/"
+        old = {f"{path}/index.html" for path in ("hours", "about", "inventory", "gallery", "coming-soon")}
+        self.assertEqual(files.keys() - self.files.keys(), old | {"sitemap.xml"})
+        want = {"index.html": own, "hike/index.html": own + "hike/", "newsletter/index.html": own + "newsletter/"}
+        for rel, before in self.files.items():  # so taking the file away again restores the site, and an older release rebuilds
+            line = f'<link rel="canonical" href="{want[rel]}">'.encode() if rel in want else b""
+            self.assertEqual((files[rel].replace(line, b"", 1), files[rel].count(b'rel="canonical"')), (before, bool(line)), rel)
+        tree = ElementTree.fromstring(files["sitemap.xml"])
+        self.assertCountEqual([loc.text for loc in tree.iter("{http://www.sitemaps.org/schemas/sitemap/0.9}loc")], want.values())
+        changed = [rel for rel in files if files[rel] != self.files.get(rel)]
+        self.assertLessEqual(len(changed), 10)  # publish_live.PROOF_FILES: more would leave the release open until a person resolves it
+
+    def test_every_old_path_leads_to_a_place_the_home_page_has(self):
+        files = self.with_address()
+        home = files["index.html"].decode("utf-8")
+        for path in sitegen.OLD_PATHS:
+            page = files[f"{path}/index.html"].decode("utf-8")
+            with self.subTest(path=path):
+                [target] = re.findall(r'<meta http-equiv="refresh" content="0; url=/(?:#([\w-]+))?">', page)
+                self.assertIn(f'<a href="/{"#" + target if target else ""}">', page)  # for a browser that does not forward
+                self.assertEqual(home.count(f'id="{target}"'), 1 if target else 0)
+                self.assertNotIn("noindex", page)
+
+    def test_a_page_the_shop_shows_wins_over_the_old_path(self):
+        about = dict(shown=True, title="About us", intro="", paragraphs=["We sell good food."])
+        files = self.with_address(replace(self.content, store={**self.content.store, "pageAbout": about}))
+        self.assertIn(b"We sell good food.", files["about/index.html"])
+        self.assertNotIn(b'http-equiv="refresh"', files["about/index.html"])
+        self.assertIn(b"<loc>https://www.avoshack.com/about/</loc>", files["sitemap.xml"])
+
+    def test_another_address_or_an_unclear_page_stops_the_build(self):
+        for bad in ("", "https://avoshack.com", "https://theavocadoman.com", sitegen.ADDRESS + "/", sitegen.ADDRESS + "\n" + sitegen.ADDRESS):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "address file"):
+                self.with_address(text=bad)
+        template = self.repo / "hass/templates/index.html"
+        kept = template.read_text(encoding="utf-8")
+        self.addCleanup(template.write_text, kept, encoding="utf-8")
+        template.write_text(kept.replace("</head>", '<link rel="canonical" href="https://elsewhere.example/">\n</head>'), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "cannot place the address in index.html"):
+            self.with_address()
 
     def test_newsletter_keeps_the_anchors_the_letter_writer_uses(self):
         page = self.files["newsletter/index.html"].decode("utf-8")

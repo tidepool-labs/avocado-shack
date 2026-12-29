@@ -161,10 +161,10 @@ class ReplyLineTests(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertTrue(reply.one_line(reply.guard(REPLIES, key)))
                 self.assertNotIn("yes ", reply.guard(REPLIES, key))
-        self.assertEqual(reply.posted(REPLIES, "photo-product-139"),
-                         "Posted: https://theavocadoman.com/?item=photo-product-139#market (say undo to take it down)")
+        self.assertEqual(reply.posted(REPLIES, "photo-product-139", "https://www.avoshack.com"),
+                         "Posted: https://www.avoshack.com/?item=photo-product-139#market (say undo to take it down)")
         with self.assertRaises(ValueError):
-            reply.posted(REPLIES, "../x")
+            reply.posted(REPLIES, "../x", "https://www.avoshack.com")
 
 
 class StagesTests(unittest.TestCase):
@@ -418,11 +418,12 @@ class EditLoopJobTests(unittest.TestCase):
         self.work()
         self.confirm(1)
         change = self.conv.npp.version(self.job()["job_id"], 1)["change_id"]
-        self.assertIsNone(self.conv.npp_posted(change))  # not published yet
+        self.assertIsNone(self.conv.npp_posted(change, "https://www.avoshack.com"))  # not published yet
         self.assertEqual(self.say(f"yes {self.job()['job_id']}"), "approved")
         key = [r["key"] for r in self.editor.show(change)["change"]["records"] if r["collection"] == "products"][0]
-        self.assertEqual(self.conv.npp_posted(change), f"Posted: https://theavocadoman.com/?item={key}#market (say undo to take it down)")
-        self.assertIsNone(self.conv.npp_posted("0" * 16))
+        for site in ("https://theavocadoman.com", "https://www.avoshack.com"):
+            self.assertEqual(self.conv.npp_posted(change, site), f"Posted: {site}/?item={key}#market (say undo to take it down)")
+        self.assertIsNone(self.conv.npp_posted("0" * 16, "https://www.avoshack.com"))
 
     def test_picture_request_is_one_line_and_no_new_card(self):
         # Contract S10 picture requests: one line asking for a new photo; no image edit and no card for that message.

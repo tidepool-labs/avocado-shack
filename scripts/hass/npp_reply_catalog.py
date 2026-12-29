@@ -22,7 +22,7 @@ SAMPLES = {
     "maker": "Example Maker",
     "n": "2",
     "name": "Example Source",
-    "url": "https://theavocadoman.com/?item=example#market",
+    "url": "https://www.avoshack.com/?item=example#market",
 }
 PLACEHOLDER = re.compile(r"\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_]*)\}")
 

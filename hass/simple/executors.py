@@ -86,12 +86,16 @@ def store_hours(f, ctx):
 
 
 def _coming(day, today):
-    """A day the model put in the old year, over New Year: January 5 written on December 29 is the coming one."""
-    try:
-        later = date.fromisoformat(day).replace(year=today.year + 1)
-    except (TypeError, ValueError):  # no day given, or February 29
-        return day
-    return later.isoformat() if day[:4] == str(today.year) and day < today.isoformat() and (later - today).days <= MAX_NOTICE_DAYS else day
+    """The day itself, or for a past one the same day this or next year if that is near: over New Year the model writes the old year."""
+    if day and day < today.isoformat():
+        for year in (today.year, today.year + 1):
+            try:
+                near = date.fromisoformat(day).replace(year=year)
+            except ValueError:  # February 29
+                continue
+            if 0 <= (near - today).days <= MAX_NOTICE_DAYS:
+                return near.isoformat()
+    return day
 
 
 def store_notice(f, ctx):
@@ -125,6 +129,7 @@ def store_special(f, ctx):
     today = ctx["today"]
     if not f.get("end"):
         return {"reply": weekly.ASK_END}
+    f = {**f, "start": _coming(f.get("start"), today), "end": _coming(f["end"], today)}
     args = {"title": f["title"], "deal": f["deal"], "end": f["end"]}
     said = ctx.get("said", "")
     if weekly.PRICE.fullmatch(f["deal"]) or re.search(r"\$|\d +for\b", said, re.I):

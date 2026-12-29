@@ -22,7 +22,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
 
-from hass import conversation, host, media
+from hass import conversation, host, media, voice
 from hass.content_model import REPO_ROOT
 from hass.simple import brain as brain_mod, executors, playbooks, route
 from hass.tests import test_item_add_dispatch as base
@@ -2153,26 +2153,37 @@ class NewItemPhotos(unittest.TestCase):
         self.assertEqual(record["answers"].get("cost"), "5.10")  # kept privately beside the card
 
 
-class NoticeYearTests(unittest.TestCase):
-    """At the end of December the model wrote 2026-01-05 for the coming January 5, and Hass said the notice was already up."""
+class OldYearTests(unittest.TestCase):
+    """Around New Year the model wrote 2026-01-05 for the coming January 5, and Hass said the notice was already up."""
 
-    def ops(self, today, **fields):
-        plan = executors.store_notice({"action": "set", "text": "Fresh figs are in", **fields}, {"today": date.fromisoformat(today)})
-        return plan["ops"][0]["args"]
+    def args(self, today, **fields):
+        return executors.store_notice({"action": "set", **fields}, {"today": date.fromisoformat(today)})["ops"][0]["args"]
 
-    def test_the_old_year_over_new_year_means_the_coming_day(self):
-        self.assertEqual(self.ops("2026-12-29", until="2026-01-05"), {"text": "Fresh figs are in", "until": "2027-01-05"})
-        self.assertEqual(self.ops("2026-12-29", start="2026-01-02", until="2026-01-05"),
-                         {"text": "Fresh figs are in", "from": "2027-01-02", "until": "2027-01-05"})
-        self.assertEqual(self.ops("2026-12-29", kind="banner", start="2026-01-02", until="2026-01-05"),
-                         {"text": "Fresh figs are in", "start": "2027-01-02", "end": "2027-01-05"})
+    def test_a_notice_or_banner_day_in_the_old_year_means_the_coming_one(self):
+        for today, first, last in (("2026-12-29", "01-02", "01-05"), ("2027-01-02", "01-04", "01-09")):
+            with self.subTest(today=today):
+                old = {"text": "Fresh figs are in", "start": f"2026-{first}", "until": f"2026-{last}"}
+                self.assertEqual(self.args(today, **old), {"text": "Fresh figs are in", "from": f"2027-{first}", "until": f"2027-{last}"})
+                self.assertEqual(self.args(today, kind="banner", **old), {"text": "Fresh figs are in", "start": f"2027-{first}", "end": f"2027-{last}"})
+
+    def test_a_special_and_a_priced_deal_too(self):
+        for today, last, said in (("2026-12-29", "01-05", "January 5"), ("2027-01-02", "01-09", "January 9")):
+            for deal in ("buy one get one", "3 for $5"):
+                with self.subTest(today=today, deal=deal):
+                    ctx = {"today": date.fromisoformat(today), "said": f"figs {deal} until {said}", "content": mock.Mock(products=[])}
+                    plan = executors.store_special({"action": "add", "title": "figs", "deal": deal, "end": f"2026-{last}"}, ctx)
+                    self.assertEqual(plan["ops"][0]["args"]["end"], f"2027-{last}")
 
     def test_every_other_day_stays_as_given(self):
-        for today, until in (("2026-12-29", "2026-12-29"), ("2026-12-29", "2027-01-05"), ("2026-12-29", "2026-12-28"),
-                             ("2026-12-29", "2026-03-15"), ("2026-12-29", "2025-01-05"), ("2027-07-10", "2027-07-09"), ("2027-12-31", "2028-02-29")):
+        for today, until in (("2026-12-29", "2026-12-29"), ("2026-12-29", "2027-01-05"), ("2026-12-29", "2026-12-28"), ("2026-12-29", "2026-03-15"),
+                             ("2027-01-02", "2026-12-30"), ("2027-07-10", "2027-07-09"), ("2028-12-31", "2028-02-29")):
             with self.subTest(today=today, until=until):
-                self.assertEqual(self.ops(today, until=until)["until"], until)
-        self.assertEqual(self.ops("2028-12-31", until="2028-02-29")["until"], "2028-02-29")  # no such day in 2029
+                self.assertEqual(self.args(today, text="Fresh figs are in", until=until)["until"], until)
+
+    def test_a_past_day_is_asked_about_and_never_called_already_so(self):
+        for reason in ("the last day 2026-12-28 is already past", "the first day 2026-12-28 is already past"):
+            self.assertEqual(voice.explain(reason), ("That day has already passed. Which day do you mean?", "day-passed"))
+
 
 
 if __name__ == "__main__":

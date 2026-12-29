@@ -1782,14 +1782,6 @@ class Playbooks(unittest.TestCase):
         self.assertIsNone(brain_mod.parse('{"action": "reply", "say": ""}', BOOKS))
         self.assertEqual(brain_mod.parse('Here you go: {"action": "reply", "say": "Hi"} {"extra": 1}', BOOKS)["say"], "Hi")
 
-    def test_a_call_with_photos_gets_more_time_than_words(self):
-        calls = []
-        brain = brain_mod.Brain("m", BOOKS, runner=lambda r: calls.append(r) or {"ok": False, "code": "timeout"})
-        brain({"message": {"text": "Hi"}})
-        brain({"message": {"text": ""}}, [b"front", b"back"])
-        self.assertEqual([c["timeout"] for c in calls], [20, 40])  # one call each: a call out of time isn't repeated
-        self.assertEqual(brain.last_error, "timeout")
-
     def test_model_gets_format_feedback_on_its_one_retry(self):
         calls = []
         allowed = mock.Mock(return_value=True)

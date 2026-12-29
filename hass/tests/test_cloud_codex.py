@@ -1,6 +1,7 @@
 """HASS-CLOUD-CODEX-1: Hass's cloud reads through the Hermes-side runner. Fake runners and a fake HTTP post only: no network.
 Run: python3 -m unittest discover -s hass/tests -p 'test_cloud_codex.py' -v
 """
+import base64
 import io
 import json
 import os
@@ -16,6 +17,11 @@ from hass import answer_reader, cloud_codex, cloud_codex_hermes as hermes, conve
 from hass.clover import chat
 from hass.tests.test_clover_chat import BLOCK, seed
 from hass.tests.test_conversation import ConversationTestCase
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
 
 TOKEN, SECRET = "tok-SECRET-123", "PROMPT-SECRET-words"
 LOCAL = {"url": "http://127.0.0.1:8010", "model": "qwen", "api": "openai", "timeout": 60}
@@ -63,6 +69,48 @@ def codex(runner, prompt=SECRET):
                                               transport=cloud_codex.CodexTransport("low", runner))
 
 
+class PhotoSizeTests(unittest.TestCase):
+    def sent(self, *images):
+        """What the runner hands to Hermes for these images."""
+        got = []
+        with mock.patch.object(cloud_codex.Runner, "_run", lambda _self, req: got.append(req) or {"ok": True, "text": "x"}):
+            asked = json.loads(request(images=list(images)))
+            cloud_codex.Runner()(asked)
+        self.assertEqual(asked["images"], list(images))  # the caller's own request stays as it was
+        self.assertEqual({**got[0], "images": []}, {**asked, "images": []})
+        return got[0]["images"]
+
+    def photo(self, size, kind="JPEG", **save):
+        out = io.BytesIO()
+        Image.new("RGB", size, (200, 40, 40)).save(out, kind, **save)
+        return f"data:image/{kind.lower()};base64," + base64.b64encode(out.getvalue()).decode()
+
+    def size(self, url):
+        self.assertTrue(url.startswith("data:image/jpeg;base64,"))
+        return Image.open(io.BytesIO(base64.b64decode(url.partition(",")[2]))).size
+
+    @unittest.skipUnless(Image, "Pillow is optional for Hass")
+    def test_a_phone_photo_is_sent_at_2048_pixels_in_its_order(self):
+        wide, high = self.sent(self.photo((4096, 3072)), self.photo((3072, 4096), "PNG"))
+        self.assertEqual((self.size(wide), self.size(high)), ((2048, 1536), (1536, 2048)))
+
+    @unittest.skipUnless(Image, "Pillow is optional for Hass")
+    def test_a_turned_photo_stays_upright(self):
+        exif = Image.Exif()
+        exif[274] = 6
+        self.assertEqual(self.size(*self.sent(self.photo((4096, 3072), exif=exif))), (1536, 2048))
+
+    @unittest.skipUnless(Image, "Pillow is optional for Hass")
+    def test_a_small_or_unreadable_photo_is_sent_as_it_is(self):
+        same = [self.photo((2048, 1000)), self.photo((300, 200), "PNG"), "data:image/jpeg;base64,AA", "data:image/jpeg;base64,!"]
+        self.assertEqual(self.sent(*same), same)
+
+    def test_without_pillow_the_photo_is_sent_as_it_is(self):
+        url = "data:image/jpeg;base64,/9j/4AAQ"
+        with mock.patch.dict("sys.modules", {"PIL": None}):
+            self.assertEqual(self.sent(url), [url])
+
+
 class HermesRunnerTests(unittest.TestCase):
     """The real Hermes-side runner, its credential resolution and HTTP post injected by argument."""
 
@@ -92,7 +140,7 @@ class HermesRunnerTests(unittest.TestCase):
         cases = {"auth": [dict(status=401), dict(status=403), dict(token=None)], "rate": [dict(status=429)],
                  "model": [dict(status=400, lines=['{"error": {"code": "model_not_found"}}'])],
                  "api": [dict(status=500), dict(lines=['data: {"type": "response.failed"}']), dict(lines=["data: {bad"]), dict(lines=[])],
-                 "timeout": [dict(post=timeout)], "usage": [dict(raw="{}"), dict(raw=request(timeout=21, images=[])), dict(raw=request(timeout=41, images=["data:image/jpeg;base64,AA"])), dict(raw=request(text="", images=[]))]}
+                 "timeout": [dict(post=timeout)], "usage": [dict(raw="{}"), dict(raw=request(timeout=21)), dict(raw=request(text="", images=[]))]}
         for code, kws in cases.items():
             for kw in kws:
                 with self.subTest(code=code, kw=kw):

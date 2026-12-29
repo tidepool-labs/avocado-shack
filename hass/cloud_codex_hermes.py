@@ -16,7 +16,7 @@ def _request(raw):  # noqa: E302
           and req["effort"] in EFFORTS and isinstance(req["instructions"], str) and req["instructions"].strip()
           and isinstance(req["text"], str) and isinstance(req["images"], list) and (req["text"] or req["images"])
           and all(isinstance(i, str) and i.startswith("data:image/") for i in req["images"])
-          and type(req["timeout"]) is int and 5 <= req["timeout"] <= (40 if req["images"] else 20) and ("profile" not in req or profile_ok(req["profile"])))
+          and type(req["timeout"]) is int and 5 <= req["timeout"] <= 20 and ("profile" not in req or profile_ok(req["profile"])))
     if not ok: raise _Code("usage")
     return req
 

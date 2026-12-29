@@ -205,10 +205,6 @@ def evidence_problem(action, owner_texts, photos_only=False, cues=None, *, curre
     return None
 
 
-# Photos take 12 to 14 s on a quiet host. At 20 s a busy one told the owner that his photos couldn't be looked at.
-PHOTO_SECONDS = 40
-
-
 class Brain:
     """``brain(payload, images) -> checked action or None``: one call through Hass's cloud runner (Claude via the host's
     Hermes profile, or Codex), no keys in Hass. ``last_error`` names the failure for the logs."""
@@ -245,8 +241,7 @@ class Brain:
             self.runner = Runner()
         shots = ["data:image/jpeg;base64," + base64.b64encode(b).decode("ascii") for b in list(images)[-MAX_PHOTOS:] if b]
         request = {"model": self.model, "effort": self.effort, "instructions": instructions(self.playbooks),
-                   "text": json.dumps(payload, ensure_ascii=False, sort_keys=True), "images": shots,
-                   "timeout": PHOTO_SECONDS if shots else self.timeout}
+                   "text": json.dumps(payload, ensure_ascii=False, sort_keys=True), "images": shots, "timeout": self.timeout}
         if self.profile:
             request["profile"] = self.profile
         for retry in (False, True):

@@ -5,18 +5,13 @@
    "turn": 1,
    "method": "interpret",
    "result": {
-    "question": "Do you want to add glue as a new shop item, or did you mean something else?"
+    "skill": "item.add",
+    "slots": {"name": "Glue", "shelf": "general"},
+    "revises": null
    },
-   "attrs": {
-    "last_error": null,
-    "last_backend": "codex",
-    "last_fallback": false,
-    "last_primary_error": null,
-    "last_seconds": 3.325,
-    "last_model": "gpt-6.2-sol"
-   },
-   "seconds": 3.325,
-   "route": "codex"
+   "attrs": {},
+   "seconds": 0,
+   "route": "fixture"
   },
   {
    "turn": 2,

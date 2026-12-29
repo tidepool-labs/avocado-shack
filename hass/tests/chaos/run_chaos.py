@@ -317,14 +317,6 @@ def _real_assets(wt):
     testkit._git(wt, "-c", "user.name=kit", "-c", "user.email=kit@example.invalid", "commit", "-q", "-m", "chaos: real assets/products")
 
 
-def _illustration(_prompt, out, _timeout):  # stands in for gpt-image-2 (store-style picture); never a network call
-    from PIL import Image, ImageDraw
-    im = Image.new("RGB", (800, 800), "#f2e9d7")
-    ImageDraw.Draw(im).ellipse((220, 220, 580, 580), fill="#7aa35a", outline="#3d5a2a", width=6)
-    im.save(out, "JPEG")
-    return {"ok": True, "code": "ok"}
-
-
 def _public_text(wt):
     try: return (wt / "storefront-mockup" / "catalog-products.js").read_text("utf-8")
     except OSError: return ""
@@ -366,7 +358,6 @@ def run_case(case, mode, out_dir, budget=None, preview=False):
         conv = conversation.Conversation(str(repo.state), editor, TapedInterpreter(tape, real_interp), lambda: clock["now"],
                                          TapedPreviewer(tape, real_prev, case_dir), photos=photos, labels=TapedLabels(tape, real_labels))
         conv.answer_reader = TapedAnswers(tape, real_answers)
-        conv.polish_transport = types.SimpleNamespace(generate=_illustration)
         rows, _ = sync.rows(fixture("items.json")["elements"], fixture("item_stocks.json")["elements"])
         cache.write_items(str(repo.state), rows, START - timedelta(minutes=5), cache.Identity(CLOVER["environment"], CLOVER["merchantId"]))
         conv.till = clover_chat.TillDesk(str(repo.state), CLOVER)

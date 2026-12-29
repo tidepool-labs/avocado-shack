@@ -1,10 +1,9 @@
 """F2/F14: separate a typed price from the owner's product words."""
 import json
 import unittest
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from hass import voice
+from hass import photo_polish, voice
 from hass.skills.item_intake import caption_answers
 from hass.tests import test_item_add_dispatch as base
 from hass.tests.test_browser_freshness import catalog_of
@@ -46,16 +45,44 @@ class PricedCaption(unittest.TestCase):
 
 
 class PricedTextConversation(unittest.TestCase):
-    def chat(self):
-        chat = base.Chat([base.JAR], settings={"itemIntake": True})
+    def chat(self, **settings):
+        chat = base.Chat([base.JAR], settings={"itemIntake": True, **settings})
         self.addCleanup(chat.close)
         return chat
 
-    @staticmethod
-    def illustration(prompt, out, timeout):
-        from PIL import Image
-        Image.new("RGB", (800, 800), "#eab04a").save(out, "JPEG")
-        return {"ok": True, "code": "ok"}
+    def test_priced_text_waits_for_photo_without_calling_any_image_transport(self):
+        # photoCutout requires photo_polish; exercise all valid settings.
+        cutout = {key: "/unused-fixture" for key in ("python", "model", "cache")}
+        for settings in ({}, {"photo_polish": True}, {"photo_polish": True, "photoCutout": cutout}):
+            with self.subTest(settings=settings):
+                chat = self.chat(houseRender=True, **settings)
+                chat.script("add tayberries", base.reply(name="Tayberries", shelf="fruit"))
+                with (patch.object(photo_polish.HermesTransport, "generate", create=True) as generate,
+                      patch.object(photo_polish.CutoutTransport, "generate", create=True) as draw,
+                      patch.object(photo_polish, "start") as edit):
+                    disposition, (reply,) = chat.say("add tayberries $6 a basket")
+                    first = chat.live()
+                    first_attachments, first_drafts = chat.out.sent[-1]["attachments"], chat.drafts()
+                    repeated, (again,) = chat.say("add tayberries $6 a basket")
+                    generate.assert_not_called()
+                    draw.assert_not_called()
+                    edit.assert_not_called()
+                self.assertEqual(disposition, "question")
+                self.assertIn("Send a product photo for this listing.", reply)
+                self.assertEqual((first_attachments, first_drafts), ([], []))
+                self.assertEqual(chat.out.sent[-1]["attachments"], [])
+                self.assertEqual(chat.drafts(), [])
+                request = chat.live()
+                self.assertEqual(request["attachments"], [])
+                self.assertNotIn("photo", request["slots"])
+                self.assertEqual(request["slots"]["name"], "Tayberries")
+                self.assertEqual(request["slots"]["intake"]["price"], "6.00")
+                self.assertEqual(request["slots"]["intake"]["price_unit"], "basket")
+                self.assertEqual(repeated, "question")
+                self.assertIn("Tell me what to change, or send the missing photo.", again)
+                self.assertNotIn("Send a product photo for this listing.", again)
+                self.assertEqual(request["request_id"], first["request_id"])
+                self.doCleanups()
 
     @staticmethod
     def commit_count(chat):
@@ -77,11 +104,15 @@ class PricedTextConversation(unittest.TestCase):
                 before = self.commit_count(chat)
                 reader = Mock()
                 chat.script(source, base.reply(name=name, shelf="fruit"))
-                with patch.object(chat.conv, "answer_reader", reader), patch.object(
-                    chat.conv, "polish_transport", SimpleNamespace(generate=self.illustration)
-                ):
-                    disposition, (reply,) = chat.say(text)
+                with patch.object(chat.conv, "answer_reader", reader):
+                    disposition, (question,) = chat.say(text)
+                    self.assertEqual(disposition, "question", question)
+                    self.assertIn("Send a product photo for this listing.", question)
+                    request_id = chat.live()["request_id"]
+                    disposition, (reply,) = chat.say("", base.JAR)
                 self.assertEqual(disposition, "proposed", reply)
+                self.assertEqual(chat.live()["request_id"], request_id)
+                self.assertEqual([words for words, _ in chat.asked], [source])
                 draft, = chat.drafts()
                 listing, = [op["args"] for op in json.loads(draft["ops_json"]) if op["op"] == "product.add"]
                 self.assertEqual(listing["name"], name)
@@ -137,9 +168,8 @@ class PricedTextConversation(unittest.TestCase):
     def test_basket_price_cannot_bypass_existing_strawberry_twin_refusal(self):
         # A separate basket intake path could bypass the seed catalog's name/brand check.
         chat = self.chat()
-        chat.script("add strawberries", base.reply(name="Strawberries", shelf="fruit"))
-        with patch.object(chat.conv, "polish_transport", SimpleNamespace(generate=self.illustration)):
-            disposition, (reply,) = chat.say("add strawberries $6 a basket")
+        chat.conv.labels, _ = label_reader(recorded({"name": "Strawberries", "category": "fruit"}))
+        disposition, (reply,) = chat.say("sell for $6 a basket", base.JAR)
         self.assertEqual(disposition, "not-drafted", reply)
         # NPP-G F5: the refusal names the same-name product instead of the misleading "That's already how it is".
         self.assertIn("Strawberries is already on the website", voice.plain(reply))

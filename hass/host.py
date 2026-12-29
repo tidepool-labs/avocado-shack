@@ -24,7 +24,7 @@ from pathlib import Path
 
 if __package__ in (None, ""): sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hass import answer_reader, bridge, cloud_codex, conversation, editor as editor_mod, inbox as inbox_mod, interpreter_local, interpreter_prompt  # noqa: E402
+from hass import answer_reader, bridge, cloud_codex, club, conversation, editor as editor_mod, inbox as inbox_mod, interpreter_local, interpreter_prompt  # noqa: E402
 from hass import label_reader, nl_prep, preview, receiver, relay, relay_photos, sandbox, stagelog  # noqa: E402
 from hass.content_model import Content, load_content  # noqa: E402
 from hass.ops import load_registry  # noqa: E402
@@ -333,8 +333,8 @@ class Worker:
         conv.early_flush = lambda: conv.flush(self.sender)  # HASS-INTAKE-2: a photo's first question goes out on receipt, before the photo is fetched
         raw_send = self.sender.send
 
-        def send(chat, text, attachments=()):
-            rid = raw_send(chat, text, attachments)
+        def send(chat, text, attachments=(), **end):
+            rid = raw_send(chat, text, attachments, **end)
             self.stage("reply-queued", self.current, rid=stagelog.short(rid))
             return rid
         self.sender.send = send
@@ -388,6 +388,7 @@ class Worker:
                 self.sleep(wait)
 
     def _cycle_once(self):
+        club.expire(self.conv.db, self.sender.store, self.clock())  # AGE-10269: first, so that nothing that fails below keeps a name here
         self._refresh()
         self.rx.drain()
         if hasattr(self.conv.editor, "reconcile"): self.conv.editor.reconcile()

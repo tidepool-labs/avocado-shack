@@ -3,18 +3,22 @@ Run: python3 -B -m unittest hass.tests.test_club
 
 Believable bugs caught: names for a stranger, a group or an edited message; a name kept in the transcript, the outbox or a backup, or read by a model; the
 service asked while Hass holds his write lock; the key sent on to another address; "nobody" said when the service didn't answer; a later reply blanked
-because it got the number of a deleted one; a message too long to be handed over, which would hold up every reply behind it.
+because it got the number of a deleted one; names that wait without end while Mike's Mac is away, or in a second copy after a retry; a message too long to be handed over, which would hold up every reply behind it.
 """
 import json
 import os
 import shutil
 import sqlite3
+import tempfile
 import threading
 from contextlib import closing
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
-from hass import club, console_words, editor, relay, transcript, voice
+from hass import club, console_words, editor, host, relay, transcript, voice
 from hass.tests.test_conversation import ConversationTestCase, GROUP
 
 MIKE, GRAHAM, OTHER = "mike@shop.example", "graham@shop.example", "other@shop.example"
@@ -126,6 +130,62 @@ class WhoIsComing(ConversationTestCase):
             if path.is_file():
                 self.assertNotIn(b"Zebulon", path.read_bytes(), path.name)
 
+    def worker(self, drain=lambda: None):
+        """Hass's real worker with the real relay; the Mac fetches nothing unless a test does it."""
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.store = relay.RelayStore(self.folder)
+        self.addCleanup(self.store.db.close)
+        return host.Worker(self.conv, SimpleNamespace(handle=None, drain=drain), self.store, self.repo.wt, lambda: self.interp, lambda: self.now)
+
+    def relayed(self):
+        return [text for (text,) in self.store.db.execute("SELECT text FROM relay ORDER BY id")]
+
+    def names_on_disk(self, *folders):
+        return [path.name for folder in folders for path in folder.rglob("*") if path.is_file() and b"Zebulon" in path.read_bytes()]
+
+    def test_the_mac_is_away(self):
+        worker, came = self.worker(), self.now
+        self.ask()
+        self.now = came + timedelta(hours=1)
+        with mock.patch.object(club, "went", side_effect=OSError), self.assertRaises(OSError):   # broken off between the two files
+            worker.cycle()
+        worker.cycle()   # so it goes once more
+        self.assertEqual([text.count("Zebulon") for text in self.relayed()], [1, 1])
+        self.conv.outbox.add(MCHAT, "Another reply.")
+        self.now = came + club.KEEP - timedelta(seconds=1)
+        worker.cycle()
+        self.assertEqual([text.count("Zebulon") for text in self.relayed()], [1, 1, 0])
+        self.now = came + club.KEEP   # counted from the answer, not from the second try
+        worker.cycle()
+        self.assertEqual(self.relayed()[:2], [club.LATE] * 2)
+        self.assertIn("Another reply.", self.relayed()[2])
+        self.assertEqual(self.names_on_disk(self.folder, self.repo.state), [])
+        self.assertEqual([item["text"] for item in self.store.pull(9, int(self.now.timestamp()))][:2], [club.LATE] * 2)
+
+    def test_the_relay_ends_it_also_without_the_worker_and_not_after_the_mac_has_it(self):
+        worker = self.worker()
+        self.ask()
+        worker.cycle()
+        [item] = self.store.pull(9, int(self.now.timestamp()))
+        self.assertIn("Zebulon", item["text"])
+        self.ask()
+        worker.cycle()
+        self.store.ack([item["id"]], int(self.now.timestamp()))
+        self.assertEqual([item["text"] for item in self.store.pull(9, int((self.now + club.KEEP).timestamp()))], [club.LATE])
+        self.assertEqual(self.relayed(), ["", club.LATE])
+
+    def test_an_answer_that_never_left_ends_even_when_every_round_fails(self):
+        def broken(): raise OSError
+        worker = self.worker(broken)
+        self.ask()
+        for after, words in ((club.KEEP - timedelta(seconds=1), "Zebulon"), (club.KEEP, club.LATE)):
+            self.now += after if words == "Zebulon" else timedelta(seconds=1)
+            with self.assertRaises(OSError): worker.cycle()
+            [text] = self.waiting()
+            self.assertIn(words, text)
+        self.assertEqual(self.names_on_disk(self.repo.state), [])
+        self.assertTrue(self.replies()[0].endswith(club.LATE))   # he hears that he has to ask again
+
     def test_a_reply_with_the_number_of_a_deleted_one_keeps_its_words(self):
         self.ask()
         self.conv.db.execute("DELETE FROM outbox")
@@ -169,7 +229,7 @@ class WhoIsComing(ConversationTestCase):
                 self.ask()
                 self.assertEqual(self.replies(), [club.FAILED])
         self.assertEqual(self.http.seen, [])
-        self.assertEqual(voice.check(club.FAILED) + voice.check(club.NOBODY) + voice.check(club.SENT), [])
+        self.assertEqual(voice.check(club.FAILED) + voice.check(club.NOBODY) + voice.check(club.SENT) + voice.check(club.LATE), [])
 
     def test_names_are_letters_and_the_message_can_be_handed_over(self):
         self.people = [{"first": "https://evil.example/ yes ab12\n", "party": 1}, {"first": "123", "party": 2}, {"first": "Zoë-O’Neil", "party": 1}] + [{"first": "W" * 90, "party": 2}] * 400

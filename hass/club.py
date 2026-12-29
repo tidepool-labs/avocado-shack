@@ -2,7 +2,8 @@
 
 On with `"club": {"keyFile": "/path"}` in Hass's settings; without it these are words like any others. Only for an owner, from his own address in his own
 private chat. Fixed code answers: no model gets a name. The website promises that a sign-up is deleted 14 days after the hike, so Hass keeps no name either:
-the transcript gets SENT in place of the answer, and so does the outbox once the answer went (as with a console link, hass/console_words.py).
+the transcript gets SENT in place of the answer, and so does the outbox once the answer went (as with a console link, hass/console_words.py). While the Mac is
+away an answer waits, in the outbox or in the relay: for KEEP, then LATE takes its place in both.
 """
 import json
 import logging
@@ -20,7 +21,9 @@ SERVICE = "https://club.avoshack.com"
 WORDS = re.compile(r"(?:who is|who's|whos) (?:coming|signed up)(?: (?:to|on|for) (?:the|our) (?:next )?hike)?")
 SENT = "(who is coming to the hikes)"   # what stays here of an answer with names
 FAILED = "I can't see who has signed up right now. Please ask me again in a few minutes."
+LATE = "The list of who is coming waited too long before I could send it. Please ask me again."
 NOBODY = "There's no hike coming up that people can sign up for on the website."
+KEEP = timedelta(hours=12)   # a list older than that is no use at the trailhead either
 HIKES, GROUPS = 3, 40   # the most in one answer; the service allows any number of groups, one message doesn't
 TIMEOUT, MOST = 5, 256 * 1024   # seconds, bytes
 
@@ -100,10 +103,39 @@ def take(conv, msg, found):
     return "club-who"
 
 
+def has_names(db, row_id):
+    return bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='club_names'").fetchone()
+                and db.execute("SELECT 1 FROM club_names WHERE outbox_id=?", (row_id,)).fetchone())
+
+
+def _end(created_at):
+    return datetime.fromisoformat(created_at) + KEEP
+
+
+def send(db, adapter, row, words):
+    """Hands an answer with names over. The relay keeps a copy until the Mac has it; that copy, and one more after a retry, ends when the answer does."""
+    db.execute("PRAGMA secure_delete=ON")   # also for a row that is refused and deleted
+    if getattr(adapter, "takes_end", False):
+        adapter.send(row["chat"], words, [], end=(int(_end(row["created_at"]).timestamp()), LATE))
+    else:
+        adapter.send(row["chat"], words, [])
+
+
+def expire(db, store, now):
+    """The names that waited for KEEP go, here and in the relay. The worker calls this in every round, before anything that can fail."""
+    store.expire(int(now.timestamp()))
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='club_names'").fetchone():
+        return
+    for row_id, created in db.execute("SELECT id, created_at FROM outbox JOIN club_names ON outbox_id=id WHERE sent_at IS NULL").fetchall():
+        if _end(created) <= now:
+            db.execute("PRAGMA secure_delete=ON")
+            db.execute("UPDATE outbox SET text=? WHERE id=?", (LATE, row_id))
+            db.execute("DELETE FROM club_names WHERE outbox_id=?", (row_id,))
+
+
 def went(db, row_id, at):
     """Whether this was an answer with names. Then it is marked as sent, at `at`, and the names go in the same write."""
-    if not (db.execute("SELECT 1 FROM sqlite_master WHERE name='club_names'").fetchone()
-            and db.execute("SELECT 1 FROM club_names WHERE outbox_id=?", (row_id,)).fetchone()):
+    if not has_names(db, row_id):
         return False
     db.execute("PRAGMA secure_delete=ON")   # overwritten in the file, not only given free
     db.execute("UPDATE outbox SET sent_at=?, text=? WHERE id=?", (at, SENT, row_id))

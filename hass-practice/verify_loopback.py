@@ -1,6 +1,7 @@
 """Trace a full practice run against synthetic rows while watching chosen shop directories."""
 
 import argparse
+from base64 import b64encode
 from contextlib import closing
 import ctypes
 import http.client
@@ -17,7 +18,7 @@ from time import monotonic, sleep
 
 from PIL import Image
 
-from serve import QWEN_PORT
+from brain import QWEN_PORT
 from test_practice import fixture
 
 
@@ -90,11 +91,13 @@ def call(port, route, value=None, origin=None, image=None, host=None):
         return response.status, raw
 
 
-def run(directory, roots, files):
+def run(directory, roots, files, brain):
     private = directory / "test-snapshot"
     fixture(private)
     encoded = BytesIO()
     Image.new("RGB", (32, 32), "green").save(encoded, "JPEG")
+    photo = b64encode(encoded.getvalue()).decode("ascii")
+    cases = {}
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -108,9 +111,9 @@ def run(directory, roots, files):
     start = monotonic()
     try:
         with subprocess.Popen(
-            ["/usr/bin/strace", "-f", "-qq", "-o", str(trace), "-e", "trace=%file,connect,mount",
+            ["/usr/bin/strace", "-f", "-qq", "-s", "256", "-o", str(trace), "-e", "trace=%file,connect,mount",
              sys.executable, "-B", str(HERE / "serve.py"), "--snapshot", str(private), "--port", str(port),
-             "--browser-origin", "https://practice.example.invalid"],
+             "--brain", brain, "--browser-origin", "https://practice.example.invalid"],
             start_new_session=True,
         ) as process:
             try:
@@ -148,6 +151,43 @@ def run(directory, roots, files):
                 image_code, uploaded = call(port, "/" + upload["photo"])
                 assert image_code == 200 and uploaded[:4] == b"RIFF" and uploaded[8:12] == b"WEBP"
                 assert "no longer" in call(port, "/yes", {"id": stale["preview"]})[1]["text"]
+
+                def checked(name, route, payload):
+                    began = monotonic()
+                    status, card = call(port, route, payload)
+                    assert status == 200, (name, card)
+                    cases[name] = round(monotonic() - began, 2)
+                    return card
+
+                listed = checked("caption with buy and sell amounts", "/upload", {
+                    "text": "Picked up 40 at 1.20 each, put them out at 2.90.", "photo": photo,
+                })
+                assert [entry["value"] for entry in listed["facts"]] == ["Untitled product", "$2.90", "40", "$1.20"], listed
+                assert listed["preview"].startswith("listing:") and listed["photo"], listed
+                saved = checked("listing Yes", "/yes", {"id": listed["preview"]})
+                assert saved["text"] == "Checked the saved practice listing.", saved
+                removed = checked("listing Undo", "/undo", {"id": saved["undo"]})
+                assert removed["text"] == "Checked that the practice listing was removed.", removed
+                waiting = checked("silent photo asks one question", "/upload", {"text": "", "photo": photo})
+                assert waiting["text"].count("?") == 1 and waiting.get("attachment") and not waiting.get("preview"), waiting
+                named = checked("caption after the question", "/turn", {
+                    "text": "Cloudberry spread. Paid $1.15, sell for $3.20.",
+                })
+                assert named.get("preview") and named["photo"] == waiting["photo"], named
+                assert [entry["value"] for entry in named["facts"]] == ["Cloudberry spread", "$3.20", "$1.15"], named
+                hidden = checked("bare price for hidden test SKU", "/turn", {"text": "Could you bump SKU QA-16 to 7.25?"})
+                assert hidden.get("preview") and "hidden, test item" in hidden["text"], hidden
+                assert hidden["facts"][-1]["value"] == "$7.25", hidden
+                item = checked("bare price by exact label", "/turn", {"text": "Please put the price of Small Jam 8 oz at 6.75."})
+                assert item.get("preview") and item["facts"][-1]["value"] == "$6.75", item
+                missing_item = checked("unnamed stock after named item", "/turn", {"text": "How many do we have in stock?"})
+                assert "Which item" in missing_item["text"] and not missing_item["facts"], missing_item
+                stock = checked("ordinary stock wording", "/turn", {"text": "Are there any Small Jam 8 oz left on hand?"})
+                assert any(entry["value"] == "12 jar" and entry["date"] for entry in stock["facts"]), stock
+                website = checked("ordinary website wording", "/turn", {"text": "Can I see what’s on the home page?"})
+                assert any(entry["value"] == "Practice site" and entry["date"] for entry in website["facts"]), website
+                inventory = checked("ordinary hidden-items wording", "/turn", {"text": "Which products are tucked away from the register view?"})
+                assert any(entry["label"] == "Large Jam 16 oz" and entry["date"] for entry in inventory["facts"]), inventory
                 _, stale = call(port, "/turn", {"text": "Set Small Jam 8 oz to $6"})
                 denied = call(port, "/turn", {"text": "Please use owner@example.invalid"})[1]
                 assert "Remove contact" in denied["text"] and not denied["facts"]
@@ -162,13 +202,20 @@ def run(directory, roots, files):
     lines = trace.read_text().splitlines()
     network = [line for line in lines if "connect(" in line and "AF_INET" in line]
     visited = [line for line in lines if "mount(" not in line and "= -1 " not in line]
-    assert network and all(f"htons({QWEN_PORT})" in line and '"127.0.0.1"' in line for line in network), network
+    workers = {line.split()[0] for line in lines if 'execve(' in line and '"/app/entry.py"' in line}
+    assert workers and not any(line.split()[0] in workers for line in network)
+    if brain == "qwen":
+        assert network and all(f"htons({QWEN_PORT})" in line and '"127.0.0.1"' in line for line in network)
+    else:
+        runners = {line.split()[0] for line in lines if 'execve(' in line and 'cloud_codex_hermes.py"' in line}
+        assert network and runners and all(line.split()[0] in runners for line in network)
     assert not any(str(root) in line for line in visited for root in watching.values())
     changed = sorted(path.name for path in targets if before[path] != after[path])
     result = dict(shop_directories_watched=len(watching), real_files_and_sidecars_verified=len(targets),
                   watched_file_events=target_events, other_directory_events=observed - sum(target_events.values()),
                   files_with_background_stat_changes=changed,
-                  real_shop_opens=0, outgoing_tcp_connects=len(network), destination="local Qwen",
+                  real_shop_opens=0, worker_inet_connects=0, broker_inet_connects=len(network), backend=brain,
+                  round_two_cases_seconds=cases,
                   elapsed_seconds=round(monotonic() - start, 2),
                   checks=["page", "origin guard", "approved HTTPS host and origin", "path guard", "dated read",
                           "missing sales", "preview", "yes and retry", "undo", "photo upload and readback",
@@ -182,6 +229,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--watch", type=Path, action="append", required=True)
     parser.add_argument("--file", type=Path, action="append", required=True)
+    parser.add_argument("--brain", choices=("qwen", "codex"), default="codex")
     args = parser.parse_args()
     os.umask(0o077)
-    run(args.directory.absolute(), args.watch, args.file)
+    run(args.directory.absolute(), args.watch, args.file, args.brain)

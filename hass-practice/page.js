@@ -6,7 +6,10 @@ const form = document.querySelector("#compose");
 const message = document.querySelector("#message");
 const status = document.querySelector("#status");
 const file = document.querySelector("#file");
+const attachment = document.querySelector("#attachment-status");
+const remove = document.querySelector("#remove-photo");
 let busy = false;
+let attached = null;
 
 function node(tag, text, cls) {
   const element = document.createElement(tag);
@@ -55,33 +58,43 @@ function show(card, owner = false, interactive = true) {
     for (const choice of card.choices || []) {
       button(choice.label, "select", {item: choice.item, field: choice.field});
     }
-    if (card.preview) button("Yes, change practice price", "yes", {id: card.preview}, "primary");
+    if (card.preview) {
+      const label = card.preview_kind === "listing" ? "Yes, save practice listing" : "Yes, change practice price";
+      button(label, "yes", {id: card.preview}, "primary");
+    }
     if (card.undo) button("Undo practice change", "undo", {id: card.undo});
   }
   if (actions.childElementCount) row.append(actions);
   conversation.append(row);
 }
 
-async function respond(endpoint, body, image = false) {
+async function respond(endpoint, body, photo = null) {
   if (busy) return;
   busy = true;
   form.querySelector("button").disabled = true;
-  status.textContent = image ? "Saving photo…" : "Checking the practice copy…";
+  status.textContent = photo ? "Preparing your photo…" : "Checking the practice copy…";
   try {
+    if (photo) {
+      body.photo = await encodePhoto(photo);
+      status.textContent = "Checking the practice copy…";
+    }
     const response = await fetch(endpoint, {
       method: "POST",
-      headers: {"Content-Type": image ? "image/jpeg" : "application/json"},
-      body: image ? body : JSON.stringify(body),
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
     });
     const card = await response.json();
     if (response.ok) {
       for (const action of conversation.querySelectorAll(".actions")) action.remove();
+      if (photo) setAttachment(null);
     }
     show(card);
     conversation.lastElementChild.scrollIntoView({block: "end"});
     status.textContent = "";
-  } catch {
-    status.textContent = "The practice page lost its connection. Open it again to check the latest receipt.";
+  } catch (error) {
+    status.textContent = error instanceof PhotoError
+      ? "I couldn’t open that photo. Try a JPEG or PNG under 25 MB."
+      : "The practice page lost its connection. Open it again to check the latest receipt.";
   } finally {
     busy = false;
     form.querySelector("button").disabled = false;
@@ -91,10 +104,10 @@ async function respond(endpoint, body, image = false) {
 form.addEventListener("submit", (event) => {
   event.preventDefault();
   const text = message.value.trim();
-  if (busy || !text) return;
-  show({text}, true);
+  if (busy || (!text && !attached)) return;
+  show({text: attached ? (text || "Product photo") : text}, true);
   message.value = "";
-  respond("turn", {text});
+  respond(attached ? "upload" : "turn", {text}, attached);
 });
 
 for (const example of document.querySelectorAll("[data-example]")) {
@@ -104,10 +117,9 @@ for (const example of document.querySelectorAll("[data-example]")) {
   });
 }
 
-file.addEventListener("change", async () => {
-  const photo = file.files[0];
-  file.value = "";
-  if (busy || !photo) return;
+class PhotoError extends Error {}
+
+async function encodePhoto(photo) {
   try {
     if (photo.size > 25_000_000) throw new Error("Upload too large");
     const bitmap = await createImageBitmap(photo);
@@ -118,12 +130,29 @@ file.addEventListener("change", async () => {
     canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
     bitmap.close();
     const jpeg = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", .82));
-    if (!jpeg) throw new Error("Photo requires conversion");
-    await respond("upload", jpeg, true);
+    if (!jpeg || jpeg.size > 2_000_000) throw new Error("Photo requires conversion");
+    return await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.addEventListener("load", () => resolve(reader.result.split(",")[1]));
+      reader.addEventListener("error", reject);
+      reader.readAsDataURL(jpeg);
+    });
   } catch {
-    status.textContent = "I couldn’t open that photo. Try a JPEG or PNG.";
+    throw new PhotoError();
   }
+}
+
+function setAttachment(photo) {
+  attached = photo;
+  attachment.textContent = photo ? "Photo attached. Add a caption or tap Send." : "Use product-only photos.";
+  remove.hidden = !photo;
+}
+
+file.addEventListener("change", () => {
+  if (!busy && file.files[0]) setAttachment(file.files[0]);
+  file.value = "";
 });
+remove.addEventListener("click", () => { if (!busy) setAttachment(null); });
 
 fetch("activity").then((response) => response.json()).then((cards) => {
   if (!conversation.childElementCount) {

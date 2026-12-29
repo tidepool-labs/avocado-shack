@@ -20,6 +20,9 @@ def fixture(folder):
             ("register:2", "Large Jam 16 oz", "jar", 800, "8", "2026-12-28", "2026-12-28",
              "Register cache", None, 0),
         ])
+        db.executemany("INSERT INTO register_detail VALUES (?,?,?,?,?)", [
+            ("register:1", "QA-08", 0, 1, 0), ("register:2", "QA-16", 1, 0, 1)
+        ])
         db.execute("INSERT INTO page VALUES (?,?,?,?)",
                    ("index.html", "Local website pages", "2026-12-28", '["Practice site"]'))
     for path in folder.iterdir():
@@ -45,6 +48,13 @@ class PracticeTests(unittest.TestCase):
             ("Don't set Small Jam 8 oz to $6", price()),
             ("Change Small Jam 8 oz to $6", {**price(), "approved": True}),
             ("Change Jam to $6", price("Jam")),
+            ("Change Small Jam 8 oz and Large Jam 16 oz to 6", price()),
+            ("What is the price of Small Jam 8 oz at 6?", price()),
+            ("Increase Small Jam 8 oz by $6", price()),
+            ("Change the online price of Small Jam 8 oz to $6", price()),
+            ("Set Small Jam 8 oz to $6 per gallon", price()),
+            ("Set Small Jam 8 oz to $6 or $7", price()),
+            ("Set Small Jam 8 oz to 6.123", price()),
         ):
             with self.subTest(message=message, proposal=proposal):
                 self.assertNotIn("preview", self.shop.turn(message, proposal))
@@ -81,6 +91,54 @@ class PracticeTests(unittest.TestCase):
             self.shop.db.execute("UPDATE item SET stock_at=NULL")
         result = self.shop.turn("What is the stock?", dict(operation="find_item", item="Small Jam", field="stock"))
         self.assertEqual(result["facts"], [])
+        self.assertIn("Which item", result["text"])
+        result = self.shop.turn("Any Small Jam 8 oz left?", dict(operation="find_item", item="Small Jam", field="stock"))
+        self.assertEqual(result["facts"], [])
+
+    def test_bare_price_by_sku_selects_hidden_test_item(self):
+        proposal = price("QA-16", 725)
+        card = self.shop.turn("Could you bump SKU QA-16 to 7.25?", proposal)
+        self.assertIn("hidden, test item, unavailable", card["text"])
+        self.assertEqual(card["facts"][-1]["value"], "$7.25")
+        self.shop.act("yes", card["preview"])
+        readback = self.shop.turn("What are we charging for QA-16?", {
+            "operation": "find_item", "item": "QA-16", "field": "price"
+        })
+        self.assertEqual(readback["facts"][-1]["value"], "$7.25 per jar")
+        self.shop.act("undo", card["preview"])
+        self.assertEqual(self.shop.db.execute("SELECT price FROM item WHERE key='register:2'").fetchone()[0], 800)
+
+    def test_photo_listing_waits_for_yes_and_undo_removes_it(self):
+        photo = self.shop.turn("", {}, b"synthetic product pixels")
+        self.assertEqual(photo["text"].count("?"), 1)
+        self.assertNotIn("preview", photo)
+        caption = "Huckleberry jam, bought 36 at $1.25, sell at $3.75"
+        proposal = dict(operation="preview_listing", name="Huckleberry jam", quantity=36, cost_cents=125,
+                        price_cents=375)
+        for bad in (dict(proposal, cost_cents=375), dict(proposal, price_cents=125),
+                    dict(proposal, quantity=63), dict(proposal, name="Blueberry jam")):
+            self.assertNotIn("preview", self.shop.turn(caption, bad, photo["attachment"]))
+        card = self.shop.turn(caption, proposal, photo["attachment"])
+        self.assertEqual(card["photo"], photo["photo"])
+        self.assertEqual(card["preview_kind"], "listing")
+        self.assertEqual([fact["value"] for fact in card["facts"]], ["Huckleberry jam", "$3.75", "36", "$1.25"])
+        self.assertEqual(self.shop.catalog("drafts")["facts"], [])
+        receipt = self.shop.act("yes", card["preview"])
+        self.assertEqual(self.shop.act("yes", card["preview"]), receipt)
+        self.assertEqual(self.shop.catalog("drafts")["facts"][0]["label"], "Huckleberry jam")
+        undone = self.shop.act("undo", receipt["undo"])
+        self.assertEqual(self.shop.act("undo", receipt["undo"]), undone)
+        self.assertEqual(self.shop.catalog("drafts")["facts"], [])
+
+    def test_listing_requires_money_evidence_and_invalidates_other_preview(self):
+        prior = self.shop.turn("Set Small Jam 8 oz to 7", price(cents=700))
+        proposal = dict(operation="preview_listing", name="", quantity=12, cost_cents=100, price_cents=200)
+        listing = self.shop.turn("Bought 12 at 1 each, sell at 2", proposal, b"fixture pixels")
+        self.assertEqual(listing["facts"][0]["value"], "Untitled product")
+        self.assertIsNone(self.shop.act("yes", prior["preview"]).get("undo"))
+        only_bought = self.shop.turn("Bought 12 at $1", proposal, b"fixture pixels")
+        self.assertNotIn("preview", only_bought)
+        self.assertIsNone(self.shop.act("yes", listing["preview"]).get("undo"))
 
     def test_snapshot_filters_values_and_copies_committed_wal(self):
         source = self.directory / "fixture-source.sqlite3"
@@ -117,7 +175,7 @@ class PracticeTests(unittest.TestCase):
             "reviewed_at": "2026-12-28", "allowed": [
                 review_digest("register item", "Apricot jam"), review_digest("listing photo", b"reviewed pixels"),
                 review_digest("register item", "Fresh pears"), review_digest("register item", "Fresh peaches"),
-                review_digest("unit", "lb"),
+                review_digest("unit", "lb"), review_digest("register SKU", "PCH-1"),
             ]
         }))
         packet.chmod(0o600)
@@ -129,11 +187,11 @@ class PracticeTests(unittest.TestCase):
             live.executescript("""
                 CREATE TABLE meta(key,value);
                 INSERT INTO meta VALUES('asOf','2026-12-28');
-                CREATE TABLE items(id,name,price_cents,price_type,unit_name,stock,stock_modified,hidden,available);
-                INSERT INTO items VALUES('a','Apricot jam',600,'FIXED','jar','9',NULL,0,1);
-                INSERT INTO items VALUES('b','Customer One',800,'FIXED','jar','15',NULL,0,1);
-                INSERT INTO items VALUES('c','Fresh pears',400,'PER_UNIT','box','15',NULL,0,1);
-                INSERT INTO items VALUES('d','Fresh peaches',400,'PER_UNIT','lb','12',NULL,0,1);
+                CREATE TABLE items(id,name,sku,price_cents,price_type,unit_name,stock,stock_modified,hidden,available);
+                INSERT INTO items VALUES('a','Apricot jam','APR-2',600,'FIXED','jar','9',NULL,0,1);
+                INSERT INTO items VALUES('b','Customer One','UNREVIEWED',800,'FIXED','jar','15',NULL,1,0);
+                INSERT INTO items VALUES('c','Fresh pears','PEAR-1',400,'PER_UNIT','box','15',NULL,0,1);
+                INSERT INTO items VALUES('d','Fresh peaches','PCH-1',400,'PER_UNIT','lb','12',NULL,1,0);
                 CREATE TABLE snapshots(taken,id,stock);
                 INSERT INTO snapshots VALUES('2026-12-28','a','9');
                 INSERT INTO snapshots VALUES('2026-12-28','b','15');
@@ -147,6 +205,8 @@ class PracticeTests(unittest.TestCase):
                              [("Apricot jam", None, 600, "9"), ("Fresh pears", None, None, None),
                               ("Fresh peaches", "lb", 400, "12")])
             self.assertEqual(projected.execute("SELECT count(*) FROM stock_history").fetchone()[0], 2)
+            self.assertEqual(projected.execute("SELECT sku,hidden,available FROM register_detail").fetchall(),
+                             [(None, 0, 1), (None, 0, 1), ("PCH-1", 1, 0)])
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ import re
 import stat
 import sqlite3
 from picture import webp
+from shop import REGISTER_DETAIL
 
 
 SAFE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}")
@@ -131,14 +132,17 @@ def clover(path, output, manifest, review):
         observed = raw.execute("SELECT value FROM meta WHERE key='asOf'").fetchone()
         when = timestamp(observed[0]) if observed else None
         rows = raw.execute(
-            "SELECT id, name, price_cents, price_type, unit_name, stock, stock_modified, hidden, available FROM items"
+            "SELECT id, name, sku, price_cents, price_type, unit_name, stock, stock_modified, hidden, available FROM items"
         ).fetchall()
         ids = {}
         known_units = set()
-        for upstream_id, name, cents, price_type, unit, stock, stock_ms, hidden, available in rows:
+        for upstream_id, name, sku, cents, price_type, unit, stock, stock_ms, hidden, available in rows:
             safe_name = label(name)
-            if hidden or not available or not review.covers("register item", safe_name):
+            if not review.covers("register item", safe_name):
                 continue
+            safe_sku = label(sku, 64)
+            if not (safe_sku and SAFE_ID.fullmatch(safe_sku) and review.covers("register SKU", safe_sku)):
+                safe_sku = None
             key = f"register:{len(ids) + 1}"
             ids[upstream_id] = key
             stock_at = when
@@ -156,12 +160,16 @@ def clover(path, output, manifest, review):
                            (key, safe_name, safe_unit, cents if valid_price else None,
                             amount(stock) if unit_known else None, when,
                             stock_at, "Register cache", None, 0))
+            is_test = safe_name.casefold().startswith("testitem") or bool(
+                safe_sku and safe_sku.upper().startswith("AS-GEN-TESTITEM-"))
+            output.execute("INSERT INTO register_detail VALUES (?,?,?,?,?)",
+                           (key, safe_sku, int(bool(hidden)), int(bool(available)), int(is_test)))
         history_sql = "SELECT taken, id, stock FROM snapshots ORDER BY taken"
         history = [(ids[key], stamp, count) for taken, key, stock in raw.execute(history_sql)
                    if key in known_units and (stamp := timestamp(taken)) and (count := amount(stock)) is not None]
         output.executemany("INSERT INTO stock_history VALUES (?,?,?)", history)
     put_entry(manifest, "Register items", path, when, len(ids),
-              "Merchant/environment, item IDs, SKUs, categories and hidden/unavailable rows. "
+              "Merchant/environment, upstream item IDs, barcodes, categories and unreviewed SKUs. "
               f"{len(rows) - len(ids)} unreviewed, restricted or invalid rows.")
     put_entry(manifest, "Register stock history", path, when, len(history),
               "Restricted items, unknown per-unit measures and sync marker rows. Stock observations are not sales.")
@@ -332,7 +340,7 @@ CREATE TABLE cost(item TEXT PRIMARY KEY,pack TEXT,units INTEGER,unit_cost TEXT,a
 CREATE TABLE page(path TEXT,source TEXT,as_of TEXT,headings TEXT);
 CREATE TABLE history(kind TEXT,as_of TEXT,status TEXT);
 CREATE TABLE photo(id TEXT PRIMARY KEY,source TEXT,as_of TEXT,bytes BLOB);
-"""
+""" + REGISTER_DETAIL
 
 
 def make_snapshot(destination, state, shared, intake, review):
@@ -340,9 +348,9 @@ def make_snapshot(destination, state, shared, intake, review):
     if destination != destination.resolve() or not stat.S_ISDIR(destination.parent.stat().st_mode):
         raise ValueError("Snapshot destination must be a new directory under an existing, resolved parent.")
     destination.mkdir(mode=0o700)
-    manifest = dict(version=2, snapshot_started=now(), content_review_as_of=review.as_of, sources=[], exclusions=[
+    manifest = dict(version=3, snapshot_started=now(), content_review_as_of=review.as_of, sources=[], exclusions=[
         "Keys, logins, host settings, staff, subscribers, customers and card data are outside the copy.",
-        "Free-text labels, units, headings and photo pixels require a match to the private content review file.",
+        "Free-text labels, SKUs, units, headings and photo pixels require a match to the private content review file.",
         "No raw conversations or identity data. The blind reader supplies only the masked test requests they select.",
         "Unreviewed intake photos, private drafts and receipt attachments remain at their source.",
         "No live calls. Sales are missing. Stock history and change receipts are not sales evidence.",

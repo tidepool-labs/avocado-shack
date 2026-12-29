@@ -8,7 +8,7 @@ NUMBER = re.compile(r"(?<![\w$.,+/\-])(?P<currency>\$\s*)?(?P<value>[0-9]+(?:[.,
 PRICE_ACTION = re.compile(r"\b(?:set|change|make|update|bump(?:ed)?|raise|lower|drop|adjust|mark|reduce|increase|bring)\b"
                           r"|\bput\s+(?:the\s+)?price\b"
                           r"|^\s*(?:(?:please|can you|could you)\s+)?price\b", re.I)
-UNSAFE = re.compile(r"\b(?:don['’]?t|do not|never|not|instead of|maybe|if|unless|tomorrow|percent)\b|%", re.I)
+UNSAFE = re.compile(r"\b(?:don['’]?t|do not|never|not|instead of|maybe|if|unless|or|between|tomorrow|percent)\b|%", re.I)
 OTHER_PRICE = re.compile(r"^\s*(?:what|how much|is|do we|are we|check|compare)\b|\b(?:website|web\s+price|online)\b", re.I)
 PRICE_CUE = re.compile(r"(?:\b(?:to|at|for|price|priced)\s*[:=]?|[:=])\s*$", re.I)
 RELATIVE = re.compile(r"\b(?:by|from|between|up to|at most|at least|no more than)\b", re.I)
@@ -46,7 +46,7 @@ def price_change_amount(text, item_span, item_unit):
     if (unit and unit[1].casefold() != (item_unit or "").casefold()) or NON_MONEY.match(suffix):
         return None
     bare_after_item = value.start() >= item_span.end() and not text[item_span.end():value.start()].strip()
-    if not value["currency"] and not bare_after_item and not PRICE_CUE.search(outside_item[:value.start()]):
+    if not bare_after_item and not PRICE_CUE.search(outside_item[:value.start()]):
         return None
     return cents(value)
 

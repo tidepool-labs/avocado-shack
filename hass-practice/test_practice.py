@@ -55,6 +55,7 @@ class PracticeTests(unittest.TestCase):
             ("Set Small Jam 8 oz to $6 per gallon", price()),
             ("Set Small Jam 8 oz to $6 or $7", price()),
             ("Set Small Jam 8 oz to 6.123", price()),
+            ("Set Small Jam 8 oz to -7, receipt says $6", price()),
         ):
             with self.subTest(message=message, proposal=proposal):
                 self.assertNotIn("preview", self.shop.turn(message, proposal))
@@ -138,6 +139,8 @@ class PracticeTests(unittest.TestCase):
         self.assertIsNone(self.shop.act("yes", prior["preview"]).get("undo"))
         only_bought = self.shop.turn("Bought 12 at $1", proposal, b"fixture pixels")
         self.assertNotIn("preview", only_bought)
+        ambiguous = self.shop.turn("Bought 12 at $1, sell at 2 or more", proposal, b"fixture pixels")
+        self.assertNotIn("preview", ambiguous)
         self.assertIsNone(self.shop.act("yes", listing["preview"]).get("undo"))
 
     def test_snapshot_filters_values_and_copies_committed_wal(self):

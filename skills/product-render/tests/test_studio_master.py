@@ -19,7 +19,7 @@ import studio_master as sm  # noqa: E402
 
 BOX = (560, 260, 1240, 1600)
 WORDS = {"lines": ["LINN'S", "NET WT 10 oz"], "unreadable": ["the line under the seal"], "quantity": "NET WT 10 oz", "quantity_clear": True, "small": [[.2, .3, .5, .35]]}
-FINE = {"words_true": True, "same_product": True, "content_true": True, "whole": True, "upright": True, "mark": 8.5, "faults": []}
+FINE = {"words_true": True, "same_product": True, "content_true": True, "type_true": True, "whole": True, "upright": True, "mark": 8.5, "faults": []}
 
 
 def label(w, h):
@@ -103,6 +103,13 @@ class Master(unittest.TestCase):
         r = self.make(check=lambda n: FINE | {"content_true": False, "faults": ["more leaves left of the label"]}, tries=2)
         self.assertEqual((r["result"], len(r["tries"])), ("held", 2))
         self.assertIn("more leaves left of the label", self.prompts[1])
+        self.assertFalse((self.dir / "work/jam/master.png").exists())
+
+    def test_a_line_in_another_typeface_is_refused_whatever_the_mark(self):
+        """Every word is right, but the plain letters of the package came back with serifs: a false label."""
+        r = self.make(check=lambda n: FINE | {"type_true": False, "faults": ["product name in serif letters"]}, tries=2)
+        self.assertEqual((r["result"], len(r["tries"])), ("held", 2))
+        self.assertIn("product name in serif letters", self.prompts[1])
         self.assertFalse((self.dir / "work/jam/master.png").exists())
 
     def test_print_no_photo_shows_is_refused_whatever_the_mark(self):

@@ -61,7 +61,7 @@ This script never calls an image model. A master is made by `make()` in `scripts
 1. Start from an original shop photo of that product, never from a prepared or older picture of it.
 2. First read the pack at full size and write down each word, and each place nobody can read. The model gets both lists. What no photo shows is not drawn as words.
 3. A quantity that no photo shows clearly means: no picture. Never guess it, never blur it.
-4. A reader who did not make the picture compares it with the photo, enlarged: words, capital and small letters (`oz` is not `OZ`: compare the height with the digits), seals, number of pieces, shape. A second one looks only for print the photo does not show.
+4. A reader who did not make the picture compares it with the photo, enlarged: words, capital and small letters (`oz` is not `OZ`: compare the height with the digits), the kind of letters of each line a customer reads (serif for plain letters is a false label), seals, number of pieces, shape. A second one looks only for print the photo does not show.
 5. Readers are wrong too. Before believing or refusing a fault, enlarge the clearest photo of the same print, also on another box of the same maker.
 6. Set the width by calculation from the photo's own **print**, never from the pack's outline: a photo from above or a shelf tag makes the outline too wide, and readers do not notice (once 21 packs were 2 to 13 percent off, one 19). Match details between picture and photo; for a flat front the lens data in the photo give the true proportion from any angle. Round seals must be round. Packs of one kind get one proportion.
 7. A QR code must say the same in the photo and in the master.

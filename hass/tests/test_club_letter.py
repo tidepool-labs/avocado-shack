@@ -194,7 +194,26 @@ class MailTheLetter(ConversationTestCase):
         self.turn({"keyFile": str(self.key), "letters": True})
         self.assertEqual([self.round(hours=2), self.http.seen], [[], []])
 
-    def test_an_answer_for_other_words_says_nothing_about_these(self):
+    def test_the_count_belongs_to_the_words(self):
+        self.approved()
+        self.http.says = [(200, {"sent": 75, "waiting": 5, "unsure": 5})]
+        self.round()
+        self.text("stop mailing")
+        self.assertIn("had gone to 75 readers, but", self.stopped_again())   # the same words
+        self.letter("Other words.")
+        self.assertIn("had gone to 0 readers.", self.stopped_again())
+
+    def test_a_call_that_fails_after_his_stop_is_told(self):
+        self.approved()
+
+        def lost(*args):
+            self.assertIn("had gone to 0 readers.", self.text("stop mailing")[1])
+            raise TimeoutError
+        with mock.patch.object(club_letter, "_call", lost), self.assertLogs("hass.club", "ERROR"): [said] = self.round()
+        self.assertIn("no clear answer", said)
+        self.assertIn("no clear answer for some of them", self.stopped_again())
+
+    def test_an_answer_for_other_words_is_told_as_that(self):
         """While a call is on its way he stops, changes the letter of the same day, and approves the new words."""
         self.approved()
         call = club_letter._call
@@ -204,7 +223,9 @@ class MailTheLetter(ConversationTestCase):
             self.letter("Other words.")
             self.approved()
             return call(*args)
-        with mock.patch.object(club_letter, "_call", meanwhile): self.assertEqual(self.round(), [])
+        with mock.patch.object(club_letter, "_call", meanwhile): [said] = self.round()
+        self.assertIn("already on its way when you stopped the letter. In all it went to 3 readers", said)
+        self.assertIn("So far it went to 0 readers", self.text("mail the newsletter")[1])   # the new words
         self.assertIn("went to 3 readers", self.round()[0])
         self.assertEqual([seen[2]["text"] for seen in self.http.seen], ["Good evening from Cambria.\n\nMichael", "Other words."])
 
@@ -236,18 +257,23 @@ class MailTheLetter(ConversationTestCase):
         self.assertIn("went to 75 readers", self.round(minutes=1)[0])
 
     def test_one_letter_at_a_time(self):
-        """Two are asked for before either is approved: the second yes has to wait, and a stop leaves nothing that starts again."""
+        """Two are asked for before either is approved: only the last code counts, whatever the first one was, and a stop leaves nothing that starts again."""
+        self.enterContext(mock.patch.object(club_letter.secrets, "randbelow", side_effect=[234, 234, 234, 567]))   # chance gives the same code again
         def code(): return re.search(r"mail (\d{4})", self.text("mail the newsletter")[1])[1]
         yesterday = (self.now.date() - timedelta(days=1)).isoformat()
         self.letter("The old one.", day=yesterday)
         old = code()
         self.letter("The new one.")
         new = code()
-        self.letter("The old one.", day=yesterday)
-        self.assertIn("going out now", self.text(f"mail {old}")[1])
+        self.assertNotEqual(old, new)
+        for site, day in (("The new one.", self.today), ("The old one.", yesterday)):
+            self.letter(site, day=day)
+            self.assertIn("isn't open any more", self.text(f"mail {old}")[1])
+        self.assertEqual((self.round(), self.http.seen), ([], []))
         self.letter("The new one.")
-        self.assertIn("isn't finished yet", self.text(f"mail {new}")[1])
-        self.assertEqual([r[0] for r in self.conv.db.execute("SELECT date FROM club_letter WHERE state='going'")], [yesterday])
+        self.assertIn("going out now", self.text(f"mail {new}")[1])
+        self.assertIn("isn't finished yet", self.text(f"mail {old}")[1])
+        self.assertEqual([r[0] for r in self.conv.db.execute("SELECT date FROM club_letter WHERE state='going'")], [self.today])
         with self.assertRaises(sqlite3.IntegrityError): self.conv.db.execute("UPDATE club_letter SET state='going'")
         self.assertIn("Stopped", self.text("stop mailing")[1])
         self.letter("The old one.", day=yesterday)

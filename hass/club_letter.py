@@ -95,11 +95,14 @@ def _offer(conv, msg):
         return busy
     if (row := _row(conv, "date=? AND state='done' AND sent>0", day.isoformat())):
         return _went(row)
-    code = f"{secrets.randbelow(9000) + 1000}"
     conv.db.execute(TABLE)
     conv.db.execute(ONE)
+    # Only the letter he was shown last can be approved, and no code ever stands for two letters.
+    conv.db.execute("UPDATE club_letter SET state='stopped' WHERE state='asked'")
+    while _row(conv, "code=?", code := f"{secrets.randbelow(9000) + 1000}"): pass
     conv.db.execute("INSERT INTO club_letter(date, chat, body, code, until, state, next_at) VALUES(?,?,?,?,?,'asked',?) ON CONFLICT(date) DO UPDATE SET"
-                    " chat=excluded.chat, body=excluded.body, code=excluded.code, until=excluded.until, state='asked', told=0",
+                    " chat=excluded.chat, body=excluded.body, code=excluded.code, until=excluded.until, state='asked', told=0,"
+                    " sent=CASE WHEN body=excluded.body THEN sent ELSE 0 END, doubt=CASE WHEN body=excluded.body THEN doubt END",   # they belong to the words
                     (day.isoformat(), msg.chat, body, code, (now + timedelta(seconds=conv.settings["approvalTtlSeconds"])).isoformat(), now.isoformat()))
     mail = json.loads(body)   # he reads all of it: his yes is for these words
     return (f"This mails the letter of {_day(day)} to everyone who signed up for the newsletter:\n\n{mail['subject']}\n\n{mail['text']}\n\n"
@@ -179,9 +182,12 @@ def tick(conv):
     if state == "going":
         now += pause
     with conv._tx(), conv._answer_to(row["chat"]):
-        # The counts are facts about these words, also when he stopped them meanwhile. The rest holds only while they still go out.
-        kept = conv.db.execute("UPDATE club_letter SET sent=?, doubt=? WHERE date=? AND body=?", (sent, doubt, row["date"], row["body"])).rowcount
+        # The counts are facts about these words, also when he stopped them meanwhile. The rest holds only while they still go out;
+        # if they don't, he hears what this call did, for no other answer will say it.
+        conv.db.execute("UPDATE club_letter SET sent=?, doubt=? WHERE date=? AND body=?", (sent, doubt, row["date"], row["body"]))
         if conv.db.execute("UPDATE club_letter SET state=?, next_at=?, told=? WHERE date=? AND body=? AND state='going'", (state, now.isoformat(), told, row["date"], row["body"])).rowcount:
             if words: conv._reply(words, long_ok=True)
-        elif kept and sent > row["sent"] and _row(conv, "date=? AND state='stopped'", row["date"]):
+        elif sent > row["sent"]:
             conv._reply(f"One batch was already on its way when you stopped the letter. In all it went to {_people(sent, doubt)}.", long_ok=True)
+        elif doubt and not row["doubt"]:
+            conv._reply("One batch was already on its way when you stopped the letter, and I got no clear answer. Some readers may have it.", long_ok=True)

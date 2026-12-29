@@ -158,13 +158,16 @@ class PracticeTests(unittest.TestCase):
             "Bought 12 at $1, purchase price is 2",
             "Bought 12 at $1, selling price was 2",
             "Bought 12 for a dollar, sell at 2",
+            "Bought 12 at $1, sell at 2 then sell at cost",
+            "Bought 12 at $1, sell at 2 then sell at wholesale",
+            "Bought 12 at $1, sell at 2 at wholesale",
         ):
             with self.subTest(caption=caption):
                 self.assertNotIn("preview", self.shop.turn(caption, proposal, b"fixture pixels"))
         self.assertIsNone(self.shop.act("yes", listing["preview"]).get("undo"))
 
     def test_paid_amount_and_quantity_are_distinct_without_currency_sign(self):
-        caption = "Fig jam, paid 3 for 20, sell at 5"
+        caption = "Fig jam, paid 3 for 20, sell at 5 for each item"
         proposal = dict(operation="preview_listing", name="Fig jam", quantity=20, cost_cents=300, price_cents=500)
         swapped = dict(proposal, quantity=3, cost_cents=2000)
         self.assertNotIn("preview", self.shop.turn(caption, swapped, b"fixture pixels"))

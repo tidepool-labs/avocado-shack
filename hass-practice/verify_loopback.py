@@ -160,7 +160,7 @@ def run(directory, roots, files, brain):
                     return card
 
                 listed = checked("caption with buy and sell amounts", "/upload", {
-                    "text": "Picked up 40 at 1.20 each, put them out at 2.90.", "photo": photo,
+                    "text": "Picked up 40 at 1.20 each, put them out at 2.90 for each item.", "photo": photo,
                 })
                 assert [entry["value"] for entry in listed["facts"]] == ["Untitled product", "$2.90", "40", "$1.20"], listed
                 assert listed["preview"].startswith("listing:") and listed["photo"], listed

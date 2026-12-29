@@ -174,6 +174,32 @@ class WhoIsComing(ConversationTestCase):
         self.assertEqual([item["text"] for item in self.store.pull(9, int((self.now + club.KEEP).timestamp()))], [club.LATE])
         self.assertEqual(self.relayed(), ["", club.LATE])
 
+    def test_a_late_copy_at_the_same_moment_ends_too(self):
+        """The worker stalled past the end and hands the answer over just when the receiver, with its own connection, ends or fetches."""
+        for where in ("DELETE FROM text_end", "BEGIN IMMEDIATE"):
+            with self.subTest(where):
+                self.worker()
+                late, now, tried = relay.RelayStore(self.folder), int(self.now.timestamp()), []
+                self.addCleanup(late.db.close)
+                late.db.execute("PRAGMA busy_timeout=0")
+
+                def hand_over(): late.add(MCHAT, "Zebulon", 0, now, end=(now - 1, club.LATE))
+
+                def meanwhile(sql):
+                    if sql.startswith(where) and not tried:
+                        tried.append(True)
+                        try: hand_over()
+                        except sqlite3.OperationalError: tried.append("had to wait")
+                self.store.add(MCHAT, "Zebulon", 0, now, end=(now - 1, club.LATE))
+                self.store.db.set_trace_callback(meanwhile)
+                first = self.store.pull(9, now)
+                self.store.db.set_trace_callback(None)
+                if "had to wait" in tried: hand_over()
+                self.assertTrue(tried)
+                self.assertEqual({item["text"] for item in first + self.store.pull(9, now + 99)}, {club.LATE})
+                self.assertEqual(self.relayed(), [club.LATE] * 2)
+                self.assertEqual(self.names_on_disk(self.folder), [])
+
     def test_an_answer_that_never_left_ends_even_when_every_round_fails(self):
         def broken(): raise OSError
         worker = self.worker(broken)

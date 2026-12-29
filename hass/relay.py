@@ -256,8 +256,20 @@ class RelayStore:
 
     def expire(self, now):
         """AGE-10269: a text with an end that the Mac hasn't got by then loses its words. Its row stays and waits like any other."""
-        if not (self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'text_end'").fetchone()
-                and self.db.execute("SELECT 1 FROM text_end WHERE at <= ?", (now,)).fetchone()): return
+        if not self._due(now): return
+        self.db.execute("BEGIN IMMEDIATE")
+        try: self._end(now)
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        self.db.execute("COMMIT")
+
+    def _due(self, now):
+        return (self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'text_end'").fetchone()
+                and self.db.execute("SELECT 1 FROM text_end WHERE at <= ?", (now,)).fetchone())
+
+    def _end(self, now):
+        """The caller has the transaction: a copy that another connection adds between the two would lose its end and keep its words."""
         self.db.execute("UPDATE relay SET text = (SELECT words FROM text_end WHERE relay_id = relay.id) WHERE acked_at IS NULL"
                         " AND id IN (SELECT relay_id FROM text_end WHERE at <= ?)", (now,))
         self.db.execute("DELETE FROM text_end WHERE at <= ?", (now,))
@@ -277,9 +289,9 @@ class RelayStore:
     def pull(self, n, now, *, card_receipts=False) -> list:
         """Unacked rows never handed, or handed more than 60 s ago, oldest first; marks them handed."""
         now = int(now)
-        self.expire(now)
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            if self._due(now): self._end(now)
             rows = self.db.execute("SELECT r.id,r.chat,r.text,r.pictures,c.relay_id FROM relay r"
                                    " LEFT JOIN card_receipt c ON c.relay_id=r.id WHERE acked_at IS NULL AND"
                                    " (? OR c.relay_id IS NULL) AND (handed_at IS NULL OR ? - handed_at > ?) ORDER BY r.id LIMIT ?",

@@ -44,7 +44,7 @@ from hass.content_model import (  # noqa: E402
     DEFAULT_CLUB_INTRO, DEFAULT_HEADLINE, DEFAULT_INTRO, DEFAULT_STORY, PRODUCT_OPTIONAL_PUBLIC, PRODUCT_PUBLIC_FIELDS, REPO_ROOT, Content, ContentError,
     checked_on, iso_day, load_and_validate, shop_today, HOME_IMAGE_RE, INFO_PAGES,
 )
-from hass import specials  # noqa: E402
+from hass import shelf, specials  # noqa: E402
 from hass.notice import BANNER_JS, banner_link, NOTICE_JS, slots as notice_slots, stale_paths  # noqa: E402,F401
 
 TEMPLATE_DIR = REPO_ROOT / "hass" / "templates"
@@ -285,9 +285,13 @@ def store_slots(store: dict, today=None) -> dict[str, str]:
     }
 
 
-def _hero_image(home) -> str:  # default store.jpg carries its 1600x900 size; an owner photo's size is not stored
+def _home_picture(home) -> tuple[str, str]:
     default = ("assets/store.jpg", "Produce and pantry shelves inside Avocado Shack in Morro Bay")
-    image, alt = (home["image"], home["imageAlt"]) if home else default
+    return (home["image"], home["imageAlt"]) if home else default
+
+
+def _hero_image(home) -> str:  # default store.jpg carries its 1600x900 size; an owner photo's size is not stored
+    image, alt = _home_picture(home)
     size = "" if home else ' width="1600" height="900"'
     return f'<img class="hero-image" src="{html.escape(image, quote=True)}" alt="{html.escape(alt, quote=True)}"{size}>'
 
@@ -479,6 +483,13 @@ PUBLISH_STATIC = ("style.css", "hiking.css", "trail-explorer.css", "script.js", 
 PUBLISH_ASSETS = ("assets/logo-header.png", "assets/favicon.png", "assets/store.jpg", "assets/michael.jpg", "assets/trails/point-buchon.json",
                   "assets/trails/point-buchon-coast.webp", "assets/trails/point-buchon-aerial.webp",
                   "assets/trails/point-buchon-topo.webp")
+SHELF_ASSETS = (
+    "site.js", "assets/search.svg", "assets/down.svg", "assets/fonts/besley-latin.woff2",
+    "assets/fonts/libre-franklin-latin.woff2", "assets/fonts/OFL-Besley.txt", "assets/fonts/OFL-Libre-Franklin.txt",
+    "assets/shop/front-800.avif", "assets/shop/front-1600.avif", "assets/shop/front-800.webp", "assets/shop/front-1600.webp",
+    "assets/shop/michael-560.webp", "assets/shop/michael-900.webp", "assets/shop/coast-800.avif",
+    "assets/shop/coast-1600.avif", "assets/shop/coast-800.webp", "assets/shop/coast-1600.webp",
+)
 # The public club file carries what the page reads (and what /api/community returns); not the proposed sender address.
 PUBLIC_COMMUNITY_KEYS = ("clubName", "events", "routeIdeas", "showSamples")  # showSamples only when false
 
@@ -761,6 +772,22 @@ def _public_catalog(page: bytes, card_template: str, content: Content, market=No
     return page, script
 
 
+def _publish_shelf(content: Content, files: dict[str, bytes], site: Path, template_dir: Path, market, today):
+    """Expand the opt-in public templates using the same public rows as the market."""
+    choices = market or {"opening": [], "produceOpening": [], "heldPictures": [], "shopPhotos": []}
+    products = content.active_products()
+    food = [p for p in products if p["id"] not in _COUNTER_HOLDS
+            and (p["category"] in _COUNTER_SHELVES or p["id"] == "photo-product-018")]
+    produce = [p for p in products if p["category"] in ("fruit", "vegetables") and p["id"] != "photo-product-018"]
+    food = _market_shelf(food, choices["opening"], choices, site)
+    produce = _market_shelf(produce, choices["produceOpening"], choices, site)
+    slots = {**store_slots(content.store, today), **front_banner(content.store, template_dir, shelf.ITEM, today)}
+    template = render_template((template_dir / shelf.ITEM).read_text(encoding="utf-8"), slots)
+    base = ADDRESS if (template_dir / ADDRESS_FILE).exists() else "https://theavocadoman.com"
+    return shelf.pages(content, files, site, template, food, produce, _visible_makers(content),
+                       _home_picture(content.store.get("homeImage")), base=base)
+
+
 def publish_files(content: Content, repo: Path, template_dir: Path | None = None, today=None, *,
                   preserve_counter=False) -> dict[str, bytes]:
     """{site-relative path: bytes} for the publishable static site: generated pages and scripts, the allowlisted
@@ -770,6 +797,10 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
     site = repo / SITE_PREFIX
     template_dir = Path(template_dir or repo / "hass" / "templates")
     today = today or shop_today()
+    item = template_dir / shelf.ITEM
+    if _linked(template_dir, shelf.ITEM) or (item.exists() and not item.is_file()):
+        raise ValueError("publish: shelf item template must be a regular file")
+    has_shelf = item.is_file()
     rendered = render(content, template_dir, today=today)
     files = {rel: rendered[SITE_PREFIX + rel] for rel in PUBLISH_GENERATED}
     if newsletter_sources(template_dir, site):
@@ -800,14 +831,19 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
         files[rel] = render_template((Path(template_dir or repo / "hass" / "templates") / rel).read_bytes().decode("utf-8"), {}).encode("utf-8")
     home = content.store.get("homeImage")
     images = sorted({p["image"] for p in content.active_products()} | ({home["image"]} if home else set()))
-    layout = {} if preserve_counter else counter_card_layout(site)
+    layout = {} if preserve_counter or has_shelf else counter_card_layout(site)
     page = files["index.html"].decode("utf-8")
     used = _SHOP_PHOTO.findall(page)
     if set(used) - set((market or {}).get("photos", ())) or _SHOP_MARK.search(_SHOP_PHOTO.sub("", page)):
         raise ValueError("publish: a page names a shop photo the market choices do not have")
     if used:
         files["index.html"] = _SHOP_PHOTO.sub(lambda m: _shop_photo(m[1], market["photos"][m[1]]), page).encode("utf-8")
-        images += [f"assets/shop/{name}-{w}.webp" for name in used for w in _SHOP_WIDTHS]
+    # The opt-in keeps the previous market's photos, even when no new page uses them.
+    shop_photos = market["photos"] if has_shelf and market else used
+    images += [f"assets/shop/{name}-{w}.webp" for name in shop_photos for w in _SHOP_WIDTHS]
+    if has_shelf:
+        files, shelf_images = _publish_shelf(content, files, site, template_dir, market, today)
+        images += [*SHELF_ASSETS, *shelf_images]
     withdrawn = set(market["heldPictures"]) if market and market.get(_MARKET_WITHDRAW) else set()
     for rel in PUBLISH_STATIC + PUBLISH_ASSETS + tuple(images):
         if rel in layout:
@@ -829,7 +865,7 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
             return match["link"] + asset + b"?v=" + version + b'"'
 
         files["index.html"] = HOME_ASSET_LINK.sub(version_link, files["index.html"]).replace(VERSION_HOME_ASSETS, b"")
-    if market is not None:
+    if market is not None or has_shelf:
         # Every page shares the new menu and stylesheet, so none may run on a cached older copy.
         def pin(match):
             data = files.get(match[2].decode("ascii"))

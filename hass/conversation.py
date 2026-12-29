@@ -3020,6 +3020,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         if result in ("applied", "already-applied"):
             self._move(row, "applied", commit=out.get("commit"))
             self._audit("undone" if _is_undo(row) else "applied", row, commit=out.get("commit"))  # AVB-10
+            club_letter.changed(self)  # AGE-10269: a mailing ends when its letter changes
             if not _is_undo(row):  # HASS-INTAKE-2: his private intake record is saved now, not before his yes
                 if self.dispatch is not None: self.dispatch.intake_applied(row["code"], now)
                 elif self.npp is not None: item_intake.save_applied(self.db, self.sdir, row["code"], now)  # listing jobs run without skills

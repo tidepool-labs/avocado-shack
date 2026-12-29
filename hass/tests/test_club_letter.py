@@ -74,7 +74,7 @@ class MailTheLetter(ConversationTestCase):
         return self.replies()
 
     def approved(self):
-        code = re.search(r"mail (\d{4})", self.text("Mail the newsletter")[1])[1]
+        code = re.search(r"mail (\d{6})", self.text("Mail the newsletter")[1])[1]
         kind, said = self.text(f"mail {code}")
         self.assertIn("going out now", said)
         return code
@@ -98,13 +98,13 @@ class MailTheLetter(ConversationTestCase):
         body = {"list": "newsletter", "id": self.today, "text": "Good evening from Cambria.\n\nMichael", "subject": self.http.seen[0][2]["subject"]}
         self.assertRegex(body["subject"], r"^A letter from Michael, [A-Z][a-z]+ \d+, \d{4}$")
         self.assertEqual(self.http.seen, [("/hass/issue", f"Bearer {KEY}", body)] * 4)
-        self.assertIn("already went out. When I last asked, 105 readers on the list had it.", self.text("mail the newsletter")[1])
-        self.assertIn("already went out. When I last asked, 105 readers on the list had it.", self.text(f"mail {code}")[1])   # the used code tells the same
+        self.assertIn("I'm done mailing the letter of", self.text("mail the newsletter")[1])
+        self.assertIn("I'm done mailing the letter of", self.text(f"mail {code}")[1])   # the used code tells the same
         self.assertEqual([self.round(hours=1), len(self.http.seen)], [[], 4])
 
     def test_nobody_else_no_old_code_and_not_the_yes_for_the_website(self):
-        code = re.search(r"mail (\d{4})", self.text("mail the newsletter")[1])[1]
-        wrong = "1000" if code != "1000" else "1001"
+        code = re.search(r"mail (\d{6})", self.text("mail the newsletter")[1])[1]
+        wrong = "100000" if code != "100000" else "100001"
         self.assertNotEqual(self.text("mail the newsletter", who=OTHER)[0], "club-letter")
         self.assertNotEqual(self.text("mail the newsletter", who=OTHER, chat=MCHAT)[0], "club-letter")
         for words, how in ((f"mail {code}", {"who": OTHER}), (f"mail {code}", {"who": OTHER, "chat": MCHAT}), (f"mail {code}", {"chat": GROUP}), (f"mail {code}", {"kind": "edited"}), (f"mail {code}", {"from_me": True}),
@@ -120,7 +120,7 @@ class MailTheLetter(ConversationTestCase):
             self.assertNotEqual(self.text("mail the newsletter")[0], "club-letter")
 
     def test_only_the_words_he_approved(self):
-        code = re.search(r"mail (\d{4})", self.text("mail the newsletter")[1])[1]
+        code = re.search(r"mail (\d{6})", self.text("mail the newsletter")[1])[1]
         self.letter("Other words.")
         self.assertIn("has changed", self.text(f"mail {code}")[1])
         self.assertEqual((self.round(), self.http.seen), ([], []))
@@ -194,40 +194,92 @@ class MailTheLetter(ConversationTestCase):
         self.turn({"keyFile": str(self.key), "letters": True})
         self.assertEqual([self.round(hours=2), self.http.seen], [[], []])
 
-    def test_the_count_belongs_to_the_words(self):
+    def test_only_one_version_of_a_days_letter(self):
+        """The service keeps the first words it gets for a day, also when nobody is on the list. So other words are never offered."""
+        for said, had in (({"sent": 75, "waiting": 5, "unsure": 5}, "counts 75 readers, but I didn't always get a clear answer, so some of them may not have it"),
+                          ({"sent": 0, "waiting": 0, "unsure": 0}, "0 readers on the list had it.")):
+            with self.subTest(said=said):
+                self.now += timedelta(days=1)
+                day = self.now.date().isoformat()
+                self.letter("The first words.", day=day)
+                self.approved()
+                self.http.says = [(200, said)]
+                self.round()
+                self.text("stop mailing")
+                self.assertIn(had, self.stopped_again())   # the same words: he may go on
+                self.letter("Other words.", day=day)
+                told = self.text("mail the newsletter")[1]
+                for part in ("with other words", "only one version", had): self.assertIn(part, told)
+                self.assertNotIn("To send it", told)
+
+    def test_words_that_were_never_sent_may_change(self):
         self.approved()
-        self.http.says = [(200, {"sent": 75, "waiting": 5, "unsure": 5})]
-        self.round()
         self.text("stop mailing")
-        self.assertIn("75 readers on the list had it, but I didn't always get a clear answer", self.stopped_again())   # the same words
         self.letter("Other words.")
-        self.assertIn("Nothing has gone out yet.", self.stopped_again())
+        self.approved()
+        self.round()
+        self.assertEqual([seen[2]["text"] for seen in self.http.seen], ["Other words."])
+
+    def test_a_crash_during_a_call_leaves_the_doubt(self):
+        """The service took the batch, Hass died before it knew. A day later the service counts it as sent, whoever got it."""
+        for hours, sure in ((1, True), (25, False)):
+            with self.subTest(hours=hours):
+                self.now += timedelta(days=1)
+                self.letter(f"Letter {hours}.", day=self.now.date().isoformat())
+                self.approved()
+                with mock.patch.object(club_letter, "_call", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt): self.round()
+                self.conv = self.open()
+                self.assertIn("some readers may have it", self.text("mail the newsletter")[1])
+                said = self.round(hours=hours)[0]
+                self.assertEqual(("Everybody on the newsletter list" in said, "may not have it" in said), (sure, not sure), said)
+
+    def test_a_change_ends_the_mailing_also_when_it_is_undone_at_once(self):
+        self.approved()
+        self.letter("Other words.")
+        club_letter.changed(self.conv)
+        self.letter("Good evening from Cambria.", "Michael")
+        club_letter.changed(self.conv)
+        [said] = self.replies()
+        self.assertIn("so I stopped mailing", said)
+        self.assertEqual([self.round(hours=2), self.http.seen], [[], []])
+        self.approved()
+        club_letter.changed(self.conv)   # something else was changed
+        with mock.patch.object(club_letter, "_letter", side_effect=OSError): club_letter.changed(self.conv)   # never in the way of his change
+        self.assertIn("3 readers", self.round()[0])
+
+    def test_a_key_that_cannot_be_read_is_not_a_missing_answer(self):
+        self.approved()
+        self.key.chmod(0o644)
+        with self.assertLogs("hass.club", "ERROR"): [said] = self.round()
+        self.assertIn("on my side", said)
+        self.assertEqual(self.http.seen, [])
+        self.assertIn("Nothing has gone out yet", self.text("mail the newsletter")[1])
+        self.key.chmod(0o600)
+        self.assertIn("Everybody", self.round(hours=25)[0])
 
     def test_a_call_that_fails_after_his_stop_is_told(self):
         self.approved()
 
         def lost(*args):
-            self.assertIn("Nothing has gone out yet.", self.text("stop mailing")[1])
+            self.assertIn("some readers may have it", self.text("stop mailing")[1])
             raise TimeoutError
         with mock.patch.object(club_letter, "_call", lost), self.assertLogs("hass.club", "ERROR"): [said] = self.round()
         self.assertIn("already on its way", said)
         for text in (said, self.stopped_again()): self.assertIn("never got a clear answer, so some readers may have it", text)
 
-    def test_an_answer_for_other_words_is_told_as_that(self):
-        """While a call is on its way he stops, changes the letter of the same day, and approves the new words."""
+    def test_other_words_have_to_wait_for_the_call_on_its_way(self):
+        """While a call is on its way he stops, changes the letter of the same day, and asks to mail the new words."""
         self.approved()
         call = club_letter._call
 
         def meanwhile(*args):
             self.text("stop mailing")
             self.letter("Other words.")
-            self.approved()
+            self.assertIn("only one version", self.text("mail the newsletter")[1])
             return call(*args)
         with mock.patch.object(club_letter, "_call", meanwhile): [said] = self.round()
         self.assertIn("already on its way when you stopped the letter. Everybody on the newsletter list has the letter of", said)
-        self.assertIn("Nothing has gone out yet.", self.text("mail the newsletter")[1])   # the new words
-        self.assertIn("3 readers", self.round()[0])
-        self.assertEqual([seen[2]["text"] for seen in self.http.seen], ["Good evening from Cambria.\n\nMichael", "Other words."])
+        self.assertEqual([self.round(hours=2), len(self.http.seen)], [[], 1])
 
     def test_he_sees_the_whole_letter_and_it_can_be_handed_over(self):
         self.letter(*["word " * 199 + "end."] * 4)   # 4,000 characters, the longest that Hass takes
@@ -258,10 +310,11 @@ class MailTheLetter(ConversationTestCase):
         [said] = self.round(minutes=1)
         self.assertRegex(said, r"^Everybody on the newsletter list has the letter of .* now: 40 readers\.$")
 
-    def test_there_is_always_a_code_left(self):
-        self.text("mail the newsletter")
-        with self.conv._tx(): self.conv.db.executemany("INSERT OR IGNORE INTO club_letter_code(code) VALUES(?)", [(str(n),) for n in range(1000, 10000)])
-        self.approved()
+    def test_no_free_code_no_offer(self):
+        self.enterContext(mock.patch.object(club_letter.secrets, "randbelow", return_value=234))
+        self.assertIn("mail 100234", self.text("mail the newsletter")[1])
+        self.assertIn("can't make a new code", self.text("mail the newsletter")[1])
+        self.assertIn("going out now", self.text("mail 100234")[1])   # the letter he was shown last
 
     def test_a_refusal_after_his_stop_is_told(self):
         self.approved()
@@ -279,14 +332,14 @@ class MailTheLetter(ConversationTestCase):
         for words in ("A.", "B.", "C."):
             self.letter(words)
             said = self.text("mail the newsletter")[1]
-        self.assertIn("mail 1890", said)
-        self.assertIn("isn't open any more", self.text("mail 1234")[1])
+        self.assertIn("mail 100890", said)
+        self.assertIn("isn't open any more", self.text("mail 100234")[1])
         self.assertEqual((self.round(), self.http.seen), ([], []))
 
     def test_one_letter_at_a_time(self):
         """Two are asked for before either is approved: only the last code counts, whatever the first one was, and a stop leaves nothing that starts again."""
         self.enterContext(mock.patch.object(club_letter.secrets, "randbelow", side_effect=[234, 234, 234, 567]))   # chance gives the same code again
-        def code(): return re.search(r"mail (\d{4})", self.text("mail the newsletter")[1])[1]
+        def code(): return re.search(r"mail (\d{6})", self.text("mail the newsletter")[1])[1]
         yesterday = (self.now.date() - timedelta(days=1)).isoformat()
         self.letter("The old one.", day=yesterday)
         old = code()
@@ -359,14 +412,14 @@ class WithHisOwnLetter(unittest.TestCase):
         self.say(chat, "yes " + card["code"])
         club_letter.tick(chat.conv)
         call.assert_not_called()   # the yes for the website mails nothing
-        code = re.search(r"mail (\d{4})", self.say(chat, "mail the newsletter")[1][-1])[1]
+        code = re.search(r"mail (\d{6})", self.say(chat, "mail the newsletter")[1][-1])[1]
         self.assertIn("going out now", self.say(chat, "mail " + code)[1][-1])
         club_letter.tick(chat.conv)
         self.assertEqual([json.loads(c.args[1])["text"] for c in call.call_args_list], [words])
         self.say(chat, "undo")
-        self.say(chat, "yes " + chat.drafts()[-1]["code"])
+        said = " ".join(self.say(chat, "yes " + chat.drafts()[-1]["code"])[1])   # at once, not only in the next round
+        self.assertIn("so I stopped mailing the one before. When I last asked, 3 readers", said)
         chat.now += timedelta(minutes=2)
         club_letter.tick(chat.conv)
         self.assertEqual(call.call_count, 1)
-        self.assertIn("3 readers", chat.conv.outbox.unsent()[-1]["text"])
         self.assertFalse(brain.calls)

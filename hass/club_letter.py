@@ -57,12 +57,11 @@ def _people(n):
 
 
 def _had(n, doubt):
-    """All that is known of who got it. The service counts who is on the list now and has it; how many got it in all, nobody knows: readers come and go."""
+    """All that is known of who got it. The service counts who is on the list now and whose mail was taken; how many got it in all, nobody knows: readers come and go, and a mail can get lost."""
     if n is None:   # no answer yet to any call
         return "I never got a clear answer, so some readers may have it." if doubt else "Nothing has gone out yet."
-    if doubt:
-        return f"Our newsletter sign-up marks the letter as sent to {_people(n)}, but I didn't always get a clear answer, so some of them may not have it."
-    return f"When I last asked, {_people(n)} on the list had it."
+    return (f"When I last asked, our newsletter sign-up had marked it as sent to {_people(n)} on the list"
+            + (", but I didn't always get a clear answer, so some of them may not have it." if doubt else "."))
 
 
 def _row(conv, where, *args):
@@ -142,7 +141,7 @@ def _approve(conv, msg, code):
     if (_letter(conv) or (None, None))[1] != row["body"]:
         return "The letter on the website has changed since then, so I didn't start. Say “mail the newsletter” to see the new one."
     conv.db.execute("UPDATE club_letter SET state='going', next_at=? WHERE date=? AND state='asked'", (now.isoformat(), row["date"]))
-    return "The letter is going out now. I'll tell you when everybody has it. “Stop mailing” holds back what hasn't gone."
+    return "The letter is going out now. I'll tell you when I'm done. “Stop mailing” holds back what hasn't gone."
 
 
 def _stop(conv):
@@ -216,8 +215,7 @@ def tick(conv):
                 doubt = None   # a clear answer in time, not the passing of time
             if not waiting and not unsure:
                 state, words = "done", ("Our newsletter sign-up has nobody to send the letter to right now." if not sent else
-                                          f"I'm done mailing the letter of {_day(day)}. {_had(sent, doubt)}" if doubt else
-                                          f"Everybody who was on the newsletter list when it began has the letter of {_day(day)} now: {_people(sent)}.")
+                                          f"I'm done mailing the letter of {_day(day)}. {_had(sent, doubt)}")
             elif not sent and not unsure and not told:
                 told, words = 1, "Our newsletter sign-up marks the letter as sent to nobody so far. I'll keep trying every hour."
             pause = SOON if sent > (row["sent"] or 0) else LATER   # no step forward: the day's mails are used up, or no clear answer came

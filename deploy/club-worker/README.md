@@ -22,7 +22,7 @@ It replaces the local [community-server.py](../../storefront-mockup/community-se
 | What | Why | How long |
 | --- | --- | --- |
 | Address and chosen lists | To send what was asked for | Until the person leaves. If never confirmed, 7 days |
-| Which issue a reader had last, and when the entry was made | So that no issue comes twice | Until the person leaves |
+| Which issue a reader had last, and a running number of the entry | So that no issue comes twice | Until the person leaves |
 | Name, address and group size for a hike | To keep the place and know who comes | 14 days after the hike. If the list of hikes can't be read, after the day we last read for it |
 | A fingerprint (SHA-256) of the address and a number | At most three of our mails a day and six a week to one address | Seven days |
 

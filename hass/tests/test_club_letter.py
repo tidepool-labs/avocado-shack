@@ -93,7 +93,7 @@ class MailTheLetter(ConversationTestCase):
         self.assertEqual([self.round(seconds=1), self.round(minutes=59), len(self.http.seen)], [[], [], 2])   # no step forward: an hour
         self.assertEqual([self.round(minutes=1), len(self.http.seen)], [[], 3])
         [said] = self.round(hours=1)
-        self.assertIn("Everybody who was on the newsletter list when it began has the letter of", said)
+        self.assertIn("I'm done mailing the letter of", said)
         self.assertEqual([self.round(hours=9), len(self.http.seen)], [[], 4])
         body = {"list": "newsletter", "id": self.today, "text": "Good evening from Cambria.\n\nMichael", "subject": self.http.seen[0][2]["subject"]}
         self.assertRegex(body["subject"], r"^A letter from Michael, [A-Z][a-z]+ \d+, \d{4}$")
@@ -196,8 +196,8 @@ class MailTheLetter(ConversationTestCase):
 
     def test_only_one_version_of_a_days_letter(self):
         """The service keeps the first words it gets for a day, also when nobody is on the list. So other words are never offered."""
-        for said, had in (({"sent": 75, "waiting": 5, "unsure": 5}, "marks the letter as sent to 75 readers, but I didn't always get a clear answer, so some of them may not have it"),
-                          ({"sent": 0, "waiting": 0, "unsure": 0}, "0 readers on the list had it.")):
+        for said, had in (({"sent": 75, "waiting": 5, "unsure": 5}, "marked it as sent to 75 readers on the list, but I didn't always get a clear answer, so some of them may not have it"),
+                          ({"sent": 0, "waiting": 0, "unsure": 0}, "marked it as sent to 0 readers on the list.")):
             with self.subTest(said=said):
                 self.now += timedelta(days=1)
                 day = self.now.date().isoformat()
@@ -231,7 +231,7 @@ class MailTheLetter(ConversationTestCase):
                 self.conv = self.open()
                 self.assertIn("some readers may have it", self.text("mail the newsletter")[1])
                 said = self.round(hours=hours)[0]
-                self.assertEqual(("Everybody who was on the newsletter list" in said, "may not have it" in said), (sure, not sure), said)
+                self.assertEqual(("I'm done mailing" in said, "may not have it" in said), (True, not sure), said)
 
     def test_a_change_ends_the_mailing_also_when_it_is_undone_at_once(self):
         self.approved()
@@ -303,7 +303,7 @@ class MailTheLetter(ConversationTestCase):
         self.assertIn("Nothing has gone out yet", self.text("mail the newsletter")[1])
         self.key.chmod(0o600)
         with mock.patch.object(club_letter, "_block", side_effect=ValueError), self.assertLogs("hass.club", "ERROR"): self.assertEqual(self.round(hours=2), [])   # his answers go on
-        self.assertIn("Everybody", self.round(hours=25)[0])
+        self.assertIn("I'm done mailing", self.round(hours=25)[0])
 
     def test_a_call_that_fails_after_his_stop_is_told(self):
         self.approved()
@@ -326,7 +326,7 @@ class MailTheLetter(ConversationTestCase):
             self.assertIn("only one version", self.text("mail the newsletter")[1])
             return call(*args)
         with mock.patch.object(club_letter, "_call", meanwhile): [said] = self.round()
-        self.assertIn("already on its way when you stopped the letter. Everybody who was on the newsletter list when it began has the letter of", said)
+        self.assertIn("already on its way when you stopped the letter. I'm done mailing the letter of", said)
         self.assertEqual([self.round(hours=2), len(self.http.seen)], [[], 1])
 
     def test_he_sees_the_whole_letter_and_it_can_be_handed_over(self):
@@ -356,7 +356,7 @@ class MailTheLetter(ConversationTestCase):
         self.http.says = [(200, {"sent": 75, "waiting": 5, "unsure": 0}), (200, {"sent": 40, "waiting": 0, "unsure": 0})]
         self.round()
         [said] = self.round(minutes=1)
-        self.assertRegex(said, r"^Everybody who was on the newsletter list when it began has the letter of .* now: 40 readers\.$")
+        self.assertRegex(said, r"^I'm done mailing the letter of .*, our newsletter sign-up had marked it as sent to 40 readers on the list\.$")
 
     def test_no_free_code_no_offer(self):
         self.enterContext(mock.patch.object(club_letter.secrets, "randbelow", return_value=234))
@@ -466,7 +466,7 @@ class WithHisOwnLetter(unittest.TestCase):
         self.assertEqual([json.loads(c.args[1])["text"] for c in call.call_args_list], [words])
         self.say(chat, "undo")
         said = " ".join(self.say(chat, "yes " + chat.drafts()[-1]["code"])[1])   # at once, not only in the next round
-        self.assertIn("so I stopped mailing the one before. When I last asked, 3 readers", said)
+        self.assertIn("so I stopped mailing the one before. When I last asked, our newsletter sign-up had marked it as sent to 3 readers", said)
         chat.now += timedelta(minutes=2)
         club_letter.tick(chat.conv)
         self.assertEqual(call.call_count, 1)

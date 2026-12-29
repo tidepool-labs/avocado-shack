@@ -343,12 +343,31 @@ test("an issue: who leaves and comes back while it goes out doesn't get it twice
   assert.deepEqual([s.issues.some((m) => m.to[0] === "late@example.com"), s.issues.some((m) => m.to[0] === "new@example.com")], [true, false]);
   await at(3, async () => {
     await worker.scheduled({}, s.env);
+    assert.ok(s.rows("came").some((r) => r.k === "newsletter/" + LETTER.id));   // the night keeps the beginning: the issue may still be going out
     const known = new Set(s.rows("readers").map((r) => r.k));
-    for (const table of ["had", "since"]) assert.ok(s.rows(table).every((r) => known.has(r.k)), table);
+    for (const table of ["had", "came"]) assert.ok(s.rows(table).every((r) => known.has(r.k) || r.k === "newsletter/" + LETTER.id), table);
     await send(s, { id: new Date().toISOString().slice(0, 10), text: "The next one" });
   });
   await at(4, () => send(s, { id: new Date(Date.now() - DAY).toISOString().slice(0, 10), text: "The next one" }));
   for (const who of ["ann", "new", "late"]) assert.equal(s.issues.filter((m) => m.to[0] === who + "@example.com" && m.text.includes("The next one")).length, 1, who);
+});
+
+test("an issue: a sign-up that hangs while the first batch goes out and she leaves is a new entry all the same", async () => {
+  const s = shop(), post = () => s.post("subscriptions", { email: "ann@example.com", newsletter: true });
+  await post(); const ann = s.link(); await s.press(ann, "Yes"); readers(s, 100);
+  const real = s.env.DB.batch;
+  s.env.DB.batch = async (all) => { s.env.DB.batch = real; await at(0.001, () => send(s)); assert.ok(s.issues.some((m) => m.to[0] === "ann@example.com")); await s.press(ann, "Leave, and delete"); return real(all); };
+  await post(); await s.press(s.link(), "Yes");
+  await at(1, () => send(s));
+  assert.equal(once(s), 101);
+});
+
+test("an issue: who signed up in the same millisecond as it began, but before it, isn't left out", async () => {
+  const s = shop(); await s.ask("/api"); readers(s, 100);
+  await at(0.001, async () => { await s.post("subscriptions", { email: "zoe@example.com", newsletter: true }); await s.press(s.link(), "Yes"); await send(s); });
+  assert.equal(s.issues.some((m) => m.to[0] === "zoe@example.com"), false);   // the last in line
+  await at(1, async () => assert.equal((await send(s)).sent, 101));
+  assert.equal(once(s), 101);
 });
 
 test("an issue that found nobody goes to those who come later", async () => {

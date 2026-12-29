@@ -80,10 +80,12 @@ def parse(raw, playbooks):
         return None
     if got["action"] in ("ask_owner", "reply") and not say.strip():
         return None
-    # The outbox replaces a whole message that breaks a wording rule. One word or emoji of the model must not cost him the preview and its code.
+    # The outbox replaces a whole message that breaks a wording rule. One word or emoji of the model must not cost him the preview
+    # and its code: such a sentence goes, the others stay. An answer or a question is never cut.
     say = voice.no_emoji(say).strip() or say
     if got["action"] == "playbook" and say and voice.check(say, long_ok=True):
-        say = ""
+        say = " ".join(s for s in re.split(r"(?<=[.!?])\s+", say) if not voice.check(s, long_ok=True))
+        say = "" if voice.check(say, long_ok=True) else say
     evidence = got.get("evidence")
     evidence = " ".join(evidence.split())[:MAX_SAY] if isinstance(evidence, str) else None  # None: the model gave none
     return {"action": got["action"], "playbook": name, "fields": fields, "say": " ".join(say.split())[:MAX_SAY],

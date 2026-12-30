@@ -16,6 +16,8 @@ import unicodedata
 from pathlib import Path
 
 ITEM = "home/item.html"
+UNAVAILABLE = "home/unavailable.html"
+NOINDEX = b'<meta name="robots" content="noindex">'
 ON_SHELF, ALONE = 480, 960
 NEAR = ("Morro Bay", "Cayucos", "San Luis Obispo", "Atascadero", "Templeton", "Cambria", "Paso Robles", "Arroyo Grande",
         "San Miguel", "Big Sur", "Carpinteria", "Central Coast")  # about as far as they are from Main Street
@@ -218,9 +220,14 @@ def item_page(template: str, row: dict, makers: dict, site: Path) -> tuple[str, 
 
 
 def pages(files: dict[str, bytes], site: Path, template: str, food: list[dict], produce: list[dict], makers: dict,
-          ideas: list[dict], share: tuple[str, str], *, base: str) -> tuple[dict[str, bytes], list[str]]:
+          ideas: list[dict], share: tuple[str, str], *, base: str,
+          unavailable: bytes | None = None) -> tuple[dict[str, bytes], list[str]]:
     """Fill the rendered pages. Returns them and the extra pictures they use."""
     out, assets = dict(files), []
+    if unavailable is not None:
+        unavailable_paths = [address(r)[1:] + "index.html" for r in food + produce if "image" not in r]
+        food = [r for r in food if "image" in r]
+        produce = [r for r in produce if "image" in r]
     parts = {}
     for name, rows in (("food", food), ("produce", produce)):
         parts[("shelf", name)], used = shelf(name, rows, makers, site, 4)
@@ -258,4 +265,7 @@ def pages(files: dict[str, bytes], site: Path, template: str, food: list[dict], 
     out["sitemap.xml"] = ('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
                           + "".join(f"<url><loc>{url}</loc></url>\n" for url in urls) + "</urlset>\n").encode("utf-8")
     out["robots.txt"] = f"User-agent: *\nAllow: /\nSitemap: {base}/sitemap.xml\n".encode("utf-8")
+    if unavailable is not None:
+        # Keep saved addresses usable without JavaScript. These responses carry no listing data or share metadata.
+        out.update(dict.fromkeys(unavailable_paths, unavailable))
     return out, sorted(set(assets))

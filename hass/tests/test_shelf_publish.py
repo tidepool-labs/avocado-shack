@@ -155,6 +155,38 @@ class ShelfPublishTests(unittest.TestCase):
         self.assertNotIn(b"Fixture hidden route", files["hike/index.html"])
         self.assertNotIn(b"Fixture hidden route", files["community.json"])
 
+    def test_pictured_only_shelf_keeps_unavailable_links_out_of_public_lists(self):
+        self.enable_shelf()
+        choices = self.templates / sitegen.MARKET
+        photo = self.site / self.food["image"]
+        self.write(choices, json.dumps({**json.loads(choices.read_bytes()), "picturedOnly": True,
+                                       "heldPictures": [hashlib.sha256(photo.read_bytes()).hexdigest()]}).encode())
+        notice = b'<html><head>' + shelf.NOINDEX + b'</head><body><h1>This food is unavailable</h1></body></html>'
+        self.write(self.templates / shelf.UNAVAILABLE, notice)
+        special = {"product": self.food["id"], "picture": True, "title": "Fixture deal", "deal": "Fixture offer",
+                   "start": "2026-12-29", "end": "2026-12-29"}
+        special_home = self.templates / "index.html"
+        special_home.write_bytes(special_home.read_bytes().replace(b"</body>", b"{{specials.html}}</body>"))
+        self.content = replace(self.content, store={**self.content.store, "specials": [special]})
+        path = shelf.address(self.food)
+        for canonical in (False, True):
+            if canonical:
+                self.write(self.templates / sitegen.ADDRESS_FILE, sitegen.ADDRESS.encode())
+            with self.subTest(canonical=canonical):
+                files = self.build()
+                self.assertEqual(files[path.lstrip("/") + "index.html"], notice)
+                for rel in ("index.html", "catalog-products.js", "wares.js", "sitemap.xml"):
+                    self.assertNotIn(path.encode(), files[rel])
+                    self.assertNotIn(self.food["id"].encode(), files[rel])
+                self.assertNotIn(b"Fixture offer", files["index.html"])
+                self.assertIn(shelf.address(self.produce).encode(), files["sitemap.xml"])
+
+        photo.write_bytes(b"replacement photograph")
+        files = self.build()
+        self.assertIn(path.encode(), files["sitemap.xml"])
+        self.assertIn(self.food["id"].encode(), files["wares.js"])
+        self.assertIn(b"Fixture offer", files["index.html"])
+
     def test_shelf_uses_the_opted_in_address_for_canonical_share_and_sitemap(self):
         self.enable_shelf()
         self.write(self.templates / sitegen.ADDRESS_FILE, sitegen.ADDRESS.encode())

@@ -13,8 +13,8 @@ import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta
 
-from hass import club, console_words, editor, voice
-from hass.clover.credential import load_token
+from hass import club, console_words, editor, newsletter, voice
+from hass.clover.credential import CredentialError, load_token
 from hass.clover.transport import _NoRedirect
 from hass.content_model import shop_today
 
@@ -29,23 +29,109 @@ TABLE = ("CREATE TABLE IF NOT EXISTS club_letter(date TEXT PRIMARY KEY, chat TEX
          " state TEXT NOT NULL, next_at TEXT NOT NULL, sent INTEGER, told INTEGER NOT NULL DEFAULT 0, doubt TEXT)")
 CODES = "CREATE TABLE IF NOT EXISTS club_letter_code(code TEXT PRIMARY KEY)"   # each one ever given: a late `mail <code>` must never meet other words
 ONE = "CREATE UNIQUE INDEX IF NOT EXISTS club_letter_one ON club_letter(state) WHERE state='going'"   # one letter at a time; stop and tick count on it
+MAIL_PREVIEW = "CREATE TABLE IF NOT EXISTS newsletter_mail_preview(chat TEXT PRIMARY KEY, row_id INTEGER, hash TEXT, outbox_id INTEGER)"
+BROADCAST = ("CREATE TABLE IF NOT EXISTS newsletter_broadcast(id TEXT PRIMARY KEY, row_id INTEGER NOT NULL, chat TEXT NOT NULL, "
+             "entry TEXT NOT NULL, state TEXT NOT NULL, created TEXT NOT NULL, next_at TEXT NOT NULL)")
+MAIL_PENDING = "state IN ('website', 'preparing', 'scheduled', 'stopping')"
+
+
+def _settings(conv):
+    from hass import conversation   # lazy: it imports this module
+    block = json.loads(conversation._config_bytes(conv.sdir).decode("utf-8"))["settings"].get("club")
+    return block if isinstance(block, dict) else {}
 
 
 def _block(conv):
     """The settings when this is on, else None. Read anew each time: the way to switch it off must not wait for a restart."""
-    from hass import conversation   # lazy: it imports this module
-    block = json.loads(conversation._config_bytes(conv.sdir).decode("utf-8"))["settings"].get("club")
-    return block if isinstance(block, dict) and block.get("letters") is True else None
+    block = _settings(conv)
+    return block if block.get("letters") is True and block.get("broadcasts") is not True else None
+
+
+def broadcast_enabled(conv):
+    return _settings(conv).get("broadcasts") is True
+
+
+def _may_command(conv, msg):
+    return (not msg.from_me and msg.kind == "new" and msg.attachments <= 0
+            and conv._is_owner(msg) and console_words._his(conv, msg))
+
+
+def wants_send(conv, msg):
+    return _words(msg) == "send it" and _may_command(conv, msg) and broadcast_enabled(conv)
+
+
+def _words(msg):
+    return " ".join((msg.text or "").split()).rstrip("?.! ").casefold()
+
+
+def _edition(ops):
+    if len(ops) == 1 and ops[0]["op"] == newsletter.OP and "subject" in ops[0]["args"]:
+        return ops[0]["args"]
+    return None
+
+
+def _has_table(conv, name):
+    return conv.db.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (name,)).fetchone() is not None
+
+
+def is_mail_preview(conv, row):
+    return bool(row["ops_json"] and _edition(json.loads(row["ops_json"])) and broadcast_enabled(conv))
+
+
+def remember_preview(conv, row, outbox_id):
+    conv.db.execute(MAIL_PREVIEW)
+    conv.db.execute("INSERT OR REPLACE INTO newsletter_mail_preview VALUES (?, ?, ?, ?)",
+                    (conv._chat(), row["row_id"], row["draft_hash"], outbox_id))
+
+
+def send_target(conv, msg, now):
+    if not _has_table(conv, "newsletter_mail_preview"):
+        return None, "Send me the newsletter first so I can show you the email picture."
+    preview = conv.db.execute("SELECT p.*, o.sent_at, o.attachments FROM newsletter_mail_preview p LEFT JOIN outbox o ON p.outbox_id = o.id WHERE p.chat = ?",
+                              (msg.chat,)).fetchone()
+    row = conv._row(preview["row_id"]) if preview else None
+    if row is None or not conv._mine(row) or row["draft_hash"] != preview["hash"]:
+        return None, "Send me the newsletter first so I can show you the email picture."
+    if row["state"] in ("approved", "applied", "verified"):
+        return None, "You already approved that letter. I won't send it twice."
+    if row["state"] != "proposed" or conv._expiry(row) <= now or not is_mail_preview(conv, row):
+        return None, "That newsletter preview is closed. Send the letter again for a fresh picture."
+    if conv.db.execute("SELECT 1 FROM drafts WHERE chat=? AND row_id>? AND state IN ('proposed', 'needs-details')", (msg.chat, row["row_id"])).fetchone():
+        return None, "There's another draft in this chat. Please show me the newsletter again before saying ‘send it’."
+    try:
+        sent = datetime.fromisoformat(preview["sent_at"])
+        replied = datetime.fromisoformat(msg.received_at)
+        delivered = bool(json.loads(preview["attachments"])) and sent <= replied <= now
+    except (ValueError, TypeError):
+        delivered = False
+    if not delivered or conv._forwarded_late(msg):
+        return None, "I couldn't confirm that the email picture reached you before that reply. Once you see it, say ‘send it’ again."
+    return row, None
+
+
+def queue_broadcast(conv, row, msg, now):
+    entry = _edition(json.loads(row["ops_json"]))
+    conv.db.execute(BROADCAST)
+    # One immutable approval per edition, even if the website is undone and rebuilt.
+    result = conv.db.execute("INSERT OR IGNORE INTO newsletter_broadcast VALUES (?, ?, ?, ?, 'website', ?, ?)",
+                             (entry["date"], row["row_id"], msg.chat, json.dumps(entry), now.isoformat(), now.isoformat()))
+    if not result.rowcount:
+        conv._reply("I already have a mailing decision for this edition. I'll update the website only.")
 
 
 def _letter(conv):
     """(date, the call's body) of the newest letter on the website, or None."""
-    letters = json.loads((editor._load(str(conv.sdir))[2] / "hass" / "content" / "store.json").read_text("utf-8")).get("newsletters") or []
-    if not letters:
+    edition = _current_edition(conv)
+    if edition is None:
         return None
-    day = date.fromisoformat(letters[0]["date"])
+    day = date.fromisoformat(edition["date"])
     return day, json.dumps({"list": "newsletter", "id": day.isoformat(), "subject": f"A letter from Michael, {_day(day)}",
-                            "text": "\n\n".join(letters[0]["paragraphs"])}, ensure_ascii=False, sort_keys=True)
+                            "text": "\n\n".join(edition["paragraphs"])}, ensure_ascii=False, sort_keys=True)
+
+
+def _current_edition(conv):
+    letters = json.loads((editor._load(str(conv.sdir))[2] / "hass" / "content" / "store.json").read_text("utf-8")).get("newsletters") or []
+    return letters[0] if letters else None
 
 
 def _day(day):
@@ -72,10 +158,17 @@ def _row(conv, where, *args):
 
 def take(conv, msg):
     """What became of `msg` when it is about mailing the letter, else None. The caller has the transaction."""
-    word = " ".join((msg.text or "").split()).rstrip("?.! ").casefold()
+    word = _words(msg)
     yes = YES.fullmatch(word)
-    if (not (yes or ASK.fullmatch(word) or STOP.fullmatch(word)) or msg.from_me or msg.kind != "new" or msg.attachments > 0
-            or not conv._is_owner(msg) or not console_words._his(conv, msg)):
+    if not (word == "stop" or yes or ASK.fullmatch(word) or STOP.fullmatch(word)) or not _may_command(conv, msg):
+        return None
+    if (word == "stop" or STOP.fullmatch(word)) and _has_table(conv, "newsletter_broadcast"):
+        if conv.db.execute(f"UPDATE newsletter_broadcast SET state='stopping', next_at=? WHERE chat=? AND {MAIL_PENDING}",
+                           (conv._now().isoformat(), msg.chat)).rowcount:
+            conv._reply("I'm asking Resend to stop the mail. I'll tell you what it confirms.")
+            conv._record(msg, "club-broadcast-stop")
+            return "club-broadcast-stop"
+    if not (yes or ASK.fullmatch(word) or STOP.fullmatch(word)):
         return None
     # A stop counts also while this is switched off: else the letter would go on with the switch.
     if _block(conv) is None and not (STOP.fullmatch(word) and _row(conv, OPEN)):
@@ -176,6 +269,15 @@ def _ended(row):
 
 def changed(conv):
     """After each change that was applied, in its transaction. Else a change and its undo would leave the mailing, or the code for it, as if nothing had been."""
+    if _has_table(conv, "newsletter_broadcast"):
+        queued = conv.db.execute("SELECT id, entry FROM newsletter_broadcast WHERE state IN ('preparing', 'scheduled')").fetchall()
+        if queued:
+            try:
+                current = _current_edition(conv)
+            except (OSError, ValueError):
+                current = None
+            conv.db.executemany("UPDATE newsletter_broadcast SET state='stopping', next_at=? WHERE id=?",
+                                [(conv._now().isoformat(), job["id"]) for job in queued if json.loads(job["entry"]) != current])
     row = _row(conv, OPEN)
     if row is None:
         return
@@ -193,6 +295,7 @@ def changed(conv):
 
 def tick(conv):
     """One call for a letter that is going out. The worker does this in every round, outside a transaction; most rounds find nothing to do."""
+    _broadcast_tick(conv)
     now, row = conv._now(), _row(conv, "state='going'")
     if row is None or datetime.fromisoformat(row["next_at"]) > now or conv._paused():
         return
@@ -240,3 +343,91 @@ def tick(conv):
             if words: conv._reply(words, long_ok=True)
         else:
             conv._reply("One batch was already on its way when you stopped the letter. " + (words if state != "going" else _had(sent, doubt)), long_ok=True)
+
+
+def _broadcast_call(key, data):
+    request = urllib.request.Request(f"{club.SERVICE}/hass/broadcast", data=json.dumps(data).encode(), method="POST", headers={
+        "Authorization": key.authorization(), "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "AvocadoShack-Hass/1"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open(request, timeout=20) as reply:
+        return json.loads(reply.read(4096))
+
+
+def _website_shows(entry):
+    from hass.publish_live import LIVE_CHECK_HEADERS, URL
+    request = urllib.request.Request(f"{URL}/newsletter/", headers={**LIVE_CHECK_HEADERS, "Cache-Control": "no-cache"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open(request, timeout=5) as reply:
+        body = reply.read(1024 * 1024)
+    article = newsletter._articles([entry]).split("</article>", 1)[0] + "</article>"
+    return article.encode() in body
+
+
+def _broadcast_tick(conv):
+    if not _has_table(conv, "newsletter_broadcast"):
+        return
+    now = conv._now()
+    rows = conv.db.execute(f"SELECT * FROM newsletter_broadcast WHERE {MAIL_PENDING} AND next_at <= ? ORDER BY created",
+                           (now.isoformat(),)).fetchall()
+    for row in rows:
+        state, words, pause = _broadcast_step(conv, row, now)
+        with conv._tx(), conv._answer_to(row["chat"]):
+            if conv.db.execute("UPDATE newsletter_broadcast SET state=?, next_at=? WHERE id=? AND state=?",
+                               (state, (now + pause).isoformat(), row["id"], row["state"])).rowcount and words:
+                conv._reply(words)
+
+
+def _broadcast_step(conv, row, now):
+    old = row["state"]
+    entry = json.loads(row["entry"])
+    settings = _settings(conv)
+    draft = conv._row(row["row_id"])
+    soon = timedelta(seconds=10)
+    stop = old == "stopping" or settings.get("broadcasts") is not True or conv._paused()
+    try:
+        if old == "website":
+            if stop:
+                return "done", "The mail was stopped before scheduling.", soon
+            if not draft or draft["state"] in ("failed", "reverted", "rejected", "expired"):
+                return "done", "The website change didn't go through, so I didn't schedule the mail.", soon
+            if not conv._row_live_site(draft):
+                return "done", "I saved the website preview only. This chat isn't connected to the public site.", soon
+            if now - datetime.fromisoformat(row["created"]) > timedelta(minutes=30):
+                return "done", "I couldn't verify the new letter on the public website, so I didn't schedule it.", soon
+            went_live = getattr(conv.editor, "went_live", None)
+            if (callable(went_live) and not went_live(draft["change_id"])) or not _website_shows(entry):
+                return old, None, soon
+            if not settings.get("keyFile"):
+                return "done", "The mail key isn't set up, so I updated the website only.", soon
+            return "preparing", None, soon  # durable before the first request that could schedule email
+        elif not stop and not _website_shows(entry):
+            stop = True  # the approved page was changed or taken down
+        key = load_token(settings["keyFile"])
+        body = {"list": "newsletter", "id": row["id"], "action": "stop" if stop else "prepare", **newsletter.mail(entry)}
+        status = _broadcast_call(key, body)["state"]
+    except (CredentialError, KeyError):
+        return "done", ("The mail key is missing. Check Resend to see whether an earlier request scheduled the mail." if stop or old == "scheduled"
+                        else "I couldn't use the mail key, so I updated the website only."), soon
+    except urllib.error.HTTPError as exc:
+        if old != "website" and exc.code in (401, 403, 404, 409):
+            return "done", "I couldn't set up this mailing. Please check Resend before trying again.", soon
+        return "stopping" if stop else old, None, soon
+    except (OSError, ValueError):
+        # An unavailable website or provider never justifies another unverified send.
+        return "stopping" if stop else old, None, soon
+    if stop and status in ("preparing", "scheduled"):
+        return "stopping", None, soon
+    if status == "preparing":
+        return "preparing", None, soon
+    if status == "scheduled":
+        return "scheduled", "The letter is scheduled. You have ten minutes from scheduling to say ‘stop’." if old != "scheduled" else None, soon
+    outcomes = {
+        "closed": "The sign-up or mailing is closed, so I updated the website only.",
+        "empty": "Nobody has confirmed for this list, so I updated the website only.",
+        "limit": "The free contact limit would be exceeded, so I updated the website only.",
+        "sent": "Resend has sent the newsletter.",
+        "stopped": "The letter was stopped before it went out.",
+        "partly_sent": "Resend stopped the rest. Some readers may already have the letter.",
+        "check_resend": "I couldn't establish the mailing status. Graham can check the Broadcast in Resend before trying anything again.",
+    }
+    if status in outcomes:
+        return "done", outcomes[status], soon
+    return "stopping" if stop else old, None, soon

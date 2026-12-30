@@ -112,8 +112,10 @@ def target_for(record: dict, today=None, *, store=None) -> dict:
             letters = after.get("newsletters", [])
             if not newsletter.valid(letters):
                 return {"kind": "unreadable"}
+            letter = letters[0] if letters else None
             return {"kind": "store", "page": sitegen.NEWSLETTER_PAGE,
-                    "letter": letters[0] if letters else None, "dates": [row["date"] for row in letters]}
+                    "letter": letter, "dates": [row["date"] for row in letters],
+                    **({"mail": newsletter.mail(letter)["html"]} if letter and "subject" in letter else {})}
         for path, (key, _) in INFO_PAGES.items():
             if (record.get("before") or {}).get(key) != after.get(key):
                 value = after.get(key, {})

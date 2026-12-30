@@ -1120,7 +1120,13 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             if listing.get("intake", {}).get("inventory_requested") is True:
                 text += "\n" + CLOVER_PREVIEW_STATUS
         if self._paused(): text += "\n" + PAUSED_LINE
+        mail_preview = club_letter.is_mail_preview(self, row)
+        mail_ready = mail_preview and not reasons and bool(shots and shot and shot["ok"])
+        if mail_ready:
+            text += "\nReply ‘send it’ to post this letter and schedule this email to confirmed readers. Say ‘stop’ in the ten minutes after scheduling to hold the mail."
         reply_id = self._queue_reply(text, shots, long_ok=True, preview_retry=preview_retry)
+        if mail_preview:
+            club_letter.remember_preview(self, row, reply_id if mail_ready else None)
         if listing:
             self.db.execute(self.LISTING_PREVIEW)
             outbox_id = reply_id if can_approve else None
@@ -1618,14 +1624,22 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             self._record(msg, "attachment-unsupported")
             return "attachment-unsupported", None
         now, command = self._now(), None if msg.attachments > 0 else read_command(msg.text, listing_names=True)
+        mail_target = None
+        if club_letter.wants_send(self, msg):
+            mail_target, why = club_letter.send_target(self, msg, now)
+            if why:
+                self._reply(why)
+                self._record(msg, "no-target")
+                return "no-target", None
+            command = None
         from hass import deal_ideas
-        if not command and not msg.attachments and (private := deal_ideas.take(self, msg, now)) is not None:
+        if not mail_target and not command and not msg.attachments and (private := deal_ideas.take(self, msg, now)) is not None:
             self._record(msg, private)
             return private, None
-        if (simple := simple_route.take(self, msg, now, command, last_try)) is not None:
+        if not mail_target and (simple := simple_route.take(self, msg, now, command, last_try)) is not None:
             self._record(msg, simple)
             return simple, None
-        if self.npp is not None and msg.attachments <= 0 and (result := self._npp_turn(self.npp, msg, now, command)) is not None:
+        if not mail_target and self.npp is not None and msg.attachments <= 0 and (result := self._npp_turn(self.npp, msg, now, command)) is not None:
             return result
         if msg.text.strip() == "?" and self.dispatch is not None:
             req = self.requests.get(msg.chat, now)
@@ -1643,6 +1657,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
         # AV0022-06 (H16): a yes/no is judged at the time it was sent, so a reply queued while the service was down counts
         phone = None if msg.attachments > 0 else parse_phone(msg.text)  # AV1352-04
         coded = None if phone is None or phone[2] or phone[0] is None else phone[:2]  # decorated answer without a ?
+        if mail_target:
+            coded = "approve", mail_target["code"]
         bulk = None if msg.attachments > 0 else parse_keyword(msg.text)  # AV1052-08: no/cancel all, yes/approve all (never an attachment's caption)
         bulk = bulk[0] if bulk is not None and bulk[1] == "all" else None
         cutoff = _answered_at(msg, now) if msg.attachments <= 0 and bulk is None and (parse_keyword(msg.text) or coded) is not None else now
@@ -1704,7 +1720,7 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
             self._record(msg, "no-target")
             if held is not None: self._hold(msg, held)
             return "no-target", None
-        if msg.attachments <= 0 and self.skills_mode != dispatch_mod.DEFAULT_MODE and self.dispatch.takes_answer(msg.text, now):
+        if not mail_target and msg.attachments <= 0 and self.skills_mode != dispatch_mod.DEFAULT_MODE and self.dispatch.takes_answer(msg.text, now):
             disposition = self._request(msg, now)  # HIKE-LOOKUP-2: a bare yes / no / number that answers the map's "Did you mean ...?" is that answer, never an approval
             self._record(msg, disposition)
             return disposition, None
@@ -1853,6 +1869,8 @@ class Conversation(CorePack, SitePack, ReportsPack):  # AVB-12: the pack command
                                                  target["draft_hash"], target["base"], target["expires_at"], _iso(now),
                                                  _sent_at(msg, now), code, self._proof))
         self._move(target, "approved")
+        if mail_target and target["row_id"] == mail_target["row_id"]:
+            club_letter.queue_broadcast(self, target, msg, now)
         self._audit("approved", target, approval="A1", approved_by=self._audit_role(msg.chat))  # AVB-10: msg is the yes
         self.requests.close_drafted(self._chat(), now)  # SKILLS-FW-3: the request that made this draft is finished
         self._record(msg, "approved")

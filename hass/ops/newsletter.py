@@ -10,6 +10,8 @@ from hass.ops.store import _touch
 def _add(content, args, ctx):
     if why := newsletter.problem(args["paragraphs"]):
         return Refused(why)
+    if not newsletter.valid([args]):
+        return Refused(newsletter.CHECK)
     earlier = content.store.get("newsletters", [])
     if (args["date"] > shop_today(ctx.now).isoformat() or earlier and args["date"] <= earlier[0]["date"]
             or any(row["paragraphs"] == args["paragraphs"] for row in earlier)):
@@ -19,4 +21,4 @@ def _add(content, args, ctx):
     return _touch(before, content.store)
 
 
-OPS = (Op(newsletter.OP, {"date": Arg("date"), "paragraphs": Arg("text_list")}, _add),)
+OPS = (Op(newsletter.OP, {"date": Arg("date"), "paragraphs": Arg("text_list"), "subject": Arg("text", required=False)}, _add),)

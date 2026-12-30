@@ -112,10 +112,10 @@ def _drop_new_item(conv, chat, now):
 
 
 # -- photos: fetched, checked and stored as the classic photo path does -----------------------------------------------
-def _store_photos(conv, msg, now, last_try):
+def _store_photos(conv, msg, now, last_try, *, maximum=media.MAX_PHOTOS_PER_MESSAGE):
     from hass import conversation as cmod
     count = msg.attachments
-    if not 1 <= count <= media.MAX_PHOTOS_PER_MESSAGE:
+    if not 1 <= count <= maximum:
         conv._reply(media.REPLIES["many"])
         return "attachment-many"
     try:

@@ -164,6 +164,13 @@ class ShelfPublishTests(unittest.TestCase):
             self.assertEqual(files["index.html"].count(b"<picture>"), 1)
             self.assertEqual(files["assets/shop/inside-2880.webp"], b"cut 2880")
 
+        template.write_bytes(bare.replace(b"</body>", b"<!-- shop-photo inside --></body>"))  # the same photo once more, further down
+        files = self.build()
+        named = set(re.findall(rb"/(assets/shop/[\w-]+\.webp)", files["index.html"]))
+        self.assertIn(b'src="/assets/shop/inside-2880.webp" srcset="' + cuts.encode(), files["index.html"])
+        self.assertEqual(named - {rel.encode() for rel in files}, set(), "the page names a photo that is not published")
+        template.write_bytes(bare)
+
         home = {"image": self.food["image"], "imageAlt": "The owner's own picture"}
         self.content = replace(self.content, store={**self.content.store, "homeImage": home})
         page = self.build()["index.html"]

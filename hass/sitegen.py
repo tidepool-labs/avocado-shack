@@ -701,13 +701,19 @@ def _market(template_dir: Path) -> dict | None:
     return data
 
 
-def _shop_photo(name: str, photo: dict) -> str:
-    """One picture of the shop. A shelf picture starts hidden; shop.js puts the open shelf's one between the products."""
-    files = [f"/assets/shop/{name}-{w}.webp" for w in _SHOP_WIDTHS]
+def _shop_widths(name: str, has_shelf: bool) -> tuple[int, ...]:
+    """The widths a shop photo is published in: the page that names it and the list of its files both ask here."""
+    return _INSIDE_WIDTHS if has_shelf and name == _SHOP_INSIDE else _SHOP_WIDTHS
+
+
+def _shop_photo(name: str, photo: dict, widths: tuple[int, ...]) -> str:
+    """One picture of the shop. A shelf picture starts hidden; shop.js puts the open shelf's one between the products.
+    The height in the choices is that of the widest cut."""
+    files = [f"/assets/shop/{name}-{w}.webp" for w in widths]
     shelf = f' class="shelf-photo" data-shelf-photo="{photo["shelf"]}" hidden' if photo["shelf"] else ""
     sizes = "(max-width: 1290px) 92vw, 1200px" if photo["shelf"] else "(max-width: 720px) 92vw, 620px"
-    return (f'<img{shelf} loading="lazy" src="{files[-1]}" srcset="{", ".join(f"{f} {w}w" for f, w in zip(files, _SHOP_WIDTHS))}" '
-            f'sizes="{sizes}" alt="{html.escape(photo["alt"])}" width="{_SHOP_WIDTHS[-1]}" height="{photo["height"]}">')
+    return (f'<img{shelf} loading="lazy" src="{files[-1]}" srcset="{", ".join(f"{f} {w}w" for f, w in zip(files, widths))}" '
+            f'sizes="{sizes}" alt="{html.escape(photo["alt"])}" width="{widths[-1]}" height="{photo["height"]}">')
 
 
 def _light_hero(page: bytes) -> bytes:
@@ -913,11 +919,10 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
     if set(used) - set((market or {}).get("photos", ())) or _SHOP_MARK.search(_SHOP_PHOTO.sub("", page)):
         raise ValueError("publish: a page names a shop photo the market choices do not have")
     if used:
-        files["index.html"] = _SHOP_PHOTO.sub(lambda m: _shop_photo(m[1], market["photos"][m[1]]), page).encode("utf-8")
+        files["index.html"] = _SHOP_PHOTO.sub(lambda m: _shop_photo(m[1], market["photos"][m[1]], _shop_widths(m[1], has_shelf)), page).encode("utf-8")
     # The opt-in keeps the previous market's photos, even when no new page uses them.
     shop_photos = market["photos"] if has_shelf and market else used
-    images += [f"assets/shop/{name}-{w}.webp" for name in shop_photos
-               for w in (_INSIDE_WIDTHS if has_shelf and name == _SHOP_INSIDE else _SHOP_WIDTHS)]
+    images += [f"assets/shop/{name}-{w}.webp" for name in shop_photos for w in _shop_widths(name, has_shelf)]
     if has_shelf:
         files, shelf_images = _publish_shelf(content, files, site, template_dir, market, today)
         if not home and _SHOP_INSIDE in shop_photos:

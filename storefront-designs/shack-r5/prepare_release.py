@@ -197,8 +197,7 @@ def run(args):
         if rel == 'food/index.html':
             payload = ROLLBACK_FOOD
         elif rel == 'display.json':
-            weeks = [{key: [] for key in group} for group in shack_r5.group_data()]
-            payload = json.dumps(dict(products={}, specials=[], weeks=weeks), separators=(',', ':')).encode() + b'\n'
+            payload = shack_r5.cleared_display()
         save(root, 'storefront-mockup/' + rel, payload)
         keep[rel] = digest(payload)
     keep_file = 'hass/templates/' + shack_r5.SOURCE + '/keep.json'

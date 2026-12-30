@@ -88,6 +88,12 @@ def group_data():
              for key, value in group.items()} for group in WEEKS]
 
 
+def cleared_display():
+    """An explicit empty feed that a tab using any current view will accept."""
+    weeks = [{key: [] for key in group} for group in WEEKS]
+    return json.dumps(dict(products={}, specials=[], weeks=weeks), separators=(',', ':')).encode() + b'\n'
+
+
 def manifest(content, published, files, shelf, sitegen, source, *, held=(), pins=None, prepared=None):
     # Reuse the real writer's active, pictured list. A valid catalog row alone
     # does not make a held, removed, or uncropped image eligible for the display.

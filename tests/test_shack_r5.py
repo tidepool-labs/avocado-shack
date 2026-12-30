@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 
 from PIL import Image
-from hass import shelf
+from hass import shack_r5, shelf
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "storefront-designs/shack-r5"
@@ -23,6 +23,11 @@ class ShackDisplayTests(unittest.TestCase):
         result = subprocess.run(["node", "--test", str(SOURCE / "display.test.cjs")],
                                 capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_undo_feed_clears_both_open_display_views(self):
+        result = subprocess.run(['node', str(SOURCE / 'display-undo.cjs')], input=shack_r5.cleared_display(),
+                                capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode())
 
     def test_manifest_uses_the_same_photo_gate_for_products_and_linked_offers(self):
         image = Image.new("RGBA", (600, 600))

@@ -202,6 +202,27 @@ class ShelfPublishTests(unittest.TestCase):
         self.assertIn(self.food["id"].encode(), files["wares.js"])
         self.assertIn(b"Fixture offer", files["index.html"])
 
+    def test_pictured_only_market_requires_a_shelf_template(self):
+        choices = self.templates / sitegen.MARKET
+        self.write(choices, json.dumps({**json.loads(choices.read_bytes()), "picturedOnly": True}).encode())
+        with self.assertRaisesRegex(ValueError, "needs its shelf item template"):
+            self.build()
+
+    def test_pictured_only_keeps_a_special_for_pictured_food_outside_the_shelf(self):
+        self.enable_shelf()
+        choices = self.templates / sitegen.MARKET
+        self.write(choices, json.dumps({**json.loads(choices.read_bytes()), "picturedOnly": True}).encode())
+        self.write(self.templates / shelf.UNAVAILABLE, shelf.NOINDEX)
+        home = self.templates / "index.html"
+        home.write_bytes(home.read_bytes().replace(b"</body>", b"{{specials.html}}</body>"))
+        bread = {**self.food, "category": "bread"}
+        special = {"product": bread["id"], "title": "Fixture bread", "deal": "Pictured bread special",
+                   "start": "2026-12-29", "end": "2026-12-29"}
+        self.content = replace(self.content, products=[bread], store={**self.content.store, "specials": [special]})
+        files = self.build()
+        self.assertIn(b"Pictured bread special", files["index.html"])
+        self.assertNotIn(bread["id"].encode(), files["wares.js"])
+
     def test_shelf_uses_the_opted_in_address_for_canonical_share_and_sitemap(self):
         self.enable_shelf()
         self.write(self.templates / sitegen.ADDRESS_FILE, sitegen.ADDRESS.encode())

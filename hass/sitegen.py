@@ -855,11 +855,13 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
         raise ValueError("publish: shelf item template must be a regular file")
     has_shelf = item.is_file()
     market = _market(template_dir)
-    if has_shelf and market and market.get(_PICTURED_ONLY):
+    if market and market.get(_PICTURED_ONLY):
+        if not has_shelf:
+            raise ValueError("publish: pictured-only market needs its shelf item template")
         deals = content.store.get("specials", [])
         targets = {deal["product"] for deal in deals if "product" in deal}
         if targets:
-            products = [p for p in content.active_products() if p["id"] in targets and _shelf_of(p)]
+            products = [p for p in content.active_products() if p["id"] in targets]
             shown = {p["id"] for p in _market_shelf(products, [], market, site) if "image" in p}
             content = replace(content, store={**content.store, "specials": [
                 deal for deal in deals if "product" not in deal or deal["product"] in shown]})

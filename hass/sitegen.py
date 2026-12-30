@@ -736,15 +736,38 @@ def _market_shelf(products: list, opening: list, market: dict, site: Path) -> li
     return [row for *_, row in sorted(rows, key=lambda r: r[:3])]
 
 
-def without_picture(products: list, root: Path) -> set[str]:
-    """Ids of the active products the shop page leaves out until they have a picture (SHOP-NOPIC-1229).
-    Only the shelf with a page for each food does that; an older look lists them by name."""
+def _shelf_of(p: dict) -> str | None:
+    """Which shelf of the public shelf page a listing stands on, or None: the page has no shelf for its kind, or it is held back."""
+    if p["id"] in _COUNTER_HOLDS:
+        return None
+    if p["category"] in _COUNTER_SHELVES or p["id"] == "photo-product-018":
+        return "food"
+    return "produce" if p["category"] in ("fruit", "vegetables") else None
+
+
+def off_shelf(products: list, root: Path) -> dict[str, str]:
+    """Why customers do not see an active product, by id: "shelf" (the page does not list it), "picture" (left out until it has one,
+    SHOP-NOPIC-1229) or "unknown" (a file cannot be read, so nobody can tell). Only the shelf with a page for each food leaves any out."""
     templates = root / "hass/templates"
-    if not (templates / shelf.ITEM).is_file() or not (market := _market(templates)):
-        return set()
-    held, site = set(market["heldPictures"]), root / "storefront-mockup"
-    return {p["id"] for p in products if p.get("status") == "active"
-            and hashlib.sha256((site / p["image"]).read_bytes()).hexdigest() in held}
+    if not (templates / shelf.ITEM).is_file():
+        return {}
+    try:
+        held = set((_market(templates) or {"heldPictures": []})["heldPictures"])
+    except (OSError, ValueError):
+        held = None
+    out = {}
+    for p in products:
+        if p.get("status") != "active":
+            continue
+        if not _shelf_of(p):
+            out[p["id"]] = "shelf"
+            continue
+        try:
+            if held is None or hashlib.sha256((root / "storefront-mockup" / p["image"]).read_bytes()).hexdigest() in held:
+                out[p["id"]] = "unknown" if held is None else "picture"
+        except OSError:
+            out[p["id"]] = "unknown"
+    return out
 
 
 def _public_catalog(page: bytes, card_template: str, content: Content, market=None, site=None) -> tuple[bytes, bytes]:
@@ -806,9 +829,7 @@ def _public_catalog(page: bytes, card_template: str, content: Content, market=No
 def _publish_shelf(content: Content, files: dict[str, bytes], site: Path, template_dir: Path, market, today):
     """Expand the opt-in public templates using the same public rows as the market."""
     choices = market or {"opening": [], "produceOpening": [], "heldPictures": [], "shopPhotos": []}
-    products = [p for p in content.active_products() if p["id"] not in _COUNTER_HOLDS]
-    food = [p for p in products if p["category"] in _COUNTER_SHELVES or p["id"] == "photo-product-018"]
-    produce = [p for p in products if p["category"] in ("fruit", "vegetables") and p["id"] != "photo-product-018"]
+    food, produce = ([p for p in content.active_products() if _shelf_of(p) == name] for name in ("food", "produce"))
     food = _market_shelf(food, choices["opening"], choices, site)
     produce = _market_shelf(produce, choices["produceOpening"], choices, site)
     slots = {**store_slots(content.store, today), **front_banner(content.store, template_dir, shelf.ITEM, today)}

@@ -184,6 +184,22 @@ class KeptCopies(fixtures.ReleaseCase):
         self.assertEqual(self.live.operate('status')['kept_copies'], {self.first: [PICTURE]})
         self.assert_refused_unchanged(self.draft())
 
+    def test_a_chat_change_closes_only_after_the_release_that_replaced_its_file_is_live(self):
+        self.live.books.write(self.entry(), 'unconfirmed', kind='change')  # as a version before this rule left it
+        self.css, self.extra = b'third css', {**self.extra, 'new.js': b'new script'}
+        self.assertEqual(self.baseline()['result'], 'ok')
+        second = self.entry()['change_id']
+        self.live.fetch = lambda url, base: b'stale' if '/new.js' in url else self.host(url, base)
+        self.now += timedelta(minutes=11)
+        self.settle()
+        self.assertEqual((self.state(self.first), self.state(second)), ('unconfirmed', 'unconfirmed'))
+        self.live.fetch = self.host
+        for _ in range(2):
+            self.now += timedelta(minutes=11)
+            self.settle()
+        first = next(j for j in self.live.books.journals() if j['change_id'] == self.first)
+        self.assertEqual((first['state'], first['reason'], self.state(second)), ('live', p.KEPT, 'live'))
+
     def test_a_release_that_removed_nothing_holds_as_before(self):
         self.answers = {}
         self.now += timedelta(minutes=11)

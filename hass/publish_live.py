@@ -1515,7 +1515,9 @@ class LiveEditor(conversation.Editor):
                 facts['matches'] = self.proved(j, entries, visitor=False) if age <= 72 * 3600 else False
                 # A chat change that only waits for the host to drop its kept copies is on the website: held open, it would refuse the
                 # owner's every next change, its own undo included, for up to a week. The owner is told of the old address (notify).
-                if not facts['matches'] and age <= 72 * 3600 and j['kind'] != 'baseline' and self.kept_copies({**j, 'state': 'unconfirmed'}, entries):
+                # As in proved, a release that replaced one of its files must be live first; kept_copies leaves that to its caller.
+                if (not facts['matches'] and age <= 72 * 3600 and j['kind'] != 'baseline' and self.standing(j, entries)[3]
+                        and self.kept_copies({**j, 'state': 'unconfirmed'}, entries)):
                     facts['matches'], fields['reason'] = True, KEPT
                 facts['expired'] = age >= self.cfg['verifyMinutes'] * 60
                 fields['checked_at'] = self.clock().isoformat()

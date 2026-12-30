@@ -552,10 +552,15 @@ test("the D1 switch starts in test mode, opens in place, and closes both forms o
 
 function broadcasts(s) {
   const segments = new Map(), people = new Map(), drafts = new Map(), calls = [];
-  const responseList = (values) => Response.json({data: [...values], has_more: false});
   const number = (prefix, entries) => `${prefix}-${entries.size + 1}`;
   s.here.marketing = (url, options) => {
-    const path = new URL(url).pathname, method = options.method, data = options.body && JSON.parse(options.body);
+    const address = new URL(url), path = address.pathname, method = options.method, data = options.body && JSON.parse(options.body);
+    const responseList = (values) => {
+      const rows = [...values], after = address.searchParams.get("after"), limit = Number(address.searchParams.get("limit"));
+      const start = after ? rows.findIndex(({id}) => id === after) + 1 : 0;
+      assert.ok(limit === 100 && (!after || start > 0));
+      return Response.json({data: rows.slice(start, start + limit), has_more: start + limit < rows.length});
+    };
     const [, resource, id, action, detail] = path.split("/");
     calls.push([method, path]);
     if (resource === "segments") {
@@ -599,7 +604,7 @@ function broadcasts(s) {
     }
     return Response.json(draft);
   };
-  return {calls, people, drafts};
+  return {calls, people, drafts, segments};
 }
 
 const mailFooter = "Avocado Shack, 2190 Main Street, Morro Bay, CA 93442 {{{RESEND_UNSUBSCRIBE_URL}}}";
@@ -654,6 +659,26 @@ test("A local leave cancels a scheduled Broadcast, and both local and Resend lea
   assert.deepEqual(on(s), [["cat@example.com", 1, 0]]);
   assert.deepEqual([...remote.drafts.values()].at(-1).recipients, ["cat@example.com"]);
   assert.deepEqual([...remote.people].filter(([, person]) => person.segments.size).map(([email]) => email), ["cat@example.com"]);
+});
+
+test("Broadcasts read every provider page and stop before exceeding the free contact cap", async () => {
+  const s = shop(), remote = broadcasts(s);
+  await s.ask("/api");
+  readers(s, 1000);
+  s.env.DB.db.exec("UPDATE readers SET confirmed = 1; INSERT INTO came(k) SELECT k || ':newsletter' FROM readers");
+  remote.segments.set("segment-1", {id: "segment-1", name: "Avocado Shack newsletter"});
+  for (let i = 0; i < 1000; i++) {
+    const email = `r${i}@example.com`;
+    remote.people.set(email, {id: `contact-${i}`, email, unsubscribed: false, segments: new Set(["segment-1"])});
+  }
+  assert.equal(await requestBroadcast(s), "scheduled");
+  assert.equal([...remote.drafts.values()][0].recipients.length, 1000);
+  assert.equal(remote.calls.filter(([method, path]) => method === "GET" && path === "/contacts").length, 10);
+  assert.equal(await requestBroadcast(s, {action: "stop"}), "stopped");
+  readers(s, 1, "newsletter", 1000);
+  s.env.DB.db.exec("UPDATE readers SET confirmed = 1; INSERT OR IGNORE INTO came(k) SELECT k || ':newsletter' FROM readers");
+  await at(1, async () => assert.equal(await requestBroadcast(s), "limit"));
+  assert.equal(remote.calls.filter(([, path]) => path.endsWith("/send")).length, 1);
 });
 
 test("each link deletes what its page says, and only that", async () => {

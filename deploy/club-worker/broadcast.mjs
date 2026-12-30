@@ -18,9 +18,13 @@ class ProviderError extends Error {
 }
 
 function resend(env, until) {
+  let next = 0;
   return async (path, method = "GET", data, ignoreMissing = false) => {
+    const wait = next - performance.now();
+    if (wait > 0) await new Promise((ready) => setTimeout(ready, wait));
     const remaining = Math.min(4500, until - Date.now());
     if (remaining <= 0) throw new ProviderError(0);
+    next = performance.now() + 140;  // leave room below Resend's team-wide 10 requests/second
     const response = await fetch(`https://api.resend.com${path}`, {
       method, redirect: "error", signal: AbortSignal.timeout(remaining),
       headers: { authorization: `Bearer ${env.RESEND_KEY}`, "content-type": "application/json" },
@@ -81,15 +85,15 @@ function contacts(entries) {
   return people;
 }
 
-async function dropConsent(db, list, key, both) {
+function dropConsent(db, list, key, both) {
   const sides = both ? [...LISTS.keys()] : [list];
-  await db.batch([
+  return [
     ...sides.flatMap((side) => [
       db.prepare("DELETE FROM came WHERE k = ? || ':' || ?").bind(key, side),
       db.prepare(`UPDATE readers SET ${side} = 0, ask_${side} = 0 WHERE k = ?`).bind(key),
     ]),
     db.prepare("DELETE FROM readers WHERE k = ? AND NOT (newsletter OR hikes OR ask_newsletter OR ask_hikes)").bind(key),
-  ]);
+  ];
 }
 
 async function audience(db, api, row) {
@@ -103,13 +107,14 @@ async function audience(db, api, row) {
   const members = contacts(await all(api, `/segments/${target}/contacts`));
   const {results: seen} = await db.prepare("SELECT consent FROM broadcast_consent WHERE list = ?").bind(list).all();
   const synced = new Set(seen.map((row) => row.consent));
-  const wanted = new Map();
+  const wanted = new Map(), optedOutLocally = [];
   for (const reader of eligible) {
     const optedOut = people.get(reader.email)?.unsubscribed === true;
     if (optedOut || (synced.has(reader.n) && !members.has(reader.email))) {
-      await dropConsent(db, list, reader.k, optedOut);
+      optedOutLocally.push(...dropConsent(db, list, reader.k, optedOut));
     } else wanted.set(reader.email, reader);
   }
+  if (optedOutLocally.length) await db.batch(optedOutLocally);
   const remove = [...members].filter(([email]) => !wanted.has(email));
   const add = [...wanted].filter(([email]) => !members.has(email));
   if (people.size + add.filter(([email]) => !people.has(email)).length > CONTACT_CAP) return {state: "limit"};
@@ -126,12 +131,9 @@ async function audience(db, api, row) {
   }
   if (changes.length) return {state: "preparing"};  // read back membership on the next call, including lost responses
   if (!wanted.size) return {state: "empty"};
-  const consents = [...wanted.values()];
-  for (let start = 0; start < consents.length; start += 50) {
-    await db.batch(consents.slice(start, start + 50).map(({n}) =>
-      db.prepare("INSERT OR IGNORE INTO broadcast_consent VALUES (?, ?)").bind(list, n)));
-  }
-  return {target, consents: consents.map(({n}) => n)};
+  const consents = [...wanted.values()].map(({n}) => n);
+  await db.prepare("INSERT OR IGNORE INTO broadcast_consent SELECT ?, value FROM json_each(?)").bind(list, JSON.stringify(consents)).run();
+  return {target, consents};
 }
 
 function lookup(db, {list, id}) {

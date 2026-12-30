@@ -1,0 +1,272 @@
+.shack-preview {
+  --paper: #fffaec;
+  --ink: #173a29;
+  --line: #d9ceba;
+  --rust: #a7221a;
+  --wall: #1d5038;
+  --light: #598d57;
+  font-size: 1.0625rem;
+}
+.shack-width { margin-inline: var(--edge); }
+html:has(.shack-preview) { scroll-padding-top: 0; }
+.shack-preview .market { scroll-margin-top: 0; }
+.shack-header {
+  position: relative;
+  top: auto;
+  min-height: 5.5rem;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 0 1.75rem;
+  border: 0;
+}
+.shack-header .brand { font-size: clamp(1.375rem, 2.35vw, 1.875rem); }
+.shack-header .brand img { width: 5.5rem; }
+.shack-header nav { gap: clamp(.5rem, 2.3vw, 2rem); flex-wrap: wrap; }
+.shack-header nav a, .shack-header .bar-hours { font-size: 1rem; font-weight: 700; }
+.shack-header .bar-hours { gap: .55rem; text-align: start; }
+.shack-hours:has([data-shop-open])::before {
+  content: "";
+  flex: none;
+  width: .7em;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: #2d793b;
+}
+.shack-menu, .shack-mobile { display: none; }
+.shack-button {
+  display: inline-flex;
+  min-height: 3.375rem;
+  align-items: center;
+  justify-content: center;
+  padding: .65rem 1.3rem;
+  border-radius: .4rem;
+  background: var(--ink);
+  color: #fff;
+  text-align: center;
+  text-decoration: none;
+  font-weight: 700;
+}
+.shack-button:hover { color: #fff; background: #102c20; }
+.shack-button.shack-red { background: var(--rust); }
+.shack-button.shack-red:hover { background: #811a14; }
+a.shack-mobile { display: none; }
+.shack-scene { overflow: clip; }
+.shack-scene-inner {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2.65fr);
+  grid-template-rows: auto auto auto auto;
+  position: relative;
+  isolation: isolate;
+  padding-inline: var(--edge);
+}
+.shack-scene-inner::before {
+  content: "";
+  position: absolute;
+  inset: 0 calc(-1 * var(--edge));
+  grid-area: 1 / 1 / 3 / -1;
+  z-index: -1;
+  background:
+    linear-gradient(to top, #efe4c8 1.55rem, transparent 1.55rem),
+    radial-gradient(ellipse at 69% 65%, var(--light), var(--wall) 76%);
+}
+.shack-scene h1 {
+  grid-area: 1 / 1 / 2 / -1;
+  margin-block: clamp(1.8rem, 3.4vw, 3.25rem) clamp(1.25rem, 3vw, 2.5rem);
+  font-size: clamp(2.85rem, 6.7vw, 6rem);
+  color: var(--paper);
+  line-height: 1.04;
+  font-weight: 600;
+  text-wrap: initial;
+}
+.shack-scene h1 em { font-style: normal; }
+.shack-scene h1 br { display: none; }
+.shack-intro {
+  grid-area: 2 / 1 / 3 / 2;
+  align-self: start;
+  max-width: 29ch;
+  padding-bottom: 2rem;
+  color: var(--paper);
+  font-size: clamp(1rem, 1.48vw, 1.3125rem);
+  line-height: 1.45;
+}
+.shack-intro .shack-button { margin-top: 1.6rem; background: var(--paper); color: var(--ink); }
+.shack-display {
+  position: relative;
+  grid-area: 2 / 2 / 5 / -1;
+  display: grid;
+  grid-template-rows: subgrid;
+  min-width: 0;
+}
+.display-cards {
+  grid-row: 1 / span 2;
+  display: grid;
+  grid-template-columns: repeat(var(--cards, 4), minmax(0, 1fr));
+  grid-template-rows: subgrid;
+  column-gap: clamp(.3rem, 1vw, .9rem);
+  margin: 0;
+}
+.display-card, .display-card > a {
+  min-width: 0;
+  display: grid;
+  grid-row: span 2;
+  grid-template-rows: subgrid;
+  text-decoration: none;
+}
+.display-card a:hover .display-name { text-decoration: underline; }
+.display-stage {
+  display: flex;
+  align-items: end;
+  justify-content: center;
+  height: clamp(12rem, 27vw, 24.5rem);
+  padding-top: 1.5rem;
+}
+.display-stage img {
+  object-fit: contain;
+  object-position: center bottom;
+  width: auto;
+  max-width: 100%;
+  height: 100%;
+  filter: drop-shadow(.4rem .45rem .38rem rgb(15 32 20 / .34));
+}
+.display-card[data-size="medium"] img { height: 79%; }
+.display-card[data-size="small"] img { height: 60%; }
+.display-caption {
+  padding-block: .7rem 1.05rem;
+  color: var(--ink);
+  text-align: center;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.display-name, .display-maker, .display-deal, .display-deal span { display: block; }
+.display-name { font-weight: 700; }
+.display-maker { margin-top: .18rem; font-size: .96em; }
+.display-deal { margin-top: .45rem; color: var(--rust); font-size: .92em; font-weight: 600; }
+.display-deal span { white-space: pre-wrap; margin-top: .12rem; color: var(--ink); }
+.display-notes {
+  grid-row: 3;
+  padding: .5rem 0 .8rem;
+  border-top: 1px solid var(--line);
+}
+.display-notes li { white-space: pre-wrap; }
+.display-notes li + li { margin-top: .3rem; }
+.display-cards:has(> li:nth-child(5)) { --cards: 5; }
+.display-cards:has(> li:nth-child(6)) { --cards: 6; }
+.display-cards:has(> li:nth-child(7)) { --cards: 7; }
+.shack-food .shack-scene-inner { grid-template-columns: minmax(0, 1fr) minmax(0, auto); }
+.shack-food .shack-scene h1 {
+  grid-column: 1;
+  margin-right: 1rem;
+  font-size: clamp(2.35rem, 4.25vw, 4rem);
+}
+.shack-food .shack-intro {
+  grid-area: 1 / 2 / 2 / -1;
+  align-self: end;
+  padding: 0 0 .25rem;
+  margin-bottom: clamp(1.25rem, 3vw, 2.5rem);
+  max-width: 34ch;
+  font-size: 1rem;
+}
+.shack-food .shack-display { grid-column: 1 / -1; }
+.shack-food .shack-display h2 {
+  position: absolute;
+  top: 0;
+  left: 0;
+  font: 650 .95rem/1.3 var(--text);
+  color: var(--paper);
+}
+.shack-food .display-stage { height: clamp(11rem, 23vw, 21rem); padding-top: 2rem; }
+.shack-food .market { padding-top: 0; scroll-margin-top: 0; }
+.shack-food .market-head {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  background: var(--paper);
+  border-block: 1px solid var(--line);
+  padding-block: .65rem;
+  justify-content: space-between;
+  margin-bottom: .95rem;
+}
+.shack-food .market-tools { width: min(100%, 40rem); border-color: #aaa88d; }
+.shack-food .market-head h2 { font-size: clamp(1.25rem, 2.2vw, 1.75rem); }
+.shack-food .kind-results h4 { font-size: clamp(1.65rem, 3.3vw, 3rem); margin-top: .25rem; }
+.shack-food .shelf-name + .season { margin-top: .25rem; }
+.shack-address {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem clamp(1rem, 4vw, 3.5rem);
+  border-top: 1px solid var(--line);
+  margin-top: .7rem;
+  padding-block: 1.6rem 2.5rem;
+}
+.shack-address-line { font: 600 clamp(1.375rem, 2.1vw, 1.8125rem)/1.25 var(--display); }
+.shack-address .shack-red { margin-left: auto; }
+.shack-local, .shack-story, .shack-visit, .shack-hike {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.shack-local { gap: clamp(1.5rem, 4vw, 4rem); margin-block: 2rem 4rem; }
+.shack-local picture { display: block; position: relative; min-height: 25rem; }
+.shack-local picture img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 72% center; }
+.shack-local .makers { padding: 0; background: transparent; }
+.shack-local .makers-in { padding: 0; }
+.shack-story { background: #e6ecc4; }
+.shack-story > div, .shack-visit > div, .shack-hike > span {
+  align-self: center;
+  padding: clamp(1.5rem, 4.5vw, 4rem);
+}
+.shack-story h2, .shack-visit h2, .shack-local h2 { font-size: clamp(1.9rem, 3.7vw, 3rem); }
+.shack-story :is(p,a), .shack-visit :is(p,a) { margin-top: 1rem; }
+.shack-story :is(img), .shack-visit :is(img), .shack-hike :is(img) { width: 100%; height: clamp(16rem, 36vw, 34rem); object-fit: cover; }
+.shack-story img { object-position: center 24%; }
+.shack-story-link { display: inline-block; font: 600 1.65rem/1.35 var(--display); text-decoration: underline; }
+.shack-hike { background: #d4e7ed; text-decoration: none; }
+.shack-hike small { display: block; margin-top: .55rem; }
+
+@media (max-width: 66rem) {
+  .shack-header { grid-template-columns: minmax(0, 1fr) auto; min-height: 4.75rem; gap: 0 .6rem; padding: .4rem var(--edge); }
+  .shack-header > nav { display: none; }
+  .shack-header .brand { grid-area: 1 / 1; }
+  .shack-header .brand img { width: 3.9rem; }
+  .shack-header .bar-hours { grid-area: 2 / 1; justify-self: start; margin-left: 4.65rem; min-height: 1.65rem; margin-top: -.9rem; font-size: .91rem; }
+  .shack-menu { display: block; grid-area: 1 / 2 / 3 / 3; }
+  .shack-menu summary { display: flex; align-items: center; justify-content: center; min-height: 3rem; padding: .35rem .85rem; list-style: none; border: 2px solid var(--ink); border-radius: .4rem; font-weight: 700; cursor: pointer; }
+  .shack-menu summary::-webkit-details-marker { display: none; }
+  .shack-menu nav { position: absolute; inset: 100% 0 auto; display: grid; gap: 0; padding: .45rem var(--edge); background: var(--paper); border-bottom: 2px solid var(--ink); }
+  .shack-menu nav a { width: fit-content; }
+}
+@media (max-width: 46rem) {
+  .shack-header .brand { gap: .55rem; align-self: start; }
+  .shack-header .bar-hours { margin-left: 4.45rem; }
+  .shack-scene-inner, .shack-food .shack-scene-inner { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto auto auto; }
+  .shack-scene-inner::before { grid-row: 1 / 4; }
+  .shack-scene h1, .shack-food .shack-scene h1 { grid-area: 1 / 1; margin: 1.45rem 0 .65rem; font-size: clamp(2.3rem, 11.8vw, 4.15rem); }
+  .shack-food .shack-scene h1 { font-size: clamp(2.15rem, 8.9vw, 3.4rem); max-width: 13ch; text-wrap: balance; }
+  .shack-scene h1 br { display: initial; }
+  .shack-intro, .shack-food .shack-intro { grid-area: 2 / 1; max-width: none; margin: 0; padding: 0; }
+  .shack-intro .shack-button { display: none; }
+  .shack-display, .shack-food .shack-display { grid-area: 3 / 1 / 6 / -1; }
+  .shack-food .shack-display h2 { top: .45rem; }
+  .display-cards { --phone-cards: 2; grid-template-columns: repeat(var(--phone-cards), minmax(0, 1fr)); column-gap: .6rem; }
+  .display-card[data-extra] { display: none; }
+  .shack-food .display-cards { --phone-cards: 4; column-gap: .4rem; }
+  .shack-home .display-cards:has(> :nth-child(3 of :not([data-extra]))) { --phone-cards: 3; }
+  .display-cards:has(> :nth-child(4 of :not([data-extra]))) { --phone-cards: 4; }
+  .display-cards:has(> :nth-child(5 of :not([data-extra]))) { --phone-cards: 5; }
+  .display-cards:has(> :nth-child(6 of :not([data-extra]))) { --phone-cards: 6; }
+  .display-stage { height: clamp(12rem, 65vw, 20rem); padding-top: 1.3rem; }
+  .shack-food .display-stage { height: clamp(9.5rem, 43vw, 13.75rem); padding-top: 2rem; }
+  .shack-food .display-caption { font-size: .87rem; }
+  .shack-address { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .6rem .65rem; padding-block: 1rem 1.4rem; }
+  .shack-address p { grid-column: 1 / -1; }
+  .shack-address .shack-red { margin: 0; }
+  a.shack-mobile { display: inline-flex; }
+  .shack-local, .shack-visit, .shack-story, .shack-hike { grid-template-columns: minmax(0, 1fr); }
+  .shack-local picture { min-height: 17rem; }
+  .shack-food .market-head { gap: .35rem; }
+  .shack-food .market-tools { margin: 0; }
+}
+@media (max-width: 22rem) {
+  .shack-header .brand img { width: 3.1rem; }
+  .shack-header .bar-hours { margin: 0 0 0 3.65rem; }
+  .shack-menu summary { padding-inline: .5rem; }
+}

@@ -1,0 +1,25 @@
+<a class="skip-link" href="#market">Skip to the food</a>
+<header class="market-header shack-header">
+  <a class="brand" href="/" aria-label="Avocado Shack home"><img src="/assets/logo-header.png" alt="" width="148" height="116"><span>Avocado Shack</span></a>
+  <nav aria-label="Main">{{nav}}</nav>
+  <a class="bar-hours shack-hours" href="/#visit"><span data-open-line>Hours &amp; address</span></a>
+  <details class="shack-menu"><summary>Menu</summary><nav aria-label="Menu">{{nav}}<a href="/#visit">Hours &amp; location</a></nav></details>
+</header>
+{{banner}}
+<main id="main">
+{{notice}}
+<div class="shack-scene">
+  <div class="shack-scene-inner">
+    <h1>{{title}}</h1>
+    <div class="shack-intro"><p>{{intro}}</p>{{browse}}</div>
+    <section class="shack-display" data-shack-display="{{view}}" data-manifest="/display.json" aria-labelledby="display-title">
+      <h2 id="display-title" class="{{display_heading_class}}" tabindex="-1">{{display_heading}}</h2>
+      <ul class="display-cards"{{hide_cards}}>{{cards}}</ul>
+      <ul class="display-notes" aria-label="This week’s specials" hidden></ul>
+      <template>{{card_template}}</template>
+    </section>
+  </div>
+</div>
+{{sections}}
+</main>
+{{footer}}

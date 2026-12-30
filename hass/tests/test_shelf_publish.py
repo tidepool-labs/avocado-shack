@@ -200,6 +200,74 @@ class ShelfPublishTests(unittest.TestCase):
         self.assertNotIn(b"Fixture hidden route", files["hike/index.html"])
         self.assertNotIn(b"Fixture hidden route", files["community.json"])
 
+    def test_opening_image_hint_respects_the_actual_picture(self):
+        home = self.templates / "index.html"
+        home.write_bytes(home.read_bytes().replace(b"</head>", shelf.HERO_PRELOAD + b"</head>")
+                         .replace(b"{{store.heroImageHtml}}", b'<figure class="welcome-photo">{{store.heroImageHtml}}</figure>'))
+        self.enable_shelf()
+        prefix = b'<link rel="preload" as="image" fetchpriority="high" '
+        self.assertIn(prefix + b'href="assets/store.jpg">', self.build()["index.html"])
+        owner = {"image": self.food["image"], "imageAlt": "A shop photo"}
+        self.content = replace(self.content, store={**self.content.store, "homeImage": owner})
+        self.assertIn(prefix + f'href="/{owner["image"]}">'.encode(), self.build()["index.html"])
+        framed = shelf.HERO_PRELOAD + b'<figure class="welcome-photo"><picture><source type="image/webp" ' \
+            b'srcset="/photo-960.webp 960w" sizes="70vw"><img src="fallback.jpg"></picture></figure>'
+        hint = prefix + b'type="image/webp" imagesrcset="/photo-960.webp 960w" imagesizes="70vw">'
+        self.assertTrue(shelf.prioritize_hero(framed).startswith(hint))
+
+    def test_pictured_only_shelf_keeps_unavailable_links_out_of_public_lists(self):
+        self.enable_shelf()
+        choices = self.templates / sitegen.MARKET
+        photo = self.site / self.food["image"]
+        self.write(choices, json.dumps({**json.loads(choices.read_bytes()), "picturedOnly": True,
+                                       "heldPictures": [hashlib.sha256(photo.read_bytes()).hexdigest()]}).encode())
+        notice = b'<html><head>' + shelf.NOINDEX + b'</head><body><h1>This food is unavailable</h1></body></html>'
+        self.write(self.templates / shelf.UNAVAILABLE, notice)
+        special = {"product": self.food["id"], "picture": True, "title": "Fixture deal", "deal": "Fixture offer",
+                   "start": "2026-12-29", "end": "2026-12-29"}
+        special_home = self.templates / "index.html"
+        special_home.write_bytes(special_home.read_bytes().replace(b"</body>", b"{{specials.html}}</body>"))
+        self.content = replace(self.content, store={**self.content.store, "specials": [special]})
+        path = shelf.address(self.food)
+        for canonical in (False, True):
+            if canonical:
+                self.write(self.templates / sitegen.ADDRESS_FILE, sitegen.ADDRESS.encode())
+            with self.subTest(canonical=canonical):
+                files = self.build()
+                self.assertEqual(files[path.lstrip("/") + "index.html"], notice)
+                for rel in ("index.html", "catalog-products.js", "wares.js", "sitemap.xml"):
+                    self.assertNotIn(path.encode(), files[rel])
+                    self.assertNotIn(self.food["id"].encode(), files[rel])
+                self.assertNotIn(b"Fixture offer", files["index.html"])
+                self.assertIn(shelf.address(self.produce).encode(), files["sitemap.xml"])
+
+        photo.write_bytes(b"replacement photograph")
+        files = self.build()
+        self.assertIn(path.encode(), files["sitemap.xml"])
+        self.assertIn(self.food["id"].encode(), files["wares.js"])
+        self.assertIn(b"Fixture offer", files["index.html"])
+
+    def test_pictured_only_market_requires_a_shelf_template(self):
+        choices = self.templates / sitegen.MARKET
+        self.write(choices, json.dumps({**json.loads(choices.read_bytes()), "picturedOnly": True}).encode())
+        with self.assertRaisesRegex(ValueError, "needs its shelf item template"):
+            self.build()
+
+    def test_pictured_only_keeps_a_special_for_pictured_food_outside_the_shelf(self):
+        self.enable_shelf()
+        choices = self.templates / sitegen.MARKET
+        self.write(choices, json.dumps({**json.loads(choices.read_bytes()), "picturedOnly": True}).encode())
+        self.write(self.templates / shelf.UNAVAILABLE, shelf.NOINDEX)
+        home = self.templates / "index.html"
+        home.write_bytes(home.read_bytes().replace(b"</body>", b"{{specials.html}}</body>"))
+        bread = {**self.food, "category": "bread"}
+        special = {"product": bread["id"], "title": "Fixture bread", "deal": "Pictured bread special",
+                   "start": "2026-12-29", "end": "2026-12-29"}
+        self.content = replace(self.content, products=[bread], store={**self.content.store, "specials": [special]})
+        files = self.build()
+        self.assertIn(b"Pictured bread special", files["index.html"])
+        self.assertNotIn(bread["id"].encode(), files["wares.js"])
+
     def test_shelf_uses_the_opted_in_address_for_canonical_share_and_sitemap(self):
         self.enable_shelf()
         self.write(self.templates / sitegen.ADDRESS_FILE, sitegen.ADDRESS.encode())

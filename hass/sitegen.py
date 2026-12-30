@@ -34,6 +34,7 @@ import re
 import stat
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import quote_plus
 
@@ -640,7 +641,8 @@ def _add_address(files: dict[str, bytes], template_dir: Path) -> None:
         return
     if (template_dir / ADDRESS_FILE).read_bytes().strip() != ADDRESS.encode("ascii"):
         raise ValueError("publish: the address file does not hold the shop's address")
-    pages = {rel: f"{ADDRESS}/{rel.removesuffix('index.html')}" for rel in sorted(files) if ("/" + rel).endswith("/index.html")}
+    pages = {rel: f"{ADDRESS}/{rel.removesuffix('index.html')}" for rel in sorted(files)
+             if ("/" + rel).endswith("/index.html") and shelf.NOINDEX not in files[rel]}
     for rel, url in pages.items():
         head, anchor, rest = files[rel].partition(b'<meta charset="utf-8">')
         if not anchor or anchor in rest or b'rel="canonical"' in rest:
@@ -673,6 +675,7 @@ _SHOP_INSIDE, _INSIDE_WIDTHS = "inside", (960, 1920, 2880)  # named in the choic
 # Optional: true also takes the files of held pictures off the website. Without it no page or list names them, but the files stay
 # public as they are, because a release that removes more than ten files stays open until a person resolves it, and so does its undo.
 _MARKET_WITHDRAW = "withdrawHeld"
+_PICTURED_ONLY = "picturedOnly"
 _MARKET_FIELDS = ("id", "category", "name", "image", "imageAlt", "brand", "displayBrand", "description", "producerKey", "supplier")
 _MARKET_ASSET = re.compile(rb'((?:href|src)="/?)([\w.-]+\.(?:css|js))"')
 
@@ -685,9 +688,10 @@ def _market(template_dir: Path) -> dict | None:
     if not path.exists():
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or set(data) - {_MARKET_WITHDRAW, "photos"} != _MARKET_KEYS or not all(
-            isinstance(data[k], list) and all(isinstance(x, str) for x in data[k]) for k in _MARKET_KEYS) or type(
-            data.get(_MARKET_WITHDRAW, False)) is not bool:
+    flags = {_MARKET_WITHDRAW, _PICTURED_ONLY}
+    if (not isinstance(data, dict) or set(data) - flags - {"photos"} != _MARKET_KEYS
+            or not all(isinstance(data[k], list) and all(isinstance(x, str) for x in data[k]) for k in _MARKET_KEYS)
+            or not all(type(data.get(key, False)) is bool for key in flags)):
         raise ValueError("publish: market choices do not read")
     photos = data.setdefault("photos", {})
     if not isinstance(photos, dict) or not all(
@@ -787,6 +791,9 @@ def _public_catalog(page: bytes, card_template: str, content: Content, market=No
     if market is not None:
         ordered = _market_shelf(products, market["opening"], market, site)
         lists = {"catalog": ordered, "produceList": _market_shelf(produce, market["produceOpening"], market, site)}
+        if market.get(_PICTURED_ONLY):
+            lists = {name: [r for r in rows if "image" in r] for name, rows in lists.items()}
+            ordered = lists["catalog"]
         script = "".join(f"const {name}={json.dumps(rows, ensure_ascii=False)};\n" for name, rows in lists.items()).encode("utf-8")
     if b'id="catalog-grid"' not in page:  # the owner can hide the market section
         return page, script
@@ -835,8 +842,16 @@ def _publish_shelf(content: Content, files: dict[str, bytes], site: Path, templa
     slots = {**store_slots(content.store, today), **front_banner(content.store, template_dir, shelf.ITEM, today)}
     template = render_template((template_dir / shelf.ITEM).read_text(encoding="utf-8"), slots)
     base = ADDRESS if (template_dir / ADDRESS_FILE).exists() else "https://theavocadoman.com"
+    unavailable = None
+    if choices.get(_PICTURED_ONLY):
+        path = template_dir / shelf.UNAVAILABLE
+        if _linked(template_dir, shelf.UNAVAILABLE) or not path.is_file():
+            raise ValueError("publish: pictured-only shelf needs its unavailable page template")
+        unavailable = render_template(path.read_text(encoding="utf-8"), slots).encode("utf-8")
+        if shelf.NOINDEX not in unavailable:
+            raise ValueError("publish: the unavailable page must tell search engines not to index it")
     return shelf.pages(files, site, template, food, produce, _visible_makers(content), _public_route_ideas(content),
-                       _home_picture(content.store.get("homeImage")), base=base)
+                       _home_picture(content.store.get("homeImage")), base=base, unavailable=unavailable)
 
 
 def publish_files(content: Content, repo: Path, template_dir: Path | None = None, today=None, *,
@@ -852,6 +867,17 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
     if _linked(template_dir, shelf.ITEM) or (item.exists() and not item.is_file()):
         raise ValueError("publish: shelf item template must be a regular file")
     has_shelf = item.is_file()
+    market = _market(template_dir)
+    if market and market.get(_PICTURED_ONLY):
+        if not has_shelf:
+            raise ValueError("publish: pictured-only market needs its shelf item template")
+        deals = content.store.get("specials", [])
+        targets = {deal["product"] for deal in deals if "product" in deal}
+        if targets:
+            products = [p for p in content.active_products() if p["id"] in targets]
+            shown = {p["id"] for p in _market_shelf(products, [], market, site) if "image" in p}
+            content = replace(content, store={**content.store, "specials": [
+                deal for deal in deals if "product" not in deal or deal["product"] in shown]})
     rendered = render(content, template_dir, today=today)
     files = {rel: rendered[SITE_PREFIX + rel] for rel in PUBLISH_GENERATED}
     if newsletter_sources(template_dir, site):
@@ -869,7 +895,6 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
     card_template = template_dir / CATALOG_CARD
     if _linked(template_dir, CATALOG_CARD):
         raise ValueError("publish: catalog card template must not be a symlink")
-    market = _market(template_dir)
     if market is not None and not card_template.exists():
         raise ValueError("publish: market choices need the catalog card template")
     if card_template.exists():
@@ -909,6 +934,8 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
         if rel.startswith("assets/products/") and not (home and rel == home["image"]) and hashlib.sha256(data).hexdigest() in withdrawn:
             continue
         files[rel] = data
+    if has_shelf:
+        files["index.html"] = shelf.prioritize_hero(files["index.html"])
     _club_forms(files, template_dir)
     if VERSION_HOME_ASSETS in files["index.html"]:
         # Opt-in preserves exact rebuilds of old releases. Use the public bytes

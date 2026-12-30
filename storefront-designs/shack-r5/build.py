@@ -127,10 +127,10 @@ def manifest(content, published, files, shelf, sitegen):
     specials = []
     for row in sorted(content.store.get("specials", []), key=lambda r: (r["order"], r["title"], r["id"])):
         product = row.get("product")
-        if product and product not in online:
+        if product and product not in products:
             continue
         specials.append({**{key: row[key] for key in ("start", "end", "title", "deal")},
-                         "product": product, "pictured": product in online})
+                         "product": product})
     return dict(products=products, specials=specials, weeks=group_data())
 
 
@@ -258,7 +258,13 @@ def build(writer, output, prefix, reuse=None):
     files["site.js"] = site.encode()
     script = files["script.js"].decode().replace(
         "   if(x.textContent===want)continue;",
-        "   x.toggleAttribute('data-shop-open', state === 'Open now');\n   if(x.textContent===want)continue;")
+        "   if(x.closest('.shack-hours')){\n"
+        "    x.hidden=!text;\n"
+        "    x.toggleAttribute('data-shop-open', state === 'Open now');\n"
+        "    if(x.textContent!==text)x.textContent=text;\n"
+        "    continue;\n"
+        "   }\n"
+        "   if(x.textContent===want)continue;")
     files["script.js"] = script.encode()
 
     for path, payload in files.items():

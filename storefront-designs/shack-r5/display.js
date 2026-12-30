@@ -54,7 +54,7 @@
         const card = rows.get(special.product) || {...products[special.product], deals: [], primary: true};
         card.deals.push(special.deal);
         rows.set(special.product, card);
-      } else if (!special.product || special.pictured) {
+      } else if (!special.product) {
         notes.push(special);
       }
     }

@@ -82,3 +82,12 @@ test('a store announcement remains readable without creating a pictureless listi
   assert.deepEqual(state.notes, [note]);
   assert.ok(state.cards.every(card => !card.deals.length));
 });
+
+test('an offer linked to an unreviewed picture cannot fall through as a note', () => {
+  const data = catalog();
+  data.specials = [{product: 'online-unreviewed', pictured: true, title: 'Unavailable for display',
+    deal: '$2 off', start: '2026-12-29', end: '2026-12-29'}];
+  const state = select(data, '2026-12-29', 'home');
+  assert.deepEqual(state.notes, []);
+  assert.ok(state.cards.every(card => !card.deals.length));
+});

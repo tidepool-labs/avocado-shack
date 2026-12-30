@@ -1,0 +1,412 @@
+--- a/hass/templates/home/market.html
++++ b/hass/templates/home/market.html
+@@ -1,19 +1,22 @@
+ <section id="market" class="market" tabindex="-1" aria-labelledby="market-title">
+ <div class="market-head">
+ <h2 id="market-title">From our shelves</h2>
+-<div class="shelf-choices" role="group" aria-label="Choose a shelf" hidden><button type="button" data-shelf="food" aria-pressed="true">Packaged goods</button><button type="button" data-shelf="produce" aria-pressed="false">Fresh produce</button></div>
+ <div class="market-tools" hidden>
+-<div class="maker-field"><label class="sr-only" for="maker-filter">Show one maker</label><select id="maker-filter"><option value="">All makers</option></select></div>
+-<div class="find"><label class="sr-only" for="counter-search">Find a food or maker</label><input id="counter-search" type="search" maxlength="100" autocomplete="off" enterkeyhint="search" placeholder="Food or maker"></div>
++<label class="sr-only" for="shelf-filter">Choose a shelf</label><select id="shelf-filter"><option value="food">Packaged</option><option value="produce">Fresh</option></select>
++<label class="sr-only" for="counter-search">Search both shelves</label><input id="counter-search" type="search" maxlength="100" autocomplete="off" enterkeyhint="search" placeholder="Search">
++<details class="market-filters"><summary>Kinds of food</summary><div class="market-filter-fields">
++<label for="kind-filter">Kind</label><select id="kind-filter"></select>
++<label for="maker-filter">Maker</label><select id="maker-filter"><option value="">All makers</option></select>
++</div></details>
+ </div>
+ </div>
+-<noscript><p class="season">Browse both shelves below. Turn on JavaScript to search or filter by maker.</p></noscript>
++<noscript><p class="season">Browse <a href="#shelf-food">packaged goods</a>, <a href="#shelf-produce">fresh produce</a> or <a href="#makers">makers</a>. Turn on JavaScript to search or filter.</p></noscript>
+ <p id="found" class="found" role="status" hidden></p>
+ <div id="results" hidden></div>
+-<section class="shelf" data-shelf-of="food" aria-labelledby="shelf-food"><h3 class="shelf-name" id="shelf-food">Packaged goods</h3>
++<section class="shelf short" data-shelf-of="food" aria-labelledby="shelf-food"><h3 class="shelf-name" id="shelf-food">Packaged goods</h3>
+ <!-- shelf food --><p class="season">What we carry changes. Ask us what’s in today.</p>
+ <button type="button" class="see-all" hidden></button></section>
+-<section class="shelf" data-shelf-of="produce" aria-labelledby="shelf-produce"><h3 class="shelf-name" id="shelf-produce">Fresh produce</h3>
++<section class="shelf short" data-shelf-of="produce" aria-labelledby="shelf-produce"><h3 class="shelf-name" id="shelf-produce">Fresh produce</h3>
+ <p class="season">What’s on our shelves changes with the season. Ask us what’s in today.</p>
+ <!-- shelf produce --><button type="button" class="see-all" hidden></button></section>
+ </section>
+--- a/storefront-mockup/site.js
++++ b/storefront-mockup/site.js
+@@ -2,8 +2,7 @@
+ (()=>{
+ const all=s=>[...document.querySelectorAll(s)];
+ const fold=x=>String(x||'').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().replace(/[’']/g,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+-// SHOP-NOPIC-1229: the shop shows no food without a photograph. It comes back by itself with its picture; until then its address leads to the shelf.
+-// Off the shelf until there is a photograph: the picture shows something we cannot prove. Taken out here, so no file is deleted.
++// Keep older cached catalog data from bringing back a listing without a picture.
+ const off=new Set(['photo-product-019','photo-product-044','photo-product-025','photo-product-067','photo-product-068','photo-product-153']);
+ const known=(typeof wares==='undefined'?[]:wares).filter(w=>w.picture&&!off.has(w.id));
+ if(document.querySelector('.item-words-only')||off.has(document.body.dataset.item)){location.replace('/?item='+encodeURIComponent(document.body.dataset.item));return}
+@@ -40,7 +39,8 @@
+ const market=document.querySelector('#market');
+ if(!market)return;
+ const input=$('#counter-search'),maker=$('#maker-filter'),found=$('#found'),results=$('#results');
+-const tabs=all('[data-shelf]'),shelves=all('[data-shelf-of]');
++const shelfFilter=$('#shelf-filter'),kindFilter=$('#kind-filter'),filters=$('.market-filters');
++const shelves=all('[data-shelf-of]');
+ const roaster='Joebella Coffee Roasters';
+ const makerCredit=name=>name==='Joebella / Avocado Shack'?roaster:name;
+ const items=all('#market .ware[data-words]').map(el=>{
+@@ -63,6 +63,7 @@
+ all('.makers details').forEach(d=>{if(!d.querySelector('dd'))d.remove()});
+ const vocabulary=new Set(items.flatMap(i=>i.text.split(' ')).filter(w=>w.length>3));
+ let shelf=query.get('shelf')==='produce'?'produce':'food';
++let kind=query.get('kind')||'';
+
+ for(const name of [...new Set(items.map(i=>i.maker).filter(Boolean))].sort((a,b)=>a.localeCompare(b)))maker.add(new Option(name.replace(/'/g,'’'),name));
+ input.value=(query.get('q')||'').slice(0,100);
+@@ -94,6 +95,7 @@
+ // The food itself first: "avocado" means Hass avocado before anything made with it, and before a maker of that name.
+ function rank(i,terms){
+   const words=i.key.split(' '),last=words[words.length-1],t=terms[terms.length-1];
++  if(terms.length===1&&t==='coffee')return isCoffee(i)?0:1;
+   if(i.key===terms.join(' '))return 0;
+   if(stem(last)===stem(t))return i.shelf==='produce'?1:2;
+   if(terms.every(x=>words.some(w=>w.startsWith(stem(x)))))return i.shelf==='produce'?3:3.5;
+@@ -103,7 +105,7 @@
+ function search(){
+   let terms=fold(input.value).split(' ').filter(Boolean),guess='';
+   const pool=items.filter(i=>!maker.value||i.maker===maker.value);
+-  const match=t=>pool.filter(i=>t.every(x=>i.text.includes(stem(x))));
++  const match=t=>pool.filter(i=>t.every(x=>x==='honey'?i.text.split(' ').includes(x):i.text.includes(stem(x))));
+   let list=match(terms);
+   if(!list.length&&terms.length){
+     const other=terms.map(x=>[...vocabulary].some(w=>w.includes(stem(x)))?x:nearest(x)||x);
+@@ -111,13 +113,10 @@
+   }
+   return {guess,list:terms.length?list.map((i,n)=>[rank(i,terms),n,i]).sort((a,b)=>a[0]-b[0]||a[1]-b[1]).map(x=>x[2]):list};
+ }
+-// A food without a photograph is on the line too, as a paper sign that carries its name. Never a picture of something else.
+ function copy(i){
+   const c=i.el.cloneNode(true);c.removeAttribute('id');
+-  if(!c.classList.contains('ware')){
+-    const w=known.find(x=>x.id===i.el.id)||{},a=c.querySelector('a');
+-    c.className='ware';a.innerHTML='<span class="ware-pic"><span class="sign"><span class="ware-name">'+esc(i.name)+'</span></span></span>'+(w.tag?'<span class="ware-tag">'+esc(w.tag)+'</span>':'');
+-  }
++  const image=c.querySelector('img');
++  image.removeAttribute('fetchpriority');image.loading='lazy';image.decoding='async';
+   return c;
+ }
+ function row(group){
+@@ -125,47 +124,114 @@
+   for(let i=1;i<4;i++){const c=[4,3,2].filter(n=>(n-group.length%n)%n>=i).map(n=>'end'+n);if(c.length){const li=document.createElement('li');li.className='end '+c.join(' ');li.setAttribute('aria-hidden','true');li.innerHTML='<span class="ware-pic"></span>';ul.append(li)}}
+   return ul;
+ }
++const greens=/\b(lettuce|greens|arugula|microgreens|radicchio|bok choy|cabbage)\b/;
++const mushrooms=/\bmushrooms?\b/;
++const kinds={food:[
++  ['bread','Bread',i=>/\bbread\b/.test(i.key)],
++  ['dairy','Dairy & eggs',i=>/ (dairy|eggs)$/.test(i.text)],
++  ['pasta','Pasta',i=>/\bpasta\b/.test(i.text)],
++  ['preserves','Jam & preserves',i=>/\b(jam|preserves|marmalade|chutney)\b/.test(i.key)],
++  ['chocolate','Chocolate',i=>/\bchocolate\b/.test(i.key)&&!/\b(granola|crackers)\b/.test(i.key)],
++  ['coffee','Coffee',isCoffee],
++  ['drinks','Juice, tea & cider',i=>/ drinks$/.test(i.text)],
++  ['sauces','Sauces, oil & honey',i=>/\b(sauce|oil|honey|syrup|vinaigrette|pesto|guacamole)\b/.test(i.key)],
++  ['snacks','Snacks & granola',i=>/\b(chips|snacks|crackers|granola|muesli|mix)\b/.test(i.key)],
++  ['meat','Cured meat',i=>/ meat$/.test(i.text)],
++  ['pantry','Pantry',()=>true]],
++  produce:[['fruit','Fruit',i=>/ fruit$/.test(i.text)||i.key==='cantaloupe'],
++    ['vegetables','Vegetables',i=>!greens.test(i.key)&&!mushrooms.test(i.key)],
++    ['greens','Greens and microgreens',i=>greens.test(i.key)],['mushrooms','Mushrooms',i=>mushrooms.test(i.key)]]};
++const previousKind=/^(food|produce)-(\d+)$/.exec(place);
++if(previousKind&&!kind){
++  const old=previousKind[1]==='food'?['bread','dairy','pasta','preserves','chocolate','coffee','drinks','sauces','snacks','pantry','meat']
++    :['fruit','vegetables','greens','mushrooms'];
++  shelf=previousKind[1];kind=old[Number(previousKind[2])]||'';
++}
++
++function setupShelf(section){
++  const name=section.dataset.shelfOf,source=section.querySelector('.wares'),more=section.querySelector('.see-all');
++  const groups=document.createElement('div');
++  const products=items.filter(i=>i.shelf===name),sections=new Map();
++  const assigned=new Set();
++  groups.className='kind-results';
++  for(const [key,label,match] of kinds[name]){
++    const list=products.filter(i=>!assigned.has(i)&&match(i));
++    if(!list.length)continue;
++    list.forEach(i=>assigned.add(i));
++    sections.set(key,{label,list});
++  }
++  source.after(groups);
++  more.textContent='See all '+products.length+(name==='food'?' packaged goods':' in fresh produce');
++  more.addEventListener('click',()=>{kind='all';change();groups.querySelector('h4')?.focus()});
++  return {name,sections,draw(active){
++    const expanded=Boolean(active);
++    section.classList.toggle('short',!expanded);
++    source.hidden=expanded;groups.hidden=!expanded;
++    more.hidden=expanded||!products.length;
++    groups.replaceChildren();
++    const shown=active==='all'?sections:[...sections].filter(([value])=>value===active);
++    for(const [value,{label,list}] of shown){
++      const block=document.createElement('section'),heading=document.createElement('h4');
++      heading.id=name+'-'+value;heading.tabIndex=-1;heading.textContent=label;
++      block.setAttribute('aria-labelledby',heading.id);block.append(heading,row(list));groups.append(block);
++    }
++  }};
++}
++const views=shelves.map(setupShelf);
+ function draw(){
+   const word=input.value.trim(),searching=!!(word||maker.value);
++  const current=views.find(v=>v.name===shelf);
++  if(kind!=='all'&&!current.sections.has(kind))kind='';
++  if(kindFilter.dataset.shelf!==shelf){
++    const choices=[['','Featured'],['all','All kinds'],...[...current.sections].map(([value,{label}])=>[value,label])];
++    kindFilter.replaceChildren(...choices.map(([value,label])=>new Option(label,value)));
++    kindFilter.dataset.shelf=shelf;
++  }
++  kindFilter.value=kind;
++  shelfFilter.value=shelf;
++  filters.classList.toggle('is-filtered',Boolean(kind||maker.value));
+   for(const s of shelves)s.hidden=searching||s.dataset.shelfOf!==shelf;
+-  for(const t of tabs)t.setAttribute('aria-pressed',String(t.dataset.shelf===shelf));
++  for(const v of views)v.draw(!searching&&v===current?kind:'');
+   results.hidden=found.hidden=!searching;
+   results.replaceChildren();found.replaceChildren();
+   if(!searching)return;
+-  const {guess,list}=search(),shown=list;
+-  const who=maker.value;
++  const {guess,list}=search();
+   const n=list.length,count=n===1?'1 food':n+' foods';
+-  let say=!n?'Nothing here by that name. Try a shorter word or a maker, or ask us at the Shack.'
+-    :guess?'No match for “'+word+'”. Here is “'+guess+'”: '+count+'.'
+-    :count+(maker.value?' from '+who.replace(/'/g,'’'):'')+(word?' for “'+word+'”':'')+'.';
++  const matchedShelves=new Set(list.map(i=>i.shelf));
++  const scope=matchedShelves.size>1?' across both shelves':matchedShelves.has('produce')?' in fresh produce':' in packaged goods';
++  const say=!n?'No matches on either shelf. Try a shorter name or another maker.'
++    :guess?'No match for “'+word+'”. Here is “'+guess+'”: '+count+scope+'.'
++    :count+(maker.value?' from '+maker.value.replace(/'/g,'’'):'')+(word?' for “'+word+'”':'')+scope+'.';
+   found.append(say+' ');
+-  const clear=document.createElement('button');clear.type='button';clear.className='clear';clear.textContent='Show the whole shelf';
++  const clear=document.createElement('button');clear.type='button';clear.className='clear';clear.textContent='Back to '+(shelf==='food'?'packaged goods':'fresh produce');
+   clear.addEventListener('click',()=>{input.value='';maker.value='';change();input.focus({preventScroll:true})});
+   found.append(clear);
+   // One shelf for all of them, the best answer first.
+-  if(shown.length)results.append(row(shown));
++  if(list.length)results.append(row(list));
+ }
+ function keep(){
+   const q=new URLSearchParams();
+   if(shelf==='produce')q.set('shelf',shelf);
++  if(kind)q.set('kind',kind);
+   if(maker.value)q.set('maker',maker.value);
+   if(input.value.trim())q.set('q',input.value.trim());
+-  history.replaceState(history.state,'',location.pathname+(q.size?'?'+q:''));
++  history.replaceState(null,'',location.pathname+(q.size?'?'+q:'')+'#market');
+ }
+ const change=()=>{draw();keep()};
+
+-for(const s of shelves){
+-  const button=s.querySelector('.see-all'),total=s.querySelectorAll('[data-words]').length;
+-  s.classList.add('short');
+-  button.textContent='See all '+total+(s.dataset.shelfOf==='food'?' packaged goods':' in fresh produce');button.hidden=false;
+-  button.addEventListener('click',()=>{const next=[...s.querySelectorAll('.ware')].find(x=>!x.offsetParent);open(s);(next||s).querySelector('a')?.focus({preventScroll:true})});
+-}
+-function open(s){s.classList.remove('short');s.querySelector('.see-all').hidden=true}
+-for(const el of all('.shelf-choices,.market-tools'))el.hidden=false;
++$('.market-tools').hidden=false;
+ market.classList.add('ready');
+-for(const t of tabs)t.addEventListener('click',()=>{shelf=t.dataset.shelf;input.value='';maker.value='';change()});
++shelfFilter.addEventListener('change',()=>{shelf=shelfFilter.value;kind='';input.value='';maker.value='';change()});
++kindFilter.addEventListener('change',()=>{kind=kindFilter.value;input.value='';maker.value='';change()});
+ input.addEventListener('input',change);
+ maker.addEventListener('change',change);
++document.addEventListener('click',e=>{if(filters.open&&!filters.contains(e.target))filters.open=false});
++filters.addEventListener('keydown',e=>{
++  if(e.key!=='Escape'||!filters.open)return;
++  e.preventDefault();
++  filters.open=false;
++  filters.querySelector('summary').focus();
++});
+ document.querySelectorAll('.makers a').forEach(a=>a.addEventListener('click',e=>{
+   if(newTab(e))return;
+   e.preventDefault();maker.value=makerCredit(new URL(a.href).searchParams.get('maker'));input.value='';change();market.scrollIntoView();market.focus({preventScroll:true});
+@@ -175,13 +241,14 @@
+ const chosen=items.find(i=>i.el.id===returnId());
+ if(chosen&&!input.value&&!maker.value)shelf=chosen.shelf;
+ draw();
++if(previousKind&&kind){keep();requestAnimationFrame(()=>market.scrollIntoView({block:'start'}))}
+ if(asked){found.hidden=false;found.textContent='That food isn’t on our shelves online right now.';found.tabIndex=-1;found.focus({preventScroll:true});market.scrollIntoView()}
+ const returnKey='avocado-shelf-return';
+ function restore(){
+   const card=items.find(i=>i.el.id===returnId());
+   if(!card)return;
+   let target=all('#market .ware a').find(a=>a.href===card.link.href&&a.getClientRects().length);
+-  if(!target){open(shelves.find(s=>s.dataset.shelfOf===card.shelf));target=card.link}
++  if(!target){kind='all';draw();target=all('#market .ware a').find(a=>a.href===card.link.href&&a.getClientRects().length)}
+   if(!target)return;
+   let snapshot=history.state?.shelfReturn;
+   if(!snapshot){try{snapshot=JSON.parse(sessionStorage.getItem(returnKey))}catch{}}
+--- a/storefront-mockup/style.css
++++ b/storefront-mockup/style.css
+@@ -30,6 +30,7 @@
+ :is(a,button,input,select,summary,[tabindex]):focus-visible{outline:3px solid var(--rust);outline-offset:3px}
+ main:focus,section:focus{outline:none}
+ .sr-only{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
++@media(scripting:none){button[data-policy]{display:none}}
+ .skip-link{position:absolute;left:.75rem;top:-6rem;z-index:20;background:var(--paper);padding:.75rem 1rem}
+ .skip-link:focus{top:.5rem}
+ .button{display:inline-flex;align-items:center;min-height:3rem;padding:.5rem 1.375rem;background:var(--ink);color:var(--white);font-weight:600;text-decoration:none;transition:background-color .15s}
+@@ -76,19 +77,25 @@
+ .special-link{display:inline-flex;align-items:center;min-height:2.75rem}
+
+ /* The market */
+-.market{padding:1.75rem var(--edge) 5rem;scroll-margin-top:4.75rem}
++/* The shelf jump starts at the bottom of the sticky bar. The root already adds scroll padding. */
++.market{padding:1.75rem var(--edge) 5rem;scroll-margin-top:calc(4.75rem - 5.5rem)}
+ .market:focus-visible{outline:none}
+-.market-head{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem 2.5rem;min-height:3.25rem}
+-@container page (min-width:60rem){.market-head h2{white-space:nowrap}}
+-.shelf-choices{display:flex;gap:1.75rem}
+-.shelf-choices button{min-height:2.75rem;font-size:var(--s3);font-weight:600;border-block:3px solid transparent}
+-.shelf-choices button:hover{color:var(--rust)}
+-.shelf-choices button[aria-pressed=true]{border-bottom-color:var(--rust)}
+-.market-tools{display:flex;gap:1.25rem;margin-left:auto}
+-.market-tools :is(input,select){height:3rem;width:100%;border:1px solid var(--quiet);background-color:var(--white);padding:0 .875rem;font-size:var(--s2);appearance:none;-webkit-appearance:none}
+-.market-tools input{width:17.5rem;padding-left:2.625rem;background:var(--white) url(/assets/search.svg) .875rem 50%/1.125rem no-repeat}
++.market-head{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem 1.75rem}
++.market-tools{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;width:min(100%,27rem);border:1px solid var(--line);border-radius:.25rem;background:var(--white)}
++.market-tools :is(input,select,summary){min-height:2.75rem;border:0;font-size:var(--s1)}
++.market-tools :is(input,select){min-width:0;appearance:none}
++.market-tools select,.market-filters summary{padding:0 1.625rem 0 .625rem;background:transparent url(/assets/down.svg) right .625rem center/.65rem no-repeat}
++.market-tools input{width:100%;padding:0 .625rem 0 1.875rem;border-inline:1px solid var(--line);background:transparent url(/assets/search.svg) .5rem 50%/.875rem no-repeat}
+ .market-tools input::placeholder{color:var(--quiet);opacity:1}
+-.market-tools select{padding-right:2.25rem;max-width:13rem;background:var(--white) url(/assets/down.svg) right .875rem center/.75rem no-repeat;text-overflow:ellipsis}
++.market-tools :is(#shelf-filter,input,summary):focus-visible{outline-offset:-3px}
++.market-filters{position:relative;z-index:2}
++.market-filters summary{display:flex;align-items:center;list-style:none;white-space:nowrap;cursor:pointer}
++.market-filters summary::-webkit-details-marker{display:none}
++.market-filters[open] summary,.market-filters.is-filtered summary{color:var(--rust);text-decoration:underline;text-underline-offset:.22em}
++.market-filter-fields{position:absolute;top:100%;right:0;width:min(18rem,calc(100vw - 2 * var(--edge)));padding:1rem;border:1px solid var(--line);border-radius:.25rem;background:var(--paper);box-shadow:0 .375rem 1rem rgb(23 60 48/.15)}
++.market-filter-fields label{display:block;font-size:var(--s1);font-weight:600}
++.market-filter-fields select{width:100%;border:1px solid var(--quiet);border-radius:.25rem;background-color:var(--white);padding-left:.625rem}
++.market-filter-fields select+label{margin-top:.75rem}
+ #results .wares{margin-top:0}
+ .found{display:flex;flex-wrap:wrap;align-items:center;gap:0 1.25rem;min-height:2.75rem;margin-top:.75rem;font-size:var(--s3)}
+ .clear,.see-all{min-height:3rem;font-weight:600;text-decoration:underline;text-underline-offset:.22em}
+@@ -98,6 +105,10 @@
+ .season{margin-top:.75rem;color:var(--quiet)}
+ .wares+.season{text-align:center;margin-top:.5rem}
+ [data-shelf-of=food]:not(.short) .season{margin-top:2rem}
++.kind-results section+section{margin-top:1.75rem}
++.kind-results h4{font:600 var(--s4)/1.3 var(--display);margin:.75rem 0 0}
++.no-deal{margin:.5rem 0;color:var(--quiet)}
++main:has(.weekly-specials:not([hidden])) .no-deal{display:none}
+
+ /* The shelf itself. The line belongs to each product, so it runs on under every row. */
+ .wares{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-top:1rem}
+@@ -122,7 +133,9 @@
+ }
+ .see-all{display:block;margin:1.25rem auto 0;padding:0 1.75rem;border:1px solid var(--ink);text-decoration:none}
+ .see-all:hover{background:var(--ink);color:var(--white)}
+-.short .wares>:nth-child(n+13),.short .index{display:none}
++@media(scripting:enabled){
++  .market:not(.ready) [data-shelf-of=produce],.short .wares>:nth-child(n+9),.short .index{display:none}
++}
+
+ /* What has no photograph yet: set in type, by maker */
+ .index{margin-top:4rem;border-top:var(--shelf);padding-top:1.5rem}
+@@ -225,11 +238,8 @@
+   .ware>a:hover .ware-pic img:not(.whole){transform:none}
+ }
+
+-@media(max-width:1180px){
+-  .market-tools{margin-left:0;flex:1 1 100%}
+-  .find{flex:1}.market-tools input{width:100%}
+-}
+-@media(max-width:1023px){.wares .end4{display:none}.wares .end3{display:block}.wares{grid-template-columns:repeat(3,minmax(0,1fr))}.short .wares>:nth-child(n+10){display:none}.market-header{gap:0 1rem}}
++@media(max-width:1023px){.wares .end4{display:none}.wares .end3{display:block}.wares{grid-template-columns:repeat(3,minmax(0,1fr))}.market-header{gap:0 1rem}}
++@media(max-width:1023px) and (scripting:enabled){.short .wares>:nth-child(n+7){display:none}}
+ @media(max-width:899px){
+   .story,.item,.michael,.community-newsletter{grid-template-columns:minmax(0,1fr)}
+   .visit{padding:2.5rem var(--edge) 2.75rem;order:2}
+@@ -244,13 +254,13 @@
+ @media(max-width:799px){
+   html{scroll-padding-top:4rem}
+   /* First the name and the hours, then the three pages. The first line leaves with the page, the second stays. */
+-  .market-header{grid-template-columns:1fr auto;gap:0 .75rem;top:-3.375rem;min-height:0}
++  .market-header{grid-template-columns:minmax(0,1fr) minmax(0,max-content);gap:0 .75rem;top:-3.375rem;min-height:0}
+   .brand{min-height:3.375rem;gap:.5rem;font-size:1.1875rem}
+-  .brand img{width:3.125rem}
++  .brand img{width:3.125rem;flex:none}
+   .bar-hours{line-height:1.25}
+   .bar-hours :is(b,span){display:block}
+-  .market-header nav{grid-column:1/-1;grid-row:2;justify-content:space-between;gap:.5rem;border-top:1px solid var(--line);margin:0 calc(-1*var(--edge));padding:0 var(--edge)}
+-  .market-header nav a{font-size:clamp(.8125rem,3.85vw,.9375rem);white-space:nowrap}
++  .market-header nav{grid-column:1/-1;grid-row:2;justify-content:space-between;gap:0 .5rem;flex-wrap:wrap;border-top:1px solid var(--line);margin:0 calc(-1*var(--edge));padding:0 var(--edge)}
++  .market-header nav a{font-size:clamp(.8125rem,3.85vw,.9375rem)}
+   .wares .end3{display:none}.wares .end2{display:block}
+   .welcome-hero{grid-template-columns:minmax(0,1fr)}
+   .welcome-photo{order:0;min-height:0;height:clamp(7rem,14svh,15rem)}
+@@ -258,34 +268,33 @@
+   .welcome-copy{padding:.625rem var(--edge) .375rem}
+   .welcome-intro{margin-top:.5rem;font-size:var(--s2);line-height:1.4;max-width:none}
+   .welcome-where{margin-top:.125rem;font-size:.9375rem;column-gap:.75rem}
+-  .market{padding-top:.5rem;padding-bottom:3.5rem;scroll-margin-top:3rem}
+-  .market-head{display:grid;grid-template-columns:minmax(0,1fr);gap:.25rem}
++  .market{padding-top:.875rem;padding-bottom:3.5rem;scroll-margin-top:calc(2.875rem - 4rem)}
++  .market-head{display:grid;grid-template-columns:minmax(0,1fr);gap:.5rem}
+   .market-head h2{font-size:1.5rem}
+-  .market-tools{gap:.625rem}
+-  .market-tools select{width:8rem;padding-left:.75rem;padding-right:1.75rem;background-position:right .625rem center}
+-  .market-tools :is(input,select){height:2.875rem}
++  .market-tools{width:100%}
+   .wares{grid-template-columns:repeat(2,minmax(0,1fr));margin-top:.125rem}
+-  .short .wares>.ware:nth-child(n){display:block}
+-  .short .wares>.ware:nth-child(n+9){display:none}
+-  .ware-pic{height:clamp(8.75rem,39vw,16rem);padding:0 .25rem}
++  .ware-pic{height:clamp(8.5rem,36vw,16rem);padding:0 .25rem}
+   .ware-name{font-size:var(--s2);margin-top:.625rem;padding-right:.75rem}
+   .ware-tag{padding-right:.75rem}
+   .sign{padding:.5rem}.sign .ware-name{margin:0;padding:0;font-size:var(--s2)}
+   .index-columns{columns:2 10rem;column-gap:1.5rem}
+   .makers-in{padding-block:3rem 3.25rem}
+   .towns{columns:1}
+-  .towns>div{grid-template-columns:minmax(0,8.75rem) minmax(0,1fr);gap:0 1rem}
++  .towns>div{grid-template-columns:minmax(min-content,8.75rem) minmax(0,1fr);gap:0 1rem}
+   .makers summary{width:100%;border-top:1px solid rgb(255 253 246/.4)}
+   .towns dt{font-size:var(--s3)}
+   .towns-far dt{font-size:var(--s2)}
+   .foot-in{grid-template-columns:minmax(0,1fr);padding-block:2.25rem 2.5rem}
+   .foot-in nav{grid-column:1;grid-row:auto;gap:0 1.5rem;margin-top:.75rem}
+ }
++@media(max-width:799px) and (scripting:enabled){.short .wares>:nth-child(n+5){display:none}}
+ /* Enlarged text or a very narrow phone: one product a row, so no word has to break. */
+ @container page (max-width:52rem){.towns{columns:1}}
+ @container page (max-width:21rem){
+-  .market-tools{flex-direction:column}.market-tools select{width:100%;max-width:none}
+-}
++  .market-tools{grid-template-columns:minmax(0,1fr) auto}
++  .market-tools input{grid-column:1/-1;grid-row:2;border-inline:0;border-top:1px solid var(--line)}
++}
++@container page (max-width:19rem){.towns>div{grid-template-columns:minmax(0,1fr)}}
+ @container page (max-width:16rem){
+   .wares{grid-template-columns:minmax(0,1fr)}
+   .market-header{position:static}
+@@ -297,16 +306,14 @@
+   .foot-in nav{display:grid}
+   .towns>div,.index-columns{grid-template-columns:minmax(0,1fr);columns:1}
+   .ware-pic{height:13rem}
+-  .shelf-choices{flex-wrap:wrap}
+ }
+ /* SHOP-NOPIC-1229: no food without a photograph; site.js takes the same foods out of the search and the makers. */
+ #market .index{display:none}
+-/* Without a photo of the front, the visit part is one row: its title over the portrait, address and hours over the words beside it. */
+-@media (min-width:900px){
+-.story:not(:has(.visit-front)) .visit{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,4fr) minmax(0,7fr);column-gap:clamp(2rem,6vw,6rem);padding:4rem var(--edge) 1rem}
+-.story:not(:has(.visit-front)) .visit>*{grid-column:2}
+-.story:not(:has(.visit-front)) .visit>h2{grid-column:1;grid-row:1/span 6}
+-.story:not(:has(.visit-front)) .visit-address{margin-top:.35rem}
+-}
+ /* Keep the migrated maker source on record. Its public destination currently loops. */
+ .item-maker p:has(>a[href="https://lovebeets.com/our-story/"]){display:none}
++@media(min-width:900px){
++  .story:not(:has(.visit-front)) .visit{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,4fr) minmax(0,7fr);column-gap:clamp(2rem,6vw,6rem);padding:4rem var(--edge) 1rem}
++  .story:not(:has(.visit-front)) .visit>*{grid-column:2}
++  .story:not(:has(.visit-front)) .visit>h2{grid-column:1;grid-row:1/span 6}
++  .story:not(:has(.visit-front)) .visit-address{margin-top:.35rem}
++}

@@ -21,7 +21,7 @@
     const chosen = regular.slice(0, capacity);
     if (!chosen.length || mixed([...specials, ...chosen])) return chosen;
     const reserves = regular.slice(capacity);
-    // Keep as much of the fixed order as possible. Two reserves may be
+    // Keep as much of the fixed sequence as possible. Two reserves may be
     // needed when a new maker and a new kind come from different foods.
     const kept = chosen.slice(0, -1);
     const one = reserves.find(card => mixed([...specials, ...kept, card]));
@@ -92,10 +92,10 @@
     const signature = JSON.stringify(state);
     if (signature === rendered) return;
     rendered = signature;
-    const focus = list.contains(document.activeElement) && document.activeElement.closest('[data-product]')?.dataset.product;
+    const focus = list.contains(document.activeElement) && document.activeElement.closest('[data-display-food]')?.dataset.displayFood;
     list.replaceChildren(...state.cards.map((card, index) => {
       const item = template.content.firstElementChild.cloneNode(true);
-      item.dataset.product = card.id;
+      item.dataset.displayFood = card.id;
       item.dataset.size = card.size;
       item.toggleAttribute('data-extra', !card.primary);
       const link = item.querySelector('a');
@@ -122,7 +122,7 @@
     }));
     list.hidden = !state.cards.length;
     if (focus) {
-      const link = [...list.querySelectorAll('a')].find(a => a.closest('li').dataset.product === focus);
+      const link = [...list.querySelectorAll('a')].find(a => a.closest('li').dataset.displayFood === focus);
       (link || display.querySelector('h2')).focus({preventScroll: true});
     }
     notes.replaceChildren(...state.notes.map(special => {
@@ -147,7 +147,7 @@
       day = null;
       render();
     } catch {
-      // Static cards are already present and contain no dated prices.
+      // The server-rendered cards stay in place when the feed is unavailable.
     } finally {
       pending = false;
     }

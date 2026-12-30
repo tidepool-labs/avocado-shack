@@ -959,6 +959,8 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
 
         for rel in [rel for rel in files if rel.endswith(".html")]:
             files[rel] = _MARKET_ASSET.sub(pin, files[rel])
+    from hass import shack_r5
+    shack_r5.include(files, content, site, template_dir, today, sys.modules[__name__], shelf)
     _add_address(files, template_dir)
     return files
 

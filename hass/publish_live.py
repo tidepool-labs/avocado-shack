@@ -244,6 +244,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs): raise ValueError('redirect')
 
 
+KEPT = 'kept-copies'  # the reason of a live chat change whose removed files the host still serves at their old address
 PROOF_FILES = 10  # the background live check reads at most this many files of a release, and as many removals
 
 
@@ -1417,7 +1418,8 @@ class LiveEditor(conversation.Editor):
         copies; None when anything else is open or a check cannot be made, so None holds the next release. Cloudflare Pages serves
         a removed file at its exact old address for up to a week, per data centre, and no cache purge clears it. Proof: every
         changed file is right at both addresses, each removed file is gone at the probe address, and the visitor address answers
-        gone or exactly the old bytes. The release itself stays open until live_matches sees both addresses gone."""
+        gone or exactly bytes this site once published there (a page nobody opened since its last edit is kept as it was before).
+        A baseline stays open until live_matches sees both addresses gone; a chat change closes on this proof (_reconcile)."""
         removed = j.get('removed') or []
         if j['state'] != 'unconfirmed' or not removed or max(len(removed), len(j['manifest'])) > PROOF_FILES: return None
         now, gone, _followed, _settled = self.standing(j, entries)  # a later release that is still open is judged here by itself
@@ -1433,10 +1435,11 @@ class LiveEditor(conversation.Editor):
                     continue
                 except (OSError, ValueError): return None
                 if url == probe: return None
-                try: old = subprocess.run(['git', '-C', str(self.site), '--no-replace-objects', 'cat-file', 'blob', f"{j['site_before']}:{rel}"],
-                                          capture_output=True, check=True, timeout=60).stdout
+                try: past = subprocess.run(['git', '-C', str(self.site), '--no-replace-objects', 'log', '--format=', '--raw', '--no-abbrev', '--no-renames',
+                                            j['site_before'], '--', rel], capture_output=True, check=True, text=True, timeout=60).stdout
                 except (OSError, subprocess.SubprocessError): return None
-                if data != old: return None
+                blob = hashlib.sha1(b'blob %d\0' % len(data) + data, usedforsecurity=False).hexdigest()  # Git's own name for these bytes
+                if blob not in {line.split()[3] for line in past.splitlines() if line.startswith(':')}: return None
                 served.append(rel)
         return served
 
@@ -1510,6 +1513,12 @@ class LiveEditor(conversation.Editor):
                     continue
                 age = (self.clock() - journal.instant(j.get('pushed_at', j['at']))).total_seconds()
                 facts['matches'] = self.proved(j, entries, visitor=False) if age <= 72 * 3600 else False
+                # A chat change that only waits for the host to drop its kept copies is on the website: held open, it would refuse the
+                # owner's every next change, its own undo included, for up to a week. The owner is told of the old address (notify).
+                # As in proved, a release that replaced one of its files must be live first; kept_copies leaves that to its caller.
+                if (not facts['matches'] and age <= 72 * 3600 and j['kind'] != 'baseline' and self.standing(j, entries)[3]
+                        and self.kept_copies({**j, 'state': 'unconfirmed'}, entries)):
+                    facts['matches'], fields['reason'] = True, KEPT
                 facts['expired'] = age >= self.cfg['verifyMinutes'] * 60
                 fields['checked_at'] = self.clock().isoformat()
                 fields['unchecked'] = sorted(j['manifest'])[PROOF_FILES:]
@@ -1548,6 +1557,7 @@ class LiveEditor(conversation.Editor):
         elif state == 'unknown': text = owner_answers.LIVE_UNKNOWN.format(code=j['code'])
         elif state == 'unconfirmed': text = owner_answers.LIVE_UNCONFIRMED.format(code=j['code'])
         else: return
+        if state == 'live' and j.get('reason') == KEPT: text += ' ' + owner_answers.LIVE_OLD_LINK
         if chat not in self.settings.get('ownerChats', (self.settings['ownerChat'],)): attachments = []  # G's chat is text only; every owner chat gets the picture
         self.conv.outbox.add(chat, text, attachments, **flags)
         if extra: self.conv.outbox.add(*extra, [])

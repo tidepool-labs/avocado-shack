@@ -122,19 +122,25 @@ site checkout and holds the saved release open. STOP during push cannot recall i
 An open release refuses every later change. Undo uses the same release path and
 is exempt from the daily cap, not from STOP or baseline checks.
 
-One exception, for the attended `baseline` only: Cloudflare Pages keeps serving a
+One exception: Cloudflare Pages keeps serving a
 removed file at its exact old address for up to a week, per data centre, and a
 cache purge does not clear that copy. An `unconfirmed` release that waits for
 nothing else does not hold the next baseline. Required: its changed files are right
 at both addresses, each removed file is gone at the probe address, and the visitor
-address answers gone or exactly the old bytes. `status` and the preview name such
+address answers gone or exactly bytes the site once published there. `status` and the preview name such
 releases in `kept_copies`, each with the removed files that are still served. They
 stay open and reported until both addresses answer 404 or 410;
 after 72 hours that takes `resolve CHANGE_ID --as live`. Every changed file
 stays in the proof until then: one that a later release replaced is checked with the
 newest released bytes, one that a later release removed must be gone, both at both
 addresses, and that later release must be `live` first. A baseline that brings a
-removed file back is held. Changes from chat stay refused.
+removed file back is held.
+
+A change from chat (or its undo) with the same proof closes as `live`, with the reason
+`kept-copies`. A new name or a hidden food removes files, so it would otherwise refuse
+every later chat change, its own undo included, for up to a week. The owner's message
+then says that the old link may still show the old page or picture for up to a week.
+While an attended release is open, changes from chat stay refused.
 
 ## Attended CLI
 

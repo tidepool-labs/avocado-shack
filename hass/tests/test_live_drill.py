@@ -14,6 +14,7 @@ import json
 import subprocess
 import sys
 import unittest
+import urllib.error
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import Mock
@@ -29,6 +30,7 @@ from hass.tests.test_host import HostCase
 from hass.tests import test_publish_live as pl
 
 G, GCHAT = "g@example.invalid", "chat-fixture-g"
+OLD_PAGE, NEW_PAGE = "about/index.html", "faq/index.html"  # two pages a change of the shop may touch, standing for a renamed food's
 BARE_PUSH_REFUSED = b"ssh: connect to host github-avocadoman port 22: Connection refused"
 
 
@@ -144,6 +146,71 @@ class Drill(pl.ReleaseCase):
         self.assertEqual(self.entry()["state"], "live")
         self.assertIn(answers.LIVE_SHOWN, shown[0][1])
         self.assertEqual(self.push_calls, 2)
+
+    def renaming_site(self):
+        """A change here renames a page, and the host keeps serving what it once served at a plain address (Cloudflare, one week)."""
+        plain_build, self.kept, self.probe = self.live.build, {}, {}
+        self.first_store = git(self.repo.wt, "show", "HEAD:hass/content/store.json")
+
+        def build(commit, *a, **k):
+            files = plain_build(commit, *a, **k)
+            page = "new" if git(self.repo.wt, "show", commit + ":hass/content/store.json") != self.first_store else "old"
+            return {**files, NEW_PAGE if page == "new" else OLD_PAGE: page.encode()}
+
+        def fetch(url, base):
+            address, _, probe = url.partition("?")
+            try: data = self.fetch(url, base)
+            except urllib.error.HTTPError:
+                answers = self.probe if probe else self.kept
+                if address in answers: return answers[address]
+                raise
+            if not probe: self.kept[address] = data
+            return data
+        self.live.build, self.live.fetch = build, fetch
+        (self.site / OLD_PAGE).parent.mkdir()
+        (self.site / OLD_PAGE).write_bytes(b"old")
+        git(self.site, "add", "-A")
+        git(self.site, "commit", "-q", "-m", "seed page")
+        git(self.site, "push", "-q", "origin", "main")
+        anchor = self.hostdir / "publish.json"
+        pl.r.atomic(anchor, {**pl.r.read(anchor), "anchor_site_commit": git(self.site, "rev-parse", "HEAD")})
+        self.old = pl.p.URL + "/about/"
+        self.kept[self.old] = b"old"
+
+    def test_2b_a_renamed_page_the_host_still_keeps_does_not_block_its_own_undo(self):
+        self.renaming_site()
+        self.publish_hours()
+        self.sent()
+        self.assertEqual(self.entry()["removed"], [OLD_PAGE])
+        [(_c, shown)] = self.settle_and_flush()
+        self.assertEqual((self.entry()["state"], self.kept[self.old]), ("live", b"old"))
+        self.assertIn(answers.LIVE_SHOWN, shown)
+        self.assertIn(answers.LIVE_OLD_LINK, shown)
+        self.assertEqual(self.say("undo"), "proposed")
+        self.sent()
+        self.assertEqual(self.say(f"yes {self.code()}"), "approved")
+        self.sent()
+        [(_c, back)] = self.settle_and_flush()
+        self.assertEqual([(j["kind"], j["state"], j["removed"]) for j in self.live.books.journals()],
+                         [("change", "live", [OLD_PAGE]), ("undo", "live", [NEW_PAGE])])
+        self.assertIn(answers.LIVE_OLD_LINK, back)
+
+    def test_2c_a_renamed_page_that_is_not_only_a_kept_copy_still_holds_everything(self):
+        self.renaming_site()
+        self.publish_hours()
+        self.sent()
+        for plain, probe in ((b"a page this site never had", None), (b"old", b"old")):
+            with self.subTest(plain=plain, probe=probe):
+                self.kept[self.old] = plain
+                self.probe = {self.old: probe} if probe else {}
+                self.now += timedelta(minutes=11)
+                told = self.settle_and_flush()
+                self.assertEqual(self.entry()["state"], "unconfirmed")
+                self.assertTrue(all(answers.LIVE_SHOWN not in text for _c, text in told))
+        self.assertEqual(self.say("hours2"), "proposed")
+        self.sent()
+        self.assertEqual(self.say(f"yes {self.code()}"), "approved")
+        self.assertIn("still being checked", self.sent()[0][1])
 
     # 3 ------------------------------------------------------------------------------------------------------------
     def test_3_publish_failure_says_unchanged_and_blocks_the_next_change(self):

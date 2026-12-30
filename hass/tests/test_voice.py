@@ -182,7 +182,7 @@ class EveryTemplate(unittest.TestCase):
                  conversation.POST_CANT.format(id=q("Hass avocado")), interpret_check.UNDO_GUIDANCE, interpret_check.PRICE_REPLY,
                  interpret_check.PLAIN_TEXT_REPLY, interpret_check.CANT_DO_YET, voice.SAFE_LINE, voice.HELD_GUIDANCE, voice.GENERIC_REFUSAL,
                  *[sentence for _rx, _code, sentence in voice.REASONS], owner_answers.UNDER_WAY, owner_answers.UNKNOWN_STATE,
-                 owner_answers.NOT_LIVE, owner_answers.LIVE_SHOWN, owner_answers.LIVE_UNKNOWN, owner_answers.LIVE_UNCONFIRMED,
+                 owner_answers.NOT_LIVE, owner_answers.LIVE_SHOWN, owner_answers.LIVE_OLD_LINK, owner_answers.LIVE_UNKNOWN, owner_answers.LIVE_UNCONFIRMED,
                  owner_answers.LIVE_NOT_PUBLISHED.format(reason=owner_answers.live_reason("the release was interrupted")),
                  owner_answers.live_reason("something odd"), reports.NO_PUSH, reports.UNREADABLE, reports.NOT_ON_REPORT,
                  reports.COUNTS_LEAD + q("Cal Poly eggs") + ": not confirmed",

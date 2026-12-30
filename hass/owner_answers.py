@@ -44,6 +44,7 @@ NOT_LIVE = "It's saved, but not on the website yet. Copying it there is a separa
 LIVE_SHOWN = "Your change is on the website now."
 LIVE_PICTURE = "The picture is Hass's own view of the published page."
 LIVE_NO_PICTURE = "No picture this time."
+LIVE_OLD_LINK = "Someone with the old link may still see the old page or picture there for up to a week."
 LIVE_TAKEN_BACK = "Graham took your last change off the website. The website is back as it was before that change."
 # HASS-SEC-2 (L6): told to the owner whose change another owner's undo took off the website.
 LIVE_UNDONE_BY_OTHER = "{who} took your change back off the website{what}. The website is back as it was before that change."

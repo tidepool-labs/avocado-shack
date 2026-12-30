@@ -13,12 +13,16 @@ from hass.tests.test_publish_live import git
 PICTURE = 'assets/products/photo-fixture.jpg'
 SECOND = 'assets/products/photo-second.jpg'
 OLD = b'old picture\n\x00\xff'
+OLDER = b'the picture before that'
 
 
 class KeptCopies(fixtures.ReleaseCase):
     def setUp(self):
         super().setUp()
         (self.site / PICTURE).parent.mkdir(parents=True)
+        (self.site / PICTURE).write_bytes(OLDER)
+        git(self.site, 'add', '-A')
+        git(self.site, 'commit', '-q', '-m', 'seed older picture')
         (self.site / PICTURE).write_bytes(OLD)
         (self.site / SECOND).write_bytes(OLD + b'2')
         git(self.site, 'add', '-A')
@@ -141,7 +145,7 @@ class KeptCopies(fixtures.ReleaseCase):
             self.assertEqual(self.live.operate('resolve', self.first, resolution='live')['result'], 'unconfirmed')
         self.assertEqual(self.live.operate('resolve', self.first, resolution='live')['result'], 'ok')
 
-    def test_anything_but_the_exact_old_bytes_holds_the_next_baseline(self):
+    def test_anything_but_bytes_once_published_there_holds_the_next_baseline(self):
         self.css = b'third css'
         for answers in ({'plain': OLD[:-1]}, {'plain': b''}, {'plain': b'<html>fallback</html>'}, {'plain': 301}, {'plain': 403}, {'plain': 500},
                         {'plain': OSError('net')}, {'plain': OLD, 'probe': OLD}, {'probe': OLD}, {'plain': OLD, 'probe': 500},
@@ -150,8 +154,9 @@ class KeptCopies(fixtures.ReleaseCase):
             with self.subTest(answers=answers):
                 self.assertEqual(self.live.operate('baseline')['result'], 'held')
                 self.assertEqual(self.live.operate('status')['kept_copies'], {})
-        self.answers = {'plain': OLD, 'second plain': OLD + b'2'}  # each file is compared with its own old bytes
-        self.assertEqual(self.live.operate('baseline')['kept_copies'], {self.first: [PICTURE, SECOND]})
+        for plain in (OLD, OLDER):  # each file is compared with its own old bytes; the host keeps what a visitor last opened
+            self.answers = {'plain': plain, 'second plain': OLD + b'2'}
+            self.assertEqual(self.live.operate('baseline')['kept_copies'], {self.first: [PICTURE, SECOND]})
 
     def test_old_bytes_that_cannot_be_read_and_a_release_over_ten_files_hold_it(self):
         self.css = b'third css'
@@ -175,7 +180,7 @@ class KeptCopies(fixtures.ReleaseCase):
         self.extra[PICTURE] = OLD
         self.assertEqual(self.live.operate('baseline')['result'], 'held')
 
-    def test_a_change_from_chat_stays_refused(self):
+    def test_a_change_from_chat_stays_refused_while_a_baseline_is_open(self):
         self.assertEqual(self.live.operate('status')['kept_copies'], {self.first: [PICTURE]})
         self.assert_refused_unchanged(self.draft())
 

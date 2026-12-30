@@ -18,6 +18,7 @@ from pathlib import Path
 ITEM = "home/item.html"
 UNAVAILABLE = "home/unavailable.html"
 NOINDEX = b'<meta name="robots" content="noindex">'
+HERO_PRELOAD = b"<!-- preload-opening-photo -->"
 ON_SHELF, ALONE = 480, 960
 NEAR = ("Morro Bay", "Cayucos", "San Luis Obispo", "Atascadero", "Templeton", "Cambria", "Paso Robles", "Arroyo Grande",
         "San Miguel", "Big Sur", "Carpinteria", "Central Coast")  # about as far as they are from Main Street
@@ -75,6 +76,24 @@ def digest(site: Path, rel: str) -> str:
     return hashlib.sha256((site / rel).read_bytes()).hexdigest()[:16]
 
 
+def prioritize_hero(page: bytes) -> bytes:
+    """Preload the image that this writer's welcome already selects, including an owner-supplied image."""
+    if HERO_PRELOAD not in page:
+        return page
+    figure = re.search(br'<figure class="welcome-photo">(.*?)</figure>', page, re.DOTALL)
+    if not figure:
+        return page.replace(HERO_PRELOAD, b"")
+    source = re.search(br'<source type="([^"]+)" srcset="([^"]+)" sizes="([^"]+)">', figure[1])
+    if source:
+        attributes = b'type="%s" imagesrcset="%s" imagesizes="%s"' % source.groups()
+    else:
+        image = re.search(br'<img [^>]*\bsrc="([^"]+)"', figure[1])
+        if not image:
+            return page.replace(HERO_PRELOAD, b"")
+        attributes = b'href="' + image[1] + b'"'
+    return page.replace(HERO_PRELOAD, b'<link rel="preload" as="image" fetchpriority="high" ' + attributes + b'>')
+
+
 def picture(row: dict, site: Path, width: int, *, first=False, alt=None) -> tuple[str, list[str]]:
     """The <img> of a listing and the files it needs: 480 is the cut that stands among others, 960 the large one of its own page.
     A cut is named by the digest of the picture it was made from; a picture that has none yet (a new photo) is shown whole."""
@@ -128,12 +147,12 @@ def mix(rows: list[dict]) -> list[dict]:
     return out
 
 
-def shelf(name: str, rows: list[dict], makers: dict, site: Path, opening: int) -> tuple[str, list[str]]:
+def shelf(name: str, rows: list[dict], makers: dict, site: Path, opening: int, *, prioritize_cards=True) -> tuple[str, list[str]]:
     shown, words, files = [r for r in rows if "image" in r], [r for r in rows if "image" not in r], []
     shown = shown[:opening] + mix(shown[opening:])
     cards = []
     for i, row in enumerate(shown):
-        card, used = ware(row, makers, site, first=name == "food" and i < 2)
+        card, used = ware(row, makers, site, first=prioritize_cards and name == "food" and i < 2)
         cards.append(card)
         files += used
     out = f'<ul class="wares">\n{"".join(cards)}{ends(len(cards))}</ul>\n'
@@ -230,7 +249,7 @@ def pages(files: dict[str, bytes], site: Path, template: str, food: list[dict], 
         produce = [r for r in produce if "image" in r]
     parts = {}
     for name, rows in (("food", food), ("produce", produce)):
-        parts[("shelf", name)], used = shelf(name, rows, makers, site, 4)
+        parts[("shelf", name)], used = shelf(name, rows, makers, site, 4, prioritize_cards=unavailable is None)
         assets += used
     rows = food + produce
     parts[("makers", None)] = makers_list(rows, makers)

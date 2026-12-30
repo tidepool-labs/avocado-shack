@@ -155,6 +155,21 @@ class ShelfPublishTests(unittest.TestCase):
         self.assertNotIn(b"Fixture hidden route", files["hike/index.html"])
         self.assertNotIn(b"Fixture hidden route", files["community.json"])
 
+    def test_opening_image_hint_respects_the_actual_picture(self):
+        home = self.templates / "index.html"
+        home.write_bytes(home.read_bytes().replace(b"</head>", shelf.HERO_PRELOAD + b"</head>")
+                         .replace(b"{{store.heroImageHtml}}", b'<figure class="welcome-photo">{{store.heroImageHtml}}</figure>'))
+        self.enable_shelf()
+        prefix = b'<link rel="preload" as="image" fetchpriority="high" '
+        self.assertIn(prefix + b'href="assets/store.jpg">', self.build()["index.html"])
+        owner = {"image": self.food["image"], "imageAlt": "A shop photo"}
+        self.content = replace(self.content, store={**self.content.store, "homeImage": owner})
+        self.assertIn(prefix + f'href="/{owner["image"]}">'.encode(), self.build()["index.html"])
+        framed = shelf.HERO_PRELOAD + b'<figure class="welcome-photo"><picture><source type="image/webp" ' \
+            b'srcset="/photo-960.webp 960w" sizes="70vw"><img src="fallback.jpg"></picture></figure>'
+        hint = prefix + b'type="image/webp" imagesrcset="/photo-960.webp 960w" imagesizes="70vw">'
+        self.assertTrue(shelf.prioritize_hero(framed).startswith(hint))
+
     def test_pictured_only_shelf_keeps_unavailable_links_out_of_public_lists(self):
         self.enable_shelf()
         choices = self.templates / sitegen.MARKET

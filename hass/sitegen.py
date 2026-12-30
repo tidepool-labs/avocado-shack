@@ -916,6 +916,8 @@ def publish_files(content: Content, repo: Path, template_dir: Path | None = None
         if rel.startswith("assets/products/") and not (home and rel == home["image"]) and hashlib.sha256(data).hexdigest() in withdrawn:
             continue
         files[rel] = data
+    if has_shelf:
+        files["index.html"] = shelf.prioritize_hero(files["index.html"])
     _club_forms(files, template_dir)
     if VERSION_HOME_ASSETS in files["index.html"]:
         # Opt-in preserves exact rebuilds of old releases. Use the public bytes

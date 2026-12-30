@@ -3,7 +3,7 @@
 One small Cloudflare Worker at `club.avoshack.com` with one D1 database (AGE-10269), in the Cloudflare account that holds avoshack.com.
 The shop's pages stay static files in another account, at `www.avoshack.com`; only they (and the old name, until it goes) may use the forms.
 It replaces the local [community-server.py](../../storefront-mockup/community-server.py) on the public site and keeps its rules.
-**The forms are closed** until `OPEN` in [wrangler.jsonc](wrangler.jsonc) says `"yes"`.
+Public forms start closed. The one-row `club_settings` table in D1 controls whether the Worker accepts them.
 
 | Address | What it does |
 | --- | --- |
@@ -61,11 +61,11 @@ CLOUDFLARE_ACCOUNT_ID=... npx wrangler@4.177.0 deploy
 npx wrangler@4.177.0 logout
 ```
 
-The first deploy makes the database and the DNS name; later ones find them by name. `RESEND_KEY` (may only send, only for avoshack.com) and `HASS_KEY` (40 random characters) are secrets that he types in the dashboard himself.
+The first deploy makes the database and the DNS name. Later ones find them by name. Graham enters `RESEND_KEY` and `HASS_KEY` as Worker secrets. Visit `/api` once after deployment to initialize the switch. The public response should show `"acceptsSubmissions":false`.
 
 **Undo:** in the dashboard, Deployments, Rollback; or take off the domain `club.avoshack.com`. The pages then say that sign-up isn't open. The data stays.
 
-**Opening**, in one change, after a real entry went all the way at the test address: `"OPEN": "yes"`, `"workers_dev": false`, `HIKES` at www.avoshack.com, the marker and the content policy in the pages, and the privacy words.
+After Graham's test entry went all the way and the approved site pages point at the Worker, Graham opens the forms in **D1 → avoshack-club → Console** with `UPDATE club_settings SET signup = 'open' WHERE id = 1 AND signup = 'test';`. `GET /api` then reports `"acceptsSubmissions":true` and the test forms on `workers.dev` close. To close both sets of forms, use `UPDATE club_settings SET signup = 'closed' WHERE id = 1;`. Neither change requires a Worker deployment. A backed-up database can contain an earlier switch value. Recheck it after a restore.
 
 ## Known limits
 

@@ -16,9 +16,12 @@ function d1() {
   return { db, prepare: (sql) => wrap(sql), batch: async (all) => { if (!all.length) throw new Error("D1_ERROR: No SQL statements detected."); db.exec("BEGIN"); try { const got = all.map((one) => one.go()); db.exec("COMMIT"); return got; } catch (e) { db.exec("ROLLBACK"); throw e; } } };
 }
 
-function shop({ hikes = [HIKE], ...more } = {}) {
+function shop({ hikes = [HIKE], signup = "open", ...more } = {}) {
   const inbox = [], sink = [], issues = [], keys = new Map(), here = { hikes, mailWorks: true };
-  const env = { HOME, SHOPS: [WWW, "https://theavocadoman.com"], HIKES: WWW + "/community.json", OPEN: "yes", RESEND_KEY: "test", HASS_KEY: KEY, DB: d1(), FORMS: { limit: async () => ({ success: true }) }, ...more };
+  const env = { HOME, SHOPS: [WWW, "https://theavocadoman.com"], HIKES: WWW + "/community.json", RESEND_KEY: "test", HASS_KEY: KEY, DB: d1(), FORMS: { limit: async () => ({ success: true }) }, ...more };
+  env.DB.db.exec("CREATE TABLE club_settings (id INTEGER PRIMARY KEY, signup TEXT NOT NULL)");
+  const setMode = (mode) => env.DB.db.prepare("INSERT INTO club_settings VALUES (1, ?) ON CONFLICT DO UPDATE SET signup = excluded.signup").run(mode);
+  if (signup !== null) setMode(signup);
   mock.method(globalThis, "fetch", async (url, how) => {
     if (url === env.HIKES) return Response.json({ clubName: "Club", events: here.hikes, routeIdeas: [] }, { status: here.hikes ? 200 : 500 });
     if (url === "https://api.resend.com/emails/batch") {   // as Resend's pages say: one key, one sending, and the same key with other words is refused
@@ -45,7 +48,7 @@ function shop({ hikes = [HIKE], ...more } = {}) {
   const post = async (path, data, headers = {}) => { const got = await ask("/api/" + path, { method: "POST", headers: { origin: WWW, "content-type": "application/json", ...headers }, body: typeof data === "string" ? data : JSON.stringify(data) }); return { ...got, ...JSON.parse(got.text) }; };
   const link = (n = -1) => /https:\/\/\S+\/(you|place)\?\S+/.exec(inbox.at(n).text)[0];
   const press = async (url, words) => { const form = [...(await ask(url)).text.matchAll(/action="([^"]+)"><button[^>]*>([^<]+)/g)].find((b) => b[2].includes(words)); assert.ok(form, words); return ask(form[1].replace("&amp;", "&"), { method: "POST" }); };
-  return { env, here, inbox, sink, issues, ask, post, link, press, rows: (table) => env.DB.db.prepare(`SELECT * FROM ${table}`).all().map((r) => ({ ...r })) };
+  return { env, here, inbox, sink, issues, ask, post, link, press, setMode, rows: (table) => env.DB.db.prepare(`SELECT * FROM ${table}`).all().map((r) => ({ ...r })) };
 }
 afterEach(() => mock.restoreAll());
 const at = async (days, what) => { mock.timers.enable({ apis: ["Date"], now: Date.now() + days * DAY }); try { return await what(); } finally { mock.timers.reset(); } };
@@ -182,7 +185,7 @@ test("one address gets three mails a day and six a week, everybody together nine
   const w = shop(), days = [];
   for (const d of [0, 1, 2, 3]) await at(d, async () => { for (let i = 0; i < 4; i++) await w.post("subscriptions", { email: "ann@example.com", newsletter: true }); days.push(w.inbox.length); await worker.scheduled({}, w.env); });
   assert.deepEqual(days, [3, 6, 6, 6]);
-  const t = shop({ OPEN: "no" }), dev = "https://avoshack-club.shop.workers.dev";
+  const t = shop({ signup: "test" }), dev = "https://avoshack-club.shop.workers.dev";
   for (let i = 0; i < 25; i++) await t.ask(dev + "/api/subscriptions", { method: "POST", headers: { origin: dev, "content-type": "application/json" }, body: `{"email":"a${i}@example.com","newsletter":true}` });
   assert.equal(t.inbox.length, 20);
 });
@@ -194,7 +197,7 @@ test("busy days before, or a night that didn't run, stop nobody's mail today", a
   s.env.DB.db.exec("UPDATE mails SET n = 95 WHERE who = 'all'");   // seven full days, and no night since
   await at(7, async () => { for (let i = 0; i < 5; i++) assert.equal((await news(`a${i}@example.com`)).status, 200); await news("ann@example.com"); });
   assert.deepEqual([s.inbox.length, s.inbox.at(-1).to], [12, ["ann@example.com"]]);   // the first of her six is more than a week ago
-  s.env.OPEN = "no";   // closed again: the test address isn't held up by the days that were open
+  s.setMode("test");   // the test address isn't held up by the days that were open
   const dev = "https://avoshack-club.shop.workers.dev";
   await at(8, () => s.ask(dev + "/api/subscriptions", { method: "POST", headers: { origin: dev, "content-type": "application/json" }, body: '{"email":"t@example.com","newsletter":true}' }));
   assert.equal(s.inbox.length, 13);
@@ -319,7 +322,7 @@ test("an issue: only with the key, open, with fixed words, in its time; a wrong 
   assert.equal((await send(s, {}, "x".repeat(40))).status, 404);
   for (const bad of [{ list: "readers" }, { list: "constructor" }, { list: undefined }, { subject: "" }, { subject: "a\nBcc: x@example.com" }, { subject: "x".repeat(151) }, { text: " " }, { text: 5 }, { id: "2026-13-45" }, { id: day(2) }, { id: day(-15) }, { id: 5 }]) assert.equal((await send(s, bad)).status, 400, JSON.stringify(bad));
   assert.equal((await send(s, { text: "x".repeat(70000) })).status, 413);
-  s.env.OPEN = "no"; assert.equal((await send(s)).status, 503); s.env.OPEN = "yes";
+  s.setMode("closed"); assert.equal((await send(s)).status, 503); s.setMode("open");
   assert.equal(s.here.tries, undefined);
   assert.equal((await send(s)).sent, 2);
   assert.deepEqual([(await send(s, { text: "Other words" })).status, (await send(s, { id: day(-3) })).status, once(s)], [409, 409, 2]);
@@ -516,7 +519,7 @@ test("an issue on the paid plan goes in batches of a hundred, the most Resend ta
 test("closed: the forms say so and keep nothing, the links in old mails still work; the test address has its own hike", async () => {
   const s = shop();
   await s.post("subscriptions", { email: "ann@example.com", newsletter: true });
-  s.env.OPEN = "no";
+  s.setMode("test");
   const state = JSON.parse((await s.ask("/api")).text);
   assert.deepEqual([state.acceptsSubmissions, state.events[0].rsvpOpen], [false, false]);
   for (const path of ["subscriptions", "rsvps"]) { const got = await s.post(path, { email: "eve@example.com", newsletter: true }); assert.deepEqual([got.status, /isn’t open yet/.test(got.error)], [503, true]); }
@@ -526,8 +529,23 @@ test("closed: the forms say so and keep nothing, the links in old mails still wo
   assert.equal((await s.ask(dev + "/api/rsvps", { ...go, body: '{"eventId":"bluff","email":"t@example.com","name":"T"}' })).status, 409);
   assert.equal((await s.ask(dev + "/api/rsvps", { ...go, body: '{"eventId":"test-hike","email":"t@example.com","name":"T"}' })).status, 200);
   assert.ok(s.link().startsWith(dev + "/place?k="));
-  s.env.OPEN = "yes"; s.env.RESEND_KEY = undefined;   // open, but it can't write to anybody
+  s.setMode("open"); s.env.RESEND_KEY = undefined;   // open, but it can't write to anybody
   assert.equal((await s.post("subscriptions", { email: "eve@example.com", newsletter: true })).status, 503);
+  assert.equal(JSON.parse((await s.ask("/api")).text).acceptsSubmissions, false);
+  assert.equal((await s.ask(dev + "/")).status, 404);
+});
+
+test("the D1 switch starts in test mode, opens in place, and closes both forms on undo", async () => {
+  const s = shop({ signup: null }), dev = "https://avoshack-club.shop.workers.dev";
+  const publicAccepts = async () => JSON.parse((await s.ask("/api")).text).acceptsSubmissions;
+  assert.equal(await publicAccepts(), false);
+  assert.equal((await s.ask(dev + "/")).status, 200);
+  s.setMode("open");
+  assert.equal(await publicAccepts(), true);
+  assert.equal((await s.ask(dev + "/")).status, 404);
+  s.setMode("closed");
+  assert.equal(await publicAccepts(), false);
+  assert.equal((await s.ask(dev + "/")).status, 404);
 });
 
 test("each link deletes what its page says, and only that", async () => {

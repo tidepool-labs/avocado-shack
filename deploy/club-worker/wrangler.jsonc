@@ -3,7 +3,7 @@
   "name": "avoshack-club",
   "main": "worker.mjs",
   "compatibility_date": "2026-12-22",
-  // The test address. It goes off ("workers_dev": false) in the change that says OPEN: "yes".
+  // The test address. The Worker closes its test forms when the D1 switch opens public sign-ups.
   "workers_dev": true,
   "preview_urls": false,
   "routes": [{ "pattern": "club.avoshack.com", "custom_domain": true }],
@@ -11,16 +11,13 @@
     "HOME": "https://club.avoshack.com",
     // The only pages that may use the forms.
     "SHOPS": ["https://www.avoshack.com", "https://theavocadoman.com"],
-    // The hikes as Hass published them. The old name goes when it is given up.
-    "HIKES": "https://theavocadoman.com/community.json",
-    // "yes" only after a real entry has gone all the way: mail, link, on the list, off again.
-    "OPEN": "no"
+    "HIKES": "https://www.avoshack.com/community.json"
   },
   // No id, on purpose: the first deploy makes the database, later ones find it.
   "d1_databases": [{ "binding": "DB", "database_name": "avoshack-club" }],
   // Forms from one visitor in a minute, at one Cloudflare location.
   "ratelimits": [{ "name": "FORMS", "namespace_id": "102691", "simple": { "limit": 10, "period": 60 } }],
   "triggers": { "crons": ["17 10 * * *"] },
-  // Secrets, by Graham in the dashboard, never here: RESEND_KEY (may only send), and later HASS_KEY.
+  // Secrets, entered by Graham: RESEND_KEY and HASS_KEY.
   "observability": { "enabled": false }
 }

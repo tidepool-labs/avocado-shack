@@ -2,12 +2,14 @@
 // The rules for a sign-up and a place are those of storefront-mockup/community-server.py. What the page may say comes only from what was read back or answered.
 // Nothing a visitor typed is ever put in a mail or logged. An issue goes out only when Hass asks for it with its key, once to each reader who said yes. A link's key is the only way to a person's own entry; it was sent to that address alone.
 
-const DAY = 86400e3, MOST = 8192, WORDS = "2026-12-28";   // WORDS: the version of the text on the form that he agreed to
+const DAY = 86400e3, MOST = 8192, WORDS = "2026-12-30";   // WORDS: the version of the text on the form that he agreed to
 const MAILS = { day: 3, week: 6, all: 95, news: 75, test: 20 };   // to one address in a day and in seven days; to everybody in a day (Resend's free plan stops at 100); up to where an issue may fill the day, so that sign-ups still get their mail; and before the forms open
 const KEEP = { asked: 7, hike: 14 };   // days: a sign-up nobody confirmed, a place after its hike. README and the privacy words say the same
 const NOBODY = "delivered@resend.dev";   // resend.com/docs/dashboard/emails/send-test-emails
 const SHOP = "Avocado Shack, 2190 Main Street, Morro Bay, CA 93442", FROM = "Avocado Shack <hello@avoshack.com>";
 const TABLES = [
+  "CREATE TABLE IF NOT EXISTS club_settings (id INTEGER PRIMARY KEY CHECK (id = 1), signup TEXT NOT NULL CHECK (signup IN ('test', 'open', 'closed')))",
+  "INSERT OR IGNORE INTO club_settings VALUES (1, 'test')",
   "CREATE TABLE IF NOT EXISTS readers (email TEXT PRIMARY KEY, k TEXT NOT NULL UNIQUE, newsletter INTEGER NOT NULL DEFAULT 0, hikes INTEGER NOT NULL DEFAULT 0, ask_newsletter INTEGER NOT NULL, ask_hikes INTEGER NOT NULL, asked INTEGER NOT NULL, ask_words TEXT NOT NULL, confirmed INTEGER, words TEXT)",
   "CREATE TABLE IF NOT EXISTS places (hike TEXT NOT NULL, email TEXT NOT NULL, k TEXT NOT NULL UNIQUE, name TEXT NOT NULL, party INTEGER NOT NULL CHECK(party BETWEEN 1 AND 6), title TEXT NOT NULL, starts INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (hike, email))",
   "CREATE TABLE IF NOT EXISTS mails (day TEXT NOT NULL, who TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, who))",
@@ -36,6 +38,11 @@ async function store(env) {
   return env.DB;
 }
 
+async function signupMode(env) {
+  const db = await store(env);
+  return (await db.prepare("SELECT signup FROM club_settings WHERE id = 1").first())?.signup;
+}
+
 // ---- hikes: the shop's public list, as Hass published it
 
 const starts = (e) => (/T\d\d:\d\d(:\d\d)?(Z|[+-]\d\d:\d\d)$/.test(e.startsAt) ? Date.parse(e.startsAt) : NaN);   // without a zone it is no time
@@ -59,7 +66,7 @@ async function mail(env, to, subject, lines) {
   // Counted in the statement that writes, so that mails asked for at the same moment count too. The seven days are counted here and don't wait for the night.
   const count = (who, most, week = Number.MAX_SAFE_INTEGER) => db.prepare(`INSERT INTO mails SELECT ?1, ?2, 1 WHERE (SELECT COALESCE(SUM(n), 0) FROM mails WHERE who = ?2 AND day > date(?1, '-7 days')) < ?4
     ON CONFLICT DO UPDATE SET n = n + 1 WHERE n < ?3 RETURNING n`).bind(day, who, most, week).first();
-  if (!await count("all", env.OPEN === "yes" ? MAILS.all : MAILS.test)) return false;   // the same for every address, and a limit of the day only
+  if (!await count("all", await signupMode(env) === "open" ? MAILS.all : MAILS.test)) return false;   // the same for every address, and a limit of the day only
   // An address that had its share gets nothing, and the visitor must not notice: it would tell him that we know the address. So the same call
   // is made, as long and as likely to fail, with an empty mail to the address Resend keeps for tests.
   const one = await print(to), counted = await count(one, MAILS.day, MAILS.week);
@@ -146,7 +153,7 @@ async function state(env, open, test) {
   // The places left, and not how many people come: README, "Known limits".
   const data = await club(env, test), { results } = await (await store(env)).prepare("SELECT hike, SUM(party) AS n FROM places GROUP BY hike").all();
   const taken = new Map(results.map((r) => [r.hike, r.n]));
-  return json({ ...data, emailConnected: true, acceptsSubmissions: open, events: data.events.map((e) => ({ ...e, confirmedGuests: null,
+  return json({ ...data, emailConnected: !!env.RESEND_KEY, acceptsSubmissions: open, events: data.events.map((e) => ({ ...e, confirmedGuests: null,
     remaining: limit(e) === null ? null : Math.max(0, limit(e) - (taken.get(e.id) || 0)), rsvpOpen: open && bookable(e) })) });
 }
 
@@ -202,7 +209,7 @@ const THERE = "NOT EXISTS (SELECT 1 FROM came JOIN came AS begun ON came.n > beg
 
 async function issue(env, { list, id, subject, text }) {
   // One call sends one batch, and Hass calls again until nobody is left. Twice the same call never sends twice.
-  if (env.OPEN !== "yes" || !env.RESEND_KEY) throw new Told(503, "The club service isn't open. Nothing was sent.");
+  if (!env.RESEND_KEY || await signupMode(env) !== "open") throw new Told(503, "The club service isn't open. Nothing was sent.");
   if (!Object.hasOwn(LISTS, list) || typeof subject !== "string" || !subject.trim() || subject.length > 150 || /[\x00-\x1f\x7f]/.test(subject) || typeof text !== "string" || !text.trim()) throw new Told(400, "An issue needs a list, its date, a subject in one line and a text. Nothing was sent.");
   const now = Date.now(), day = new Date(now).toISOString().slice(0, 10), age = /^\d{4}-\d\d-\d\d$/.test(id) ? (Date.parse(day) - Date.parse(id)) / DAY : NaN;
   if (!(age >= -1 && age <= 14)) throw new Told(400, "An issue goes out within 14 days of its date. Nothing was sent.");
@@ -291,19 +298,23 @@ const TEST_JS = `for (const f of document.querySelectorAll("form")) f.onsubmit =
   try { const r = await (await fetch(f.dataset.to, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(d) })).json(); out.textContent = r.message || r.error; } catch { out.textContent = "No answer. Please try again."; } };`;
 
 async function answer(request, env, url, test, ours) {
-  const path = url.pathname, sends = request.method === "POST", open = test || env.OPEN === "yes", home = test ? url.origin : env.HOME;
+  const path = url.pathname, sends = request.method === "POST", home = test ? url.origin : env.HOME;
   try {
     if (url.protocol !== "https:" || !test && url.origin !== env.HOME) return json({ error: "Not found." }, 404);
+    if (test && path.startsWith("/hass/")) return json({ error: "Not found." }, 404);
     if (path.startsWith("/hass/")) return await hass(request, env, url);
     if (!sends && request.method !== "GET") return json({ error: "Not allowed." }, 405);
     if (path === "/you" || path === "/place") return await (path === "/you" ? you : mine)(env, url.searchParams.get("k") || "", sends ? url.searchParams.get("do") || "" : "");
+    const mode = await signupMode(env);
+    if (test && mode !== "test") return json({ error: "Not found." }, 404);
+    const open = !!env.RESEND_KEY && (test || mode === "open");
     if (!sends) {
       if (path === "/api") return await state(env, open, test);
       if (test && path === "/") return page("Sign-up test", TEST, 200, '<script src="/test.js"></script>');
       if (test && path === "/test.js") return new Response(TEST_JS, { headers: { ...SAFE, "content-type": "text/javascript; charset=utf-8" } });
     } else if (path === "/api/subscriptions" || path === "/api/rsvps") {
       if (!ours) throw new Told(403, "Please use the form on the page.");
-      if (!open || !env.RESEND_KEY) throw new Told(503, NOT_OPEN);
+      if (!open) throw new Told(503, NOT_OPEN);
       // By the address Cloudflare saw. Used for this count only, not kept. When it can't count, he may go on.
       if (!(await env.FORMS.limit({ key: network(request.headers.get("cf-connecting-ip") || "") }).catch(() => ({ success: true }))).success) throw new Told(429, "That was a lot at once. Please wait a minute.");
       const data = await form(request);

@@ -72,6 +72,7 @@ class PublishedSite(unittest.TestCase):
                         and not cls.content.store.get(sitegen.INFO_PAGES.get(path, ("",))[0], {}).get("shown")}
         cls.files = sorted(p.relative_to(cls.out).as_posix() for p in cls.out.rglob("*") if p.is_file())
         cls.text = {rel: (cls.out / rel).read_text("utf-8") for rel in cls.files if Path(rel).suffix in TEXT_EXT}
+        cls.market = (sitegen._market(sitegen.TEMPLATE_DIR) or {}) if cls.uses_shelf else {}
 
     @classmethod
     def tearDownClass(cls):
@@ -91,8 +92,9 @@ class PublishedSite(unittest.TestCase):
                 expected |= {sitegen.NEWSLETTER_PAGE, sitegen.NEWSLETTER_CSS}
             expected |= {rel + "/index.html" for rel, (key, _) in sitegen.INFO_PAGES.items()
                          if self.content.store.get(key, {}).get("shown")}
-            market = sitegen._market(sitegen.TEMPLATE_DIR) or {}
-            expected |= {f"assets/shop/{name}-{width}.webp" for name in market.get("photos", ()) for width in (640, 1200)}
+            market = self.market
+            expected |= {f"assets/shop/{name}-{width}.webp" for name in market.get("photos", ())
+                         for width in ((960, 1920, 2880) if name == getattr(sitegen, "_SHOP_INSIDE", None) else (640, 1200))}
             for row in self.shelf_rows():
                 expected.add(shelf.address(row).lstrip("/") + "index.html")
                 digest = hashlib.sha256((SITE_DIR / row["image"]).read_bytes()).hexdigest()
@@ -115,11 +117,19 @@ class PublishedSite(unittest.TestCase):
         return [p for p in self.content.active_products() if p["id"] not in sitegen._COUNTER_HOLDS
                 and (p["category"] in sitegen._COUNTER_SHELVES | {"fruit", "vegetables"} or p["id"] == "photo-product-018")]
 
+    def unavailable_pages(self):
+        if not self.market.get("picturedOnly"):
+            return set()
+        held = set(self.market["heldPictures"])
+        return {shelf.address(row).lstrip("/") + "index.html" for row in self.shelf_rows()
+                if hashlib.sha256((SITE_DIR / row["image"]).read_bytes()).hexdigest() in held}
+
     def test_public_cards_are_in_initial_html(self):
         page = self.text["index.html"]
         if self.uses_shelf:
             ids = re.findall(r'<li[^>]*\bid="([^"]+)"\s+data-maker=', page)
-            self.assertCountEqual(ids, [p["id"] for p in self.shelf_rows()])
+            unavailable = self.unavailable_pages()
+            self.assertCountEqual(ids, [p["id"] for p in self.shelf_rows() if shelf.address(p).lstrip("/") + "index.html" not in unavailable])
         else:
             ids = re.findall(r'<article data-product-id="([^"]+)"[^>]+itemtype="https://schema.org/Product"', page)
             self.assertEqual(ids, [p["id"] for p in self.content.active_products()])
@@ -176,10 +186,16 @@ class PublishedSite(unittest.TestCase):
 
     def test_no_foreign_share_tags_or_retired_domain(self):
         self.assertIn("slofishreport", (SITE_DIR / "archive/commerce-preview/index.html").read_text("utf-8"))
+        unavailable = self.unavailable_pages()
+        sitemap = (self.out / sitegen.SITEMAP).read_text("utf-8") if unavailable else ""
         for rel, text in self.text.items():
             with self.subTest(rel=rel):
                 self.assertNotIn("slofishreport", text)
-                if self.uses_shelf and rel not in self.forwards and (rel == "index.html" or rel.endswith("/index.html")):
+                if rel in unavailable:
+                    self.assertIn(shelf.NOINDEX.decode("ascii"), text)
+                    self.assertNotRegex(text, r'og:url|og:image|rel="canonical"')
+                    self.assertNotIn("/" + rel.removesuffix("index.html") + "</loc>", sitemap)
+                elif self.uses_shelf and rel not in self.forwards and (rel == "index.html" or rel.endswith("/index.html")):
                     base = sitegen.ADDRESS if (sitegen.TEMPLATE_DIR / sitegen.ADDRESS_FILE).is_file() else "https://theavocadoman.com"
                     self.assertIn(f'<meta property="og:url" content="{base}/{rel.removesuffix("index.html")}">', text)
                     images = re.findall(r'<meta property="og:image" content="([^\"]+)">', text)

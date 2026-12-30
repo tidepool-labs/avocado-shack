@@ -228,9 +228,12 @@ def baseline_privacy(files, published, message, forbidden=()):
     """Scan the full release, carrying forward only the reviewed business mailbox."""
     path = sitegen.NEWSLETTER_PAGE
     newsletter = files.get(path)
-    if newsletter is not None and newsletter == published.get(path):
+    previous = published.get(path)
+    address = 'mike@theavocadoman.com'
+    if newsletter is not None and (newsletter == previous or (
+            sitegen.same_newsletter_signup(published, files) and newsletter.lower().count(address.encode()) == previous.lower().count(address.encode()))):
         text = newsletter.decode('latin1')
-        text = SCREEN_EMAIL.sub(lambda hit: ' ' if hit.group().casefold() == 'mike@theavocadoman.com'
+        text = SCREEN_EMAIL.sub(lambda hit: ' ' if hit.group().casefold() == address
                                 else hit.group(), text)
         files = {**files, path: text.encode('latin1')}
     return privacy(files, {}, message, forbidden)

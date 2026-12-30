@@ -2,12 +2,15 @@
 // The rules for a sign-up and a place are those of storefront-mockup/community-server.py. What the page may say comes only from what was read back or answered.
 // Nothing a visitor typed is ever put in a mail or logged. An issue goes out only when Hass asks for it with its key, once to each reader who said yes. A link's key is the only way to a person's own entry; it was sent to that address alone.
 
+import { broadcast, BROADCAST_TABLES, stopBroadcasts, stopOnLeave } from "./broadcast.mjs";
+
 const DAY = 86400e3, MOST = 8192, WORDS = "2026-12-30";   // WORDS: the version of the text on the form that he agreed to
 const MAILS = { day: 3, week: 6, all: 95, news: 75, test: 20 };   // to one address in a day and in seven days; to everybody in a day (Resend's free plan stops at 100); up to where an issue may fill the day, so that sign-ups still get their mail; and before the forms open
 const KEEP = { asked: 7, hike: 14 };   // days: a sign-up nobody confirmed, a place after its hike. README and the privacy words say the same
 const NOBODY = "delivered@resend.dev";   // resend.com/docs/dashboard/emails/send-test-emails
 const SHOP = "Avocado Shack, 2190 Main Street, Morro Bay, CA 93442", FROM = "Avocado Shack <hello@avoshack.com>";
 const TABLES = [
+  ...BROADCAST_TABLES,
   "CREATE TABLE IF NOT EXISTS club_settings (id INTEGER PRIMARY KEY CHECK (id = 1), signup TEXT NOT NULL CHECK (signup IN ('test', 'open', 'closed')))",
   "INSERT OR IGNORE INTO club_settings VALUES (1, 'test')",
   "CREATE TABLE IF NOT EXISTS readers (email TEXT PRIMARY KEY, k TEXT NOT NULL UNIQUE, newsletter INTEGER NOT NULL DEFAULT 0, hikes INTEGER NOT NULL DEFAULT 0, ask_newsletter INTEGER NOT NULL, ask_hikes INTEGER NOT NULL, asked INTEGER NOT NULL, ask_words TEXT NOT NULL, confirmed INTEGER, words TEXT)",
@@ -174,10 +177,15 @@ async function you(env, k, act) {
       UNION ALL SELECT k || ':hikes' FROM readers WHERE k = ?1 AND ?3 AND ask_hikes AND NOT hikes ON CONFLICT DO NOTHING`).bind(k, +yes[1], +yes[2]),
     db.prepare("UPDATE readers SET newsletter = MAX(newsletter, ask_newsletter AND ?2), hikes = MAX(hikes, ask_hikes AND ?3), ask_newsletter = ask_newsletter AND NOT ?2, ask_hikes = ask_hikes AND NOT ?3, confirmed = ?4, words = ask_words WHERE k = ?1 AND (ask_newsletter AND ?2 OR ask_hikes AND ?3)")
       .bind(k, +yes[1], +yes[2], Date.now())]);
-  if (no) await db.batch([
-    db.prepare("DELETE FROM came WHERE (?2 AND k = ?1 || ':newsletter') OR (?3 AND k = ?1 || ':hikes')").bind(k, ...no),
-    db.prepare("UPDATE readers SET newsletter = newsletter AND NOT ?2, hikes = hikes AND NOT ?3, ask_newsletter = ask_newsletter AND NOT ?2, ask_hikes = ask_hikes AND NOT ?3 WHERE k = ?1").bind(k, ...no),
-    db.prepare("DELETE FROM readers WHERE k = ? AND NOT (newsletter OR hikes OR ask_newsletter OR ask_hikes)").bind(k)]);
+  if (no) {
+    const stops = ["newsletter", "hikes"].filter((_, i) => no[i]).map((list) => stopOnLeave(db, list, k));
+    const written = await db.batch([
+      ...stops,
+      db.prepare("DELETE FROM came WHERE (?2 AND k = ?1 || ':newsletter') OR (?3 AND k = ?1 || ':hikes')").bind(k, ...no),
+      db.prepare("UPDATE readers SET newsletter = newsletter AND NOT ?2, hikes = hikes AND NOT ?3, ask_newsletter = ask_newsletter AND NOT ?2, ask_hikes = ask_hikes AND NOT ?3 WHERE k = ?1").bind(k, ...no),
+      db.prepare("DELETE FROM readers WHERE k = ? AND NOT (newsletter OR hikes OR ask_newsletter OR ask_hikes)").bind(k)]);
+    if (written.slice(0, stops.length).some((result) => result.meta.changes)) await stopBroadcasts(env, db, true).catch(() => {});
+  }
   const row = await db.prepare("SELECT * FROM readers WHERE k = ?").bind(k).first();   // the page says what is so now
   if (!row) return page("You’re not on our list.", "<p>We keep no address under this link, and we won’t send you news. A place on a hike is kept apart: the link in its own mail cancels it. You are welcome to sign up again at any time.</p>");
   const ask = lists(row, "ask_"), on = lists(row), items = (l) => `<ul>${l.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
@@ -272,10 +280,19 @@ async function hass(request, env, url) {
     return json({ people: results.map((r) => ({ first: r.name.split(/\s+/)[0].replace(/[^\p{L}\p{M}'’-]/gu, "").slice(0, 40) || "Guest", party: r.party })), seats: results.reduce((n, r) => n + r.party, 0) });
   }
   if (url.pathname === "/hass/issue" && request.method === "POST") return await issue(env, await form(request, 8 * MOST));
+  if (url.pathname === "/hass/broadcast" && request.method === "POST") {
+    const result = await broadcast(env, db, await form(request, 8 * MOST), await signupMode(env) === "open");
+    return json(result, result.state === "invalid" ? 409 : 200);
+  }
   if (url.pathname === "/hass/forget" && request.method === "POST") {
     const who = address((await form(request)).email);
-    const gone = await db.batch([["readers", "email", who], ["places", "email", who], ["mails", "who", await print(who)]].map(([t, c, v]) => db.prepare(`DELETE FROM ${t} WHERE ${c} = ?`).bind(v)));
-    return json({ lists: gone[0].meta.changes, places: gone[1].meta.changes });
+    const person = await db.prepare("SELECT k FROM readers WHERE email = ?").bind(who).first();
+    const gone = await db.batch([
+      ...["newsletter", "hikes"].map((list) => stopOnLeave(db, list, person?.k ?? "")),
+      ...[["readers", "email", who], ["places", "email", who], ["mails", "who", await print(who)]].map(([t, c, v]) => db.prepare(`DELETE FROM ${t} WHERE ${c} = ?`).bind(v)),
+    ]);
+    if (gone[0].meta.changes || gone[1].meta.changes) await stopBroadcasts(env, db, true).catch(() => {});
+    return json({ lists: gone[2].meta.changes, places: gone[3].meta.changes });
   }
   return json({ error: "Not found." }, 404);
 }
@@ -340,13 +357,15 @@ export default {
   },
 
   // Once a night: what we said we would delete.
-  async scheduled(_, env) {
+  async scheduled(event, env) {
     const db = await store(env), now = Date.now();
+    if (event.cron === "* * * * *") return stopBroadcasts(env, db, await signupMode(env) === "open");
     await db.batch([
       db.prepare("DELETE FROM readers WHERE NOT newsletter AND NOT hikes AND asked < ?").bind(now - KEEP.asked * DAY),
       db.prepare("UPDATE readers SET ask_newsletter = 0, ask_hikes = 0 WHERE asked < ?").bind(now - KEEP.asked * DAY),
       db.prepare("DELETE FROM had WHERE k NOT IN (SELECT k FROM readers)"),
       db.prepare("DELETE FROM came WHERE k LIKE '%:%' AND substr(k, 1, instr(k, ':') - 1) NOT IN (SELECT k FROM readers)"),
+      db.prepare("DELETE FROM broadcast_consent WHERE consent NOT IN (SELECT n FROM came)"),
       db.prepare("DELETE FROM mails WHERE day <= ?").bind(new Date(now - 7 * DAY).toISOString().slice(0, 10))]);
     // First the hikes' own days: one that was moved must not lose its guests. Without the list the day we last read counts: 14 days are 14 days.
     let events = [], failed = null;

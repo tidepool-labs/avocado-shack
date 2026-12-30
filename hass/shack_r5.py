@@ -88,7 +88,7 @@ def group_data():
              for key, value in group.items()} for group in WEEKS]
 
 
-def manifest(content, published, files, shelf, sitegen, source, *, held=(), pins=None):
+def manifest(content, published, files, shelf, sitegen, source, *, held=(), pins=None, prepared=None):
     # Reuse the real writer's active, pictured list. A valid catalog row alone
     # does not make a held, removed, or uncropped image eligible for the display.
     wares = json.JSONDecoder().raw_decode(published["wares.js"].decode().removeprefix("const wares="))[0]
@@ -109,7 +109,7 @@ def manifest(content, published, files, shelf, sitegen, source, *, held=(), pins
         original = published.get(f"assets/shelf/{digest}-960.webp")
         if not original or (pins is not None and pins.get(number) != hashlib.sha256(original).hexdigest()):
             continue
-        image = crop(original, number, files)
+        image = crop(original, number, files) if prepared is None else prepared.get(number)
         if not image:
             continue
         maker = makers.get(row.get("producerKey")) or {}
@@ -251,23 +251,28 @@ def include(files, content, site, template_dir, today, sitegen, shelf):
         return
     if not (source / 'page.html').exists() and not (source / 'page.html').is_symlink():
         return
-    for rel in ('page.html', 'home.html', 'photo-review.tsv', 'photos.json'):
+    for rel in ('page.html', 'home.html', 'photo-review.tsv'):
         read(source, rel)
     pins = json.loads(read(source, 'photos.json'))
     for rel in ASSETS:
         files[rel] = read(site, rel)
     held_selector = ','.join(f'#{key}' for key in sorted(HOLD))
     files['shack.css'] += f'\n#market :is({held_selector}){{display:none}}\n'.encode()
-    data = manifest(content, files, files, shelf, sitegen, source, held=HOLD, pins=pins)
-    frozen = source / 'display-assets.json'
-    if frozen.exists() or frozen.is_symlink():
-        for rel, digest in json.loads(read(source, frozen.name)).items():
-            if not DISPLAY_IMAGE.fullmatch(rel):
-                raise ValueError(f'Unexpected Shack display asset: {rel}')
-            payload = read(site, rel)
-            if hashlib.sha256(payload).hexdigest() != digest or files.get(rel, payload) != payload:
-                raise ValueError(f'Changed Shack display asset: {rel}')
-            files.setdefault(rel, payload)
+    frozen = json.loads(read(source, 'display-assets.json'))
+    for rel, digest in frozen.items():
+        if not DISPLAY_IMAGE.fullmatch(rel):
+            raise ValueError(f'Unexpected Shack display asset: {rel}')
+        payload = read(site, rel)
+        if hashlib.sha256(payload).hexdigest() != digest:
+            raise ValueError(f'Changed Shack display asset: {rel}')
+        files[rel] = payload
+    prepared = json.loads(read(source, 'display-crops.json'))
+    for number, image in prepared.items():
+        if set(image) != {'image', 'small', 'height', 'width', 'smallWidth'} or any(
+            not isinstance(image[k], int) or not 0 < image[k] <= 720 for k in ('height', 'width', 'smallWidth')
+        ) or any(image[k][1:] not in frozen or not image[k].startswith(f'/assets/display/{number}-') for k in ('image', 'small')):
+            raise ValueError(f'Unexpected Shack display metadata: {number}')
+    data = manifest(content, files, files, shelf, sitegen, source, held=HOLD, pins=pins, prepared=prepared)
     if any(HOLD.intersection(ids) for week in data['weeks'] for ids in week.values()):
         raise ValueError('Held food in the display rotation')
     week = ((today - date(2026, 12, 28)).days // 7) % len(WEEKS)

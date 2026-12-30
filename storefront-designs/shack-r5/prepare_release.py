@@ -17,7 +17,6 @@ DESIGN = Path(__file__).resolve().parent
 CODE = DESIGN.parents[1]
 sys.path.insert(0, str(CODE))
 from hass import publish_live, shack_r5, sitegen  # noqa: E402
-from hass.content_model import load_and_validate  # noqa: E402
 
 
 SCRATCH = Path('/home/user/agent-work/scratch/age-11139')
@@ -27,6 +26,7 @@ ROLLBACK_FOOD = (b'<!doctype html><html lang="en"><head><meta charset="utf-8">'
                  b'<meta name="robots" content="noindex"><title>The Food | Avocado Shack</title>'
                  b'<meta http-equiv="refresh" content="0; url=/#market"></head>'
                  b'<body><a href="/#market">See the food</a></body></html>\n')
+APPROVED_MANIFEST = '5b484d0eafa4a526571857d7a4051a1e5dcc153a4ae3741836972b07b5938eec'
 
 
 def require(condition, message):
@@ -131,21 +131,36 @@ def run(args):
         target = 'storefront-mockup/' + rel
         save(root, target, payload)
         paths.add(target)
-    content = load_and_validate(root / 'hass/content', root / 'storefront-mockup')
-    public = sitegen.publish_files(content, root, today=args.day)
-    display = json.loads(public['display.json'])
-    require(set(display['products']) == {'photo-product-' + number for number in pins},
-            'The candidate dropped a reviewed food from the rotation')
-    assets = {}
-    for rel, payload in public.items():
-        if shack_r5.DISPLAY_IMAGE.fullmatch(rel):
-            target = 'storefront-mockup/' + rel
-            save(root, target, payload)
-            assets[rel] = digest(payload)
-            paths.add(target)
-    asset_file = 'hass/templates/' + shack_r5.SOURCE + '/display-assets.json'
-    save(root, asset_file, (json.dumps(assets, indent=2, sort_keys=True) + '\n').encode())
-    paths.add(asset_file)
+    preview_manifest = (args.approved_preview / 'display.json').read_bytes()
+    require(digest(preview_manifest) == APPROVED_MANIFEST, 'The approved preview manifest changed')
+    approved = json.loads(preview_manifest)['products']
+    pictures, crops = {}, {}
+    for line in (DESIGN / 'photo-review.tsv').read_text().splitlines():
+        if not line or line.startswith('#'):
+            continue
+        number, stem, _ = line.split()
+        if number in {'128', '158'}:
+            crops[number] = shack_r5.crop(old[f'assets/shelf/{stem}-960.webp'], number, pictures)
+            require(bool(crops[number]), f'Recut1 photo is not suitable for display: {number}')
+            continue
+        card = approved['photo-product-' + number]
+        crops[number] = {key: card[key] for key in ('image', 'small', 'height', 'width', 'smallWidth')}
+        for key in ('image', 'small'):
+            rel = card[key].removeprefix('/hass/shack-r5/')
+            require(shack_r5.DISPLAY_IMAGE.fullmatch(rel) is not None, f'Invalid approved display path: {rel}')
+            payload = (args.approved_preview / rel).read_bytes()
+            require(rel.endswith(f'-{digest(payload)[:12]}.webp'), f'Changed approved display picture: {rel}')
+            pictures[rel] = payload
+            crops[number][key] = '/' + rel
+    for rel, payload in pictures.items():
+        target = 'storefront-mockup/' + rel
+        save(root, target, payload)
+        paths.add(target)
+    assets = {rel: digest(payload) for rel, payload in pictures.items()}
+    for name, values in (('display-assets.json', assets), ('display-crops.json', crops)):
+        target = 'hass/templates/' + shack_r5.SOURCE + '/' + name
+        save(root, target, (json.dumps(values, indent=2, sort_keys=True) + '\n').encode())
+        paths.add(target)
     subprocess.run([sys.executable, '-B', str(CODE / 'hass/sitegen.py'), '--write', '--repo', str(root)], check=True)
     modified = set(git(root, 'diff', '--name-only').splitlines())
     generated = {'storefront-mockup/index.html', 'storefront-mockup/hike/index.html', 'storefront-mockup/catalog-products.js',
@@ -163,6 +178,8 @@ def run(args):
             'The writer changed the approved newsletter beyond script versions')
     require(not publish_live.baseline_privacy(after, old, 'hass baseline: ' + forward), 'Forward privacy screen failed')
     display = json.loads(after['display.json'])
+    require(set(display['products']) == {'photo-product-' + number for number in pins},
+            'The candidate dropped a reviewed food from the rotation')
     require(shack_r5.HOLD.isdisjoint(display['products']), 'Held foods may not appear in the display')
     require(not any(shack_r5.HOLD.intersection(ids) for week in display['weeks'] for ids in week.values()),
             'Held foods may not be reserves')
@@ -180,7 +197,8 @@ def run(args):
         if rel == 'food/index.html':
             payload = ROLLBACK_FOOD
         elif rel == 'display.json':
-            payload = b'{"products":{},"specials":[],"weeks":[]}\n'
+            weeks = [{key: [] for key in group} for group in shack_r5.group_data()]
+            payload = json.dumps(dict(products={}, specials=[], weeks=weeks), separators=(',', ':')).encode() + b'\n'
         save(root, 'storefront-mockup/' + rel, payload)
         keep[rel] = digest(payload)
     keep_file = 'hass/templates/' + shack_r5.SOURCE + '/keep.json'

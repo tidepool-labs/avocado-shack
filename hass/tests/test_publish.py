@@ -24,7 +24,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from hass import shelf, sitegen
+from hass import shack_r5, shelf, sitegen
 from hass.live_policy import COMMERCE_WORDS, EMAIL, PHONE
 from hass.content_model import REPO_ROOT, SITE_DIR, load_and_validate, shop_today
 
@@ -73,6 +73,10 @@ class PublishedSite(unittest.TestCase):
         cls.files = sorted(p.relative_to(cls.out).as_posix() for p in cls.out.rglob("*") if p.is_file())
         cls.text = {rel: (cls.out / rel).read_text("utf-8") for rel in cls.files if Path(rel).suffix in TEXT_EXT}
         cls.market = (sitegen._market(sitegen.TEMPLATE_DIR) or {}) if cls.uses_shelf else {}
+        r5 = sitegen.TEMPLATE_DIR / shack_r5.SOURCE
+        cls.r5_active = (r5 / 'page.html').is_file()
+        cls.r5_keep = json.loads((r5 / 'keep.json').read_bytes()) if (r5 / 'keep.json').is_file() else {}
+        cls.r5_assets = json.loads((r5 / 'display-assets.json').read_bytes()) if (r5 / 'display-assets.json').is_file() else {}
 
     @classmethod
     def tearDownClass(cls):
@@ -102,6 +106,25 @@ class PublishedSite(unittest.TestCase):
                     cuts = {f"assets/shelf/{digest[:16]}-{width}.webp" for width in (480, 960)}
                     expected |= {rel for rel in cuts if (SITE_DIR / rel).is_file()}
             allowed_ext = ALLOWED_EXT | {".avif", ".svg", ".txt", ".woff2", ".xml"}
+        if self.r5_active:
+            expected |= {'food/index.html', 'display.json', 'display.js', 'shack.css',
+                         'assets/shop/inside-960.webp', 'assets/shop/inside-1920.webp'}
+            display = json.loads(self.text['display.json'])
+            for product in display['products'].values():
+                for field in ('small', 'image'):
+                    path = product[field].removeprefix('/')
+                    self.assertRegex(path, fr"^assets/display/{product['id'][-3:]}-[a-f0-9]{{12}}\.webp$")
+                    data = (self.out / path).read_bytes()
+                    self.assertTrue(path.endswith(f'-{hashlib.sha256(data).hexdigest()[:12]}.webp'))
+                    expected.add(path)
+        for path, digest in self.r5_keep.items():
+            self.assertTrue(path in shack_r5.RETAINED or shack_r5.DISPLAY_IMAGE.fullmatch(path))
+            self.assertEqual(hashlib.sha256((self.out / path).read_bytes()).hexdigest(), digest)
+            expected.add(path)
+        for path, digest in self.r5_assets.items():
+            self.assertRegex(path, shack_r5.DISPLAY_IMAGE)
+            self.assertEqual(hashlib.sha256((self.out / path).read_bytes()).hexdigest(), digest)
+            expected.add(path)
         expected = sorted(expected)
         self.assertEqual(self.files, expected)
         self.assertEqual(sorted(self.written), expected)
@@ -175,6 +198,14 @@ class PublishedSite(unittest.TestCase):
                 continue  # stylesheet selectors are not a visitor surface; markup and copy are checked below
             if rel == "shop.js":  # HASS-SITE-PRICE-1: exempt only the approved read-only card fragment
                 text = text.replace('<p class="product-meta product-price">$${esc(p.sellingPrice)}</p>', '', 1)
+            if rel == 'display.json':
+                public = json.loads(text)
+                approved = [{k: row.get(k) for k in ('start', 'end', 'title', 'deal', 'product')}
+                            for row in self.content.store.get('specials', [])]
+                for row in public['specials']:
+                    self.assertIn(row, approved)
+                    row['deal'] = re.sub(r'\$\s?\d', ' ', row['deal'])
+                text = json.dumps(public, ensure_ascii=False)
             if rel == "index.html":  # One matching fallback per approved product, never other commerce markup.
                 for p in self.content.active_products():
                     if p.get("sellingPrice"):
@@ -191,7 +222,7 @@ class PublishedSite(unittest.TestCase):
         for rel, text in self.text.items():
             with self.subTest(rel=rel):
                 self.assertNotIn("slofishreport", text)
-                if rel in unavailable:
+                if rel in unavailable or (rel == 'food/index.html' and rel in self.r5_keep):
                     self.assertIn(shelf.NOINDEX.decode("ascii"), text)
                     self.assertNotRegex(text, r'og:url|og:image|rel="canonical"')
                     self.assertNotIn("/" + rel.removesuffix("index.html") + "</loc>", sitemap)
@@ -445,9 +476,10 @@ class CheckPublish(unittest.TestCase):
 
     def test_check_publish_uses_current_render(self):
         index = self.repo / "hass" / "templates" / "index.html"
-        index.write_bytes(index.read_bytes() + b"<!-- edited after publish -->\n")
+        index.write_bytes(index.read_bytes().replace(b'</head>', b'<!-- edited after publish -->\n</head>'))
         code, out, _ = self.check()
-        self.assertEqual((code, _groups(out)), (1, {"changed": ["index.html"]}))  # the committed index.html is not the truth
+        edited = ['food/index.html', 'index.html'] if self.r5_active() else ['index.html']
+        self.assertEqual((code, _groups(out)), (1, {"changed": edited}))  # the committed index.html is not the truth
         index.write_bytes((self.base_repo / "hass" / "templates" / "index.html").read_bytes())
         self.assertEqual(self.check()[0], 0)
         store = self.repo / "hass" / "content" / "store.json"
@@ -474,7 +506,10 @@ class CheckPublish(unittest.TestCase):
         with mock.patch.object(sitegen, "shop_today", return_value=today + datetime.timedelta(days=30)):
             code, out, _ = self.check(dated)
         self.assertEqual(code, 1)
-        self.assertEqual(_groups(out)["changed"], ["index.html"])
+        self.assertEqual(_groups(out)["changed"], ['food/index.html', 'index.html'] if self.r5_active() else ['index.html'])
+
+    def r5_active(self):
+        return (self.repo / 'hass/templates' / shack_r5.SOURCE / 'page.html').is_file()
 
     def test_check_publish_rejects_unsafe_root(self):
         link_repo, link_out, dangling = self.tmp / "link-repo", self.tmp / "link-out", self.tmp / "dangling"

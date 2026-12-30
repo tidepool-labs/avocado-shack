@@ -2373,6 +2373,16 @@ for _name in dir(ReleaseCase):  # the engine's own tests run once, in ReleaseCas
 
 
 class PureTests(unittest.TestCase):
+    def test_r5_projections_belong_only_to_catalog_changes(self):
+        record = {'records': [{'collection': 'products'}]}
+        before = {'food/index.html': b'<section data-shack-display="shelf">Before</section>', 'display.json': b'{}'}
+        after = {'food/index.html': b'<section data-shack-display="shelf">After</section>', 'display.json': b'{"products":{}}'}
+        self.assertFalse(p.LiveEditor.explained(None, record, before, after, None))
+        with self.assertRaisesRegex(ValueError, 'unexplained-diff'):
+            p.LiveEditor.explained(None, {'records': [{'collection': 'club'}]}, before, after, None)
+        with self.assertRaisesRegex(ValueError, 'unexplained-diff'):
+            p.LiveEditor.explained(None, record, before, {**after, 'assets/display/unexpected.webp': b'new'}, None)
+
     def test_an_undo_is_confirmed_only_once_every_removed_file_has_left_the_site(self):
         photo, catalog = 'assets/products/photo-fixture.jpg', b'baseline catalog'
         other = 'assets/products/second-fixture.jpg'

@@ -1226,6 +1226,8 @@ class LiveEditor(conversation.Editor):
         if letter: allowed.add(sitegen.NEWSLETTER_PAGE)
         if 'makers' in collections: allowed |= {'index.html', 'producers.js', 'catalog-products.js'}
         if collections & {'events', 'routeIdeas', 'club'}: allowed |= {'index.html', 'hike/index.html'}
+        if collections & {'products', 'store', 'makers'} and b'data-shack-display=' in files.get('food/index.html', b''):
+            allowed |= {'food/index.html', 'display.json'}  # projections of the same public catalog and specials
         for touched in record.get('records', []):
             for value in (touched.get('before'), touched.get('after')):
                 if isinstance(value, dict):

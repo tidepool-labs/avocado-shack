@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from datetime import date
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import patch
 
@@ -124,6 +125,57 @@ class ShelfPublishTests(unittest.TestCase):
         self.assertNotIn(shelf.address(self.hidden).lstrip("/") + "index.html", files)
         self.assertNotIn("assets/shelf/never-referenced.webp", files)
         self.assertFalse(any(b"fixture-private-cost" in data for data in files.values()))
+
+    def test_a_browser_can_pick_the_wide_photo_and_the_owners_picture_is_never_covered(self):
+        class Offers(HTMLParser):
+            """Every source a browser considers: only a direct child of <picture>, before its <img>."""
+            def __init__(self, page):
+                super().__init__()
+                self.open, self.sources, self.found = [], [], []
+                self.feed(page.decode())
+
+            def handle_starttag(self, tag, attrs):
+                if tag == "source" and self.open[-1:] == ["picture"]:
+                    self.sources.append(dict(attrs)["srcset"])
+                elif tag == "img":
+                    self.found.append((dict(attrs)["src"], self.sources if self.open[-1:] == ["picture"] else []))
+                    self.sources = []
+                if tag not in ("img", "source", "meta", "link", "br", "input"):
+                    self.open.append(tag)
+
+            def handle_endtag(self, tag):
+                if tag in self.open:
+                    del self.open[len(self.open) - 1 - self.open[::-1].index(tag):]
+
+        self.enable_shelf()
+        self.assertIn(("assets/store.jpg", []), Offers(self.build()["index.html"]).found)
+        choices = json.loads((self.templates / sitegen.MARKET).read_text())
+        choices["photos"]["inside"] = {"alt": "Inside", "height": 1080, "shelf": ""}
+        self.write(self.templates / sitegen.MARKET, json.dumps(choices).encode())
+        for width in (960, 1920, 2880):
+            self.write(self.site / f"assets/shop/inside-{width}.webp", b"cut %d" % width)
+        cuts = "/assets/shop/inside-960.webp 960w, /assets/shop/inside-1920.webp 1920w, /assets/shop/inside-2880.webp 2880w"
+        template = self.templates / "index.html"
+        bare = template.read_bytes()
+        for page in (bare, bare.replace(b"{{store.heroImageHtml}}", b"<picture>{{store.heroImageHtml}}</picture>")):
+            template.write_bytes(page)
+            files = self.build()
+            self.assertIn(("assets/store.jpg", [cuts]), Offers(files["index.html"]).found)
+            self.assertEqual(files["index.html"].count(b"<picture>"), 1)
+            self.assertEqual(files["assets/shop/inside-2880.webp"], b"cut 2880")
+
+        template.write_bytes(bare.replace(b"</body>", b"<!-- shop-photo inside --></body>"))  # the same photo once more, further down
+        files = self.build()
+        named = set(re.findall(rb"/(assets/shop/[\w-]+\.webp)", files["index.html"]))
+        self.assertIn(b'src="/assets/shop/inside-2880.webp" srcset="' + cuts.encode(), files["index.html"])
+        self.assertEqual(named - {rel.encode() for rel in files}, set(), "the page names a photo that is not published")
+        template.write_bytes(bare)
+
+        home = {"image": self.food["image"], "imageAlt": "The owner's own picture"}
+        self.content = replace(self.content, store={**self.content.store, "homeImage": home})
+        page = self.build()["index.html"]
+        self.assertNotIn(b"inside-960", page)
+        self.assertIn(("/" + self.food["image"], []), Offers(page).found)
 
     def test_required_writer_assets_are_published_and_missing_ones_are_refused(self):
         self.enable_shelf()

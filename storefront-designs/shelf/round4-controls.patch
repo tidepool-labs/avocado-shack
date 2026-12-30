@@ -119,10 +119,14 @@ index e612d4f5b8c9d62bb46a77e460aeab7e984c47ba..cf355c5b2fcfc03c78b481441d9bd4c1
 +});
  document.querySelectorAll('.makers a').forEach(a=>a.addEventListener('click',e=>{
 diff --git a/storefront-mockup/style.css b/storefront-mockup/style.css
-index 389311b46357c40e46eeba106ea0d13e6fe4cca6..9fb4a8b7b65d32f0591d39bb5c691a5e97fedafd 100644
+index 389311b46357c40e46eeba106ea0d13e6fe4cca6..277d171c53dca3de6d43a47d0b491c84d40222ac 100644
 --- a/storefront-mockup/style.css
 +++ b/storefront-mockup/style.css
-@@ -81,14 +81,17 @@ main:focus,section:focus{outline:none}
+@@ -79,16 +79,21 @@ main:focus,section:focus{outline:none}
+ /* The market */
+-.market{padding:1.75rem var(--edge) 5rem;scroll-margin-top:4.75rem}
++/* The shelf jump starts at the bottom of the sticky bar. The root already adds scroll padding. */
++.market{padding:1.75rem var(--edge) 5rem;scroll-margin-top:calc(4.75rem - 5.5rem)}
  .market:focus-visible{outline:none}
 -.market-head{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem 2.5rem;min-height:3.25rem}
 -@container page (min-width:60rem){.market-head h2{white-space:nowrap}}
@@ -134,14 +138,15 @@ index 389311b46357c40e46eeba106ea0d13e6fe4cca6..9fb4a8b7b65d32f0591d39bb5c691a5e
 -.market-tools :is(input,select){height:3rem;width:100%;border:1px solid var(--quiet);background-color:var(--white);padding:0 .875rem;font-size:var(--s2);appearance:none;-webkit-appearance:none}
 -.market-tools input{width:17.5rem;padding-left:2.625rem;background:var(--white) url(/assets/search.svg) .875rem 50%/1.125rem no-repeat}
 -.market-tools label{display:block;margin-bottom:.125rem;font-size:var(--s1);font-weight:600;color:var(--quiet)}
-+.market-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.25rem 2rem}
-+.market-tools{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:.625rem;width:min(100%,29rem)}
++.market-head{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem 1.75rem}
++.market-tools{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;width:min(100%,27rem);border:1px solid var(--line);border-radius:.25rem;background:var(--white)}
 +.market-tools :is(input,select,summary){min-height:2.75rem;border:0;font-size:var(--s1)}
 +.market-tools :is(input,select){min-width:0;appearance:none}
-+.market-tools select,.market-filters summary{padding:0 1.25rem 0 0;background:transparent url(/assets/down.svg) right .1875rem center/.65rem no-repeat}
-+.market-tools input{width:100%;padding:0 .625rem 0 1.875rem;border:1px solid var(--line);border-radius:.25rem;background:var(--white) url(/assets/search.svg) .5rem 50%/.875rem no-repeat}
++.market-tools select,.market-filters summary{padding:0 1.625rem 0 .625rem;background:transparent url(/assets/down.svg) right .625rem center/.65rem no-repeat}
++.market-tools input{width:100%;padding:0 .625rem 0 1.875rem;border-inline:1px solid var(--line);background:transparent url(/assets/search.svg) .5rem 50%/.875rem no-repeat}
  .market-tools input::placeholder{color:var(--quiet);opacity:1}
 -.market-tools select{padding-right:2.25rem;max-width:13rem;background:var(--white) url(/assets/down.svg) right .875rem center/.75rem no-repeat;text-overflow:ellipsis}
++.market-tools :is(#shelf-filter,input,summary):focus-visible{outline-offset:-3px}
 +.market-filters{position:relative;z-index:2}
 +.market-filters summary{display:flex;align-items:center;list-style:none;white-space:nowrap;cursor:pointer}
 +.market-filters summary::-webkit-details-marker{display:none}
@@ -151,7 +156,7 @@ index 389311b46357c40e46eeba106ea0d13e6fe4cca6..9fb4a8b7b65d32f0591d39bb5c691a5e
 +.market-filter-fields select{width:100%;border:1px solid var(--quiet);border-radius:.25rem;background-color:var(--white);padding-left:.625rem}
 +.market-filter-fields select+label{margin-top:.75rem}
  #results .wares{margin-top:0}
-@@ -102,8 +105,2 @@ main:focus,section:focus{outline:none}
+@@ -102,8 +107,2 @@ main:focus,section:focus{outline:none}
  [data-shelf-of=food]:not(.short) .season{margin-top:2rem}
 -.kind-controls{display:flex;align-items:center;gap:.35rem;margin:.75rem 0 .5rem}
 -.kinds{display:flex;flex-wrap:wrap;gap:.375rem;min-width:0}
@@ -160,14 +165,19 @@ index 389311b46357c40e46eeba106ea0d13e6fe4cca6..9fb4a8b7b65d32f0591d39bb5c691a5e
 -.kinds button[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:var(--white)}
 -.kind-browse{display:none}
  .kind-results section+section{margin-top:1.75rem}
-@@ -241,6 +238,2 @@ form .button{margin-top:1rem}
+@@ -241,6 +240,2 @@ form .button{margin-top:1rem}
 
 -@media(max-width:1180px){
 -  .market-tools{margin-left:0;flex:1 1 100%}
 -  .find{flex:1}.market-tools input{width:100%}
 -}
  @media(max-width:1023px){.wares .end4{display:none}.wares .end3{display:block}.wares{grid-template-columns:repeat(3,minmax(0,1fr))}.market-header{gap:0 1rem}}
-@@ -278,10 +271,3 @@ form .button{margin-top:1rem}
+@@ -275,13 +270,6 @@ form .button{margin-top:1rem}
+   .welcome-where{margin-top:.125rem;font-size:.9375rem;column-gap:.75rem}
+-  .market{padding-top:.5rem;padding-bottom:3.5rem;scroll-margin-top:3rem}
+-  .market-head{display:grid;grid-template-columns:minmax(0,1fr);gap:.25rem}
++  .market{padding-top:.875rem;padding-bottom:3.5rem;scroll-margin-top:calc(2.875rem - 4rem)}
++  .market-head{display:grid;grid-template-columns:minmax(0,1fr);gap:.5rem}
    .market-head h2{font-size:1.5rem}
 -  .market-tools{gap:.625rem}
 -  .market-tools>*{flex:1;min-width:0}
@@ -177,15 +187,15 @@ index 389311b46357c40e46eeba106ea0d13e6fe4cca6..9fb4a8b7b65d32f0591d39bb5c691a5e
 -  .kinds button{flex:none;max-width:min(13rem,85%)}
 -  .kind-browse{display:block;min-width:2.75rem;min-height:2.75rem;border:1px solid var(--quiet);font-size:var(--s4)}
 -  .kind-browse:disabled{visibility:hidden}
-+  .market-tools{width:100%;gap:.5rem}
++  .market-tools{width:100%}
    .wares{grid-template-columns:repeat(2,minmax(0,1fr));margin-top:.125rem}
-@@ -305,3 +291,4 @@ form .button{margin-top:1rem}
+@@ -305,3 +293,4 @@ form .button{margin-top:1rem}
  @container page (max-width:21rem){
 -  .market-tools{flex-direction:column}.market-tools select{width:100%;max-width:none}
 +  .market-tools{grid-template-columns:minmax(0,1fr) auto}
-+  .market-tools input{grid-column:1/-1;grid-row:2}
++  .market-tools input{grid-column:1/-1;grid-row:2;border-inline:0;border-top:1px solid var(--line)}
  }
-@@ -319,3 +306,2 @@ form .button{margin-top:1rem}
+@@ -319,3 +308,2 @@ form .button{margin-top:1rem}
    .ware-pic{height:13rem}
 -  .shelf-choices{flex-wrap:wrap}
  }

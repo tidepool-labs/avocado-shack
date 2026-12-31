@@ -16,11 +16,15 @@ function d1() {
   return { db, prepare: (sql) => wrap(sql), batch: async (all) => { if (!all.length) throw new Error("D1_ERROR: No SQL statements detected."); db.exec("BEGIN"); try { const got = all.map((one) => one.go()); db.exec("COMMIT"); return got; } catch (e) { db.exec("ROLLBACK"); throw e; } } };
 }
 
-function shop({ hikes = [HIKE], ...more } = {}) {
+function shop({ hikes = [HIKE], signup = "open", ...more } = {}) {
   const inbox = [], sink = [], issues = [], keys = new Map(), here = { hikes, mailWorks: true };
-  const env = { HOME, SHOPS: [WWW, "https://theavocadoman.com"], HIKES: WWW + "/community.json", OPEN: "yes", RESEND_KEY: "test", HASS_KEY: KEY, DB: d1(), FORMS: { limit: async () => ({ success: true }) }, ...more };
+  const env = { HOME, SHOPS: [WWW, "https://theavocadoman.com"], HIKES: WWW + "/community.json", RESEND_KEY: "test", HASS_KEY: KEY, DB: d1(), FORMS: { limit: async () => ({ success: true }) }, ...more };
+  env.DB.db.exec("CREATE TABLE club_settings (id INTEGER PRIMARY KEY, signup TEXT NOT NULL)");
+  const setMode = (mode) => env.DB.db.prepare("INSERT INTO club_settings VALUES (1, ?) ON CONFLICT DO UPDATE SET signup = excluded.signup").run(mode);
+  if (signup !== null) setMode(signup);
   mock.method(globalThis, "fetch", async (url, how) => {
     if (url === env.HIKES) return Response.json({ clubName: "Club", events: here.hikes, routeIdeas: [] }, { status: here.hikes ? 200 : 500 });
+    if (here.marketing && !["https://api.resend.com/emails", "https://api.resend.com/emails/batch"].includes(url)) return here.marketing(url, how);
     if (url === "https://api.resend.com/emails/batch") {   // as Resend's pages say: one key, one sending, and the same key with other words is refused
       const key = how.headers["idempotency-key"], all = JSON.parse(how.body);
       here.tries = (here.tries || 0) + 1;
@@ -45,7 +49,7 @@ function shop({ hikes = [HIKE], ...more } = {}) {
   const post = async (path, data, headers = {}) => { const got = await ask("/api/" + path, { method: "POST", headers: { origin: WWW, "content-type": "application/json", ...headers }, body: typeof data === "string" ? data : JSON.stringify(data) }); return { ...got, ...JSON.parse(got.text) }; };
   const link = (n = -1) => /https:\/\/\S+\/(you|place)\?\S+/.exec(inbox.at(n).text)[0];
   const press = async (url, words) => { const form = [...(await ask(url)).text.matchAll(/action="([^"]+)"><button[^>]*>([^<]+)/g)].find((b) => b[2].includes(words)); assert.ok(form, words); return ask(form[1].replace("&amp;", "&"), { method: "POST" }); };
-  return { env, here, inbox, sink, issues, ask, post, link, press, rows: (table) => env.DB.db.prepare(`SELECT * FROM ${table}`).all().map((r) => ({ ...r })) };
+  return { env, here, inbox, sink, issues, ask, post, link, press, setMode, rows: (table) => env.DB.db.prepare(`SELECT * FROM ${table}`).all().map((r) => ({ ...r })) };
 }
 afterEach(() => mock.restoreAll());
 const at = async (days, what) => { mock.timers.enable({ apis: ["Date"], now: Date.now() + days * DAY }); try { return await what(); } finally { mock.timers.reset(); } };
@@ -182,7 +186,7 @@ test("one address gets three mails a day and six a week, everybody together nine
   const w = shop(), days = [];
   for (const d of [0, 1, 2, 3]) await at(d, async () => { for (let i = 0; i < 4; i++) await w.post("subscriptions", { email: "ann@example.com", newsletter: true }); days.push(w.inbox.length); await worker.scheduled({}, w.env); });
   assert.deepEqual(days, [3, 6, 6, 6]);
-  const t = shop({ OPEN: "no" }), dev = "https://avoshack-club.shop.workers.dev";
+  const t = shop({ signup: "test" }), dev = "https://avoshack-club.shop.workers.dev";
   for (let i = 0; i < 25; i++) await t.ask(dev + "/api/subscriptions", { method: "POST", headers: { origin: dev, "content-type": "application/json" }, body: `{"email":"a${i}@example.com","newsletter":true}` });
   assert.equal(t.inbox.length, 20);
 });
@@ -194,7 +198,7 @@ test("busy days before, or a night that didn't run, stop nobody's mail today", a
   s.env.DB.db.exec("UPDATE mails SET n = 95 WHERE who = 'all'");   // seven full days, and no night since
   await at(7, async () => { for (let i = 0; i < 5; i++) assert.equal((await news(`a${i}@example.com`)).status, 200); await news("ann@example.com"); });
   assert.deepEqual([s.inbox.length, s.inbox.at(-1).to], [12, ["ann@example.com"]]);   // the first of her six is more than a week ago
-  s.env.OPEN = "no";   // closed again: the test address isn't held up by the days that were open
+  s.setMode("test");   // the test address isn't held up by the days that were open
   const dev = "https://avoshack-club.shop.workers.dev";
   await at(8, () => s.ask(dev + "/api/subscriptions", { method: "POST", headers: { origin: dev, "content-type": "application/json" }, body: '{"email":"t@example.com","newsletter":true}' }));
   assert.equal(s.inbox.length, 13);
@@ -319,7 +323,7 @@ test("an issue: only with the key, open, with fixed words, in its time; a wrong 
   assert.equal((await send(s, {}, "x".repeat(40))).status, 404);
   for (const bad of [{ list: "readers" }, { list: "constructor" }, { list: undefined }, { subject: "" }, { subject: "a\nBcc: x@example.com" }, { subject: "x".repeat(151) }, { text: " " }, { text: 5 }, { id: "2026-13-45" }, { id: day(2) }, { id: day(-15) }, { id: 5 }]) assert.equal((await send(s, bad)).status, 400, JSON.stringify(bad));
   assert.equal((await send(s, { text: "x".repeat(70000) })).status, 413);
-  s.env.OPEN = "no"; assert.equal((await send(s)).status, 503); s.env.OPEN = "yes";
+  s.setMode("closed"); assert.equal((await send(s)).status, 503); s.setMode("open");
   assert.equal(s.here.tries, undefined);
   assert.equal((await send(s)).sent, 2);
   assert.deepEqual([(await send(s, { text: "Other words" })).status, (await send(s, { id: day(-3) })).status, once(s)], [409, 409, 2]);
@@ -507,7 +511,8 @@ test("a newer issue waits while a batch of an earlier one is on its way or witho
 });
 
 test("an issue on the paid plan goes in batches of a hundred, the most Resend takes at once", async () => {
-  const { default: paid } = await import("data:text/javascript," + encodeURIComponent(readFileSync(new URL("./worker.mjs", import.meta.url), "utf8").replace("news: 75", "news: 2000")));
+  const { default: paid } = await import("data:text/javascript," + encodeURIComponent(readFileSync(new URL("./worker.mjs", import.meta.url), "utf8")
+    .replace('"./broadcast.mjs"', JSON.stringify(new URL("./broadcast.mjs", import.meta.url).href)).replace("news: 75", "news: 2000")));
   const s = shop(), call = async () => JSON.parse(await (await paid.fetch(new Request(HOME + "/hass/issue", { method: "POST", headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" }, body: JSON.stringify(LETTER) }), s.env)).text());
   await s.ask("/api"); readers(s, 250);
   assert.deepEqual([(await call()).waiting, (await call()).waiting, (await call()).waiting, once(s)], [150, 50, 0, 250]);
@@ -516,7 +521,7 @@ test("an issue on the paid plan goes in batches of a hundred, the most Resend ta
 test("closed: the forms say so and keep nothing, the links in old mails still work; the test address has its own hike", async () => {
   const s = shop();
   await s.post("subscriptions", { email: "ann@example.com", newsletter: true });
-  s.env.OPEN = "no";
+  s.setMode("test");
   const state = JSON.parse((await s.ask("/api")).text);
   assert.deepEqual([state.acceptsSubmissions, state.events[0].rsvpOpen], [false, false]);
   for (const path of ["subscriptions", "rsvps"]) { const got = await s.post(path, { email: "eve@example.com", newsletter: true }); assert.deepEqual([got.status, /isn’t open yet/.test(got.error)], [503, true]); }
@@ -526,8 +531,232 @@ test("closed: the forms say so and keep nothing, the links in old mails still wo
   assert.equal((await s.ask(dev + "/api/rsvps", { ...go, body: '{"eventId":"bluff","email":"t@example.com","name":"T"}' })).status, 409);
   assert.equal((await s.ask(dev + "/api/rsvps", { ...go, body: '{"eventId":"test-hike","email":"t@example.com","name":"T"}' })).status, 200);
   assert.ok(s.link().startsWith(dev + "/place?k="));
-  s.env.OPEN = "yes"; s.env.RESEND_KEY = undefined;   // open, but it can't write to anybody
+  s.setMode("open"); s.env.RESEND_KEY = undefined;   // open, but it can't write to anybody
   assert.equal((await s.post("subscriptions", { email: "eve@example.com", newsletter: true })).status, 503);
+  assert.equal(JSON.parse((await s.ask("/api")).text).acceptsSubmissions, false);
+  assert.equal((await s.ask(dev + "/")).status, 404);
+});
+
+test("the D1 switch starts in test mode, opens in place, and closes both forms on undo", async () => {
+  const s = shop({ signup: null }), dev = "https://avoshack-club.shop.workers.dev";
+  const publicAccepts = async () => JSON.parse((await s.ask("/api")).text).acceptsSubmissions;
+  assert.equal(await publicAccepts(), false);
+  assert.equal((await s.ask(dev + "/")).status, 200);
+  s.setMode("open");
+  assert.equal(await publicAccepts(), true);
+  assert.equal((await s.ask(dev + "/")).status, 404);
+  s.setMode("closed");
+  assert.equal(await publicAccepts(), false);
+  assert.equal((await s.ask(dev + "/")).status, 404);
+});
+
+function broadcasts(s) {
+  const segments = new Map(), people = new Map(), drafts = new Map(), calls = [];
+  const number = (prefix, entries) => `${prefix}-${entries.size + 1}`;
+  s.here.marketing = (url, options) => {
+    const address = new URL(url), path = address.pathname, method = options.method, data = options.body && JSON.parse(options.body);
+    const responseList = (values) => {
+      const rows = [...values], after = address.searchParams.get("after"), limit = Number(address.searchParams.get("limit"));
+      const start = after ? rows.findIndex(({id}) => id === after) + 1 : 0;
+      assert.ok(limit === 100 && (!after || start > 0));
+      return Response.json({data: rows.slice(start, start + limit), has_more: start + limit < rows.length});
+    };
+    const [, resource, id, action, detail] = path.split("/");
+    calls.push([method, path]);
+    const adds = method === "POST" && (resource === "contacts"), fails = adds && s.here.adding;
+    if (typeof fails === "number") return new Response("{}", {status: fails});   // an answer, and nothing was done
+    if (fails === "no answer") throw new Error("Never arrived");
+    if (resource === "segments") {
+      if (method === "POST") {
+        const id = number("segment", segments);
+        segments.set(id, {id, name: data.name});
+        return Response.json({id});
+      }
+      if (!id) return responseList(segments.values());
+      return responseList([...people.values()].filter(({segments}) => segments.has(id)));
+    }
+    if (resource === "contacts") {
+      if (!id && method === "GET") return responseList(people.values());
+      if (!id) {
+        const id = number("contact", people);
+        assert.equal(people.has(data.email), false);
+        people.set(data.email, {id, email: data.email, unsubscribed: false, segments: new Set(data.segments.map(({id}) => id))});
+        if (fails === "answer lost, she left") people.get(data.email).segments.clear();
+        if (fails) throw new Error("Response lost");
+        return Response.json({id});
+      }
+      const contact = [...people.values()].find((person) => person.id === id);
+      if (method === "DELETE") contact.segments.delete(detail);
+      else contact.segments.add(detail);
+      if (fails === "answer lost, she left") contact.segments.clear();
+      if (fails) throw new Error("Response lost");
+      return Response.json({id});
+    }
+    assert.equal(resource, "broadcasts");
+    if (!id) {
+      const id = number("broadcast", drafts);
+      assert.equal(data.send, false);
+      drafts.set(id, {...data, id, status: "draft"});
+      return Response.json({id});
+    }
+    const draft = drafts.get(id);
+    if (action === "send") {
+      assert.equal(draft.status, "draft");
+      draft.status = "scheduled";
+      draft.scheduled_at = data.scheduled_at;
+      draft.recipients = [...people.values()].filter((p) => !p.unsubscribed && p.segments.has(draft.segment_id)).map((p) => p.email);
+      if (s.here.loseSchedule) throw new Error("Response lost");
+    } else if (action === "cancel") {
+      draft.status = draft.status === "scheduled" ? "draft" : "canceled";
+    }
+    return Response.json(draft);
+  };
+  return {calls, people, drafts, segments};
+}
+
+const mailFooter = "Avocado Shack, 2190 Main Street, Morro Bay, CA 93442 {{{RESEND_UNSUBSCRIBE_URL}}}";
+const requestBroadcast = async (s, more = {}) => {
+  const data = {list: "newsletter", id: new Date(Date.now()).toISOString().slice(0, 10), action: "prepare", subject: "From the garden",
+    html: `<p>Our garden is ready.</p><footer>${mailFooter}</footer>`, text: `Our garden is ready.\n${mailFooter}`, ...more};
+  const result = await s.ask("/hass/broadcast", {method: "POST", headers: {authorization: `Bearer ${KEY}`, "content-type": "application/json"}, body: JSON.stringify(data)});
+  return JSON.parse(result.text).state;
+};
+
+test("Broadcasts use confirmed consent and one schedule, including after the provider loses its answer", async () => {
+  const s = shop(), remote = broadcasts(s);
+  assert.equal((await s.post("subscriptions", {email: "ann@example.com", newsletter: true})).status, 200);
+  await s.press(s.link(), "Yes");
+  await s.post("subscriptions", {email: "pending@example.com", newsletter: true});
+  await s.post("subscriptions", {email: "hiker@example.com", hikes: true});
+  await s.press(s.link(), "Yes");
+  assert.equal(await requestBroadcast(s), "preparing");
+  s.here.loseSchedule = true;
+  assert.ok((await Promise.all([requestBroadcast(s), requestBroadcast(s)])).includes("preparing"));
+  assert.equal(await requestBroadcast(s), "scheduled");
+  assert.equal(await requestBroadcast(s, {subject: "Changed"}), "invalid");
+  const [mail] = remote.drafts.values();
+  assert.deepEqual(mail.recipients, ["ann@example.com"]);
+  assert.deepEqual([mail.from, mail.reply_to], ["Avocado Shack <hello@avoshack.com>", "hello@avoshack.com"]);
+  assert.ok(Date.parse(mail.scheduled_at) - Date.now() >= 599000);
+  assert.equal(remote.calls.filter(([, path]) => path.endsWith("/send")).length, 1);
+  assert.equal(await requestBroadcast(s, {action: "stop"}), "stopped");
+  assert.equal(mail.status, "draft");
+  assert.equal(await requestBroadcast(s), "stopped");
+  assert.equal(remote.calls.filter(([, path]) => path.endsWith("/send")).length, 1);
+  assert.deepEqual(s.issues, []);
+});
+
+test("A local leave cancels a scheduled Broadcast, and both local and Resend leaves are honored on the next edition", async () => {
+  const s = shop(), remote = broadcasts(s), links = [];
+  for (const email of ["ann@example.com", "bob@example.com", "cat@example.com"]) {
+    await s.post("subscriptions", {email, newsletter: true});
+    links.push(s.link());
+    await s.press(s.link(), "Yes");
+  }
+  assert.equal(await requestBroadcast(s), "preparing");
+  assert.equal(await requestBroadcast(s), "scheduled");
+  await s.press(links[0], "Leave, and delete");
+  await worker.scheduled({cron: "* * * * *"}, s.env);
+  assert.equal(await requestBroadcast(s), "stopped");
+  remote.people.get("bob@example.com").unsubscribed = true;
+  await at(1, async () => {
+    assert.equal(await requestBroadcast(s), "preparing");
+    assert.equal(await requestBroadcast(s), "scheduled");
+  });
+  assert.deepEqual(on(s), [["cat@example.com", 1, 0]]);
+  assert.deepEqual([...remote.drafts.values()].at(-1).recipients, ["cat@example.com"]);
+  assert.deepEqual([...remote.people].filter(([, person]) => person.segments.size).map(([email]) => email), ["cat@example.com"]);
+});
+
+const later = (s, more) => at(0.01, () => requestBroadcast(s, more));   // the wait after an unclear answer is over
+
+test("who leaves at Resend right after we added him there is not added back, new or known there, on both lists, also when the answer was lost", async () => {
+  for (const list of ["newsletter", "hikes"]) for (const known of [false, true]) for (const adding of [undefined, "answer lost", "answer lost, she left"]) {
+    const s = shop(), remote = broadcasts(s), why = `${list} known ${known} ${adding}`;
+    for (const email of ["ann@example.com", "bob@example.com"]) { await s.post("subscriptions", {email, [list]: true}); await s.press(s.link(), "Yes"); }
+    if (known) remote.people.set("ann@example.com", {id: "contact-0", email: "ann@example.com", unsubscribed: false, segments: new Set()});
+    s.here.adding = adding;
+    assert.equal(await requestBroadcast(s, {list}), "preparing", why);
+    s.here.adding = undefined;
+    const ann = remote.people.get("ann@example.com");
+    assert.equal(ann.segments.size, adding === "answer lost, she left" ? 0 : 1, why);
+    ann.segments.clear();   // before the next call, so before anything read back that she was there
+    for (let i = 0; i < 4 && await later(s, {list}) !== "scheduled"; i++);
+    assert.deepEqual([...remote.drafts.values()].map((d) => [d.status, d.recipients]), [["scheduled", ["bob@example.com"]]], why);
+    assert.deepEqual([ann.segments.size, s.rows("readers").map((r) => r.email)], [0, ["bob@example.com"]], why);
+  }
+});
+
+test("a clear no while we add readers costs nobody the letter; no clear answer costs one reader at most, and not one more with each try", async () => {
+  const both = ["ann@example.com", "bob@example.com"];
+  for (const [adding, get] of [[429, both], [500, both.slice(1)], ["no answer", both.slice(1)], ["answer lost", both]]) {
+    const s = shop(), remote = broadcasts(s);
+    for (const email of both) { await s.post("subscriptions", {email, newsletter: true}); await s.press(s.link(), "Yes"); }
+    s.here.adding = adding;
+    for (let i = 0; i < 5; i++) assert.equal(await requestBroadcast(s), "preparing");
+    s.here.adding = undefined;
+    assert.deepEqual([on(s).length, remote.drafts.size], [2, 0], String(adding));
+    for (let i = 0; i < 4 && await later(s) !== "scheduled"; i++);
+    assert.deepEqual([[...remote.drafts.values()].map((d) => d.recipients), s.rows("readers").map((r) => r.email)], [[get], get], String(adding));
+  }
+});
+
+test("one edition goes out one way only, whichever begins, called again or both at once, on both lists", async () => {
+  for (const list of ["newsletter", "hikes"]) {
+    const id = new Date().toISOString().slice(0, 10), begin = async () => {
+      const s = shop(), remote = broadcasts(s);
+      await s.post("subscriptions", {email: "ann@example.com", [list]: true}); await s.press(s.link(), "Yes");
+      return {s, remote, scheduled: () => [...remote.drafts.values()].filter((d) => d.recipients).length};
+    };
+    let {s, remote, scheduled} = await begin();   // the old way first, its answer lost, then the new one, then the old one again
+    s.here.batch = "answer lost";
+    assert.equal((await send(s, {list, id})).unsure, 1);
+    s.here.batch = "";
+    assert.deepEqual([await requestBroadcast(s, {list}), await requestBroadcast(s, {list}), remote.drafts.size], ["invalid", "invalid", 0]);
+    assert.deepEqual([(await send(s, {list, id})).sent, once(s), scheduled()], [1, 1, 0]);
+
+    ({s, scheduled} = await begin());   // the new way first
+    assert.equal(await requestBroadcast(s, {list}), "preparing");
+    assert.equal((await send(s, {list, id})).status, 409);
+    assert.equal(await requestBroadcast(s, {list}), "scheduled");
+    assert.equal((await send(s, {list, id})).status, 409);
+    assert.equal(await requestBroadcast(s, {list, action: "stop"}), "stopped");
+    assert.deepEqual([(await send(s, {list, id})).status, s.issues.length, scheduled()], [409, 0, 1]);
+
+    for (const both of [(s) => [send(s, {list, id}), requestBroadcast(s, {list})], (s) => [requestBroadcast(s, {list}), send(s, {list, id})]]) {
+      ({s, scheduled} = await begin());
+      await Promise.all(both(s));
+      for (let i = 0; i < 3; i++) { await requestBroadcast(s, {list}); await send(s, {list, id}); }
+      assert.equal(s.issues.length + scheduled(), 1);
+    }
+
+    ({s} = await begin());   // a stop holds the old way's second try too
+    s.here.batch = "is down";
+    await send(s, {list, id});
+    s.here.batch = "";
+    await requestBroadcast(s, {list, action: "stop"});
+    assert.deepEqual([(await send(s, {list, id})).status, s.issues.length], [409, 0]);
+  }
+});
+
+test("Broadcasts read every provider page and stop before exceeding the free contact cap", async () => {
+  const s = shop(), remote = broadcasts(s);
+  await s.ask("/api");
+  readers(s, 1000);
+  s.env.DB.db.exec("UPDATE readers SET confirmed = 1; INSERT INTO came(k) SELECT k || ':newsletter' FROM readers");
+  remote.segments.set("segment-1", {id: "segment-1", name: "Avocado Shack newsletter"});
+  for (let i = 0; i < 1000; i++) {
+    const email = `r${i}@example.com`;
+    remote.people.set(email, {id: `contact-${i}`, email, unsubscribed: false, segments: new Set(["segment-1"])});
+  }
+  assert.equal(await requestBroadcast(s), "scheduled");
+  assert.equal([...remote.drafts.values()][0].recipients.length, 1000);
+  assert.equal(remote.calls.filter(([method, path]) => method === "GET" && path === "/contacts").length, 10);
+  assert.equal(await requestBroadcast(s, {action: "stop"}), "stopped");
+  readers(s, 1, "newsletter", 1000);
+  s.env.DB.db.exec("UPDATE readers SET confirmed = 1; INSERT OR IGNORE INTO came(k) SELECT k || ':newsletter' FROM readers");
+  await at(1, async () => assert.equal(await requestBroadcast(s), "limit"));
+  assert.equal(remote.calls.filter(([, path]) => path.endsWith("/send")).length, 1);
 });
 
 test("each link deletes what its page says, and only that", async () => {

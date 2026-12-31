@@ -3,7 +3,7 @@
 One small Cloudflare Worker at `club.avoshack.com` with one D1 database (AGE-10269), in the Cloudflare account that holds avoshack.com.
 The shop's pages stay static files in another account, at `www.avoshack.com`; only they (and the old name, until it goes) may use the forms.
 It replaces the local [community-server.py](../../storefront-mockup/community-server.py) on the public site and keeps its rules.
-**The forms are closed** until `OPEN` in [wrangler.jsonc](wrangler.jsonc) says `"yes"`.
+Public forms start closed. The one-row `club_settings` table in D1 controls whether the Worker accepts them.
 
 | Address | What it does |
 | --- | --- |
@@ -13,7 +13,8 @@ It replaces the local [community-server.py](../../storefront-mockup/community-se
 | `/you?k=...` | The link in a news mail: say yes, leave one list, or leave and be deleted from the list. Only a button changes anything |
 | `/place?k=...` | The link in a hike mail: see the place, cancel it |
 | `GET /hass/who?hike=ID` | For Hass, with its key: first names and group sizes of one hike. Never an address |
-| `POST /hass/issue` | For Hass, with its key, after Mike's yes: `{"list": "newsletter" or "hikes", "id": "2027-01-10", "subject", "text"}`. Sends one batch and says `sent`, `waiting`, `unsure`, `stopped` |
+| `POST /hass/broadcast` | For Hass, with its key, after Mike's yes. Provide `list` (`newsletter` or `hikes`), edition date `id`, `action` (`prepare` or `stop`), and the approved `subject`, `text` and `html`. Returns state only. |
+| `POST /hass/issue` | The older Hass batch protocol. The Worker lets one edition out by one of the two ways only. Keep the old `club.letters` setting off when using Broadcasts. |
 | `POST /hass/forget` | For Hass, with its key: deletes one person everywhere |
 | `/` | Only on the `workers.dev` address: a test page with its own made-up hike |
 
@@ -40,7 +41,17 @@ By hand the fingerprint stays, for seven days at most. `POST /hass/forget` delet
 
 ## Sending an issue
 
-Hass repeats the same call until `waiting` and `unsure` are 0. Each reader who said yes to that list and was signed up when it began gets it once, with the shop's address, a link to leave, and the button to leave that mail programs show.
+New mailings use Resend Broadcasts. The Worker reconciles an approved edition's list against its dedicated Resend segment before scheduling. Only readers confirmed for that list before it began are eligible. A local leave that reaches the Worker during preparation or the hold window stops the edition. A Resend unsubscribe is brought back to the club list before the next edition. That a reader is handed to Resend is noted before it is done, so one who has left there meanwhile is not added back. If Resend gives no clear answer, or the Worker is cut off at that moment, a reader who never arrived there counts as gone too: he leaves the list and can sign up again. After an unclear answer the edition waits ten minutes, so an outage costs one reader in ten minutes at most, not one with each try. Resend provides the mailbox unsubscribe header and substitutes its unsubscribe link in the letter. The provider can also keep suppression and delivery records.
+
+Hass repeats the same `prepare` call to share the work of syncing contacts in small groups. It never creates a second send if Resend's reply is lost. It reads the same Broadcast until it can say what happened. `stop` cancels a scheduled Broadcast before its ten-minute hold expires. If sending has already begun it stops the remaining messages when Resend confirms cancellation. If the provider's answer is unclear, look up that edition in Resend before making changes there. A canceled edition stays stopped.
+
+An edition (list and date) belongs to the way that begins it: `/hass/issue` answers 409 for one that Broadcasts has or had, and `/hass/broadcast` answers `invalid` for one that `/hass/issue` has begun. `stop` also ends the second tries of `/hass/issue` for that edition.
+
+The free Marketing plan handles up to 1,000 contacts. Confirmation and hike reservation mail still use the transactional quota. Use a Resend team dedicated to the Shack. The Worker accepts only the one shop's approved credentials, and the Worker secret for Broadcasts needs Resend Full access. Keep click and open tracking off.
+
+### Earlier Hass version
+
+The `/hass/issue` batch route remains for the earlier version. Its existing quotas, idempotency and result fields apply only to that protocol.
 
 - **Free plan:** an issue fills a day up to 75 mails, so that sign-ups still get theirs. The rest waits: call again the next day (Resend's day starts at midnight UTC). An issue can go out until 14 days after its date, about 1,000 readers. On Resend's paid plan raise `all` and `news` in `MAILS`; one call still sends at most 100.
 - **`stopped`** is mostly Resend's own word for a no, for example `daily_quota_exceeded`. After the first try of a batch nobody in it got it, and they are `waiting` again; after a second try they stay `unsure`.
@@ -61,11 +72,11 @@ CLOUDFLARE_ACCOUNT_ID=... npx wrangler@4.177.0 deploy
 npx wrangler@4.177.0 logout
 ```
 
-The first deploy makes the database and the DNS name; later ones find them by name. `RESEND_KEY` (may only send, only for avoshack.com) and `HASS_KEY` (40 random characters) are secrets that he types in the dashboard himself.
+The first deploy makes the database and the DNS name. Later ones find them by name. Graham enters `RESEND_KEY` and `HASS_KEY` as Worker secrets. Visit `/api` once after deployment to initialize the switch. The public response should show `"acceptsSubmissions":false`.
 
 **Undo:** in the dashboard, Deployments, Rollback; or take off the domain `club.avoshack.com`. The pages then say that sign-up isn't open. The data stays.
 
-**Opening**, in one change, after a real entry went all the way at the test address: `"OPEN": "yes"`, `"workers_dev": false`, `HIKES` at www.avoshack.com, the marker and the content policy in the pages, and the privacy words.
+After Graham's test entry went all the way and the approved site pages point at the Worker, Graham opens the forms in **D1 → avoshack-club → Console** with `UPDATE club_settings SET signup = 'open' WHERE id = 1 AND signup = 'test';`. `GET /api` then reports `"acceptsSubmissions":true` and the test forms on `workers.dev` close. To close both sets of forms, use `UPDATE club_settings SET signup = 'closed' WHERE id = 1;`. Neither change requires a Worker deployment. A backed-up database can contain an earlier switch value. Recheck it after a restore.
 
 ## Known limits
 

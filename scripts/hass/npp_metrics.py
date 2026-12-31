@@ -60,6 +60,27 @@ def ratio(num, den):
     return None if not den else num / den
 
 
+def owner_edits(versions, *, render_failed):
+    edits = len(versions) - 1
+    if not edits or not render_failed:
+        return edits
+    # The receipt doesn't link segments to versions. A render failure leaves a
+    # superseded version with no card metadata; only a proven unchanged successor
+    # can collapse that unshown version. Unknown metadata keeps the legacy count.
+    by_number = {v["n"]: v for v in versions if type(v.get("n")) is int}
+    if len(by_number) != len(versions):
+        return edits
+    for n, version in by_number.items():
+        successor = by_number.get(n + 1, {})
+        digest = version.get("listing_sha")
+        if (isinstance(digest, str) and digest and digest == successor.get("listing_sha")
+                and version.get("state") == "superseded"
+                and all(key in version and version[key] is None
+                        for key in ("image_variant", "card_png_sha", "outbox_id", "delivered_at"))):
+            edits -= 1
+    return edits
+
+
 def compute(receipts, *, pins=None, findings=None, judge=None):
     """One row of figures. `receipts` are parsed receipt.json dicts."""
     findings = findings or {}
@@ -68,6 +89,7 @@ def compute(receipts, *, pins=None, findings=None, judge=None):
     first = []
     questions = 0
     times = []
+    edits = approved = no_edit = 0
     for r in listings:
         segments = sorted(r["segments"], key=lambda s: s.get("accepted_at") or "")
         decided = [s for s in segments if s.get("outcome") in ("card", "render-failed")]
@@ -75,9 +97,11 @@ def compute(receipts, *, pins=None, findings=None, judge=None):
             first.append(decided[0]["outcome"] == "card")
         questions += sum(1 for s in segments if s.get("outcome") == "question")
         times += [t for s in segments if s.get("outcome") == "card" and (t := seconds(s)) is not None]
-    approved = [r for r in listings if any(v.get("state") == "approved" for v in r["versions"])]
-    no_edit = [r for r in approved if len(r["versions"]) == 1]
-    edits = sum(len(r["versions"]) - 1 for r in listings)
+        listing_edits = owner_edits(r["versions"], render_failed=any(s["outcome"] == "render-failed" for s in decided))
+        edits += listing_edits
+        if any(v.get("state") == "approved" for v in r["versions"]):
+            approved += 1
+            no_edit += listing_edits == 0
     versions = [v for r in listings for v in r["versions"] if v.get("image_variant")]
     drift = sum(1 for r in receipts if pins is not None and r.get("asset_pins") not in (None, pins))
     n = len(listings)
@@ -85,7 +109,7 @@ def compute(receipts, *, pins=None, findings=None, judge=None):
         "jobs": len(receipts), "listings": n,
         "first_card_pass_rate": ratio(sum(first), len(first)),
         "judge_mean": (judge or {}).get("mean"), "judge_min": (judge or {}).get("min"),
-        "approved_no_edit_share": ratio(len(no_edit), len(approved)),
+        "approved_no_edit_share": ratio(no_edit, approved),
         "edits_per_listing": ratio(edits, n), "questions_per_listing": ratio(questions, n),
         "fallback_picture": ratio(sum(1 for v in versions if v["image_variant"] == "raw"), len(versions)),
         "fallback_wording": ratio(findings.get("fallback", {}).get("wording"), n) if "wording" in findings.get("fallback", {}) else None,

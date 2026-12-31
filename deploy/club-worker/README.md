@@ -14,7 +14,7 @@ Public forms start closed. The one-row `club_settings` table in D1 controls whet
 | `/place?k=...` | The link in a hike mail: see the place, cancel it |
 | `GET /hass/who?hike=ID` | For Hass, with its key: first names and group sizes of one hike. Never an address |
 | `POST /hass/broadcast` | For Hass, with its key, after Mike's yes. Provide `list` (`newsletter` or `hikes`), edition date `id`, `action` (`prepare` or `stop`), and the approved `subject`, `text` and `html`. Returns state only. |
-| `POST /hass/issue` | The older Hass batch protocol. Keep the old `club.letters` setting off when using Broadcasts. |
+| `POST /hass/issue` | The older Hass batch protocol. The Worker lets one edition out by one of the two ways only. Keep the old `club.letters` setting off when using Broadcasts. |
 | `POST /hass/forget` | For Hass, with its key: deletes one person everywhere |
 | `/` | Only on the `workers.dev` address: a test page with its own made-up hike |
 
@@ -41,9 +41,11 @@ By hand the fingerprint stays, for seven days at most. `POST /hass/forget` delet
 
 ## Sending an issue
 
-New mailings use Resend Broadcasts. The Worker reconciles an approved edition's list against its dedicated Resend segment before scheduling. Only readers confirmed for that list before it began are eligible. A local leave that reaches the Worker during preparation or the hold window stops the edition. A Resend unsubscribe is brought back to the club list before the next edition. Resend provides the mailbox unsubscribe header and substitutes its unsubscribe link in the letter. The provider can also keep suppression and delivery records.
+New mailings use Resend Broadcasts. The Worker reconciles an approved edition's list against its dedicated Resend segment before scheduling. Only readers confirmed for that list before it began are eligible. A local leave that reaches the Worker during preparation or the hold window stops the edition. A Resend unsubscribe is brought back to the club list before the next edition. That a reader is handed to Resend is noted before it is done, so one who has left there meanwhile is not added back. If Resend gives no clear answer and can't be read right after either, or the Worker is cut off at that moment, a reader who never arrived there counts as gone too: he leaves the list and can sign up again. Resend provides the mailbox unsubscribe header and substitutes its unsubscribe link in the letter. The provider can also keep suppression and delivery records.
 
 Hass repeats the same `prepare` call to share the work of syncing contacts in small groups. It never creates a second send if Resend's reply is lost. It reads the same Broadcast until it can say what happened. `stop` cancels a scheduled Broadcast before its ten-minute hold expires. If sending has already begun it stops the remaining messages when Resend confirms cancellation. If the provider's answer is unclear, look up that edition in Resend before making changes there. A canceled edition stays stopped.
+
+An edition (list and date) belongs to the way that begins it: `/hass/issue` answers 409 for one that Broadcasts has or had, and `/hass/broadcast` answers `invalid` for one that `/hass/issue` has begun. `stop` also ends the second tries of `/hass/issue` for that edition.
 
 The free Marketing plan handles up to 1,000 contacts. Confirmation and hike reservation mail still use the transactional quota. Use a Resend team dedicated to the Shack. The Worker accepts only the one shop's approved credentials, and the Worker secret for Broadcasts needs Resend Full access. Keep click and open tracking off.
 

@@ -222,7 +222,9 @@ async function issue(env, { list, id, subject, text }) {
   const now = Date.now(), day = new Date(now).toISOString().slice(0, 10), age = /^\d{4}-\d\d-\d\d$/.test(id) ? (Date.parse(day) - Date.parse(id)) / DAY : NaN;
   if (!(age >= -1 && age <= 14)) throw new Told(400, "An issue goes out within 14 days of its date. Nothing was sent.");
   const db = await store(env), words = await print(JSON.stringify([subject, text]));
-  await db.prepare("INSERT INTO issues VALUES (?, ?, ?) ON CONFLICT DO NOTHING").bind(list, id, words).run();
+  await db.prepare("INSERT INTO issues SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM broadcast_job WHERE list = ?1 AND id = ?2) ON CONFLICT DO NOTHING").bind(list, id, words).run();
+  // The same edition as a Broadcast, also a stopped one, ends this way out (broadcast.mjs), a second try included.
+  if (await db.prepare("SELECT 1 AS other FROM broadcast_job WHERE list = ? AND id = ?").bind(list, id).first()) throw new Told(409, "This issue belongs to a Broadcast. Nothing was sent now.");
   if ((await db.prepare("SELECT words FROM issues WHERE list = ? AND id = ?").bind(list, id).first()).words !== words) throw new Told(409, "This issue began to go out with other words. Nothing was sent now.");
   // A batch without a clear answer is tried again first, under its own key: Resend sends one key once within 24 hours. So it is tried for 23 hours. An hour later, when a last try
   // is long over, it counts as sent, whoever calls: once is better than twice.

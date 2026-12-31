@@ -563,6 +563,10 @@ function broadcasts(s) {
     };
     const [, resource, id, action, detail] = path.split("/");
     calls.push([method, path]);
+    const adds = method === "POST" && (resource === "contacts"), fails = adds && s.here.adding;
+    if (s.here.unreadable && method === "GET") return new Response("{}", {status: 503});
+    if (typeof fails === "number") return new Response("{}", {status: fails});   // an answer, and nothing was done
+    if (fails === "no answer") throw new Error("Never arrived");
     if (resource === "segments") {
       if (method === "POST") {
         const id = number("segment", segments);
@@ -578,11 +582,13 @@ function broadcasts(s) {
         const id = number("contact", people);
         assert.equal(people.has(data.email), false);
         people.set(data.email, {id, email: data.email, unsubscribed: false, segments: new Set(data.segments.map(({id}) => id))});
+        if (fails) throw new Error("Response lost");
         return Response.json({id});
       }
       const contact = [...people.values()].find((person) => person.id === id);
       if (method === "DELETE") contact.segments.delete(detail);
       else contact.segments.add(detail);
+      if (fails) throw new Error("Response lost");
       return Response.json({id});
     }
     assert.equal(resource, "broadcasts");
@@ -659,6 +665,87 @@ test("A local leave cancels a scheduled Broadcast, and both local and Resend lea
   assert.deepEqual(on(s), [["cat@example.com", 1, 0]]);
   assert.deepEqual([...remote.drafts.values()].at(-1).recipients, ["cat@example.com"]);
   assert.deepEqual([...remote.people].filter(([, person]) => person.segments.size).map(([email]) => email), ["cat@example.com"]);
+});
+
+test("who leaves at Resend right after we added him there is not added back, new or known there, on both lists, also when the answer was lost", async () => {
+  for (const list of ["newsletter", "hikes"]) for (const known of [false, true]) for (const adding of [undefined, "answer lost"]) {
+    const s = shop(), remote = broadcasts(s), why = `${list} known ${known} ${adding}`;
+    for (const email of ["ann@example.com", "bob@example.com"]) { await s.post("subscriptions", {email, [list]: true}); await s.press(s.link(), "Yes"); }
+    if (known) remote.people.set("ann@example.com", {id: "contact-0", email: "ann@example.com", unsubscribed: false, segments: new Set()});
+    s.here.adding = adding;
+    assert.equal(await requestBroadcast(s, {list}), "preparing", why);
+    s.here.adding = undefined;
+    const ann = remote.people.get("ann@example.com");
+    assert.equal(ann.segments.size, 1, why);
+    ann.segments.clear();   // before the next call, so before anything read back that she was there
+    for (let i = 0; i < 3 && await requestBroadcast(s, {list}) !== "scheduled"; i++);
+    assert.deepEqual([...remote.drafts.values()].map((d) => [d.status, d.recipients]), [["scheduled", ["bob@example.com"]]], why);
+    assert.deepEqual([ann.segments.size, s.rows("readers").map((r) => r.email)], [0, ["bob@example.com"]], why);
+  }
+});
+
+test("a provider that is full, down or silent while we add readers costs nobody the letter", async () => {
+  for (const adding of [429, 422, 500, "no answer", "answer lost"]) {
+    const s = shop(), remote = broadcasts(s);
+    for (const email of ["ann@example.com", "bob@example.com"]) { await s.post("subscriptions", {email, newsletter: true}); await s.press(s.link(), "Yes"); }
+    s.here.adding = adding;
+    for (let i = 0; i < 3; i++) await requestBroadcast(s);
+    s.here.adding = undefined;
+    if (adding === 422) { assert.deepEqual([on(s).length, await requestBroadcast(s)], [2, "check_resend"]); continue; }   // a clear no needs a person, as before
+    for (let i = 0; i < 4 && await requestBroadcast(s) !== "scheduled"; i++);
+    assert.deepEqual([...remote.drafts.values()].map((d) => d.recipients), [["ann@example.com", "bob@example.com"]], String(adding));
+  }
+});
+
+test("no clear answer and no way to look: the note stays, so a leave there is never undone", async () => {
+  const s = shop(), remote = broadcasts(s);
+  await s.post("subscriptions", {email: "ann@example.com", newsletter: true}); await s.press(s.link(), "Yes");
+  const normal = s.here.marketing;
+  s.here.adding = "answer lost";
+  s.here.marketing = (url, options) => { try { return normal(url, options); } catch (e) { s.here.unreadable = true; throw e; } };
+  assert.equal(await requestBroadcast(s), "preparing");
+  s.here.adding = undefined; s.here.unreadable = false;
+  remote.people.get("ann@example.com").segments.clear();
+  assert.equal(await requestBroadcast(s), "empty");
+  assert.deepEqual([remote.people.get("ann@example.com").segments.size, on(s)], [0, []]);
+});
+
+test("one edition goes out one way only, whichever begins, called again or both at once, on both lists", async () => {
+  for (const list of ["newsletter", "hikes"]) {
+    const id = new Date().toISOString().slice(0, 10), begin = async () => {
+      const s = shop(), remote = broadcasts(s);
+      await s.post("subscriptions", {email: "ann@example.com", [list]: true}); await s.press(s.link(), "Yes");
+      return {s, remote, scheduled: () => [...remote.drafts.values()].filter((d) => d.recipients).length};
+    };
+    let {s, remote, scheduled} = await begin();   // the old way first, its answer lost, then the new one, then the old one again
+    s.here.batch = "answer lost";
+    assert.equal((await send(s, {list, id})).unsure, 1);
+    s.here.batch = "";
+    assert.deepEqual([await requestBroadcast(s, {list}), await requestBroadcast(s, {list}), remote.drafts.size], ["invalid", "invalid", 0]);
+    assert.deepEqual([(await send(s, {list, id})).sent, once(s), scheduled()], [1, 1, 0]);
+
+    ({s, scheduled} = await begin());   // the new way first
+    assert.equal(await requestBroadcast(s, {list}), "preparing");
+    assert.equal((await send(s, {list, id})).status, 409);
+    assert.equal(await requestBroadcast(s, {list}), "scheduled");
+    assert.equal((await send(s, {list, id})).status, 409);
+    assert.equal(await requestBroadcast(s, {list, action: "stop"}), "stopped");
+    assert.deepEqual([(await send(s, {list, id})).status, s.issues.length, scheduled()], [409, 0, 1]);
+
+    for (const both of [(s) => [send(s, {list, id}), requestBroadcast(s, {list})], (s) => [requestBroadcast(s, {list}), send(s, {list, id})]]) {
+      ({s, scheduled} = await begin());
+      await Promise.all(both(s));
+      for (let i = 0; i < 3; i++) { await requestBroadcast(s, {list}); await send(s, {list, id}); }
+      assert.equal(s.issues.length + scheduled(), 1);
+    }
+
+    ({s} = await begin());   // a stop holds the old way's second try too
+    s.here.batch = "is down";
+    await send(s, {list, id});
+    s.here.batch = "";
+    await requestBroadcast(s, {list, action: "stop"});
+    assert.deepEqual([(await send(s, {list, id})).status, s.issues.length], [409, 0]);
+  }
 });
 
 test("Broadcasts read every provider page and stop before exceeding the free contact cap", async () => {

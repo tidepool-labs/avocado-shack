@@ -123,10 +123,21 @@ async function audience(db, api, row) {
   for (const {email, member} of changes.slice(0, 4)) {
     if (member) {
       await api(`/contacts/${member.id}/segments/${target}`, "DELETE", undefined, true);
-    } else if (people.has(email)) {
-      await api(`/contacts/${people.get(email).id}/segments/${target}`, "POST");
-    } else {
-      await api("/contacts", "POST", { email, segments: [{id: target}] });
+      continue;
+    }
+    // Noted before the provider can know this yes: from here on, a reader missing there has left there, and is never added back.
+    const {n} = wanted.get(email);
+    await db.prepare("INSERT OR IGNORE INTO broadcast_consent VALUES (?, ?)").bind(list, n).run();
+    try {
+      if (people.has(email)) await api(`/contacts/${people.get(email).id}/segments/${target}`, "POST");
+      else await api("/contacts", "POST", { email, segments: [{id: target}] });
+    } catch (error) {
+      // Not sent or refused: the note goes, so that a full or busy provider costs nobody the letter. Without a clear answer we look at once; if we can't, the note stays.
+      const refused = error instanceof ProviderError && error.status < 500;
+      if (refused || !contacts(await all(api, `/segments/${target}/contacts`)).has(email)) {
+        await db.prepare("DELETE FROM broadcast_consent WHERE list = ? AND consent = ?").bind(list, n).run();
+      }
+      throw error;
     }
   }
   if (changes.length) return {state: "preparing"};  // read back membership on the next call, including lost responses
@@ -243,10 +254,14 @@ export async function broadcast(env, db, body, open) {
         || typeof text !== "string" || !text.includes(LEAVE) || !text.includes(SHOP)) return {state: "invalid"};
     const bytes = new TextEncoder().encode(JSON.stringify([subject, html, text]));
     const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
-    await db.batch([db.prepare("INSERT OR IGNORE INTO broadcast_job(list, id, words, state) VALUES (?, ?, ?, 'preparing')").bind(list, id, digest),
+    // One edition has one way out. /hass/issue claims it in `issues`, this one in `broadcast_job`, each in the statement that looks for the other.
+    await db.batch([db.prepare("INSERT OR IGNORE INTO broadcast_job(list, id, words, state) SELECT ?1, ?2, ?3, 'preparing' WHERE NOT EXISTS (SELECT 1 FROM issues WHERE list = ?1 AND id = ?2)").bind(list, id, digest),
       db.prepare("INSERT OR IGNORE INTO came(k) SELECT ?1 || '@' || ?2 WHERE EXISTS (SELECT 1 FROM broadcast_job WHERE list=?1 AND id=?2 AND NOT stop)").bind(list, id)]);
     const row = await lookup(db, body);
-    if (!row) return {state: "preparing"};  // the previous letter is still active
+    if (!row) {
+      const older = await db.prepare("SELECT 1 AS begun FROM issues WHERE list = ? AND id = ?").bind(list, id).first();
+      return {state: older ? "invalid" : "preparing"};  // begun by /hass/issue, or the previous letter is still active
+    }
     if (!row.stop && row.words !== digest) return {state: "invalid"};
   }
   const row = await lookup(db, body);

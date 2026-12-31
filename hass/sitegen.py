@@ -564,6 +564,33 @@ def _club_forms(files: dict[str, bytes], template_dir: Path) -> None:
             files[rel] = files[rel].replace(b"</head>", _CLUB_OPEN.encode("ascii") + b"\n</head>")
 
 
+def same_newsletter_signup(before, after):
+    """Prove the archived page stayed byte-for-byte while its signup form appeared or disappeared."""
+    closed, opened = before.get(NEWSLETTER_PAGE), after.get(NEWSLETTER_PAGE)
+    if not closed or not opened:
+        return False
+    marker = _CLUB_OPEN.encode() + b"\n"
+    if marker in closed:
+        closed, opened, after = opened, closed, before
+    script = after.get("community.js")
+    if not script or marker in closed:
+        return False
+    suffix = hashlib.sha256(script).hexdigest()[:16].encode()
+    service = NO_CLUB_SERVICE_MARKER.encode()
+    expected = service.replace(b"none", CLUB_SERVICE.encode())
+    section = re.findall(rb'<section id="newsletter" class="community-newsletter"[^>]*>.*?</section>\n', opened, flags=re.S)
+    if len(section) != 1 or section[0].count(b'<form id="community-newsletter">') != 1:
+        return False
+    top = '<p class="club-top"><a class="text-link" href="#newsletter">Get the letter by email ↓</a></p>\n'.encode()
+    pairs = ((expected, service), (b"connect-src 'self' " + CLUB_SERVICE.encode() + b";", b"connect-src 'self';"), (marker, b""),
+             (top, b""), (section[0], b""), (b'<script src="/community.js?v=' + suffix + b'" defer></script>\n', b""))
+    for token, replacement in pairs:
+        if opened.count(token) != 1:
+            return False
+        opened = opened.replace(token, replacement, 1)
+    return opened == closed
+
+
 def newsletter_sources(template_dir, site):
     """The existing writer owns this optional page; a partial set is not a legacy writer."""
     sources = [(Path(template_dir), rel) for rel in NEWSLETTER_TEMPLATES] + [(Path(site), NEWSLETTER_CSS)]

@@ -8,7 +8,7 @@ import shutil
 import tempfile
 import unittest
 
-from hass import editor, live_policy, newsletter, preview, publish_live, sitegen
+from hass import club_letter, editor, live_policy, newsletter, preview, publish_live, sitegen
 from hass.content_model import REPO_ROOT, load_and_validate
 from hass.skills import testkit
 from hass.tests import test_simple_brain as owner
@@ -306,6 +306,91 @@ class OwnerLetters(unittest.TestCase):
         self.assertIn("page 2", replies[-1])
         self.assertFalse(self.waiting(chat))
 
+    def test_formatted_letter_edits_the_exact_words_and_uses_one_site_approval(self):
+        from unittest.mock import patch
+
+        chat, brain = self.shop()
+        chat.conv.previewer = None   # exercise a missing receipt even when a browser is installed
+        settings = {"broadcasts": True, "keyFile": "fixture-key"}
+        with patch.object(club_letter, "_settings", return_value=settings), patch.object(club_letter.console_words, "_his", return_value=True):
+            self.assertEqual(self.say(chat, "Newsletter")[0], "question")
+            status, _ = self.say(chat, "Spring at the Shack:\nThe lemmons have arrived.\n• Lemons\n• Limes")
+            self.assertEqual(status, "proposed")
+            status, replies = self.say(chat, 'Change "lemmons" to "lemons"')
+            self.assertEqual(status, "proposed", replies)
+            self.assertIn("Changed “lemmons” to “lemons”", replies[-1])
+            revised, = self.waiting(chat)
+            edition = json.loads(revised["ops_json"])[0]["args"]
+            message = newsletter.mail(edition)
+            self.assertEqual(message["subject"], "Spring at the Shack")
+            self.assertIn("<h3", message["html"])
+            self.assertIn("<ul><li", message["html"])
+            self.assertIn("The lemons have arrived.", message["text"])
+            self.assertNotIn("lemmons", message["html"])
+            self.assertEqual(self.say(chat, "send it")[0], "no-target")  # no delivered picture, no approval
+            reply = chat.conv.db.execute("SELECT id FROM outbox ORDER BY id DESC").fetchone()[0]
+            chat.conv.db.execute("UPDATE outbox SET attachments = ?, sent_at = ? WHERE id = ?",
+                                 (json.dumps(["synthetic-picture.png"]), chat.now.isoformat(), reply))
+            with chat.conv._answer_to(testkit.CHAT):
+                club_letter.remember_preview(chat.conv, revised, reply)
+            result, replies = self.say(chat, "send it")
+            self.assertEqual(result, "approved", replies)
+            self.assertEqual(self.say(chat, "send it")[0], "no-target")
+            approvals = chat.conv.db.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+            self.assertEqual(approvals, 1)
+            self.assertEqual(chat.conv.db.execute("SELECT COUNT(*) FROM newsletter_broadcast").fetchone()[0], 1)
+            self.assertEqual(self.say(chat, "stop")[0], "club-broadcast-stop")
+            self.assertFalse(brain.calls)
+
+    def test_six_newsletter_pages_ask_on_the_unclear_page(self):
+        import io
+        from unittest.mock import patch
+        from PIL import Image
+
+        chat, _ = self.shop()
+        photos = []
+        for page in range(6):
+            image = io.BytesIO()
+            Image.new("RGB", (900, 600), (230 - page * 12, 240, 220)).save(image, "JPEG")
+            photos.append(image.getvalue())
+        with patch.object(club_letter, "_settings", return_value={"broadcasts": True}), patch.object(
+            chat.photos, "fetch", side_effect=[[p] for p in photos]), patch(
+            "hass.simple.letters.transcribe", side_effect=[["This is one page."]] * 5 + [None]):
+            # Numbered separate messages exercise the six-page intake without changing ordinary product limits.
+            for page in range(1, 7):
+                status, replies = self.say(chat, f"Newsletter {page} of 6", owner.base.JAR)
+                self.assertEqual(status, "question", replies)
+        self.assertIn("page 6", replies[-1])
+        self.assertFalse(self.waiting(chat))
+
+    def test_mail_waits_for_readback_and_reports_why_only_the_website_changed(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        now = datetime.datetime(2026, 12, 30, 18, tzinfo=datetime.timezone.utc)
+        entry = newsletter.format_letter(now.date().isoformat(), ["Notes from the Shack."])
+        job = {"state": "website", "created": now.isoformat(), "entry": json.dumps(entry), "row_id": 1, "id": entry["date"]}
+        conv = SimpleNamespace(_row=lambda _: {"state": "applied"}, _row_live_site=lambda _: True, _paused=lambda: False, editor=object())
+        settings = {"broadcasts": True}
+        provider = Mock(side_effect=[{"state": "empty"}, {"state": "stopped"}])
+        with patch.object(club_letter, "_settings", return_value=settings), patch.object(club_letter, "_website_shows") as shown, patch.object(
+                club_letter, "_broadcast_call", provider), patch.object(club_letter, "load_token", return_value=object()):
+            shown.return_value = False
+            self.assertEqual(club_letter._broadcast_step(conv, job, now)[:2], ("website", None))
+            provider.assert_not_called()
+            shown.return_value = True
+            self.assertIn("website only", club_letter._broadcast_step(conv, job, now)[1])
+            settings["keyFile"] = "fixture-key"
+            self.assertEqual(club_letter._broadcast_step(conv, job, now)[0], "preparing")
+            provider.assert_not_called()
+            state, words, _ = club_letter._broadcast_step(conv, {**job, "state": "preparing"}, now)
+            self.assertEqual(state, "done")
+            self.assertIn("Nobody has confirmed", words)
+            shown.return_value = False
+            state, words, _ = club_letter._broadcast_step(conv, {**job, "state": "scheduled"}, now)
+            self.assertEqual((state, provider.call_args.args[1]["action"]), ("done", "stop"))
+            self.assertIn("stopped before", words)
+
     def test_missing_template_or_duplicate_page(self):
         chat, _ = owner.Simple.chat(self)
         result, replies = self.say(chat, "Newsletter: The garden is open.")
@@ -398,3 +483,17 @@ class OwnerLetters(unittest.TestCase):
         shot = preview.Previewer(chat.kit.wt).capture(draft["files"], target, chat.kit.repo.state / "letter.png")
         self.assertTrue(shot["ok"], shot)
         self.assertTrue(shot["checks"]["letterWords"])
+
+    @unittest.skipUnless(os.environ.get("PLAYWRIGHT_MODULE"), "requires installed browser")
+    def test_formatted_mail_picture_checks_subject_footer_and_phone_width(self):
+        from unittest.mock import patch
+
+        chat, _ = self.shop()
+        with patch.object(club_letter, "_settings", return_value={"broadcasts": True}):
+            self.say(chat, "Newsletter: From the garden:\nWe’re glad you came by.\n- Lemons\n- Limes")
+        card, = self.waiting(chat)
+        draft = chat.conv.editor.render_draft(card["change_id"])
+        target = preview.target_for(draft["records"][0])
+        shot = preview.Previewer(chat.kit.wt).capture(draft["files"], target, chat.kit.repo.state / "email.png", viewports=("phone",))
+        self.assertTrue(shot["ok"], shot)
+        self.assertTrue(all(shot["checks"][check] for check in ("letterWords", "mailFooter", "mailSubject", "mailFits")))

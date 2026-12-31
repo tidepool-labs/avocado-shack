@@ -237,6 +237,9 @@ def _change_line(r: dict, field, b, a, undo: bool, full_before: bool, routes=Non
     if r.get("collection") == "store" and field == "newsletters":
         if undo:
             return f"Take down the newsletter dated {q(b[0]['date'])} and restore the previous letter."
+        if "subject" in a[0]:
+            return (f"Newsletter for {q(a[0]['date'])}\nSubject: {q(a[0]['subject'])}\n\n"
+                    + "\n\n".join(q(p.removeprefix("## ")) for p in a[0]["paragraphs"]))
         return (f"Newsletter for {q(a[0]['date'])} on the website only. No email will be sent.\n\n"
                 + "\n\n".join(q(p) for p in a[0]["paragraphs"]) + "\n\nEarlier letters stay below it.")
     if r.get("collection") == "store" and field == "specials":

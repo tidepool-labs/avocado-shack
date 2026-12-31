@@ -33,13 +33,20 @@ async function capture() {
     const latest = page.locator('article#letter');
     checks.letterShown = await latest.isVisible();
     if (target.letter) {
-      const words = await latest.locator('.letter-body > p').allTextContents();
-      checks.letterWords = JSON.stringify(words) === JSON.stringify(target.letter.paragraphs);
+      const words = await latest.locator('.letter-body > p, .letter-body > h3, .letter-body li').allTextContents();
+      const approved = target.mail ? target.letter.paragraphs.map(word => word.replace(/^(?:## |- |[1-9][0-9]?\. )/, '')) : target.letter.paragraphs;
+      checks.letterWords = JSON.stringify(words) === JSON.stringify(approved);
       checks.letterDay = await latest.locator('time').getAttribute('datetime') === target.letter.date;
       checks.originalLetter = await page.locator('article#original-letter').isVisible();
     }
     checks.noOverflow = await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1);
-    if (checks.letterShown) await latest.screenshot({path: OUT});
+    if (target.mail && checks.letterShown) {
+      await page.setContent(target.mail, {waitUntil: 'domcontentloaded'});
+      checks.mailSubject = await page.locator('h1').textContent() === target.letter.subject;
+      checks.mailFooter = await page.getByRole('link', {name: 'Unsubscribe'}).count() === 1;
+      checks.mailFits = await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1);
+      await page.locator('body > table').screenshot({path: OUT});
+    } else if (checks.letterShown) await latest.screenshot({path: OUT});
     console.log(JSON.stringify({checks}));
   } finally {
     await browser.close();

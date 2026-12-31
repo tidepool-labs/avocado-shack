@@ -188,7 +188,7 @@ LIVE = {
     "product.set_availability": {"id", "available"}, "product.clear_availability": {"id"},
     "store.confirm_selection": None,                                         # the shelf-check day that goes with a stock word
     "specials.add": None, "specials.edit": None, "specials.remove": None, "specials.clear_expired": None,
-    "store.add_newsletter": {"date", "paragraphs"},
+    "store.add_newsletter": {"date", "paragraphs", "subject"},  # the exact subject is checked by newsletter.valid
     "hike.create": None, "hike.update": None, "hike.cancel": None,           # sign-up off only (see _signup)
     "maker.edit": {"key", "story"},                                          # the maker's about text only
     "product.set_photo": {"id", "photo", "imageAlt"},                        # HASS-LIVE-ADD-2: a picture of a stored photo, house style

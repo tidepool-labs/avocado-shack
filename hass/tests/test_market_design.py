@@ -264,6 +264,15 @@ class Pages(unittest.TestCase):
         # Hass's own screen: an address in these pages would stop every release, also with the forms closed.
         self.assertEqual(publish_live.baseline_privacy(self.files, self.files, ""), [])
         self.assertEqual(publish_live.privacy(opened, self.files, ""), [])
+        contact = "mike@theavocadoman.com"
+        self.assertTrue(sitegen.same_newsletter_signup(self.files, opened))
+        self.assertEqual(publish_live.baseline_privacy(opened, self.files, "", (contact,)), [])
+        self.assertEqual(publish_live.baseline_privacy(self.files, opened, "", (contact,)), [])
+        same_form_new_mailbox = {**opened, sitegen.NEWSLETTER_PAGE: opened[sitegen.NEWSLETTER_PAGE].replace(
+            b"Resend delivers our emails.", b"Resend delivers our emails. mike@theavocadoman.com")}
+        self.assertIn("owner", publish_live.baseline_privacy(same_form_new_mailbox, self.files, "", (contact,)))
+        changed_archive = {**opened, sitegen.NEWSLETTER_PAGE: opened[sitegen.NEWSLETTER_PAGE].replace(b"Expired offer:", b"Old offer:")}
+        self.assertIn("owner", publish_live.baseline_privacy(changed_archive, self.files, "", (contact,)))
         self.assertEqual(publish_live.baseline_privacy({rel: data for rel, data in opened.items() if rel != sitegen.NEWSLETTER_PAGE}, {}, ""), [])
         hikes = self.repo / "hass/templates/hike/index.html"
         kept = hikes.read_bytes()

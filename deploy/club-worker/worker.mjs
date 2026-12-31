@@ -2,12 +2,17 @@
 // The rules for a sign-up and a place are those of storefront-mockup/community-server.py. What the page may say comes only from what was read back or answered.
 // Nothing a visitor typed is ever put in a mail or logged. An issue goes out only when Hass asks for it with its key, once to each reader who said yes. A link's key is the only way to a person's own entry; it was sent to that address alone.
 
-const DAY = 86400e3, MOST = 8192, WORDS = "2026-12-28";   // WORDS: the version of the text on the form that he agreed to
+import { broadcast, BROADCAST_TABLES, stopBroadcasts, stopOnLeave } from "./broadcast.mjs";
+
+const DAY = 86400e3, MOST = 8192, WORDS = "2026-12-30";   // WORDS: the version of the text on the form that he agreed to
 const MAILS = { day: 3, week: 6, all: 95, news: 75, test: 20 };   // to one address in a day and in seven days; to everybody in a day (Resend's free plan stops at 100); up to where an issue may fill the day, so that sign-ups still get their mail; and before the forms open
 const KEEP = { asked: 7, hike: 14 };   // days: a sign-up nobody confirmed, a place after its hike. README and the privacy words say the same
 const NOBODY = "delivered@resend.dev";   // resend.com/docs/dashboard/emails/send-test-emails
 const SHOP = "Avocado Shack, 2190 Main Street, Morro Bay, CA 93442", FROM = "Avocado Shack <hello@avoshack.com>";
 const TABLES = [
+  ...BROADCAST_TABLES,
+  "CREATE TABLE IF NOT EXISTS club_settings (id INTEGER PRIMARY KEY CHECK (id = 1), signup TEXT NOT NULL CHECK (signup IN ('test', 'open', 'closed')))",
+  "INSERT OR IGNORE INTO club_settings VALUES (1, 'test')",
   "CREATE TABLE IF NOT EXISTS readers (email TEXT PRIMARY KEY, k TEXT NOT NULL UNIQUE, newsletter INTEGER NOT NULL DEFAULT 0, hikes INTEGER NOT NULL DEFAULT 0, ask_newsletter INTEGER NOT NULL, ask_hikes INTEGER NOT NULL, asked INTEGER NOT NULL, ask_words TEXT NOT NULL, confirmed INTEGER, words TEXT)",
   "CREATE TABLE IF NOT EXISTS places (hike TEXT NOT NULL, email TEXT NOT NULL, k TEXT NOT NULL UNIQUE, name TEXT NOT NULL, party INTEGER NOT NULL CHECK(party BETWEEN 1 AND 6), title TEXT NOT NULL, starts INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (hike, email))",
   "CREATE TABLE IF NOT EXISTS mails (day TEXT NOT NULL, who TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, who))",
@@ -36,6 +41,11 @@ async function store(env) {
   return env.DB;
 }
 
+async function signupMode(env) {
+  const db = await store(env);
+  return (await db.prepare("SELECT signup FROM club_settings WHERE id = 1").first())?.signup;
+}
+
 // ---- hikes: the shop's public list, as Hass published it
 
 const starts = (e) => (/T\d\d:\d\d(:\d\d)?(Z|[+-]\d\d:\d\d)$/.test(e.startsAt) ? Date.parse(e.startsAt) : NaN);   // without a zone it is no time
@@ -59,7 +69,7 @@ async function mail(env, to, subject, lines) {
   // Counted in the statement that writes, so that mails asked for at the same moment count too. The seven days are counted here and don't wait for the night.
   const count = (who, most, week = Number.MAX_SAFE_INTEGER) => db.prepare(`INSERT INTO mails SELECT ?1, ?2, 1 WHERE (SELECT COALESCE(SUM(n), 0) FROM mails WHERE who = ?2 AND day > date(?1, '-7 days')) < ?4
     ON CONFLICT DO UPDATE SET n = n + 1 WHERE n < ?3 RETURNING n`).bind(day, who, most, week).first();
-  if (!await count("all", env.OPEN === "yes" ? MAILS.all : MAILS.test)) return false;   // the same for every address, and a limit of the day only
+  if (!await count("all", await signupMode(env) === "open" ? MAILS.all : MAILS.test)) return false;   // the same for every address, and a limit of the day only
   // An address that had its share gets nothing, and the visitor must not notice: it would tell him that we know the address. So the same call
   // is made, as long and as likely to fail, with an empty mail to the address Resend keeps for tests.
   const one = await print(to), counted = await count(one, MAILS.day, MAILS.week);
@@ -146,7 +156,7 @@ async function state(env, open, test) {
   // The places left, and not how many people come: README, "Known limits".
   const data = await club(env, test), { results } = await (await store(env)).prepare("SELECT hike, SUM(party) AS n FROM places GROUP BY hike").all();
   const taken = new Map(results.map((r) => [r.hike, r.n]));
-  return json({ ...data, emailConnected: true, acceptsSubmissions: open, events: data.events.map((e) => ({ ...e, confirmedGuests: null,
+  return json({ ...data, emailConnected: !!env.RESEND_KEY, acceptsSubmissions: open, events: data.events.map((e) => ({ ...e, confirmedGuests: null,
     remaining: limit(e) === null ? null : Math.max(0, limit(e) - (taken.get(e.id) || 0)), rsvpOpen: open && bookable(e) })) });
 }
 
@@ -167,10 +177,15 @@ async function you(env, k, act) {
       UNION ALL SELECT k || ':hikes' FROM readers WHERE k = ?1 AND ?3 AND ask_hikes AND NOT hikes ON CONFLICT DO NOTHING`).bind(k, +yes[1], +yes[2]),
     db.prepare("UPDATE readers SET newsletter = MAX(newsletter, ask_newsletter AND ?2), hikes = MAX(hikes, ask_hikes AND ?3), ask_newsletter = ask_newsletter AND NOT ?2, ask_hikes = ask_hikes AND NOT ?3, confirmed = ?4, words = ask_words WHERE k = ?1 AND (ask_newsletter AND ?2 OR ask_hikes AND ?3)")
       .bind(k, +yes[1], +yes[2], Date.now())]);
-  if (no) await db.batch([
-    db.prepare("DELETE FROM came WHERE (?2 AND k = ?1 || ':newsletter') OR (?3 AND k = ?1 || ':hikes')").bind(k, ...no),
-    db.prepare("UPDATE readers SET newsletter = newsletter AND NOT ?2, hikes = hikes AND NOT ?3, ask_newsletter = ask_newsletter AND NOT ?2, ask_hikes = ask_hikes AND NOT ?3 WHERE k = ?1").bind(k, ...no),
-    db.prepare("DELETE FROM readers WHERE k = ? AND NOT (newsletter OR hikes OR ask_newsletter OR ask_hikes)").bind(k)]);
+  if (no) {
+    const stops = ["newsletter", "hikes"].filter((_, i) => no[i]).map((list) => stopOnLeave(db, list, k));
+    const written = await db.batch([
+      ...stops,
+      db.prepare("DELETE FROM came WHERE (?2 AND k = ?1 || ':newsletter') OR (?3 AND k = ?1 || ':hikes')").bind(k, ...no),
+      db.prepare("UPDATE readers SET newsletter = newsletter AND NOT ?2, hikes = hikes AND NOT ?3, ask_newsletter = ask_newsletter AND NOT ?2, ask_hikes = ask_hikes AND NOT ?3 WHERE k = ?1").bind(k, ...no),
+      db.prepare("DELETE FROM readers WHERE k = ? AND NOT (newsletter OR hikes OR ask_newsletter OR ask_hikes)").bind(k)]);
+    if (written.slice(0, stops.length).some((result) => result.meta.changes)) await stopBroadcasts(env, db, true).catch(() => {});
+  }
   const row = await db.prepare("SELECT * FROM readers WHERE k = ?").bind(k).first();   // the page says what is so now
   if (!row) return page("You’re not on our list.", "<p>We keep no address under this link, and we won’t send you news. A place on a hike is kept apart: the link in its own mail cancels it. You are welcome to sign up again at any time.</p>");
   const ask = lists(row, "ask_"), on = lists(row), items = (l) => `<ul>${l.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
@@ -202,7 +217,7 @@ const THERE = "NOT EXISTS (SELECT 1 FROM came JOIN came AS begun ON came.n > beg
 
 async function issue(env, { list, id, subject, text }) {
   // One call sends one batch, and Hass calls again until nobody is left. Twice the same call never sends twice.
-  if (env.OPEN !== "yes" || !env.RESEND_KEY) throw new Told(503, "The club service isn't open. Nothing was sent.");
+  if (!env.RESEND_KEY || await signupMode(env) !== "open") throw new Told(503, "The club service isn't open. Nothing was sent.");
   if (!Object.hasOwn(LISTS, list) || typeof subject !== "string" || !subject.trim() || subject.length > 150 || /[\x00-\x1f\x7f]/.test(subject) || typeof text !== "string" || !text.trim()) throw new Told(400, "An issue needs a list, its date, a subject in one line and a text. Nothing was sent.");
   const now = Date.now(), day = new Date(now).toISOString().slice(0, 10), age = /^\d{4}-\d\d-\d\d$/.test(id) ? (Date.parse(day) - Date.parse(id)) / DAY : NaN;
   if (!(age >= -1 && age <= 14)) throw new Told(400, "An issue goes out within 14 days of its date. Nothing was sent.");
@@ -265,10 +280,19 @@ async function hass(request, env, url) {
     return json({ people: results.map((r) => ({ first: r.name.split(/\s+/)[0].replace(/[^\p{L}\p{M}'’-]/gu, "").slice(0, 40) || "Guest", party: r.party })), seats: results.reduce((n, r) => n + r.party, 0) });
   }
   if (url.pathname === "/hass/issue" && request.method === "POST") return await issue(env, await form(request, 8 * MOST));
+  if (url.pathname === "/hass/broadcast" && request.method === "POST") {
+    const result = await broadcast(env, db, await form(request, 8 * MOST), await signupMode(env) === "open");
+    return json(result, result.state === "invalid" ? 409 : 200);
+  }
   if (url.pathname === "/hass/forget" && request.method === "POST") {
     const who = address((await form(request)).email);
-    const gone = await db.batch([["readers", "email", who], ["places", "email", who], ["mails", "who", await print(who)]].map(([t, c, v]) => db.prepare(`DELETE FROM ${t} WHERE ${c} = ?`).bind(v)));
-    return json({ lists: gone[0].meta.changes, places: gone[1].meta.changes });
+    const person = await db.prepare("SELECT k FROM readers WHERE email = ?").bind(who).first();
+    const gone = await db.batch([
+      ...["newsletter", "hikes"].map((list) => stopOnLeave(db, list, person?.k ?? "")),
+      ...[["readers", "email", who], ["places", "email", who], ["mails", "who", await print(who)]].map(([t, c, v]) => db.prepare(`DELETE FROM ${t} WHERE ${c} = ?`).bind(v)),
+    ]);
+    if (gone[0].meta.changes || gone[1].meta.changes) await stopBroadcasts(env, db, true).catch(() => {});
+    return json({ lists: gone[2].meta.changes, places: gone[3].meta.changes });
   }
   return json({ error: "Not found." }, 404);
 }
@@ -291,19 +315,23 @@ const TEST_JS = `for (const f of document.querySelectorAll("form")) f.onsubmit =
   try { const r = await (await fetch(f.dataset.to, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(d) })).json(); out.textContent = r.message || r.error; } catch { out.textContent = "No answer. Please try again."; } };`;
 
 async function answer(request, env, url, test, ours) {
-  const path = url.pathname, sends = request.method === "POST", open = test || env.OPEN === "yes", home = test ? url.origin : env.HOME;
+  const path = url.pathname, sends = request.method === "POST", home = test ? url.origin : env.HOME;
   try {
     if (url.protocol !== "https:" || !test && url.origin !== env.HOME) return json({ error: "Not found." }, 404);
+    if (test && path.startsWith("/hass/")) return json({ error: "Not found." }, 404);
     if (path.startsWith("/hass/")) return await hass(request, env, url);
     if (!sends && request.method !== "GET") return json({ error: "Not allowed." }, 405);
     if (path === "/you" || path === "/place") return await (path === "/you" ? you : mine)(env, url.searchParams.get("k") || "", sends ? url.searchParams.get("do") || "" : "");
+    const mode = await signupMode(env);
+    if (test && mode !== "test") return json({ error: "Not found." }, 404);
+    const open = !!env.RESEND_KEY && (test || mode === "open");
     if (!sends) {
       if (path === "/api") return await state(env, open, test);
       if (test && path === "/") return page("Sign-up test", TEST, 200, '<script src="/test.js"></script>');
       if (test && path === "/test.js") return new Response(TEST_JS, { headers: { ...SAFE, "content-type": "text/javascript; charset=utf-8" } });
     } else if (path === "/api/subscriptions" || path === "/api/rsvps") {
       if (!ours) throw new Told(403, "Please use the form on the page.");
-      if (!open || !env.RESEND_KEY) throw new Told(503, NOT_OPEN);
+      if (!open) throw new Told(503, NOT_OPEN);
       // By the address Cloudflare saw. Used for this count only, not kept. When it can't count, he may go on.
       if (!(await env.FORMS.limit({ key: network(request.headers.get("cf-connecting-ip") || "") }).catch(() => ({ success: true }))).success) throw new Told(429, "That was a lot at once. Please wait a minute.");
       const data = await form(request);
@@ -329,13 +357,15 @@ export default {
   },
 
   // Once a night: what we said we would delete.
-  async scheduled(_, env) {
+  async scheduled(event, env) {
     const db = await store(env), now = Date.now();
+    if (event.cron === "* * * * *") return stopBroadcasts(env, db, await signupMode(env) === "open");
     await db.batch([
       db.prepare("DELETE FROM readers WHERE NOT newsletter AND NOT hikes AND asked < ?").bind(now - KEEP.asked * DAY),
       db.prepare("UPDATE readers SET ask_newsletter = 0, ask_hikes = 0 WHERE asked < ?").bind(now - KEEP.asked * DAY),
       db.prepare("DELETE FROM had WHERE k NOT IN (SELECT k FROM readers)"),
       db.prepare("DELETE FROM came WHERE k LIKE '%:%' AND substr(k, 1, instr(k, ':') - 1) NOT IN (SELECT k FROM readers)"),
+      db.prepare("DELETE FROM broadcast_consent WHERE consent NOT IN (SELECT n FROM came)"),
       db.prepare("DELETE FROM mails WHERE day <= ?").bind(new Date(now - 7 * DAY).toISOString().slice(0, 10))]);
     // First the hikes' own days: one that was moved must not lose its guests. Without the list the day we last read counts: 14 days are 14 days.
     let events = [], failed = null;

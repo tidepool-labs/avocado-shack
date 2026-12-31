@@ -146,7 +146,7 @@ async function state(env, open, test) {
   // The places left, and not how many people come: README, "Known limits".
   const data = await club(env, test), { results } = await (await store(env)).prepare("SELECT hike, SUM(party) AS n FROM places GROUP BY hike").all();
   const taken = new Map(results.map((r) => [r.hike, r.n]));
-  return json({ ...data, emailConnected: true, acceptsSubmissions: open, events: data.events.map((e) => ({ ...e, confirmedGuests: null,
+  return json({ ...data, emailConnected: !!env.RESEND_KEY, acceptsSubmissions: open, events: data.events.map((e) => ({ ...e, confirmedGuests: null,
     remaining: limit(e) === null ? null : Math.max(0, limit(e) - (taken.get(e.id) || 0)), rsvpOpen: open && bookable(e) })) });
 }
 
@@ -291,7 +291,7 @@ const TEST_JS = `for (const f of document.querySelectorAll("form")) f.onsubmit =
   try { const r = await (await fetch(f.dataset.to, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(d) })).json(); out.textContent = r.message || r.error; } catch { out.textContent = "No answer. Please try again."; } };`;
 
 async function answer(request, env, url, test, ours) {
-  const path = url.pathname, sends = request.method === "POST", open = test || env.OPEN === "yes", home = test ? url.origin : env.HOME;
+  const path = url.pathname, sends = request.method === "POST", open = !!env.RESEND_KEY && (test || env.OPEN === "yes"), home = test ? url.origin : env.HOME;
   try {
     if (url.protocol !== "https:" || !test && url.origin !== env.HOME) return json({ error: "Not found." }, 404);
     if (path.startsWith("/hass/")) return await hass(request, env, url);
@@ -303,7 +303,7 @@ async function answer(request, env, url, test, ours) {
       if (test && path === "/test.js") return new Response(TEST_JS, { headers: { ...SAFE, "content-type": "text/javascript; charset=utf-8" } });
     } else if (path === "/api/subscriptions" || path === "/api/rsvps") {
       if (!ours) throw new Told(403, "Please use the form on the page.");
-      if (!open || !env.RESEND_KEY) throw new Told(503, NOT_OPEN);
+      if (!open) throw new Told(503, NOT_OPEN);
       // By the address Cloudflare saw. Used for this count only, not kept. When it can't count, he may go on.
       if (!(await env.FORMS.limit({ key: network(request.headers.get("cf-connecting-ip") || "") }).catch(() => ({ success: true }))).success) throw new Told(429, "That was a lot at once. Please wait a minute.");
       const data = await form(request);

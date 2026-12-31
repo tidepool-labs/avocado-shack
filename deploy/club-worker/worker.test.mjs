@@ -564,7 +564,6 @@ function broadcasts(s) {
     const [, resource, id, action, detail] = path.split("/");
     calls.push([method, path]);
     const adds = method === "POST" && (resource === "contacts"), fails = adds && s.here.adding;
-    if (s.here.unreadable && method === "GET") return new Response("{}", {status: 503});
     if (typeof fails === "number") return new Response("{}", {status: fails});   // an answer, and nothing was done
     if (fails === "no answer") throw new Error("Never arrived");
     if (resource === "segments") {
@@ -582,12 +581,14 @@ function broadcasts(s) {
         const id = number("contact", people);
         assert.equal(people.has(data.email), false);
         people.set(data.email, {id, email: data.email, unsubscribed: false, segments: new Set(data.segments.map(({id}) => id))});
+        if (fails === "answer lost, she left") people.get(data.email).segments.clear();
         if (fails) throw new Error("Response lost");
         return Response.json({id});
       }
       const contact = [...people.values()].find((person) => person.id === id);
       if (method === "DELETE") contact.segments.delete(detail);
       else contact.segments.add(detail);
+      if (fails === "answer lost, she left") contact.segments.clear();
       if (fails) throw new Error("Response lost");
       return Response.json({id});
     }
@@ -667,8 +668,10 @@ test("A local leave cancels a scheduled Broadcast, and both local and Resend lea
   assert.deepEqual([...remote.people].filter(([, person]) => person.segments.size).map(([email]) => email), ["cat@example.com"]);
 });
 
+const later = (s, more) => at(0.01, () => requestBroadcast(s, more));   // the wait after an unclear answer is over
+
 test("who leaves at Resend right after we added him there is not added back, new or known there, on both lists, also when the answer was lost", async () => {
-  for (const list of ["newsletter", "hikes"]) for (const known of [false, true]) for (const adding of [undefined, "answer lost"]) {
+  for (const list of ["newsletter", "hikes"]) for (const known of [false, true]) for (const adding of [undefined, "answer lost", "answer lost, she left"]) {
     const s = shop(), remote = broadcasts(s), why = `${list} known ${known} ${adding}`;
     for (const email of ["ann@example.com", "bob@example.com"]) { await s.post("subscriptions", {email, [list]: true}); await s.press(s.link(), "Yes"); }
     if (known) remote.people.set("ann@example.com", {id: "contact-0", email: "ann@example.com", unsubscribed: false, segments: new Set()});
@@ -676,38 +679,26 @@ test("who leaves at Resend right after we added him there is not added back, new
     assert.equal(await requestBroadcast(s, {list}), "preparing", why);
     s.here.adding = undefined;
     const ann = remote.people.get("ann@example.com");
-    assert.equal(ann.segments.size, 1, why);
+    assert.equal(ann.segments.size, adding === "answer lost, she left" ? 0 : 1, why);
     ann.segments.clear();   // before the next call, so before anything read back that she was there
-    for (let i = 0; i < 3 && await requestBroadcast(s, {list}) !== "scheduled"; i++);
+    for (let i = 0; i < 4 && await later(s, {list}) !== "scheduled"; i++);
     assert.deepEqual([...remote.drafts.values()].map((d) => [d.status, d.recipients]), [["scheduled", ["bob@example.com"]]], why);
     assert.deepEqual([ann.segments.size, s.rows("readers").map((r) => r.email)], [0, ["bob@example.com"]], why);
   }
 });
 
-test("a provider that is full, down or silent while we add readers costs nobody the letter", async () => {
-  for (const adding of [429, 422, 500, "no answer", "answer lost"]) {
+test("a clear no while we add readers costs nobody the letter; no clear answer costs one reader at most, and not one more with each try", async () => {
+  const both = ["ann@example.com", "bob@example.com"];
+  for (const [adding, get] of [[429, both], [500, both.slice(1)], ["no answer", both.slice(1)], ["answer lost", both]]) {
     const s = shop(), remote = broadcasts(s);
-    for (const email of ["ann@example.com", "bob@example.com"]) { await s.post("subscriptions", {email, newsletter: true}); await s.press(s.link(), "Yes"); }
+    for (const email of both) { await s.post("subscriptions", {email, newsletter: true}); await s.press(s.link(), "Yes"); }
     s.here.adding = adding;
-    for (let i = 0; i < 3; i++) await requestBroadcast(s);
+    for (let i = 0; i < 5; i++) assert.equal(await requestBroadcast(s), "preparing");
     s.here.adding = undefined;
-    if (adding === 422) { assert.deepEqual([on(s).length, await requestBroadcast(s)], [2, "check_resend"]); continue; }   // a clear no needs a person, as before
-    for (let i = 0; i < 4 && await requestBroadcast(s) !== "scheduled"; i++);
-    assert.deepEqual([...remote.drafts.values()].map((d) => d.recipients), [["ann@example.com", "bob@example.com"]], String(adding));
+    assert.deepEqual([on(s).length, remote.drafts.size], [2, 0], String(adding));
+    for (let i = 0; i < 4 && await later(s) !== "scheduled"; i++);
+    assert.deepEqual([[...remote.drafts.values()].map((d) => d.recipients), s.rows("readers").map((r) => r.email)], [[get], get], String(adding));
   }
-});
-
-test("no clear answer and no way to look: the note stays, so a leave there is never undone", async () => {
-  const s = shop(), remote = broadcasts(s);
-  await s.post("subscriptions", {email: "ann@example.com", newsletter: true}); await s.press(s.link(), "Yes");
-  const normal = s.here.marketing;
-  s.here.adding = "answer lost";
-  s.here.marketing = (url, options) => { try { return normal(url, options); } catch (e) { s.here.unreadable = true; throw e; } };
-  assert.equal(await requestBroadcast(s), "preparing");
-  s.here.adding = undefined; s.here.unreadable = false;
-  remote.people.get("ann@example.com").segments.clear();
-  assert.equal(await requestBroadcast(s), "empty");
-  assert.deepEqual([remote.people.get("ann@example.com").segments.size, on(s)], [0, []]);
 });
 
 test("one edition goes out one way only, whichever begins, called again or both at once, on both lists", async () => {

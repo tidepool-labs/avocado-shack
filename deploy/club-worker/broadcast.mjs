@@ -98,6 +98,7 @@ function dropConsent(db, list, key, both) {
 
 async function audience(db, api, row) {
   const {list} = row;
+  if (Date.now() < row.asked + TEN_MINUTES) return {state: "preparing"};  // an add had no clear answer: such a reader may be lost, so not one more with each try
   const {results: eligible} = await included(db, row);
   const knownSegment = await db.prepare("SELECT remote FROM broadcast_segment WHERE list = ?").bind(list).first();
   if (!eligible.length && !knownSegment) return {state: "empty"};
@@ -132,11 +133,10 @@ async function audience(db, api, row) {
       if (people.has(email)) await api(`/contacts/${people.get(email).id}/segments/${target}`, "POST");
       else await api("/contacts", "POST", { email, segments: [{id: target}] });
     } catch (error) {
-      // Not sent or refused: the note goes, so that a full or busy provider costs nobody the letter. Without a clear answer we look at once; if we can't, the note stays.
-      const refused = error instanceof ProviderError && error.status < 500;
-      if (refused || !contacts(await all(api, `/segments/${target}/contacts`)).has(email)) {
-        await db.prepare("DELETE FROM broadcast_consent WHERE list = ? AND consent = ?").bind(list, n).run();
-      }
+      // Only not sent or a clear no takes the note back. Without a clear answer it stays, whatever a readback would show: she may have been added and have left already.
+      const refused = error instanceof ProviderError && error.status < 500 && ![408, 409].includes(error.status);
+      await (refused ? db.prepare("DELETE FROM broadcast_consent WHERE list = ? AND consent = ?").bind(list, n)
+        : db.prepare("UPDATE broadcast_job SET asked = ? WHERE list = ? AND id = ? AND lease = ?").bind(Date.now(), list, row.id, row.lease)).run();
       throw error;
     }
   }

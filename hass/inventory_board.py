@@ -145,9 +145,13 @@ def intake(work, now):
 
 
 def _barcode_key(code):
-    """Match valid UPC/EAN aliases, but compare opaque and invalid codes literally."""
-    valid = mapper.barcode(code)
-    return valid if valid.strip("0") else code  # all-zero codes are not usable barcodes
+    """Compare retail codes at GTIN-14 width on the board. Keep opaque codes literal."""
+    text = code.strip() if isinstance(code, str) else ""
+    # A padding zero preserves the check digit. A nonzero packaging indicator is significant.
+    if len(text) == 14 and text.startswith("0") and text.isdecimal():
+        text = text[1:]
+    valid = mapper.barcode(text)
+    return valid.zfill(14) if valid.strip("0") else code  # all-zero codes are placeholders
 
 
 def _target(record):

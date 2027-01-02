@@ -1,0 +1,201 @@
+diff --git a/hass/templates/home/market.html b/hass/templates/home/market.html
+index 28a25f65525fe10f5f5715b2bd1ee7bf1d16b0d2..15eb9413b8fbe62ed0014f72f803d1a05fb727b9 100644
+--- a/hass/templates/home/market.html
++++ b/hass/templates/home/market.html
+@@ -3,9 +3,12 @@
+ <h2 id="market-title">From our shelves</h2>
+-<div class="shelf-choices" role="group" aria-label="Choose a shelf" hidden><button type="button" data-shelf="food" aria-pressed="true">Packaged goods</button><button type="button" data-shelf="produce" aria-pressed="false">Fresh produce</button></div>
+ <div class="market-tools" hidden>
+-<div class="maker-field"><label for="maker-filter">Maker</label><select id="maker-filter"><option value="">All makers</option></select></div>
+-<div class="find"><label for="counter-search">Search both shelves</label><input id="counter-search" type="search" maxlength="100" autocomplete="off" enterkeyhint="search" placeholder="e.g. pasta"></div>
++<label class="sr-only" for="shelf-filter">Choose a shelf</label><select id="shelf-filter"><option value="food">Packaged</option><option value="produce">Fresh</option></select>
++<label class="sr-only" for="counter-search">Search both shelves</label><input id="counter-search" type="search" maxlength="100" autocomplete="off" enterkeyhint="search" placeholder="Search">
++<details class="market-filters"><summary>Kinds of food</summary><div class="market-filter-fields">
++<label for="kind-filter">Kind</label><select id="kind-filter"></select>
++<label for="maker-filter">Maker</label><select id="maker-filter"><option value="">All makers</option></select>
++</div></details>
+ </div>
+ </div>
+-<noscript><p class="season">Browse both shelves below. Turn on JavaScript to search or filter by maker.</p></noscript>
++<noscript><p class="season">Browse <a href="#shelf-food">packaged goods</a>, <a href="#shelf-produce">fresh produce</a> or <a href="#makers">makers</a>. Turn on JavaScript to search or filter.</p></noscript>
+ <p id="found" class="found" role="status" hidden></p>
+diff --git a/storefront-mockup/site.js b/storefront-mockup/site.js
+index e612d4f5b8c9d62bb46a77e460aeab7e984c47ba..cf355c5b2fcfc03c78b481441d9bd4c1cdbb1bbb 100644
+--- a/storefront-mockup/site.js
++++ b/storefront-mockup/site.js
+@@ -39,3 +39,4 @@ if(!market)return;
+ const input=$('#counter-search'),maker=$('#maker-filter'),found=$('#found'),results=$('#results');
+-const tabs=all('[data-shelf]'),shelves=all('[data-shelf-of]');
++const shelfFilter=$('#shelf-filter'),kindFilter=$('#kind-filter'),filters=$('.market-filters');
++const shelves=all('[data-shelf-of]');
+ const roaster='Joebella Coffee Roasters';
+@@ -149,16 +150,6 @@ function setupShelf(section){
+   const name=section.dataset.shelfOf,source=section.querySelector('.wares'),more=section.querySelector('.see-all');
+-  const controlRow=document.createElement('div'),controls=document.createElement('div'),groups=document.createElement('div');
+-  const products=items.filter(i=>i.shelf===name),buttons=new Map(),sections=new Map();
++  const groups=document.createElement('div');
++  const products=items.filter(i=>i.shelf===name),sections=new Map();
+   const assigned=new Set();
+-  controlRow.className='kind-controls';
+-  controls.className='kinds';controls.setAttribute('role','group');
+-  controls.setAttribute('aria-label',name==='food'?'Kinds of packaged goods':'Kinds of fresh produce');
+   groups.className='kind-results';
+-  function button(value,label){
+-    const b=document.createElement('button');b.type='button';b.textContent=label;
+-    b.addEventListener('click',()=>{kind=value;change()});
+-    controls.append(b);buttons.set(value,b);
+-  }
+-  button('','Featured');
+-  button('all','All kinds');
+   for(const [key,label,match] of kinds[name]){
+@@ -167,22 +158,8 @@ function setupShelf(section){
+     list.forEach(i=>assigned.add(i));
+-    button(key,label);sections.set(key,{label,list});
++    sections.set(key,{label,list});
+   }
+-  const browse=document.createElement('button');
+-  browse.type='button';browse.className='kind-browse';browse.textContent='›';browse.disabled=true;
+-  const browseState=()=>{
+-    browse.disabled=controls.clientWidth>=controls.scrollWidth;
+-    const end=controls.scrollLeft+controls.clientWidth>=controls.scrollWidth-1;
+-    browse.textContent=end?'‹':'›';browse.setAttribute('aria-label',end?'Show first kinds':'Show more kinds');
+-  };
+-  browse.addEventListener('click',()=>{
+-    const end=controls.scrollLeft+controls.clientWidth>=controls.scrollWidth-1;
+-    controls.scrollTo({left:end?0:controls.scrollLeft+controls.clientWidth*.8});
+-  });
+-  controls.addEventListener('scroll',browseState,{passive:true});
+-  new ResizeObserver(browseState).observe(controls);
+-  controlRow.append(controls,browse);
+-  source.after(groups);source.before(controlRow);
++  source.after(groups);
+   more.textContent='See all '+products.length+(name==='food'?' packaged goods':' in fresh produce');
+   more.addEventListener('click',()=>{kind='all';change();groups.querySelector('h4')?.focus()});
+-  return {name,buttons,sections,draw(active){
++  return {name,sections,draw(active){
+     const expanded=Boolean(active);
+@@ -191,9 +168,2 @@ function setupShelf(section){
+     more.hidden=expanded||!products.length;
+-    for(const [value,b] of buttons)b.setAttribute('aria-pressed',String(value===active));
+-    const selected=buttons.get(active);
+-    if(selected&&controls.clientWidth<controls.scrollWidth){
+-      const outer=controls.getBoundingClientRect(),inner=selected.getBoundingClientRect();
+-      if(inner.right>outer.right)controls.scrollLeft+=inner.right-outer.right;
+-      if(inner.left<outer.left)controls.scrollLeft+=inner.left-outer.left;
+-    }
+     groups.replaceChildren();
+@@ -211,6 +181,13 @@ function draw(){
+   const current=views.find(v=>v.name===shelf);
+-  if(kind!=='all'&&!current.buttons.has(kind))kind='';
++  if(kind!=='all'&&!current.sections.has(kind))kind='';
++  if(kindFilter.dataset.shelf!==shelf){
++    const choices=[['','Featured'],['all','All kinds'],...[...current.sections].map(([value,{label}])=>[value,label])];
++    kindFilter.replaceChildren(...choices.map(([value,label])=>new Option(label,value)));
++    kindFilter.dataset.shelf=shelf;
++  }
++  kindFilter.value=kind;
++  shelfFilter.value=shelf;
++  filters.classList.toggle('is-filtered',Boolean(kind||maker.value));
+   for(const s of shelves)s.hidden=searching||s.dataset.shelfOf!==shelf;
+   for(const v of views)v.draw(!searching&&v===current?kind:'');
+-  for(const t of tabs)t.setAttribute('aria-pressed',String(t.dataset.shelf===shelf));
+   results.hidden=found.hidden=!searching;
+@@ -242,7 +219,15 @@ const change=()=>{draw();keep()};
+
+-for(const el of all('.shelf-choices,.market-tools'))el.hidden=false;
++$('.market-tools').hidden=false;
+ market.classList.add('ready');
+-for(const t of tabs)t.addEventListener('click',()=>{shelf=t.dataset.shelf;kind='';input.value='';maker.value='';change()});
++shelfFilter.addEventListener('change',()=>{shelf=shelfFilter.value;kind='';input.value='';maker.value='';change()});
++kindFilter.addEventListener('change',()=>{kind=kindFilter.value;input.value='';maker.value='';change()});
+ input.addEventListener('input',change);
+ maker.addEventListener('change',change);
++document.addEventListener('click',e=>{if(filters.open&&!filters.contains(e.target))filters.open=false});
++filters.addEventListener('keydown',e=>{
++  if(e.key!=='Escape'||!filters.open)return;
++  e.preventDefault();
++  filters.open=false;
++  filters.querySelector('summary').focus();
++});
+ document.querySelectorAll('.makers a').forEach(a=>a.addEventListener('click',e=>{
+diff --git a/storefront-mockup/style.css b/storefront-mockup/style.css
+index 389311b46357c40e46eeba106ea0d13e6fe4cca6..277d171c53dca3de6d43a47d0b491c84d40222ac 100644
+--- a/storefront-mockup/style.css
++++ b/storefront-mockup/style.css
+@@ -79,16 +79,21 @@ main:focus,section:focus{outline:none}
+ /* The market */
+-.market{padding:1.75rem var(--edge) 5rem;scroll-margin-top:4.75rem}
++/* The shelf jump starts at the bottom of the sticky bar. The root already adds scroll padding. */
++.market{padding:1.75rem var(--edge) 5rem;scroll-margin-top:calc(4.75rem - 5.5rem)}
+ .market:focus-visible{outline:none}
+-.market-head{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem 2.5rem;min-height:3.25rem}
+-@container page (min-width:60rem){.market-head h2{white-space:nowrap}}
+-.shelf-choices{display:flex;gap:1.75rem}
+-.shelf-choices button{min-height:2.75rem;font-size:var(--s3);font-weight:600;border-block:3px solid transparent}
+-.shelf-choices button:hover{color:var(--rust)}
+-.shelf-choices button[aria-pressed=true]{border-bottom-color:var(--rust)}
+-.market-tools{display:flex;gap:1.25rem;margin-left:auto}
+-.market-tools :is(input,select){height:3rem;width:100%;border:1px solid var(--quiet);background-color:var(--white);padding:0 .875rem;font-size:var(--s2);appearance:none;-webkit-appearance:none}
+-.market-tools input{width:17.5rem;padding-left:2.625rem;background:var(--white) url(/assets/search.svg) .875rem 50%/1.125rem no-repeat}
+-.market-tools label{display:block;margin-bottom:.125rem;font-size:var(--s1);font-weight:600;color:var(--quiet)}
++.market-head{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem 1.75rem}
++.market-tools{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;width:min(100%,27rem);border:1px solid var(--line);border-radius:.25rem;background:var(--white)}
++.market-tools :is(input,select,summary){min-height:2.75rem;border:0;font-size:var(--s1)}
++.market-tools :is(input,select){min-width:0;appearance:none}
++.market-tools select,.market-filters summary{padding:0 1.625rem 0 .625rem;background:transparent url(/assets/down.svg) right .625rem center/.65rem no-repeat}
++.market-tools input{width:100%;padding:0 .625rem 0 1.875rem;border-inline:1px solid var(--line);background:transparent url(/assets/search.svg) .5rem 50%/.875rem no-repeat}
+ .market-tools input::placeholder{color:var(--quiet);opacity:1}
+-.market-tools select{padding-right:2.25rem;max-width:13rem;background:var(--white) url(/assets/down.svg) right .875rem center/.75rem no-repeat;text-overflow:ellipsis}
++.market-tools :is(#shelf-filter,input,summary):focus-visible{outline-offset:-3px}
++.market-filters{position:relative;z-index:2}
++.market-filters summary{display:flex;align-items:center;list-style:none;white-space:nowrap;cursor:pointer}
++.market-filters summary::-webkit-details-marker{display:none}
++.market-filters[open] summary,.market-filters.is-filtered summary{color:var(--rust);text-decoration:underline;text-underline-offset:.22em}
++.market-filter-fields{position:absolute;top:100%;right:0;width:min(18rem,calc(100vw - 2 * var(--edge)));padding:1rem;border:1px solid var(--line);border-radius:.25rem;background:var(--paper);box-shadow:0 .375rem 1rem rgb(23 60 48/.15)}
++.market-filter-fields label{display:block;font-size:var(--s1);font-weight:600}
++.market-filter-fields select{width:100%;border:1px solid var(--quiet);border-radius:.25rem;background-color:var(--white);padding-left:.625rem}
++.market-filter-fields select+label{margin-top:.75rem}
+ #results .wares{margin-top:0}
+@@ -102,8 +107,2 @@ main:focus,section:focus{outline:none}
+ [data-shelf-of=food]:not(.short) .season{margin-top:2rem}
+-.kind-controls{display:flex;align-items:center;gap:.35rem;margin:.75rem 0 .5rem}
+-.kinds{display:flex;flex-wrap:wrap;gap:.375rem;min-width:0}
+-.kinds button{min-height:2.75rem;padding:.3rem .8rem;border:1px solid var(--quiet);font-size:var(--s1);font-weight:600;text-align:left}
+-.kinds button:hover{border-color:var(--rust);color:var(--rust)}
+-.kinds button[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:var(--white)}
+-.kind-browse{display:none}
+ .kind-results section+section{margin-top:1.75rem}
+@@ -241,6 +240,2 @@ form .button{margin-top:1rem}
+
+-@media(max-width:1180px){
+-  .market-tools{margin-left:0;flex:1 1 100%}
+-  .find{flex:1}.market-tools input{width:100%}
+-}
+ @media(max-width:1023px){.wares .end4{display:none}.wares .end3{display:block}.wares{grid-template-columns:repeat(3,minmax(0,1fr))}.market-header{gap:0 1rem}}
+@@ -275,13 +270,6 @@ form .button{margin-top:1rem}
+   .welcome-where{margin-top:.125rem;font-size:.9375rem;column-gap:.75rem}
+-  .market{padding-top:.5rem;padding-bottom:3.5rem;scroll-margin-top:3rem}
+-  .market-head{display:grid;grid-template-columns:minmax(0,1fr);gap:.25rem}
++  .market{padding-top:.875rem;padding-bottom:3.5rem;scroll-margin-top:calc(2.875rem - 4rem)}
++  .market-head{display:grid;grid-template-columns:minmax(0,1fr);gap:.5rem}
+   .market-head h2{font-size:1.5rem}
+-  .market-tools{gap:.625rem}
+-  .market-tools>*{flex:1;min-width:0}
+-  .market-tools select{width:100%;max-width:none;padding-left:.75rem;padding-right:1.75rem;background-position:right .625rem center}
+-  .market-tools :is(input,select){height:2.875rem}
+-  .kinds{flex-wrap:nowrap;overflow:auto;padding:.2rem;scrollbar-width:thin}
+-  .kinds button{flex:none;max-width:min(13rem,85%)}
+-  .kind-browse{display:block;min-width:2.75rem;min-height:2.75rem;border:1px solid var(--quiet);font-size:var(--s4)}
+-  .kind-browse:disabled{visibility:hidden}
++  .market-tools{width:100%}
+   .wares{grid-template-columns:repeat(2,minmax(0,1fr));margin-top:.125rem}
+@@ -305,3 +293,4 @@ form .button{margin-top:1rem}
+ @container page (max-width:21rem){
+-  .market-tools{flex-direction:column}.market-tools select{width:100%;max-width:none}
++  .market-tools{grid-template-columns:minmax(0,1fr) auto}
++  .market-tools input{grid-column:1/-1;grid-row:2;border-inline:0;border-top:1px solid var(--line)}
+ }
+@@ -319,3 +308,2 @@ form .button{margin-top:1rem}
+   .ware-pic{height:13rem}
+-  .shelf-choices{flex-wrap:wrap}
+ }

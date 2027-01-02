@@ -54,12 +54,17 @@ class BoardTests(unittest.TestCase):
     def test_duplicate_barcodes_on_both_rows_and_the_page(self):
         upc = "036000291452"
         ean = "0" + upc
+        padded = "0" + ean
         products = [P("p-001"), P("p-002")]
         links = {"p-001": {"cloverId": "T1"}, "p-002": {"cloverId": "T2"}}
         live = {p["id"]: p for p in products}
         warning = board.CLASSES["barcode-twice"]
         for left, right, duplicate in (
             (upc, ean, True), (ean, upc, True), (upc, upc, True), ("9", "9", True),
+            (padded, upc, True), (upc, padded, True), (ean, padded, True), (padded, ean, True),
+            ("4006381333931", "04006381333931", True), ("96385074", "00000096385074", True),
+            ("10036000291459", upc, False), (padded[:-1] + "3", upc, False),
+            ("0 " + upc, upc, False), ("0" * 14, "0" * 13, False), ("17", "00000017", False),
             (upc, "012345678905", False), ("9", "009", False), ("", "", False),
             ("036000291453", "0036000291453", False), ("0" * 12, "0" * 13, False),
         ):
